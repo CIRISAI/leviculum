@@ -62,6 +62,8 @@ pub(super) fn build_client(
         socks_target: None,
         shutdown: None,
         outbound_socket_hook: ctx.outbound_socket_hook.clone(),
+        // Re-resolved before every connect attempt (leviculum#84).
+        resolve: Some((target_host.clone(), target_port)),
     });
     tracing::info!("TCP client interface for {} (reconnect enabled)", addr);
     Ok(Built::Handles(vec![handle]))

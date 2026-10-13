@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
+## [Unreleased] — CIRIS fork
+
+### Added
+
+- `reconnect_interface(id)` and `reconnect_all_clients()` (+ciris,
+  leviculum#84), on `ReticulumNode` and the `api::Node` facade. A host that
+  knows the network changed (Android ConnectivityManager, iOS NWPathMonitor,
+  netlink) tells its TCP clients so directly, instead of waiting for TCP to
+  notice the dead socket. Each client:
+  - drops its socket and dials again at once, skipping any reconnect backoff;
+  - goes through the ordinary reconnect path, so local destinations
+    re-announce and a tunnel-capable client re-runs the tunnel synthesize.
+
+  Any other interface refuses the call (`false`).
+- A TCP client re-resolves its configured host before every connect attempt,
+  as upstream does (`getaddrinfo` on each attempt). A peer whose address
+  changes behind DNS is followed on the next reconnect instead of at restart.
+  A failed lookup dials the last address.
+
 ## [0.31.0+ciris.1] — CIRIS fork
 
 ### Added
