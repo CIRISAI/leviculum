@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leviculum browser node</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 1rem; max-width: 52rem; }
+  input { font: inherit; width: 22rem; max-width: 100%; }
+  button { font: inherit; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px;
+         border: 1px solid #8884; padding: .5rem; height: 24rem; overflow-y: auto; }
+  label { display: block; margin: .25rem 0; }
+</style>
+</head>
+<body>
+<h1>Leviculum browser node</h1>
+<p>A Reticulum node running in this page (leviculum-core in WebAssembly), with one
+WebSocket interface to a leviculum node's WebSocket server. Build the module first:
+<code>wasm-pack build leviculum-web --target web --profile wasm-release --out-dir www/pkg</code>,
+then serve this directory over HTTP (for example <code>python3 -m http.server</code>).</p>
+<p>Identity: <code id="ident">…</code> · Destination: <code id="dest">…</code></p>
+<label>Server <input id="url" value="ws://127.0.0.1:4243"> <button id="connect">Connect</button></label>
+<label>Peer destination <input id="peer" placeholder="32 hex digits"> <button id="link">Open link</button></label>
+<label>Message <input id="msg" value="hello from the browser"> <button id="send" disabled>Send</button></label>
+<div id="log"></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

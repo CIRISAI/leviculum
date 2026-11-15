@@ -248,6 +248,42 @@ jobs:
       - name: cargo test -p leviculum-core --lib --target wasm32-wasip1
         run: cargo test -p leviculum-core --lib --target wasm32-wasip1
 
+  # ─── web: the browser node (leviculum-web) ──────────────────────────
+  # +ciris (leviculum#109): build the module at its size profile, lint the
+  # wasm-only shim, and run the shim tests in headless Firefox. The host
+  # half (`host`) is covered by `cargo test -p leviculum-web` here too.
+  web:
+    name: leviculum-web (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: rustup target add + clippy (on the pinned toolchain)
+        run: rustup target add wasm32-unknown-unknown && rustup component add clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+      - name: cargo test -p leviculum-web (host half)
+        run: cargo test -p leviculum-web
+      - name: cargo clippy -p leviculum-web --target wasm32-unknown-unknown
+        run: cargo clippy -p leviculum-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: wasm-pack build (wasm-release profile)
+        run: |
+          wasm-pack build leviculum-web --target web --profile wasm-release --out-dir www/pkg
+          ls -l leviculum-web/www/pkg/*.wasm
+          echo "gzip -9: $(gzip -9c leviculum-web/www/pkg/leviculum_web_bg.wasm | wc -c) bytes"
+      # The runner image carries Firefox and geckodriver.
+      - name: wasm-pack test --headless --firefox
+        run: wasm-pack test --headless --firefox leviculum-web
+
   # ─── license-audit: cargo-deny (licenses + advisories) ──────────────
   # Leviculum is AGPL-3.0-or-later; this flags incompatible dependency licenses
   # and RUSTSEC advisories.

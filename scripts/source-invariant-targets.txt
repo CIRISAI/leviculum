@@ -340,3 +340,6 @@ skip  lnpnd           store_index_at_start       # spawns the daemon three times
 skip  lnpnd           store_index_census         # its subject is the code: a store built in a temp dir against a counting allocator, 2 s
 skip  nmea0183        parsing                    # sentence corpus in-process; subject is the parser
 skip  vectors-verify  corpus                     # reads the vector corpus, but the subject is the codecs under it
+# +ciris (leviculum#109): wasm32-only browser tests, empty on the host.
+skip  leviculum-web   e2e_std   # drives a headless browser against a std WebSocket server
+skip  leviculum-web   shim      # the page shim in a headless browser (wasm-pack test), not a file property
