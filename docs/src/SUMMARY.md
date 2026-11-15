@@ -68,6 +68,7 @@
 - [The randomised pre-transmit window](concepts/csma-transmit-window.md)
 - [Self-hosted infrastructure](concepts/self-hosted-infrastructure.md)
 - [Licensing and third-party notices](concepts/licensing-and-notices.md)
+- [A node in the browser](concepts/browser-node.md)
 
 # User Guide
 

@@ -14,6 +14,16 @@ git tag, not the version string. -->
 
 The fork carried onto current upstream master (+1,366 since the Oct 30 base).
 
+### Added
+
+- A browser node (leviculum#109): the new `leviculum-web` crate puts
+  `leviculum-core` in a page, with one WebSocket interface (one packet per
+  binary message), `setTimeout` at core's next deadline, and no tokio. Its
+  `WebNode` JS API covers identity export and restore, destinations,
+  announce, links and Channel messages. Core's lib tests now run on
+  `wasm32-wasip1` under wasmtime in CI (leviculum#108), and the docs page
+  is "A node in the browser".
+
 ### Changed
 
 - Known destinations: upstream's bounded flush and load (order 1585/1749:
