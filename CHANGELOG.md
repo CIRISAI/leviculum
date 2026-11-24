@@ -11,6 +11,102 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+## [0.34.0+ciris.4] — CIRIS fork
+
+### Added
+
+- The direct-link punch, end to end. An initiator that sees a hard
+  (endpoint-dependent) NAT on the far side predicts its next ports and
+  punches them; a random-mapping side holds birthday sockets open (up to
+  128) and the easy side sprays a bounded set of ports; escalation only
+  after silence, under one knock budget for every escalated send
+  (`ReticulumNode::set_direct_link_escalation`,
+  `NodeCore::set_direct_link_escalation` / `direct_link_escalation_allowed`,
+  `MAX_DEFAULT_ESCALATIONS`). A facilitator other than the relay and a
+  second observer (`DirectLinkSettings.facilitator2`, `protocol2`,
+  `facilitator_second_port`) classify the NAT from two vantage points
+  (`EdmEvidence`). The path-MTU probe sets DF and probes 1232 for IPv6 at
+  1280 (#107). `punch-probe` (leviculum-cli) runs a live probe over a relay.
+- Nomination (pair agreement): the initiator alone settles the pair
+  (`"n"`), proving a 16-byte secret that travels only inside the encrypted
+  link (REQUEST `"k"`); the responder accepts a nomination only from a
+  source it has already acked, and READY says it holds the secret (`"v"`),
+  so a build without it gets a plain punch. A source from the peer's own IP
+  may displace an observer's in a full acked-source list. Limits in
+  docs/direct_link/nomination.md.
+- Channel reliability under a queued uplink (leviculum#113):
+  - every attempt's receipt is kept, so the late proof of an original send
+    confirms its message;
+  - a proof names its attempt, so it is an RTT sample for a retransmitted
+    message too; the learned estimate (`Channel::learned_srtt_ms`,
+    `LinkStats::learned_srtt_ms`) is capped so a silent link still dies by
+    its stale bound, and applies only to a message with evidence that the
+    peer is alive since its first send; without evidence, today's cold
+    ladder exactly;
+  - a message out of tries is held, to the stale bound at most, while the
+    peer is shown alive: by a NEW channel sequence or a fresh datagram on
+    the link, a proof of an outstanding receipt, the same proven peer on
+    another link (`Link::proven_peer_key`), or the host
+    (`NodeCore::note_peer_evidence`, `ReticulumNode::note_peer_evidence`;
+    `PEER_EVIDENCE_MIN_INTERVAL_MS`). Replays within one sequence lap count
+    for nothing;
+  - RACK while held (RFC 8985): with the peer shown alive, a message behind
+    the oldest one out is resent only when a transmission sent after it was
+    proved (plus a reorder window); the oldest is resent at its own
+    backed-off, held-capped timer; only the oldest can end a held link,
+    until it is overdue. In the two-node reproduction (a 2.3x overloaded
+    uplink, 3.9 s of queue) the link lives, and the resends while the queue
+    drains fell from 10 to 2;
+  - pacing from the path's floor: `min_rtt x 1.25 / window`, the
+    multiplicative decrease capped at `4 x min_rtt`. After a queue episode
+    that took the first-try SRTT to 1293 ms the old pacing would have been
+    46 ms per message; it is now 1 ms (the floor) from the first fast
+    proof. Under loss on a clear 1 s path pacing still backs off
+    416 -> 1250 ms (cap 4000 ms) and the window drops 3 -> 2;
+  - a late proof gives back only its own message's window decrements;
+  - `LinkStats::retransmits`, `retransmitted_bytes`.
+- Models: docs/channel/ChannelHold.tla and HeadOfLine.tla (TLC: every
+  configuration clean, every mutation breaking its invariant), and
+  docs/direct_link/DirectLinkPunch.tla with its regenerated matrix.md.
+
+### Changed
+
+- `srtt_ms` (Channel and `LinkStats`) keeps its meaning: first-try samples
+  only. `min_rtt_ms` also takes attempt-tagged samples (still the minimum,
+  never a queue's delay).
+- The receipt tracker is keyed: O(log n) per send, retransmit and proof.
+- A shared instance's failed RPC bind logs at ERROR (#117).
+
+### Consumer notes (pub API since 0.34.0+ciris.3)
+
+- Breaking: `DirectLinkSettings` (std) and `DirectLinkConfig` (core) are
+  `#[non_exhaustive]`: build them from `Default` / `DirectLinkConfig::new`
+  and assign the fields. The variants `Signal::Request`, `Signal::Ready`,
+  `Step::Punch` and `DirectLinkJob::Punch` are `#[non_exhaustive]` and
+  gained fields: match them with `..`. `DirectLinkKeys` gained
+  `probe_addr2`, `probe_protocol2`, `probe_second_port`.
+  `wire::MTU_PROBE_STEPS` is `[u32; 3]` (adds 1232).
+- Behaviour: a channel message can outlive its five tries while the peer
+  is shown alive (to the stale bound); a link with no evidence is torn down
+  exactly as before. Fewer retransmissions while a link is queued.
+- For a per-leg queue gauge read `LinkStats::learned_srtt_ms()` minus
+  `min_rtt_ms()`; `srtt_ms` stays at the path's floor while a queue builds.
+- Wire: READY gains `"v"`; REQUEST `"k"` and the 72-byte nominated punch
+  only between peers that negotiated them. Nothing changes toward Python
+  Reticulum or older tags.
+
+### Known issues
+
+- leviculum#116, resolved by fixing the test: the flush holds known
+  destinations to the identity cap (#49) on purpose.
+- leviculum#117: on Windows a shared instance's hashed loopback port can
+  land in an excluded range; the daemon then runs without its RPC server,
+  or fails to start. An intermittent CI test failure; not on edge's path.
+- leviculum#118: past one 16-bit Channel sequence lap (65,536 messages) a
+  recorded lap replays as new messages (upstream parity); for the hold it
+  is bounded by the stale bound.
+- leviculum#115: heapless 0.8 advisories, ignored with reasons.
+
 ## [0.34.0+ciris.3] — CIRIS fork
 
 ### Added
