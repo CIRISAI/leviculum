@@ -15,8 +15,11 @@
 (* whatever earlier messages taught it (Init: any value up to MaxScale),  *)
 (* changed only by a sample, so only when the peer speaks, and re-read on *)
 (* every timer, as the code recomputes each due from the current SRTT.    *)
-(* MaxScale stands for srtt_cap_ms: at the cap the ordinary span is at    *)
-(* most the stale bound (the ASSUME).                                     *)
+(* MaxScale is how far the learned waits can stretch: srtt_cap_ms and the *)
+(* queue term together (review 6 finding 3: up to (2.5 + max/min) x SRTT  *)
+(* on a tier, so ANY factor). What bounds the span is Share: each        *)
+(* ordinary wait is at most its share of the bound (wait_share_ms), the   *)
+(* shares summing to at most Bound (the ASSUME).                          *)
 (*                                                                         *)
 (* Peer evidence (form 1 and form 2): an authenticated packet on another *)
 (* link whose far end proved the same identity key (Link::               *)
@@ -35,7 +38,8 @@ CONSTANTS
     Ord,          \* the ordinary waits, one per try 1..Max, nothing learned
     Cap,          \* CHANNEL_HELD_RETRY_MAX_MS at the model's scale
     Bound,        \* the link's stale bound, from the first send
-    MaxScale,     \* the cap on the learned timeout (srtt_cap_ms)
+    MaxScale,     \* how far a learned wait may stretch (any value)
+    Share,        \* each ordinary wait's share of the bound (wait_share_ms)
     PeerSpeaks,   \* authenticated inbound may arrive on this link
     PeerElsewhere, \* evidence of the same peer may come from elsewhere
     AckComes      \* the late ack may arrive at all
@@ -49,13 +53,21 @@ vars == <<now, tries, sent, lastAuth, state, scale, scale0>>
 TodayTeardown == LET RECURSIVE S(_) S(k) == IF k = 0 THEN 0 ELSE Ord[k] + S(k - 1)
                  IN S(Max)
 
-\* The cap: at most MaxScale, the ordinary span stays within the bound.
-ASSUME MaxScale >= 1 /\ MaxScale * TodayTeardown <= Bound
+SumShare == LET RECURSIVE S(_) S(k) == IF k = 0 THEN 0 ELSE Share[k] + S(k - 1)
+            IN S(Max)
+
+\* The shares fit the bound, and never shorten today's cold waits.
+ASSUME MaxScale >= 1 /\ SumShare <= Bound /\ \A k \in 1..Max : Share[k] >= Ord[k]
+
+Min(a, b) == IF a < b THEN a ELSE b
+
+\* An ordinary wait: the learned one, capped at its share.
+OrdWait(k, s) == Min(s * Ord[k], Share[k])
 
 \* The held wait: max(CHANNEL_HELD_RETRY_MAX_MS, the last ordinary wait).
-HeldWait(s) == IF Cap > s * Ord[Max] THEN Cap ELSE s * Ord[Max]
+HeldWait(s) == IF Cap > OrdWait(Max, s) THEN Cap ELSE OrdWait(Max, s)
 
-Wait(k, s) == IF k <= Max THEN s * Ord[k] ELSE HeldWait(s)
+Wait(k, s) == IF k <= Max THEN OrdWait(k, s) ELSE HeldWait(s)
 
 \* Each due is recomputed from the current estimate (retransmit_due_ms).
 Due == sent + Wait(tries, scale)

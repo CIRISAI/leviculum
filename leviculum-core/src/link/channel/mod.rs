@@ -1080,6 +1080,33 @@ impl Channel {
         Some((self.hold_bound_ms as f64 / per_srtt).max(rtt_ms as f64))
     }
 
+    /// +ciris (leviculum#113, review 6 finding 3): the longest wait ordinary
+    /// try `tries` may take, once the stale bound is known: its share of the
+    /// bound, `bound × 1.5^(tries-1) / Σ_{j<max_tries} 1.5^j`, so the
+    /// `max_tries` ordinary waits add up to at most the bound WHATEVER their
+    /// terms. srtt_cap_ms alone did not guarantee it: the queue term divides
+    /// `queue_len_at_send` (up to the tier's window_max) by the CURRENT
+    /// window, which retransmissions shrink to window_min, so a wait reached
+    /// (2.5 + max/min) × SRTT: 5.5 on the fast tier (a 15.7 s span against a
+    /// 10 s bound), 8.5 on the medium tier (about 199 s against 82 s).
+    ///
+    /// It does not bind today's cold ladder on any ordinary link: that span
+    /// is at most (2.5 + max/min) × 13.19 × RTT (72.5 × RTT on the fast
+    /// tier, 112 × on the medium), and the stale bound is 2 × the keepalive
+    /// (411 × RTT, at least 10 s, at most 720 s), so it binds only past an
+    /// RTT of about 6.4 s (720 s / 112), where the link's own stale check
+    /// already ends it at the bound.
+    fn wait_share_ms(&self, tries: u8) -> Option<u64> {
+        if self.hold_bound_ms == 0 {
+            return None;
+        }
+        let span: f64 = (0..u32::from(self.max_tries))
+            .map(|k| pow_f64(CHANNEL_BACKOFF_BASE, k))
+            .sum();
+        let k = u32::from(tries.clamp(1, self.max_tries)) - 1;
+        Some((self.hold_bound_ms as f64 * pow_f64(CHANNEL_BACKOFF_BASE, k) / span) as u64)
+    }
+
     /// When `outbound` times out and [`poll`](Self::poll) retransmits it, or
     /// `None` if it is not awaiting a proof.
     fn retransmit_due_ms(&self, outbound: &OutboundEnvelope, eff_rtt: u64) -> Option<u64> {
@@ -1088,21 +1115,33 @@ impl Channel {
         }
         // Use queue_len from when message was sent, not current tx_ring size.
         // Prevents death spiral: growing queue → inflated timeout → no retransmit → queue stays.
+        let share = |tries: u8, timeout: u64| match self.wait_share_ms(tries) {
+            Some(share) => timeout.min(share),
+            None => timeout,
+        };
         let timeout = calculate_timeout(
             outbound.tries,
             eff_rtt,
             outbound.queue_len_at_send,
             self.window,
         );
+        let timeout = if outbound.tries <= self.max_tries {
+            share(outbound.tries, timeout)
+        } else {
+            timeout
+        };
         // +ciris (leviculum#113): a message held past max_tries keeps
         // backing off, but never waits longer than CHANNEL_HELD_RETRY_MAX_MS
         // (or the last ordinary try's wait, if that was longer).
         let timeout = if outbound.tries > self.max_tries {
-            let last_ordinary = calculate_timeout(
+            let last_ordinary = share(
                 self.max_tries,
-                eff_rtt,
-                outbound.queue_len_at_send,
-                self.window,
+                calculate_timeout(
+                    self.max_tries,
+                    eff_rtt,
+                    outbound.queue_len_at_send,
+                    self.window,
+                ),
             );
             timeout.min(crate::constants::CHANNEL_HELD_RETRY_MAX_MS.max(last_ordinary))
         } else {
@@ -2701,6 +2740,63 @@ mod tests {
             "torn down {} ms after the send",
             t - first
         );
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 3): on every window tier, a
+    /// message queued at the tier's window_max with SRTT at the cap and the
+    /// window then shrunk to window_min by retransmissions (the worst queue
+    /// term, (2.5 + max/min) × SRTT) is torn down by the link's stale bound
+    /// when the peer is silent. The bounds are the link's for each tier's
+    /// RTT: 2 × clamp(RTT × 360 / 1.75 s, 5 s, 360 s).
+    #[test]
+    fn on_every_tier_the_worst_queued_message_on_a_silent_link_dies_by_the_stale_bound() {
+        for (rtt_ms, min, max) in [
+            (10u64, CHANNEL_WINDOW_MIN_FAST, CHANNEL_WINDOW_MAX_FAST),
+            (200, CHANNEL_WINDOW_MIN_SLOW, CHANNEL_WINDOW_MAX_MEDIUM),
+            (1_000, CHANNEL_WINDOW_MIN_SLOW, CHANNEL_WINDOW_MAX_SLOW),
+            (
+                2_500,
+                CHANNEL_WINDOW_MIN_VERY_SLOW,
+                CHANNEL_WINDOW_MAX_VERY_SLOW,
+            ),
+        ] {
+            let keepalive = ((rtt_ms as f64 * 360.0 / 1.75) as u64).clamp(5_000, 360_000);
+            let bound = 2 * keepalive;
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+            channel.update_window_for_rtt(rtt_ms);
+            channel.set_window_bounds_for_test(max, min, max);
+            let cap = channel.srtt_cap_ms(rtt_ms).unwrap();
+            channel.set_srtt_for_test(cap);
+            let first = 1_000;
+            for i in 0..max {
+                channel.set_pacing_for_test(0, 0);
+                channel
+                    .send(&TestMessage { data: vec![1] }, MDU, first, rtt_ms)
+                    .unwrap_or_else(|e| panic!("send {i} at rtt {rtt_ms}: {e:?}"));
+            }
+            // Only the last (queue_len_at_send = max) stays out.
+            for seq in 0..(max as u16 - 1) {
+                channel.tx_ring.retain(|e| e.envelope.sequence != seq);
+            }
+            assert_eq!(channel.tx_ring[0].queue_len_at_send, max);
+            channel.set_window_for_test(min);
+            let mut t;
+            loop {
+                t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+                let actions = channel.poll_with_inbound(t, rtt_ms, None, bound);
+                channel.set_window_for_test(min);
+                if actions.contains(&ChannelAction::TearDownLink) {
+                    break;
+                }
+            }
+            assert!(
+                t - first <= bound,
+                "rtt {rtt_ms} ms: torn down {} ms after the send, bound {bound} ms",
+                t - first
+            );
+        }
     }
 
     /// +ciris (leviculum#113): the recovery direction. Once the queue
