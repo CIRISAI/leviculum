@@ -79,6 +79,14 @@ use crate::constants::{
 /// pow_f64(1.5, 1) == 1.5
 /// pow_f64(1.5, 2) == 2.25
 /// ```
+fn pow_f64(base: f64, exp: u32) -> f64 {
+    let mut result = 1.0;
+    for _ in 0..exp {
+        result *= base;
+    }
+    result
+}
+
 /// +ciris (RACK, re-review 8 R4): `a` comes after `b` in 16-bit serial
 /// order (RFC 1982); the ring never holds more than a window, far below 2^15.
 fn seq_after(a: u16, b: u16) -> bool {
@@ -93,14 +101,6 @@ fn seq_after(a: u16, b: u16) -> bool {
 fn sent_before(outbound: &OutboundEnvelope, latest: u64, latest_seq: u16) -> bool {
     outbound.sent_at_ms < latest
         || (outbound.sent_at_ms == latest && seq_after(latest_seq, outbound.envelope.sequence))
-}
-
-fn pow_f64(base: f64, exp: u32) -> f64 {
-    let mut result = 1.0;
-    for _ in 0..exp {
-        result *= base;
-    }
-    result
 }
 
 /// Calculate retransmit timeout with additive queue delay.
@@ -144,6 +144,60 @@ pub enum MessageState {
     Delivered,
     /// Message delivery failed (max retries exceeded)
     Failed,
+}
+
+/// +ciris: the path's RTT floor: the minimum over two epochs, the running
+/// one and the one before (see [`crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS`]).
+/// It falls at once on a lower sample and rises only when an epoch that held
+/// the lower one ages out, or when the link moves to another interface.
+#[derive(Debug, Default)]
+struct RttFloor {
+    previous: Option<u64>,
+    current: Option<u64>,
+    started_ms: u64,
+    samples: u32,
+    /// Samples of transmissions sent no later than this belong to the path
+    /// the link left, and are not taken.
+    path_since_ms: Option<u64>,
+}
+
+impl RttFloor {
+    fn value(&self) -> Option<u64> {
+        match (self.previous, self.current) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn record(&mut self, sent_ms: u64, now_ms: u64) {
+        if self.path_since_ms.is_some_and(|since| sent_ms <= since) {
+            return;
+        }
+        let rtt = now_ms.saturating_sub(sent_ms);
+        if rtt == 0 {
+            return;
+        }
+        let epoch_over = self.samples >= crate::constants::CHANNEL_RTT_FLOOR_EPOCH_SAMPLES
+            && now_ms.saturating_sub(self.started_ms)
+                >= crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS;
+        if epoch_over {
+            self.previous = self.current.take();
+            self.samples = 0;
+        }
+        if self.samples == 0 {
+            self.started_ms = now_ms;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.current = Some(self.current.map_or(rtt, |m| m.min(rtt)));
+    }
+
+    /// The link moved to another path: forget this one's floor.
+    fn path_changed(&mut self, last_seen_ms: u64) {
+        *self = Self {
+            path_since_ms: Some(last_seen_ms),
+            ..Self::default()
+        };
+    }
 }
 
 /// Outbound envelope tracking
@@ -276,9 +330,12 @@ pub struct Channel {
     /// Minimum RTT observed across unambiguous delivery samples: Karn-valid
     /// ones and, +ciris (leviculum#113), every attempt-tagged one
     /// ([`Channel::mark_delivered_attempt`]) (milliseconds).
-    /// `None` until the first sample. Telemetry only (leviculum#35) — never
-    /// consulted by window/pacing logic.
-    min_rtt_ms: Option<u64>,
+    /// `None` until the first sample. Telemetry (leviculum#35) and, +ciris,
+    /// what pacing divides by the window ([`Self::pacing_rtt_ms`]): so it is
+    /// the floor of the path the link is on NOW, not of the link's life.
+    rtt_floor: RttFloor,
+    /// +ciris: the latest clock value this channel was handed.
+    last_seen_ms: u64,
     /// Cumulative bytes confirmed delivered on this channel: the packed size
     /// of every envelope removed from `tx_ring` by a delivery proof. The
     /// BBR-style delivery-rate numerator (leviculum#35); callers sample this
@@ -339,7 +396,8 @@ impl Channel {
             next_send_at_ms: 0,
             srtt_ms: 0.0,
             rttvar_ms: 0.0,
-            min_rtt_ms: None,
+            rtt_floor: RttFloor::default(),
+            last_seen_ms: 0,
             delivered_bytes: 0,
             busy_rejections: 0,
             pacing_rejections: 0,
@@ -459,10 +517,30 @@ impl Channel {
         self.rttvar_ms
     }
 
-    /// Minimum unambiguous delivery RTT observed, in milliseconds
-    /// (leviculum#35; attempt-tagged samples count, leviculum#113).
+    /// Minimum unambiguous delivery RTT of the link's current path, in
+    /// milliseconds (leviculum#35; attempt-tagged samples count,
+    /// leviculum#113). +ciris: over the last one to two epochs of
+    /// [`crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS`], and from the start
+    /// when the link moves to another interface.
     pub fn min_rtt_ms(&self) -> Option<u64> {
-        self.min_rtt_ms
+        self.rtt_floor.value()
+    }
+
+    /// +ciris: the link moved to another interface (a direct path gained or
+    /// lost): the old path's floor says nothing about this one. Until the
+    /// new path's first sample pacing uses the effective RTT, as before any
+    /// sample; transmissions already out when it moved are not its samples.
+    pub(crate) fn path_changed(&mut self) {
+        self.rtt_floor.path_changed(self.last_seen_ms);
+    }
+
+    /// Take one floor sample; a floor that FELL also pulls in the next send,
+    /// which an older, higher floor (a queue longer than an epoch) may have
+    /// put seconds away.
+    fn note_rtt_floor(&mut self, sent_ms: u64, now_ms: u64) -> bool {
+        let before = self.rtt_floor.value();
+        self.rtt_floor.record(sent_ms, now_ms);
+        matches!((before, self.rtt_floor.value()), (Some(b), Some(a)) if a < b)
     }
 
     /// Cumulative confirmed-delivered envelope bytes (leviculum#35).
@@ -585,8 +663,11 @@ impl Channel {
     }
 
     /// +ciris (the post-drain pacing jam): the RTT pacing divides by the
-    /// window. The path's floor, `min_rtt_ms` (every unambiguous sample's
-    /// minimum: it never holds a queue's delay), with a quarter's margin;
+    /// window. The path's floor, `min_rtt_ms` (the minimum of every
+    /// unambiguous sample of one to two epochs on this path: a queue shorter
+    /// than an epoch never raises it, one fast proof after a longer queue
+    /// brings it back, and a path that slowed is followed within two epochs,
+    /// at once when the link moved interface), with a quarter's margin;
     /// before the first sample, today's effective RTT. Not SRTT: a queue
     /// episode's first-try proofs carry the queue's delay into SRTT, which
     /// comes down only 1/8 of its excess per new first-try sample, and each
@@ -595,7 +676,7 @@ impl Channel {
     /// Timeouts keep their own estimates (cold Karn SRTT, the learned one);
     /// SRTT keeps its other readers (LinkStats, the FFI).
     fn pacing_rtt_ms(&self, fallback_rtt_ms: u64) -> u64 {
-        match self.min_rtt_ms {
+        match self.min_rtt_ms() {
             Some(floor) => (floor + floor / 4).max(1),
             None => self.effective_rtt_ms(fallback_rtt_ms),
         }
@@ -609,7 +690,7 @@ impl Channel {
     /// through to measure the path again. The old cap, SRTT, grew with the
     /// queue: a storm drove pacing to seconds per message.
     fn pacing_cap_ms(&self, fallback_rtt_ms: u64) -> u64 {
-        match self.min_rtt_ms {
+        match self.min_rtt_ms() {
             Some(floor) => floor.saturating_mul(4).max(1),
             None => self.effective_rtt_ms(fallback_rtt_ms).max(1),
         }
@@ -761,6 +842,7 @@ impl Channel {
             });
         }
 
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
         let sequence = self.next_sequence();
         // Unreachable while the mdu() cap holds (checked above), but a length
         // that slipped through must surface as TooLarge, never as the
@@ -1028,6 +1110,8 @@ impl Channel {
             // Karn's algorithm: update SRTT only from non-retransmitted messages
             let sent_at = self.tx_ring[pos].sent_at_ms;
             let tries = self.tx_ring[pos].tries;
+            self.last_seen_ms = self.last_seen_ms.max(now_ms);
+            let mut floor_fell = false;
             if tries == 1 {
                 let sample_rtt = now_ms.saturating_sub(sent_at);
                 if sample_rtt > 0 {
@@ -1035,10 +1119,7 @@ impl Channel {
                     // Telemetry (leviculum#35): track the floor of Karn-valid
                     // samples — the conservative propagation-delay estimate a
                     // delivery-rate consumer wants alongside the smoothed RTT.
-                    self.min_rtt_ms = Some(match self.min_rtt_ms {
-                        Some(m) => m.min(sample_rtt),
-                        None => sample_rtt,
-                    });
+                    floor_fell = self.note_rtt_floor(sent_at, now_ms);
                 }
             }
 
@@ -1057,6 +1138,7 @@ impl Channel {
             // handshake RTT): the path's floor, not its queue (+ciris).
             let pacing_rtt = self.pacing_rtt_ms(rtt_ms);
             self.recalculate_pacing(pacing_rtt);
+            self.pull_in_next_send(floor_fell, now_ms);
             crate::tracing::debug!(
                 seq = sequence,
                 tx_ring = self.tx_ring.len(),
@@ -1139,6 +1221,8 @@ impl Channel {
             return false;
         };
         let tries = self.tx_ring[pos].tries;
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
+        let mut floor_fell = false;
         self.note_proved_transmission(sequence, attempt_sent_ms, now_ms);
         let sample_rtt = now_ms.saturating_sub(attempt_sent_ms);
         if sample_rtt > 0 {
@@ -1160,10 +1244,7 @@ impl Channel {
             }
             self.learned_srtt_ms = learned;
             self.last_learned_sample_ms = now_ms;
-            self.min_rtt_ms = Some(match self.min_rtt_ms {
-                Some(m) => m.min(sample_rtt),
-                None => sample_rtt,
-            });
+            floor_fell = self.note_rtt_floor(attempt_sent_ms, now_ms);
         }
         let spurious = if attempt >= 1 {
             tries.saturating_sub(attempt)
@@ -1210,6 +1291,7 @@ impl Channel {
         }
         let pacing_rtt = self.pacing_rtt_ms(rtt_ms);
         self.recalculate_pacing(pacing_rtt);
+        self.pull_in_next_send(floor_fell, now_ms);
         crate::tracing::debug!(
             seq = sequence,
             attempt,
@@ -1511,6 +1593,7 @@ impl Channel {
         authenticated_inbound_ms: Option<u64>,
         hold_bound_ms: u64,
     ) -> Vec<ChannelAction> {
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
         if hold_bound_ms > 0 {
             self.hold_bound_ms = hold_bound_ms;
         }
@@ -1739,6 +1822,16 @@ impl Channel {
         }
         let base = rtt_ms / self.window as u64;
         self.pacing_interval_ms = base.clamp(1, rtt_ms);
+    }
+
+    /// +ciris: after the floor fell, the next send is at most one interval
+    /// away (see [`Self::note_rtt_floor`]).
+    fn pull_in_next_send(&mut self, floor_fell: bool, now_ms: u64) {
+        if floor_fell {
+            self.next_send_at_ms = self
+                .next_send_at_ms
+                .min(now_ms.saturating_add(self.pacing_interval_ms));
+        }
     }
 
     /// Clear all pending outbound envelopes
@@ -3626,6 +3719,81 @@ mod tests {
         prove_one(&mut channel, &mut t, 1, 2_000, rtt_ms);
         let floor = (12 / channel.window() as u64).max(1);
         assert_eq!(channel.pacing_interval_ms(), floor);
+    }
+
+    /// +ciris: a path that slows tenfold with no interface move. Proofs
+    /// every 10 s, first at 10 ms, then at 100 ms: the old floor is kept for
+    /// at least one epoch (120 s), so a shorter queue cannot pass for a
+    /// slower path, and is gone within two: 240 s here, 25 proofs (the rule's
+    /// own bound at any rate is two epochs of at least 8 samples). A lifetime
+    /// minimum paced the link off 10 ms for good.
+    #[test]
+    fn a_path_that_slows_is_followed_within_two_epochs() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let epoch = crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS;
+        let mut seq = 0u16;
+        let mut prove_at = |channel: &mut Channel, at: u64, sample: u64| {
+            let mut t = at;
+            prove_one(channel, &mut t, seq, sample, rtt_ms);
+            seq += 1;
+        };
+        for i in 0..3u64 {
+            prove_at(&mut channel, 1_000 + i * 10_000, 10);
+        }
+        let slow_from = 31_000;
+        let mut proofs = 0u64;
+        while channel.min_rtt_ms() == Some(10) {
+            prove_at(&mut channel, slow_from + proofs * 10_000, 100);
+            proofs += 1;
+            assert!(proofs <= 25, "still the old floor after {proofs} proofs");
+        }
+        let took = (proofs - 1) * 10_000;
+        assert_eq!(channel.min_rtt_ms(), Some(100));
+        assert!(took >= epoch - 30_000, "dropped after {took} ms");
+        assert!(took <= 2 * epoch, "followed after {took} ms");
+        assert_eq!(
+            channel.pacing_interval_ms(),
+            (125 / channel.window() as u64).max(1)
+        );
+    }
+
+    /// +ciris: a queue does not raise the floor, and one longer than an
+    /// epoch cannot leave it raised. Two-second proofs every second for
+    /// 119 s: the floor stays 10 ms. Kept up for 400 s they do raise it (by
+    /// then nothing distinguishes them from a slow path), and the first
+    /// 10 ms proof after the drain brings the floor, the pacing interval and
+    /// the next send back at once.
+    #[test]
+    fn a_queue_shorter_than_an_epoch_never_raises_the_floor_and_a_drain_restores_it() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut seq = 0u16;
+        let mut prove_at = |channel: &mut Channel, at: u64, sample: u64| {
+            let mut t = at;
+            prove_one(channel, &mut t, seq, sample, rtt_ms);
+            seq += 1;
+        };
+        for i in 0..20u64 {
+            prove_at(&mut channel, 1_000 + i * 7_000, 10);
+        }
+        let queue_from = 141_000;
+        for i in 0..119u64 {
+            prove_at(&mut channel, queue_from + i * 1_000, 2_000);
+            assert_eq!(channel.min_rtt_ms(), Some(10), "{i} s into the queue");
+        }
+        for i in 119..400u64 {
+            prove_at(&mut channel, queue_from + i * 1_000, 2_000);
+        }
+        assert_eq!(channel.min_rtt_ms(), Some(2_000), "a 400 s queue raises it");
+        let now = queue_from + 403_000;
+        prove_at(&mut channel, now, 10);
+        assert_eq!(channel.min_rtt_ms(), Some(10), "one fast proof");
+        let floor = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), floor);
+        assert!(channel.next_send_at_ms() <= now + 10 + floor);
     }
 
     /// +ciris (post-drain pacing): the congestion response still works. On

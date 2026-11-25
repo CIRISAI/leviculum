@@ -1081,8 +1081,17 @@ impl Link {
     }
 
     /// Set the interface this link is attached to
+    ///
+    /// +ciris: a link that MOVES (a direct path gained or lost) starts its
+    /// channel's RTT floor over: the floor is the path's, and pacing uses it.
     pub fn set_attached_interface(&mut self, iface: usize) {
+        let moved = self.attached_interface.is_some_and(|old| old != iface);
         self.attached_interface = Some(iface);
+        if moved {
+            if let Some(channel) = self.channel.as_mut() {
+                channel.path_changed();
+            }
+        }
     }
 
     /// Record a send rejected by the attached interface's airtime/next-slot
