@@ -3797,32 +3797,55 @@ mod tests {
     }
 
     /// +ciris (post-drain pacing): the congestion response still works. On
-    /// a clear path with real loss (nothing proved, no evidence: the cold
-    /// ladder), retransmissions still take the window down and still
-    /// stretch the pacing interval, up to its cap of 4 x the path's floor.
+    /// a clear 1 s path with real loss (nothing proved, no evidence: the
+    /// cold ladder) the window drops, and the multiplicative decrease
+    /// stretches the pacing interval PAST what the smaller window alone
+    /// gives, to its cap of 4 x the path's floor and no further.
     #[test]
     fn under_loss_pacing_still_backs_off_to_its_cap_and_the_window_drops() {
         let rtt_ms = 1_000;
-        let mut channel = Channel::new();
-        channel.seed_srtt(rtt_ms);
-        let mut t = 1_000;
-        prove_one(&mut channel, &mut t, 0, 1_000, rtt_ms);
-        let base = channel.pacing_interval_ms();
-        let window = channel.window();
-        channel.set_pacing_for_test(base, 0);
-        channel
-            .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
-            .unwrap();
-        let mut peak = 0;
-        for _ in 0..4 {
-            let due = channel.next_retransmit_due_ms(rtt_ms).unwrap();
-            let actions = channel.poll(due, rtt_ms);
-            assert!(matches!(&actions[0], ChannelAction::Retransmit { .. }));
-            peak = peak.max(channel.pacing_interval_ms());
-        }
-        assert!(channel.window() < window, "the window dropped");
-        assert!(peak > base, "pacing backed off: {base} -> {peak}");
-        assert!(peak <= 4 * 1_000, "capped at 4 x the floor: {peak}");
+        let run = |messages: usize| {
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            let mut t = 1_000;
+            let mut seq = 0;
+            // The window opens to the tier's 5.
+            while channel.window() < 5 {
+                prove_one(&mut channel, &mut t, seq, 1_000, rtt_ms);
+                seq += 1;
+            }
+            for _ in 0..messages {
+                channel.set_pacing_for_test(channel.pacing_interval_ms(), 0);
+                channel
+                    .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+                    .unwrap();
+            }
+            let mut peak = 0;
+            let mut window_alone = 0;
+            let mut due = t;
+            while channel.tx_ring.iter().any(|e| e.tries < 4) {
+                // One message: at its own timer. Several: once all are due,
+                // so they are lost together.
+                due = if messages == 1 {
+                    channel.next_retransmit_due_ms(rtt_ms).unwrap()
+                } else {
+                    due + 100_000
+                };
+                let actions = channel.poll(due, rtt_ms);
+                assert!(matches!(&actions[0], ChannelAction::Retransmit { .. }));
+                peak = peak.max(channel.pacing_interval_ms());
+                window_alone = window_alone.max(1_250 / channel.window() as u64);
+            }
+            assert!(channel.window() < 5, "the window dropped");
+            (peak, window_alone)
+        };
+        let (peak, window_alone) = run(1);
+        assert!(
+            peak > window_alone,
+            "{peak} ms is the smaller window alone ({window_alone} ms), no decrease"
+        );
+        let (peak, _) = run(5);
+        assert_eq!(peak, 4 * 1_000, "five losses at once: the cap");
     }
 
     /// +ciris (re-review 7 N1): the onset case. 48 messages sent at window
