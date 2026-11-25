@@ -138,7 +138,7 @@ NeverPastBound == /\ aState = "pending" => now <= Maxi(Bound, Today) + HeldWait
 
 \* A peer silent from before B's send is found by the later of B's cold
 \* ladder and A's overdue point (plus one held wait), never at the bound.
-DeadFound == (Live /\ lastAuth < BSend /\ Death < BSend
+DeadFound == (Live /\ lastAuth < BSend
               /\ now > Maxi(BSend + Today, 2 * Rtt) + HeldWait)
                  => bState /= "pending"
 =============================================================================
