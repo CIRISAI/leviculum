@@ -3948,11 +3948,15 @@ mod tests {
             .send(&TestMessage { data: vec![1] }, MDU, sent, rtt_ms)
             .unwrap();
         assert!(channel.mark_delivered_attempt(5, 1, sent, sent + 5, rtt_ms));
-        let own_timer = t + 375;
-        assert!(channel.next_retransmit_due_ms(rtt_ms).unwrap() >= own_timer);
+        // Their earliest own timer: the cold first wait (the 5 ms proof is a
+        // first-try sample, so SRTT is 131 ms).
+        let own_timer = t + calculate_timeout(1, channel.srtt_ms() as u64, 0, 1);
+        assert!(own_timer > t + 300);
         for at in (sent + 5..own_timer).step_by(5) {
             let actions = channel.poll_with_inbound(at, rtt_ms, Some(sent + 5), bound);
             assert!(actions.is_empty(), "at {at}: {actions:?}");
+            let wake = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            assert!(wake >= own_timer, "a wake at {wake} for no loss");
         }
         // A late relay proof measures neither the floor nor RACK.
         assert!(channel.mark_delivered_attempt(1, 1, t, t + 150, rtt_ms));
