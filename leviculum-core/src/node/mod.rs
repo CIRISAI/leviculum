@@ -9321,8 +9321,8 @@ mod tests {
     }
 
     /// +ciris: the RTT floor (and so pacing) is the path's, not the link's
-    /// life's. A link measured at 10 ms moves to another interface whose
-    /// path takes 100 ms: the first proof of a message sent after the move
+    /// life's. A link made over a 150 ms relay and measured at 10 ms on a
+    /// direct path falls back to the relay: the first proof of a message sent after the move
     /// sets the floor, and pacing follows on that ONE proof; a proof of a
     /// message that was already out when it moved (sent on the old path) is
     /// not a sample. Setting the same interface again is no move.
@@ -9337,12 +9337,12 @@ mod tests {
         ch.clear_tx();
         let msg = |ch: &mut crate::link::channel::Channel, now: u64| {
             ch.set_pacing_for_test(ch.pacing_interval_ms(), 0);
-            ch.send_system_raw(0x0001, &[1], 400, now, 10).unwrap();
+            ch.send_system_raw(0x0001, &[1], 400, now, 150).unwrap();
             ch.last_sent_sequence()
         };
         let t0 = TEST_TIME_MS + 1_000;
         let s = msg(ch, t0);
-        assert!(ch.mark_delivered_attempt(s, 1, t0, t0 + 10, 10));
+        assert!(ch.mark_delivered_attempt(s, 1, t0, t0 + 10, 150));
         assert_eq!(ch.min_rtt_ms(), Some(10));
         let old_path = msg(ch, t0 + 50);
         link.set_attached_interface(home);
@@ -9354,14 +9354,14 @@ mod tests {
         link.set_attached_interface(home + 7);
         let ch = link.channel_mut().unwrap();
         assert_eq!(ch.min_rtt_ms(), None, "the old path's floor is gone");
-        assert!(ch.mark_delivered_attempt(old_path, 1, t0 + 50, t0 + 62, 10));
+        assert!(ch.mark_delivered_attempt(old_path, 1, t0 + 50, t0 + 62, 150));
         assert_eq!(ch.min_rtt_ms(), None, "sent on the old path: no sample");
         let s = msg(ch, t0 + 70);
-        assert!(ch.mark_delivered_attempt(s, 1, t0 + 70, t0 + 170, 10));
-        assert_eq!(ch.min_rtt_ms(), Some(100), "one proof on the new path");
+        assert!(ch.mark_delivered_attempt(s, 1, t0 + 70, t0 + 220, 150));
+        assert_eq!(ch.min_rtt_ms(), Some(150), "one proof on the new path");
         assert_eq!(
             ch.pacing_interval_ms(),
-            (125 / ch.window() as u64).max(1),
+            (187 / ch.window() as u64).max(1),
             "pacing follows on that proof"
         );
     }

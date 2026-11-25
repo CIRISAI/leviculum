@@ -156,9 +156,11 @@ struct RttFloor {
     current: Option<u64>,
     started_ms: u64,
     samples: u32,
-    /// Samples of transmissions sent no later than this belong to the path
-    /// the link left, and are not taken.
-    path_since_ms: Option<u64>,
+    /// The first epoch on this path is full (its time and its samples):
+    /// until then a queue may be all the floor has seen.
+    seasoned: bool,
+    /// The floor of the path the link left, if it moved.
+    left: Option<u64>,
 }
 
 impl RttFloor {
@@ -170,9 +172,6 @@ impl RttFloor {
     }
 
     fn record(&mut self, sent_ms: u64, now_ms: u64) {
-        if self.path_since_ms.is_some_and(|since| sent_ms <= since) {
-            return;
-        }
         let rtt = now_ms.saturating_sub(sent_ms);
         if rtt == 0 {
             return;
@@ -181,6 +180,7 @@ impl RttFloor {
             && now_ms.saturating_sub(self.started_ms)
                 >= crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS;
         if epoch_over {
+            self.seasoned = true;
             self.previous = self.current.take();
             self.samples = 0;
         }
@@ -192,9 +192,9 @@ impl RttFloor {
     }
 
     /// The link moved to another path: forget this one's floor.
-    fn path_changed(&mut self, last_seen_ms: u64) {
+    fn path_changed(&mut self) {
         *self = Self {
-            path_since_ms: Some(last_seen_ms),
+            left: self.value().or(self.left),
             ..Self::default()
         };
     }
@@ -336,6 +336,11 @@ pub struct Channel {
     rtt_floor: RttFloor,
     /// +ciris: the latest clock value this channel was handed.
     last_seen_ms: u64,
+    /// +ciris: the link moved to another interface when the clock read this.
+    /// A transmission sent no later went out on the path it left: its proof
+    /// measures neither the new path's floor nor RACK's RTT, and RACK does
+    /// not judge it (its own timer does).
+    path_since_ms: Option<u64>,
     /// Cumulative bytes confirmed delivered on this channel: the packed size
     /// of every envelope removed from `tx_ring` by a delivery proof. The
     /// BBR-style delivery-rate numerator (leviculum#35); callers sample this
@@ -398,6 +403,7 @@ impl Channel {
             rttvar_ms: 0.0,
             rtt_floor: RttFloor::default(),
             last_seen_ms: 0,
+            path_since_ms: None,
             delivered_bytes: 0,
             busy_rejections: 0,
             pacing_rejections: 0,
@@ -527,17 +533,34 @@ impl Channel {
     }
 
     /// +ciris: the link moved to another interface (a direct path gained or
-    /// lost): the old path's floor says nothing about this one. Until the
-    /// new path's first sample pacing uses the effective RTT, as before any
-    /// sample; transmissions already out when it moved are not its samples.
+    /// lost): the old path's floor and RACK's RTT say nothing about this
+    /// one, and transmissions already out when it moved are not its samples
+    /// (RACK judged a whole relayed window lost by the first direct proof).
     pub(crate) fn path_changed(&mut self) {
-        self.rtt_floor.path_changed(self.last_seen_ms);
+        self.rtt_floor.path_changed();
+        self.rack = None;
+        self.path_since_ms = Some(self.last_seen_ms);
+    }
+
+    /// `sent_ms` is a transmission on the path the link is on now.
+    fn on_this_path(&self, sent_ms: u64) -> bool {
+        self.path_since_ms.is_none_or(|since| sent_ms > since)
+    }
+
+    /// +ciris: the slowest RTT this link has reason to believe before its
+    /// path has a floor of its own: the handshake's, or the floor of the
+    /// path it left.
+    fn believed_rtt_ms(&self, handshake_rtt_ms: u64) -> u64 {
+        handshake_rtt_ms.max(self.rtt_floor.left.unwrap_or(0))
     }
 
     /// Take one floor sample; a floor that FELL also pulls in the next send,
     /// which an older, higher floor (a queue longer than an epoch) may have
     /// put seconds away.
     fn note_rtt_floor(&mut self, sent_ms: u64, now_ms: u64) -> bool {
+        if !self.on_this_path(sent_ms) {
+            return false;
+        }
         let before = self.rtt_floor.value();
         self.rtt_floor.record(sent_ms, now_ms);
         matches!((before, self.rtt_floor.value()), (Some(b), Some(a)) if a < b)
@@ -676,21 +699,43 @@ impl Channel {
     /// Timeouts keep their own estimates (cold Karn SRTT, the learned one);
     /// SRTT keeps its other readers (LinkStats, the FFI).
     fn pacing_rtt_ms(&self, fallback_rtt_ms: u64) -> u64 {
-        match self.min_rtt_ms() {
+        match self.pacing_floor_ms(fallback_rtt_ms) {
             Some(floor) => (floor + floor / 4).max(1),
             None => self.effective_rtt_ms(fallback_rtt_ms),
         }
     }
 
+    /// +ciris (review 9 D1): the floor pacing may use. Until the first epoch
+    /// on this path is full, all its samples may come out of one queue (a
+    /// link whose first channel message goes out behind datagram media; a
+    /// link that moves mid-media, which is when a punch completes), so the
+    /// floor counts only up to what the link has reason to believe
+    /// ([`Self::believed_rtt_ms`]: the handshake RTT, or the left path's
+    /// floor if that was slower). That "nothing else of this channel was
+    /// outstanding" would not tell a queue apart: it is other traffic's. The
+    /// price: a path really slower than both is paced too fast for that one
+    /// epoch (the window still bounds what is out); after it the measured
+    /// floor stands alone, so neither the handshake nor the old path holds a
+    /// slower path's floor down for longer.
+    fn pacing_floor_ms(&self, handshake_rtt_ms: u64) -> Option<u64> {
+        let floor = self.min_rtt_ms()?;
+        let believed = self.believed_rtt_ms(handshake_rtt_ms);
+        Some(if self.rtt_floor.seasoned || believed == 0 {
+            floor
+        } else {
+            floor.min(believed)
+        })
+    }
+
     /// +ciris: the most multiplicative decrease may stretch the pacing
-    /// interval: 4 x the path's floor (`min_rtt_ms`), or today's effective
+    /// interval: 4 x the path's floor (`pacing_floor_ms`), or today's effective
     /// RTT before the first sample. Why 4: the decrease is a loss response,
     /// and four floors per message is a quarter of the rate a clear path
     /// carries at window 1, a strong back-off that still lets enough proofs
     /// through to measure the path again. The old cap, SRTT, grew with the
     /// queue: a storm drove pacing to seconds per message.
     fn pacing_cap_ms(&self, fallback_rtt_ms: u64) -> u64 {
-        match self.min_rtt_ms() {
+        match self.pacing_floor_ms(fallback_rtt_ms) {
             Some(floor) => floor.saturating_mul(4).max(1),
             None => self.effective_rtt_ms(fallback_rtt_ms).max(1),
         }
@@ -1311,6 +1356,9 @@ impl Channel {
     /// message, or a spent one: `NodeCore`'s proof handler reports both).
     /// RACK keeps the latest such transmission and its RTT (RFC 8985 6.2).
     pub(crate) fn note_proved_transmission(&mut self, sequence: u16, xmit_ms: u64, now_ms: u64) {
+        if !self.on_this_path(xmit_ms) {
+            return;
+        }
         let newer = self.rack.is_none_or(|(latest, _, latest_seq)| {
             xmit_ms > latest || (xmit_ms == latest && seq_after(sequence, latest_seq))
         });
@@ -1328,6 +1376,25 @@ impl Channel {
                 .is_some_and(|t| now_ms < t.saturating_add(self.hold_bound_ms))
     }
 
+    /// +ciris (RACK while held): the oldest message out is OVERDUE: its proof
+    /// is later than the path explains, 2 x the latest measured RTT since its
+    /// FIRST send (its own probes do not move that: on a FIFO path the
+    /// original is what arrives). On a path the link just moved to, with
+    /// nothing measured yet, 2 x the RTT the link has reason to believe
+    /// (review 9 D7: a direct path's 5 ms on the relay it fell back to
+    /// switched head-of-line off); with no RTT measured ever, at once.
+    fn oldest_overdue(&self, now_ms: u64, handshake_rtt_ms: u64) -> bool {
+        let Some(oldest) = self.tx_ring.iter().find(|e| e.state == MessageState::Sent) else {
+            return true;
+        };
+        let rtt = match self.rack {
+            Some((_, rtt, _)) => rtt,
+            None if self.path_since_ms.is_some() => self.believed_rtt_ms(handshake_rtt_ms),
+            None => return true,
+        };
+        now_ms >= oldest.first_sent_ms.saturating_add(rtt.saturating_mul(2))
+    }
+
     /// +ciris (RACK while held): the reorder window, a quarter of the
     /// learned RTT, at least 20 ms (RFC 8985 6.2: min_rtt / 4).
     fn reorder_window_ms(&self, rtt_ms: u64) -> u64 {
@@ -1339,7 +1406,8 @@ impl Channel {
     /// the reorder window has passed since its last one (RFC 8985 6.2).
     fn rack_lost(&self, outbound: &OutboundEnvelope, now_ms: u64, reo_ms: u64) -> bool {
         self.rack.is_some_and(|(latest, rtt, latest_seq)| {
-            sent_before(outbound, latest, latest_seq)
+            self.on_this_path(outbound.sent_at_ms)
+                && sent_before(outbound, latest, latest_seq)
                 && now_ms
                     >= outbound
                         .sent_at_ms
@@ -1482,8 +1550,10 @@ impl Channel {
             .filter(|_| self.last_evidence_ms.is_some() && self.hold_bound_ms > 0);
         let losses = self.tx_ring.iter().filter_map(move |outbound| {
             let (latest, rtt, latest_seq) = rack?;
-            (outbound.state == MessageState::Sent && sent_before(outbound, latest, latest_seq))
-                .then(|| outbound.sent_at_ms.saturating_add(rtt).saturating_add(reo))
+            (outbound.state == MessageState::Sent
+                && self.on_this_path(outbound.sent_at_ms)
+                && sent_before(outbound, latest, latest_seq))
+            .then(|| outbound.sent_at_ms.saturating_add(rtt).saturating_add(reo))
         });
         timers.chain(losses).min()
     }
@@ -1555,17 +1625,33 @@ impl Channel {
     ///   outlive the stale bound (every hold ends there); delay the
     ///   detection of a peer silent on every link past the later of the
     ///   cold ladder of the first message sent after it fell silent and the
-    ///   oldest message's overdue point (a peer that dies mid-queue is found
-    ///   once the queue it left behind should have drained, not at the
-    ///   stale bound).
+    ///   oldest message's overdue point, plus at most one held wait: the
+    ///   overdue point is not a wake, a message already out of tries is
+    ///   judged at its next timer (review 9 D2: up to 2 s on the fast tier;
+    ///   elsewhere up to its 5th wait, about 6 s at an RTT of 500 ms, 25 s at
+    ///   2 s, 56 s there with a full queue term). A peer that dies mid-queue
+    ///   is so found once the queue it left behind should have drained, not
+    ///   at the stale bound.
     /// - no fresh evidence: exactly today's cold ladder, a resend at every
     ///   timeout; a silent link dies as fast as ever.
     ///
     /// The stale bound still ends every hold. A peer (upstream Python
     /// included) sees nothing new on the wire, only fewer resends.
     ///
-    /// Known limits (re-review 7), each bounded by the hold's own bound, a
-    /// message's first send plus the stale bound:
+    /// Known limits, each bounded by the hold's own bound, a message's first
+    /// send plus the stale bound:
+    /// - queue onset (review 9 D4; HeadOfLineDeep.cfg): the RTT the overdue
+    ///   point uses was measured before the queue, so while a queue more than
+    ///   doubles between two proofs (10 ms to seconds at its onset) the oldest
+    ///   is overdue at once and head-of-line protects nothing: a message sent
+    ///   after the last evidence can end a live link at its cold ladder.
+    ///   Evidence from elsewhere (the same peer's other link, the host's
+    ///   `note_peer_evidence`) is what covers it.
+    /// - a lost message behind the oldest (review 9 D6) that nothing later
+    ///   proves lost waits for the oldest's proof plus the rest of the wait
+    ///   it had re-armed as queued (2 s on the fast tier, its 5th wait
+    ///   elsewhere: 6 to 79 s at an RTT of 500 ms, 25 to 276 s at 2 s), then
+    ///   is resent at its own timers as the oldest.
     /// - the sequence lap (N2, leviculum#118): the 16-bit channel sequence
     ///   wraps after 65,536 messages, and a frame is "backward" only when it
     ///   is 32,768 or more behind, so on a link older than one lap a frame
@@ -1634,18 +1720,7 @@ impl Channel {
             .tx_ring
             .iter()
             .position(|e| e.state == MessageState::Sent);
-        // The oldest is OVERDUE once its proof is later than the path
-        // explains: 2 x the latest measured RTT since its FIRST send (its
-        // own probes do not move that: on a FIFO path the original is what
-        // arrives); with no RTT measured at all, at once.
-        let oldest_overdue = oldest.is_none_or(|o| {
-            self.rack.is_none_or(|(_, rtt, _)| {
-                now_ms
-                    >= self.tx_ring[o]
-                        .first_sent_ms
-                        .saturating_add(rtt.saturating_mul(2))
-            })
-        });
+        let oldest_overdue = self.oldest_overdue(now_ms, rtt_ms);
 
         // First pass: collect indices that need processing and their current
         // tries, and whether only RACK (not the timer) flagged them.
@@ -3794,6 +3869,115 @@ mod tests {
         let floor = (12 / channel.window() as u64).max(1);
         assert_eq!(channel.pacing_interval_ms(), floor);
         assert!(channel.next_send_at_ms() <= now + 10 + floor);
+    }
+
+    /// +ciris (review 9 D1): a link whose FIRST sample comes out of a queue
+    /// (handshake 10 ms, first proof 3 s late) paces off the handshake RTT,
+    /// not off the queue: 12 ms over the window, a 40 ms back-off cap.
+    /// Before, 3750 ms over the window and a 12 s cap.
+    #[test]
+    fn a_first_sample_out_of_a_queue_is_not_the_floor() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 3_000, rtt_ms);
+        let paced = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), paced);
+        assert_eq!(channel.pacing_cap_ms(rtt_ms), 40);
+        assert_eq!(channel.min_rtt_ms(), Some(3_000), "what was measured");
+    }
+
+    /// +ciris (review 9 D1 after a move): a link moves mid-media; every
+    /// sample of its new path comes out of a queue for 100 s. Pacing does
+    /// not take the queue as its floor. A path that IS that slow is followed
+    /// once its first epoch is full (120 s and 8 samples).
+    #[test]
+    fn a_move_mid_media_does_not_take_the_queue_as_its_floor() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        let mut seq = 0u16;
+        prove_one(&mut channel, &mut t, seq, 10, rtt_ms);
+        seq += 1;
+        channel.path_changed();
+        let moved = t;
+        while t < moved + 100_000 {
+            prove_one(&mut channel, &mut t, seq, 3_000, rtt_ms);
+            seq += 1;
+            let paced = (12 / channel.window() as u64).max(1);
+            assert_eq!(channel.pacing_interval_ms(), paced, "at {t} ms");
+        }
+        while t < moved + 130_000 {
+            prove_one(&mut channel, &mut t, seq, 3_000, rtt_ms);
+            seq += 1;
+        }
+        let followed = (3_750 / channel.window() as u64).max(1);
+        assert_eq!(
+            channel.pacing_interval_ms(),
+            followed,
+            "a slow path is followed"
+        );
+    }
+
+    /// +ciris (review 9 D7, upgrade): relay (150 ms) to direct (5 ms). Four
+    /// messages are in flight on the relay when the link moves; one sent on
+    /// the direct path is proved 5 ms later. They are not lost: nothing is
+    /// resent before their own timers (RACK judged them all lost 25 ms after
+    /// their send), and no wake is scheduled for it.
+    #[test]
+    fn an_upgrade_to_a_faster_path_does_not_resend_what_is_in_flight() {
+        let rtt_ms = 150;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 150, rtt_ms);
+        channel.set_window_bounds_for_test(8, 2, 48);
+        for _ in 0..4 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+                .unwrap();
+        }
+        channel.path_changed();
+        let sent = t + 10;
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, sent, rtt_ms)
+            .unwrap();
+        assert!(channel.mark_delivered_attempt(5, 1, sent, sent + 5, rtt_ms));
+        let own_timer = t + 375;
+        assert!(channel.next_retransmit_due_ms(rtt_ms).unwrap() >= own_timer);
+        for at in (sent + 5..own_timer).step_by(5) {
+            let actions = channel.poll_with_inbound(at, rtt_ms, Some(sent + 5), bound);
+            assert!(actions.is_empty(), "at {at}: {actions:?}");
+        }
+        // A late relay proof measures neither the floor nor RACK.
+        assert!(channel.mark_delivered_attempt(1, 1, t, t + 150, rtt_ms));
+        assert_eq!(channel.min_rtt_ms(), Some(5));
+        assert_eq!(channel.rack.map(|(_, rtt, _)| rtt), Some(5));
+    }
+
+    /// +ciris (review 9 D7, fallback): direct (5 ms) to relay (handshake
+    /// 150 ms). The first message sent on the relay is not overdue at 10 ms
+    /// (2 x the direct RTT) but at 300 ms (2 x the handshake's), until a
+    /// relay proof measures the path.
+    #[test]
+    fn a_fallback_to_a_slower_path_does_not_collapse_the_overdue_point() {
+        let rtt_ms = 150;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 5, rtt_ms);
+        channel.path_changed();
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+            .unwrap();
+        assert!(!channel.oldest_overdue(t + 299, rtt_ms));
+        assert!(channel.oldest_overdue(t + 300, rtt_ms));
     }
 
     /// +ciris (post-drain pacing): the congestion response still works. On
