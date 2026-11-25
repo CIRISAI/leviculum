@@ -200,6 +200,14 @@ Silent == ~PeerSpeaks /\ ~PeerElsewhere /\ ~PeerProves
 \* learned before (finding 4: no evidence, the cold ladder).
 SilentAsToday == (Silent /\ state = "torn") => now = TodayTeardown
 
+\* A silent link is torn down by the stale bound, whatever it learned. The
+\* assumption, stated: its cold ladder fits the bound (TodayTeardown <=
+\* Bound). The code does not guarantee that (the first-try SRTT is uncapped):
+\* past it the link dies at its cold ladder, as before this work
+\* (SilentAsToday, and ChannelHoldCold.cfg, where this one is vacuous).
+SilentByBound == (Silent /\ state = "torn" /\ TodayTeardown <= Bound)
+                     => now <= Bound
+
 \* Without inbound nothing is learned (decay may still drop what was).
 NoInboundNoLearning == (~PeerSpeaks /\ ~PeerProves) => scale \in {scale0, 1}
 
