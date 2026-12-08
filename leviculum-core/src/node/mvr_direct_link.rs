@@ -3265,7 +3265,7 @@ fn the_nat_type_event_fires_on_a_change_of_known_type() {
 /// a probe whose session is gone says nothing.
 #[test]
 fn a_probe_reports_its_classes_as_an_event() {
-    use crate::direct_link::{EdmEvidence, NatClass, ProbeFindings};
+    use crate::direct_link::{EdmEvidence, NatClass, NatFiltering, ProbeFindings};
     let mut pair = Pair::new();
     pair.configure(DirectLinkPolicy::AcceptAll);
     pair.propose();
@@ -3274,6 +3274,9 @@ fn a_probe_reports_its_classes_as_an_event() {
         mapping: NatClass::EndpointDependent,
         evidence: EdmEvidence::None,
         second_observer_answered: true,
+        distinct_ip_observer: true,
+        pooled: false,
+        filtering: NatFiltering::AddressDependent,
     };
     let out = pair.a.direct_link_probed_found(
         &session,
@@ -3298,6 +3301,9 @@ fn a_probe_reports_its_classes_as_an_event() {
             predicted: 2,
             birthday: false,
             second_observer_answered: true,
+            distinct_ip_observer: true,
+            pooled: false,
+            filtering: NatFiltering::AddressDependent,
         } if *link_id == pair.link
     ));
     let out = pair.a.direct_link_probed_found(

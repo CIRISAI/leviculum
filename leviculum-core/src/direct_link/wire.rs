@@ -709,6 +709,73 @@ pub fn parse_rnsp_response(data: &[u8], nonce: &[u8; 16]) -> Option<SocketAddr> 
     Some(SocketAddr::new(ip, port))
 }
 
+// RNSP change request (+ciris, gap 5): the filtering test
+
+/// A change request asks for an answer from another port of the facilitator.
+pub const RNSP_CHANGE_PORT: u8 = 0x01;
+/// A change request asks for an answer from another IP of the facilitator.
+pub const RNSP_CHANGE_IP: u8 = 0x02;
+/// Every change a request may ask for.
+pub const RNSP_CHANGE_ALL: u8 = RNSP_CHANGE_PORT | RNSP_CHANGE_IP;
+/// Marks the facilitator's confirmation, sent from the address probed; its
+/// low bits say which changed answers it sent.
+pub const RNSP_CHANGE_CONFIRM: u8 = 0x80;
+/// The largest answer to a change request: an RNSP answer for an IPv6
+/// address and one byte saying what it is.
+pub const RNSP_CHANGE_RESPONSE_MAX: usize = RNSP_REQUEST_LEN + 1 + 16 + 2 + 1;
+/// Length of a change request: an RNSP request, the change byte, and zeros,
+/// as long as the three answers it can draw together (the confirmation and
+/// two changed answers), so a forged source is never amplified (RFC 5780
+/// section 9).
+pub const RNSP_CHANGE_REQUEST_LEN: usize = 3 * RNSP_CHANGE_RESPONSE_MAX;
+
+/// +ciris (gap 5): an RNSP change request for `nonce`, asking for the
+/// answers `changes` names ([`RNSP_CHANGE_PORT`], [`RNSP_CHANGE_IP`]). A
+/// facilitator that does not know it ignores it: it is not the 21-byte
+/// request [`parse_rnsp_request`] takes.
+pub fn rnsp_change_request(nonce: &[u8; 16], changes: u8) -> [u8; RNSP_CHANGE_REQUEST_LEN] {
+    let mut out = [0u8; RNSP_CHANGE_REQUEST_LEN];
+    out[..RNSP_REQUEST_LEN].copy_from_slice(&rnsp_request(nonce));
+    out[RNSP_REQUEST_LEN] = changes & RNSP_CHANGE_ALL;
+    out
+}
+
+/// Facilitator side: the nonce and the changes asked for by a well-formed
+/// change request (full length, a known non-empty change byte, zero padding).
+pub fn parse_rnsp_change_request(data: &[u8]) -> Option<([u8; 16], u8)> {
+    if data.len() != RNSP_CHANGE_REQUEST_LEN {
+        return None;
+    }
+    let changes = data[RNSP_REQUEST_LEN];
+    if changes == 0
+        || changes & !RNSP_CHANGE_ALL != 0
+        || data[RNSP_REQUEST_LEN + 1..].iter().any(|b| *b != 0)
+    {
+        return None;
+    }
+    Some((parse_rnsp_request(&data[..RNSP_REQUEST_LEN])?, changes))
+}
+
+/// Facilitator side: an answer to a change request: the RNSP answer, then
+/// `kind` ([`RNSP_CHANGE_CONFIRM`] with the changes sent, or the one change
+/// this answer is).
+pub fn rnsp_change_response(nonce: &[u8; 16], observed: &SocketAddr, kind: u8) -> Vec<u8> {
+    let mut out = rnsp_response(nonce, observed);
+    out.push(kind);
+    out
+}
+
+/// Prober side: the observed address and the kind byte of an answer to the
+/// change request for `nonce`.
+pub fn parse_rnsp_change_response(data: &[u8], nonce: &[u8; 16]) -> Option<(SocketAddr, u8)> {
+    let observed = parse_rnsp_response(data, nonce)?;
+    let base = rnsp_response(nonce, &observed).len();
+    if data.len() != base + 1 {
+        return None;
+    }
+    Some((observed, data[base]))
+}
+
 // STUN (RFC 5389), the subset a Binding exchange needs
 
 const STUN_COOKIE: u32 = 0x2112_A442;
@@ -1534,6 +1601,65 @@ mod tests {
             assert_eq!(parse_rnsp_response(&response, &[8u8; 16]), None);
         }
         assert_eq!(parse_rnsp_request(&request[..20]), None);
+    }
+
+    /// +ciris (gap 5): a change request round-trips, an old facilitator's
+    /// parser refuses it, and the three answers it can draw together are
+    /// never larger than it (RFC 5780 section 9: no amplification).
+    #[test]
+    fn a_change_request_round_trips_and_never_amplifies() {
+        let nonce = [9u8; 16];
+        let request = rnsp_change_request(&nonce, RNSP_CHANGE_ALL);
+        assert_eq!(
+            parse_rnsp_request(&request),
+            None,
+            "old facilitators ignore it"
+        );
+        assert_eq!(
+            parse_rnsp_change_request(&request),
+            Some((nonce, RNSP_CHANGE_ALL))
+        );
+        assert_eq!(parse_rnsp_change_request(&rnsp_request(&nonce)), None);
+        let mut bad = request;
+        bad[RNSP_REQUEST_LEN] = 0x04;
+        assert_eq!(parse_rnsp_change_request(&bad), None, "unknown change bit");
+        let mut bad = request;
+        bad[RNSP_REQUEST_LEN] = 0;
+        assert_eq!(parse_rnsp_change_request(&bad), None, "no change asked");
+        let mut bad = request;
+        bad[RNSP_CHANGE_REQUEST_LEN - 1] = 1;
+        assert_eq!(parse_rnsp_change_request(&bad), None, "padding not zero");
+        assert_eq!(
+            parse_rnsp_change_request(&request[..RNSP_CHANGE_REQUEST_LEN - 1]),
+            None
+        );
+        for observed in [
+            "192.0.2.7:40000".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::7]:40000".parse().unwrap(),
+        ] {
+            let confirm =
+                rnsp_change_response(&nonce, &observed, RNSP_CHANGE_CONFIRM | RNSP_CHANGE_ALL);
+            let port = rnsp_change_response(&nonce, &observed, RNSP_CHANGE_PORT);
+            let ip = rnsp_change_response(&nonce, &observed, RNSP_CHANGE_IP);
+            assert!(confirm.len() + port.len() + ip.len() <= request.len());
+            assert!(confirm.len() <= RNSP_CHANGE_RESPONSE_MAX);
+            assert_eq!(
+                parse_rnsp_change_response(&confirm, &nonce),
+                Some((observed, RNSP_CHANGE_CONFIRM | RNSP_CHANGE_ALL))
+            );
+            assert_eq!(
+                parse_rnsp_change_response(&port, &nonce),
+                Some((observed, RNSP_CHANGE_PORT))
+            );
+            assert_eq!(parse_rnsp_change_response(&port, &[8u8; 16]), None);
+            // A plain answer is not a change answer, and a change answer
+            // still reads as a plain one to an old prober.
+            assert_eq!(
+                parse_rnsp_change_response(&rnsp_response(&nonce, &observed), &nonce),
+                None
+            );
+            assert_eq!(parse_rnsp_response(&ip, &nonce), Some(observed));
+        }
     }
 
     #[test]

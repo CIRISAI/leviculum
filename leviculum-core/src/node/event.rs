@@ -279,6 +279,15 @@ pub enum NodeEvent {
         birthday: bool,
         /// A second observer answered this probe
         second_observer_answered: bool,
+        /// +ciris (gap 5): an observer at another IP than the facilitator's
+        /// answered, so the mapping verdict covers address-dependent mapping
+        distinct_ip_observer: bool,
+        /// +ciris (gap 5): an observer saw the mapping on another public IP
+        /// (arbitrary pooling)
+        pooled: bool,
+        /// +ciris (gap 5): the NAT's filtering, from the facilitator's
+        /// change request
+        filtering: crate::direct_link::NatFiltering,
     },
 
     /// +ciris (leviculum#70): a link's direct interface went down (NAT

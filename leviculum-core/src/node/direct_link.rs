@@ -876,6 +876,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 predicted: u8::try_from(predicted.len()).unwrap_or(u8::MAX),
                 birthday,
                 second_observer_answered: findings.second_observer_answered,
+                distinct_ip_observer: findings.distinct_ip_observer,
+                pooled: findings.pooled,
+                filtering: findings.filtering,
             });
         }
         self.direct_link_probed_with_candidates(session, public, local, predicted, birthday)
