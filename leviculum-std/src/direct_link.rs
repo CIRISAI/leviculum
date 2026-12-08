@@ -3132,10 +3132,10 @@ impl DirectLinkRuntime {
     /// off (the settings refuse on at build).
     pub(crate) fn set_port_mapping(&mut self, enabled: bool, identity_hash: &[u8]) {
         self.port_map = None;
-        self.port_map_counters
-            .enabled
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         if !enabled {
+            self.port_map_counters
+                .enabled
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         #[cfg(feature = "port-mapping")]

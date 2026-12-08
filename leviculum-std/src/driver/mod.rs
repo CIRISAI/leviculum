@@ -2395,6 +2395,14 @@ impl ReticulumNode {
         let plane_counters = Arc::clone(&self.plane_counters);
         let direct_link = self.direct_link.clone();
         let punch_port_map = Arc::clone(&self.punch_port_map);
+        // +ciris (gap 1): the gauge reads true from start(), not from when
+        // the spawned loop gets to it (the loop builds the mapper).
+        punch_port_map.enabled.store(
+            direct_link.active()
+                && direct_link.punch_port_mapping
+                && cfg!(feature = "port-mapping"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         // Spawn the runner
         let runner_handle = tokio::spawn(async move {
