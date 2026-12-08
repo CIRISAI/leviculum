@@ -32,7 +32,29 @@ CONSTANTS
     ForgedProbe,         \* A's facilitator answers with a forged mapping
     Observers,           \* 1..4 observers a side's session socket probes;
                          \* >= 2 classifies endpoint-dependent (review item 6)
-    Pooling,             \* "paired" | "arbitrary" (RFC 4787 4.1)
+    Pooling,             \* "paired" | "arbitrary" | "spread" (RFC 4787 4.1).
+                         \* "arbitrary": every peer-facing mapping on a second IP,
+                         \* the facilitator-facing ones on the first (per
+                         \* destination); "spread": each SOCKET's mappings on one
+                         \* pool IP, chosen per socket (M8; a port block lives on
+                         \* one IP, RFC 7422; Richter 2016: 21% of CGNs pool)
+    \* ---- gap 3: CGN reality (2026-12-08) ----
+    BlockSize,           \* 0 | b: the random side's allocator uses one aligned
+                         \* block 1..b (port-block allocation: RFC 7422, RFC 7768 2;
+                         \* vendor PBA defaults 128 ports)
+    Quota,               \* 0 | q: ports the NAT gives one subscriber, across its
+                         \* pool IPs (RFC 6888 REQ-4; RFC 7753 port sets)
+    QuotaKnown,          \* the side knows its quota (EVIDENCE P13)
+    Headroom,            \* ports the punch must leave free for the subscriber's
+                         \* other flows (the code: half the quota)
+    LearnSpray,          \* THE GAP-3 RULE: a sample socket probed at discovery
+                         \* (std allocation_steps' fresh sockets) reports its own
+                         \* public IP and port; the side advertises the IPs used and
+                         \* the block they fall in; the peer sprays only those IPs,
+                         \* inside that block; the tranche and the session socket's
+                         \* new mappings stay inside Quota - Headroom when known
+    BlockPrior,          \* the alignment the block inference assumes (0: never
+                         \* narrow); the code's prior is 1,024 (Richter 2016 chunks)
     Stranger,            \* another host holds a port on the hard side's IP
     PolicyB,             \* "ask_host" | "identified_only" | "accept_all" | "reject"
                          \* (A, the proposer, runs ask_host)
@@ -68,12 +90,28 @@ PubIP(s) == s
 PeerIP(s) == IF Pooling = "arbitrary" /\ Map(s) /= "EIM" THEN s \o "2" ELSE s
 Lan(s) == <<"lan", s>>
 Socks == 0..K
+\* The sample socket (std allocation_steps: fresh sockets probed at discovery).
+\* It is closed after its probe; its NAT mapping is not (a CGN keeps it to its
+\* idle timeout), so it counts against the quota and admits nothing.
+SampleSock == -1
+AllSocks == {SampleSock} \cup Socks
+IPsOf(s) == {s, s \o "2"}
+PoolIPs(s) == IF Pooling = "spread" /\ Map(s) /= "EIM" THEN IPsOf(s) ELSE {s}
+PoolChoices(s) == {f \in [AllSocks -> PoolIPs(s)] : f[0] = PubIP(s)}
+Min(a, b) == IF a < b THEN a ELSE b
 \* Birthday sockets a side may hold: K (MAX_BIRTHDAY_SOCKETS, 128) on
 \* two-observer evidence, KF (FALLBACK_BIRTHDAY_SOCKETS, 32) on own
 \* evidence alone (std start_punch, third review N1c).
 BdayK == IF Observers >= 2 THEN K ELSE KF
-\* Ports a side's NAT may allocate: never the stranger's.
-Alloc(s) == IF Stranger THEN Ports \ {StrangerPort} ELSE Ports
+\* Ports a side's NAT may allocate: never the stranger's; a random
+\* allocator with port-block allocation only inside its block.
+Range(s) == IF BlockSize > 0 /\ Map(s) = "EDMrand" THEN 1..BlockSize ELSE Ports
+Alloc(s) == IF Stranger THEN Range(s) \ {StrangerPort} ELSE Range(s)
+\* The block a side infers from the ports its probes saw: the aligned
+\* BlockPrior-blocks they fall in (BlockPrior = 0: the whole range).
+BlockInfer(obs) ==
+    IF BlockPrior = 0 THEN Ports
+    ELSE {q \in Ports : (q - 1) \div BlockPrior \in {(x - 1) \div BlockPrior : x \in obs}}
 
 Phases == {"Idle", "Discovering", "Proposing", "AwaitingReady", "Punching",
            "Committing", "Connected", "Failed", "Gone"}
@@ -91,13 +129,18 @@ VARIABLES
     facSessions,   \* session ids any facilitator ever saw (probes carry none)
     strangerSaw,   \* kinds of frame the stranger received: "K" | "tokened"
     relaySaw,      \* signal types the relay carried
-    persisted      \* observed mappings written to any record (CC 2.6.8)
+    persisted,     \* observed mappings written to any record (CC 2.6.8)
+    \* gap 3
+    poolOf,        \* the pool IP each socket's mappings land on (fixed at Init)
+    ips, blk,      \* what this side learned of itself: pool IPs used, block
+    peerIps, peerBlk \* what the peer advertised of itself (REQUEST / READY)
 
 vars == <<phase, role, sid, failure, chan, adv, pred, bday, peerAdv, peerPred,
           peerB, nat, ctr, open, active, targets, held, knocking, sprayed,
           punched, heard, acked, tick, escalated, punch, path, peerDone,
           fellBack, net, linkUp, duped, facSaw, facSessions, strangerSaw,
-          relaySaw, persisted>>
+          relaySaw, persisted, poolOf, ips, blk, peerIps, peerBlk>>
+learnVars == <<poolOf, ips, blk, peerIps, peerBlk>>
 
 punchVars == <<open, active, targets, held, knocking, sprayed, punched,
                heard, acked, tick, escalated, punch, path>>
@@ -120,11 +163,20 @@ RelayedOnly == /\ \A s \in Sides : linkPath(s) = "relayed" /\ phase[s] \in {"Fai
 (* NAT.                                                                     *)
 Used(s) == {m[3] : m \in nat[s]}
 MapOf(s, k, d) == {m[3] : m \in {x \in nat[s] : x[1] = k /\ x[2] = d}}
-SrcIP(s, d) == IF d[1] = "lan" THEN "lan" ELSE IF IsFac(d) THEN PubIP(s) ELSE PeerIP(s)
+\* The public IP socket k of side s uses toward d. Model choice M8 (gap 3):
+\* ports are unique across a subscriber's pool IPs (a simplification that
+\* only removes states).
+SockIP(s, k, d) ==
+    IF d[1] = "lan" THEN "lan"
+    ELSE IF Pooling = "spread" /\ Map(s) /= "EIM" THEN poolOf[s][k]
+    ELSE IF IsFac(d) THEN PubIP(s) ELSE PeerIP(s)
+\* The NAT has room for n more ports for this subscriber (RFC 6888 REQ-4).
+Room(s, n) == Quota = 0 \/ Cardinality(Used(s)) + n <= Quota
 NewPorts(s, k, d) ==
     IF Map(s) = "EIM" THEN
         LET have == {m[3] : m \in {x \in nat[s] : x[1] = k}}
-        IN IF have /= {} THEN have ELSE {k + 1}
+        IN IF have /= {} THEN have ELSE IF Room(s, 1) THEN {k + 1} ELSE {}
+    ELSE IF ~Room(s, 1) THEN {}
     ELSE IF Map(s) = "EDMseq" THEN {ctr[s] + 1}
     ELSE Alloc(s) \ Used(s)
 WithMapping(s, k, d, port) ==
@@ -136,7 +188,7 @@ WithMapping(s, k, d, port) ==
 \* toward the facilitator admit the peer: the SamePath counterexamples of
 \* the d4ff59e run were that, not the code.)
 Admit(s, src, dstAddr) ==
-    LET ms == {m \in nat[s] : <<SrcIP(s, m[2]), m[3]>> = dstAddr}
+    LET ms == {m \in nat[s] : <<SockIP(s, m[1], m[2]), m[3]>> = dstAddr}
         socks == {m[1] : m \in ms}
     IN IF socks = {} THEN -1
        ELSE LET k == CHOOSE x \in socks : TRUE
@@ -183,6 +235,12 @@ Init ==
     /\ strangerSaw = {}
     /\ relaySaw = {}
     /\ persisted = {}
+    /\ poolOf \in {f \in [Sides -> UNION {PoolChoices(x) : x \in Sides}] :
+                    \A s \in Sides : f[s] \in PoolChoices(s)}
+    /\ ips = [s \in Sides |-> {}]
+    /\ blk = [s \in Sides |-> {}]
+    /\ peerIps = [s \in Sides |-> {}]
+    /\ peerBlk = [s \in Sides |-> {}]
 
 \* A signal on the relayed link (wire::Signal over the RNS Channel). The
 \* relay sees its type travel by; its content is the link's encrypted
@@ -200,7 +258,7 @@ Propose(s) ==
     /\ role' = [role EXCEPT ![s] = "I"]
     /\ sid' = [sid EXCEPT ![s] = s]
     /\ UNCHANGED <<failure, chan, adv, pred, bday, peerAdv, peerPred, peerB,
-                   nat, ctr, punchVars, peerDone, fellBack, net, linkUp, knowVars>>
+                   nat, ctr, punchVars, peerDone, fellBack, net, linkUp, knowVars, learnVars>>
 
 (* Which facilitator a side probes. The initiator: its own. The responder:
    its own too (CC 5.4.6, node accept_direct_request), or, with the plant,
@@ -221,10 +279,17 @@ StartPunch(s, padv, ppred) ==
    mapping is endpoint-dependent (classify_nat); only then does the side
    advertise "q" (steady steps) or "b" (random) (advertise). A probe carries
    a random nonce, never the session (facSessions stays empty). *)
+\* Gap 3: on a random side the sample socket's own mapping toward the same
+\* facilitator is learned too (its public IP and port). With no room left
+\* under the quota the sample is not answered and nothing is learned.
+Learns(s) == LearnSpray /\ Map(s) = "EDMrand"
+SamplePorts(s, p) ==
+    IF Learns(s) /\ Room(s, 2) THEN Alloc(s) \ (Used(s) \cup {p}) ELSE {}
 ProbeAnswer(s, p) ==
     /\ linkUp /\ phase[s] = "Discovering" /\ FacAnswers
     /\ p \in NewPorts(s, 0, FacAddr(ProbeTarget(s)))
-    /\ LET f == ProbeTarget(s)
+    /\ \E p2 \in (IF SamplePorts(s, p) = {} THEN {0} ELSE SamplePorts(s, p)) :
+       LET f == ProbeTarget(s)
            seen == IF ForgedProbe /\ s = "A" THEN (IF p = NP THEN 1 ELSE p + 1) ELSE p
            \* Two-observer evidence (std classify_nat), or, with one observer,
            \* the own-evidence fallback (std decide): random steps alone.
@@ -233,22 +298,30 @@ ProbeAnswer(s, p) ==
            q  == IF edm /\ Map(s) = "EDMseq" THEN {c2 + i : i \in 1..Q} \cap Ports ELSE {}
            b  == Map(s) = "EDMrand"
            me == <<PubIP(s), seen>>
+           smp == IF p2 = 0 THEN {} ELSE {<<SampleSock, FacAddr(f), p2>>}
+           myIps == {PubIP(s)} \cup (IF p2 = 0 THEN {} ELSE {SockIP(s, SampleSock, FacAddr(f))})
+           myBlk == IF Learns(s) THEN BlockInfer({seen} \cup (IF p2 = 0 THEN {} ELSE {p2})) ELSE Ports
        IN
-       /\ nat' = [nat EXCEPT ![s] = @ \cup {<<0, FacAddr(f), p>>}]
+       /\ nat' = [nat EXCEPT ![s] = @ \cup {<<0, FacAddr(f), p>>} \cup smp]
        /\ ctr' = [ctr EXCEPT ![s] = c2]
        /\ adv' = [adv EXCEPT ![s] = me]
        /\ pred' = [pred EXCEPT ![s] = q]
        /\ bday' = [bday EXCEPT ![s] = b]
-       /\ facSaw' = [facSaw EXCEPT ![f] = @ \cup {<<s, p>>}]
+       /\ ips' = [ips EXCEPT ![s] = myIps]
+       /\ blk' = [blk EXCEPT ![s] = myBlk]
+       /\ facSaw' = [facSaw EXCEPT ![f] = @ \cup {<<s, p>>} \cup (IF p2 = 0 THEN {} ELSE {<<s, p2>>})]
        /\ IF role[s] = "I"
           THEN /\ phase' = [phase EXCEPT ![s] = "Proposing"]
-               /\ Send(s, [t |-> "REQUEST", sess |-> sid[s], adv |-> me, q |-> q, b |-> b])
+               /\ Send(s, [t |-> "REQUEST", sess |-> sid[s], adv |-> me, q |-> q, b |-> b,
+                           ips |-> myIps, blk |-> myBlk])
                /\ UNCHANGED punchVars
           ELSE /\ phase' = [phase EXCEPT ![s] = "Punching"]
-               /\ Send(s, [t |-> "READY", sess |-> sid[s], adv |-> me, q |-> q, b |-> b])
+               /\ Send(s, [t |-> "READY", sess |-> sid[s], adv |-> me, q |-> q, b |-> b,
+                           ips |-> myIps, blk |-> myBlk])
                /\ StartPunch(s, peerAdv[s], peerPred[s])
     /\ UNCHANGED <<role, sid, failure, peerAdv, peerPred, peerB, peerDone, fellBack,
-                   net, linkUp, facSessions, strangerSaw, persisted, duped>>
+                   net, linkUp, facSessions, strangerSaw, persisted, duped,
+                   poolOf, peerIps, peerBlk>>
 
 ProbeFail(s) ==
     /\ linkUp /\ phase[s] = "Discovering" /\ ~FacAnswers
@@ -259,7 +332,7 @@ ProbeFail(s) ==
        ELSE UNCHANGED <<chan, relaySaw>>
     /\ UNCHANGED <<role, sid, adv, pred, bday, peerAdv, peerPred, peerB, nat,
                    ctr, punchVars, peerDone, fellBack, net, linkUp,
-                   facSaw, facSessions, strangerSaw, persisted, duped>>
+                   facSaw, facSessions, strangerSaw, persisted, duped, learnVars>>
 
 -----------------------------------------------------------------------------
 (* Signals (node direct_link_signal, core Session::signal).                *)
@@ -280,7 +353,8 @@ RecvRequest(s) ==
        THEN /\ chan' = [chan EXCEPT ![s] = Tail(@), ![Other(s)] = Append(@,
                    [t |-> "REJECT", sess |-> m.sess, r |-> reject])]
             /\ relaySaw' = relaySaw \cup {"REJECT"}
-            /\ UNCHANGED <<phase, role, sid, failure, peerAdv, peerPred, peerB, punchVars>>
+            /\ UNCHANGED <<phase, role, sid, failure, peerAdv, peerPred, peerB, punchVars,
+                           peerIps, peerBlk>>
        ELSE /\ chan' = [chan EXCEPT ![s] = Tail(@), ![Other(s)] = Append(@,
                    [t |-> "ACCEPT", sess |-> m.sess])]
             /\ relaySaw' = relaySaw \cup {"ACCEPT"}
@@ -293,9 +367,11 @@ RecvRequest(s) ==
             \* The peer's "b" is kept as sent (core Session::set_peer_birthday);
             \* whether this side may act on it is the trust gate, Escalates.
             /\ peerB' = [peerB EXCEPT ![s] = m.b]
+            /\ peerIps' = [peerIps EXCEPT ![s] = m.ips]
+            /\ peerBlk' = [peerBlk EXCEPT ![s] = m.blk]
             /\ UNCHANGED punchVars
     /\ UNCHANGED <<adv, pred, bday, nat, ctr, peerDone, fellBack, net, linkUp,
-                   facSaw, facSessions, strangerSaw, persisted, duped>>
+                   facSaw, facSessions, strangerSaw, persisted, duped, poolOf, ips, blk>>
 
 RecvOther(s) ==
     /\ linkUp /\ chan[s] /= <<>> /\ Front(s).t /= "REQUEST"
@@ -334,14 +410,19 @@ RecvOther(s) ==
                            escalated, path>>
       [] OTHER ->
             UNCHANGED <<phase, failure, peerAdv, peerPred, peerB, peerDone, punchVars>>
-    /\ UNCHANGED <<role, sid, adv, pred, bday, nat, ctr, fellBack, net, linkUp, knowVars>>
+    /\ LET m == Front(s)
+           ready == m.sess = sid[s] /\ m.t = "READY" /\ phase[s] = "AwaitingReady"
+       IN /\ peerIps' = IF ready THEN [peerIps EXCEPT ![s] = m.ips] ELSE peerIps
+          /\ peerBlk' = IF ready THEN [peerBlk EXCEPT ![s] = m.blk] ELSE peerBlk
+    /\ UNCHANGED <<role, sid, adv, pred, bday, nat, ctr, fellBack, net, linkUp, knowVars,
+                   poolOf, ips, blk>>
 
 -----------------------------------------------------------------------------
 (* The punch (std punch_inner / punch_birthday).                            *)
 Punching(s) == phase[s] = "Punching" /\ punch[s] = "running"
 Listening(s) == Punching(s) \/ phase[s] \in {"Committing", "Connected"}
 PeerPub(s) == peerAdv[s]
-ToSide(d, s) == d.dst[1] \in {PubIP(s), PeerIP(s)} \/ d.dst = Lan(s)
+ToSide(d, s) == d.dst[1] \in IPsOf(s) \/ d.dst = Lan(s)
 StrangerAddr(d) == Stranger /\ d.dst[1] \in Sides \cup {"A2", "B2"} /\ d.dst[2] = StrangerPort
                    /\ \A m \in nat[IF d.dst[1] \in {"A", "A2"} THEN "A" ELSE "B"] : m[3] /= StrangerPort
 \* Model choice M1: the network delivers within Latency ticks of GLOBAL
@@ -372,11 +453,19 @@ Escalates(s) ==
            [] Policy(s) = "ask_host"        -> role[s] = "R"
            [] OTHER                         -> FALSE
 
-\* The peer's birthday mappings toward this side, for the spray oracle.
-PeerBdayPorts(s) == {m[3] : m \in {x \in nat[Other(s)] : x[1] # 0}}
+\* The peer's birthday mappings toward this side (their public addresses,
+\* IP and port), for the spray oracle.
+PeerBdayAddrs(s) == LET o == Other(s) IN
+    {<<SockIP(o, m[1], m[2]), m[3]>> : m \in {x \in nat[o] : x[1] \notin {0, SampleSock}}}
+\* Where the spray may go. Shipped (std :1356 at 1af9a23): every port of
+\* the advertised IP. Gap 3: the IPs the peer's own probes saw, inside the
+\* block they fall in.
+SprayRange(s) ==
+    IF LearnSpray THEN {<<ip, p>> : ip \in peerIps[s], p \in peerBlk[s]}
+    ELSE {<<PeerPub(s)[1], p>> : p \in Ports}
 SprayDraws(s) ==
-    LET cand == {<<PeerPub(s)[1], p>> : p \in Ports} \ (targets[s] \cup sprayed[s] \cup knocking[s])
-        hits == {a \in cand : a[2] \in PeerBdayPorts(s)}
+    LET cand == SprayRange(s) \ (targets[s] \cup sprayed[s] \cup knocking[s])
+        hits == {a \in cand : a \in PeerBdayAddrs(s)}
         pick == CASE SprayHits = "hit"  -> IF hits /= {} THEN hits ELSE cand
                   [] SprayHits = "miss" -> cand \ hits
                   [] OTHER -> cand
@@ -391,7 +480,11 @@ SeqPorts(D, c) ==
     ELSE LET x == CHOOSE y \in D : TRUE IN (x :> (c + 1)) @@ SeqPorts(D \ {x}, c + 1)
 Allocations(s, k, D) ==
     IF D = {} THEN {[x \in {} |-> 0]}
-    ELSE IF Map(s) = "EIM" THEN {[x \in D |-> CHOOSE p \in NewPorts(s, k, x) : TRUE]}
+    ELSE IF Map(s) = "EIM" THEN
+        IF \E x \in D : NewPorts(s, k, x) = {} THEN {}
+        ELSE {[x \in D |-> CHOOSE p \in NewPorts(s, k, x) : TRUE]}
+    \* the quota: a NAT maps no port past it (the datagram is dropped)
+    ELSE IF ~Room(s, Cardinality(D)) THEN {}
     ELSE IF Map(s) = "EDMseq" THEN {SeqPorts(D, ctr[s])}
     ELSE {f \in [D -> Alloc(s) \ Used(s)] : \A x, y \in D : x /= y => f[x] /= f[y]}
 
@@ -423,26 +516,37 @@ Tick(s) ==
        \* a new destination maps none and the datagram is dropped; likewise
        \* the birthday phase opens nothing if the pool cannot map BdayK more.
        \* (At NP=4 a random NAT runs out; the code's 64k pool does not.)
-       LET allocs == Allocations(s, k, newD)
+       \* Gap 3: with a known quota the session socket makes no new mapping
+       \* that would eat into the subscriber's headroom.
+       LET guard == LearnSpray /\ Quota > 0 /\ QuotaKnown
+           allowNew == ~guard \/ Cardinality(Used(s)) + Cardinality(newD) <= Quota - Headroom
+           allocs == IF allowNew THEN Allocations(s, k, newD) ELSE {}
            exhausted == allocs = {}
        IN
        \E f \in (IF exhausted THEN {[x \in {} |-> 0]} ELSE allocs) :
        LET mapped == IF exhausted THEN {} ELSE newD
            nat1 == IF exhausted THEN nat[s] ELSE nat[s] \cup {<<k, x, f[x]>> : x \in newD}
            freeB == Alloc(s) \ {m[3] : m \in nat1}
-           gs == IF openB THEN {h \in [1..BdayK -> freeB] : \A i, j \in 1..BdayK : i /= j => h[i] /= h[j]}
+           usedB == Cardinality({m[3] : m \in nat1})
+           \* the tranche: BdayK sockets; gap 3 with a known quota: never past
+           \* Quota - Headroom. The NAT maps no more than the quota either way
+           \* (sockets past it get no mapping; the model opens only mapped ones).
+           wantB == IF guard THEN Min(BdayK, Quota - Headroom - usedB) ELSE BdayK
+           nB == IF Quota = 0 THEN wantB ELSE Min(wantB, Quota - usedB)
+           gs == IF openB /\ nB >= 1
+                 THEN {h \in [1..nB -> freeB] : \A i, j \in 1..nB : i /= j => h[i] /= h[j]}
                  ELSE {}
            openB2 == openB /\ gs /= {}
        IN
        \E g \in (IF openB2 THEN gs ELSE {[x \in {} |-> 0]}) :
-       LET nat2 == IF openB2 THEN nat1 \cup {<<j, PeerPub(s), g[j]>> : j \in 1..BdayK} ELSE nat1
-           opened == IF openB2 THEN 0..BdayK ELSE open[s]
+       LET nat2 == IF openB2 THEN nat1 \cup {<<j, PeerPub(s), g[j]>> : j \in 1..nB} ELSE nat1
+           opened == IF openB2 THEN 0..nB ELSE open[s]
            sendable(x) == x[1] = "lan" \/ x \notin newD \/ x \in mapped
            srcOf(x) == IF x[1] = "lan" THEN Lan(s)
-                       ELSE <<SrcIP(s, x), CHOOSE p \in {m[3] : m \in {y \in nat2 : y[1] = k /\ y[2] = x}} : TRUE>>
+                       ELSE <<SockIP(s, k, x), CHOOSE p \in {m[3] : m \in {y \in nat2 : y[1] = k /\ y[2] = x}} : TRUE>>
            pk == {[src |-> srcOf(x), dst |-> x, k |-> "P", w |-> 0] : x \in {y \in tokTo : sendable(y)}}
            kk == {[src |-> srcOf(x), dst |-> x, k |-> "K", w |-> 0] : x \in {y \in knockTo \ tokTo : sendable(y)}}
-           bsrc(j) == <<PeerIP(s), CHOOSE p \in {m[3] : m \in {y \in nat2 : y[1] = j /\ y[2] = PeerPub(s)}} : TRUE>>
+           bsrc(j) == <<SockIP(s, j, PeerPub(s)), CHOOSE p \in {m[3] : m \in {y \in nat2 : y[1] = j /\ y[2] = PeerPub(s)}} : TRUE>>
            bk == {[src |-> bsrc(j), dst |-> PeerPub(s), k |-> "P", w |-> 0] : j \in (opened \ {0}) \ {k}}
        IN
        /\ nat' = [nat EXCEPT ![s] = nat2]
@@ -457,7 +561,7 @@ Tick(s) ==
        /\ net' = Aged(s) \cup pk \cup kk \cup bk
     /\ UNCHANGED <<phase, role, sid, failure, chan, adv, pred, bday, peerAdv,
                    peerPred, peerB, active, targets, heard, acked, punch, path,
-                   peerDone, fellBack, linkUp, knowVars>>
+                   peerDone, fellBack, linkUp, knowVars, learnVars>>
 
 DstSide(d) == IF d.dst = Lan("A") \/ d.dst[1] \in {"A", "A2"} THEN "A" ELSE "B"
 HairOK(d) == ~SameNAT \/ d.dst[1] = "lan" \/ Hairpin
@@ -478,7 +582,7 @@ StrangerGets(d) ==
     /\ strangerSaw' = strangerSaw \cup {IF ~Tokened(d.k) THEN "K" ELSE IF MacFrames THEN "mac" ELSE "tokened"}
     /\ UNCHANGED <<phase, role, sid, failure, chan, adv, pred, bday, peerAdv,
                    peerPred, peerB, nat, ctr, punchVars, peerDone, fellBack,
-                   linkUp, facSaw, facSessions, relaySaw, persisted, duped>>
+                   linkUp, facSaw, facSessions, relaySaw, persisted, duped, learnVars>>
 
 Deliver(d) ==
     /\ d \in net /\ ~StrangerAddr(d)
@@ -495,7 +599,7 @@ Deliver(d) ==
        /\ net' = (net \ {d}) \cup (IF reply THEN {Ack(d)} ELSE {})
        /\ nat' = IF reply /\ d.dst[1] /= "lan"
                  THEN [nat EXCEPT ![s] = WithMapping(s, k, d.src,
-                          CHOOSE p \in {m[3] : m \in {x \in nat[s] : <<SrcIP(s, x[2]), x[3]>> = d.dst}} : TRUE)]
+                          CHOOSE p \in {m[3] : m \in {x \in nat[s] : <<SockIP(s, x[1], x[2]), x[3]>> = d.dst}} : TRUE)]
                  ELSE nat
        /\ IF onActive /\ Punching(s) /\ d.k = "P"
           THEN /\ heard' = [heard EXCEPT ![s] = @ \cup {<<k, d.src>>}]
@@ -518,14 +622,14 @@ Deliver(d) ==
           ELSE UNCHANGED <<heard, acked, targets, open, active>>
     /\ UNCHANGED <<phase, role, sid, failure, chan, adv, pred, bday, peerAdv,
                    peerPred, peerB, ctr, held, knocking, sprayed, punched, tick,
-                   escalated, punch, path, peerDone, fellBack, linkUp, knowVars>>
+                   escalated, punch, path, peerDone, fellBack, linkUp, knowVars, learnVars>>
 
 Lose(d) ==
     /\ NetLossy /\ d \in net
     /\ net' = net \ {d}
     /\ UNCHANGED <<phase, role, sid, failure, chan, adv, pred, bday, peerAdv,
                    peerPred, peerB, nat, ctr, punchVars, peerDone, fellBack,
-                   linkUp, knowVars>>
+                   linkUp, knowVars, learnVars>>
 
 PunchOK(s) ==
     /\ linkUp /\ Punching(s)
@@ -538,7 +642,7 @@ PunchOK(s) ==
     /\ UNCHANGED <<role, sid, failure, adv, pred, bday, peerAdv, peerPred, peerB,
                    nat, ctr, open, active, targets, held, knocking, sprayed,
                    punched, heard, acked, tick, escalated, peerDone, fellBack,
-                   net, linkUp, facSaw, facSessions, strangerSaw, persisted, duped>>
+                   net, linkUp, facSaw, facSessions, strangerSaw, persisted, duped, learnVars>>
 
 PunchFail(s) ==
     /\ linkUp /\ Punching(s) /\ tick[s] = W
@@ -551,7 +655,7 @@ PunchFail(s) ==
     /\ UNCHANGED <<role, sid, adv, pred, bday, peerAdv, peerPred, peerB, nat, ctr,
                    open, active, targets, held, knocking, sprayed, punched,
                    heard, acked, tick, escalated, path, peerDone, fellBack, net,
-                   linkUp, facSaw, facSessions, strangerSaw, persisted, duped>>
+                   linkUp, facSaw, facSessions, strangerSaw, persisted, duped, learnVars>>
 
 -----------------------------------------------------------------------------
 Waiting(s) == phase[s] \in {"Proposing", "AwaitingReady", "Committing"}
@@ -567,13 +671,14 @@ Timeout(s) ==
     /\ phase' = [phase EXCEPT ![s] = "Failed"]
     /\ failure' = [failure EXCEPT ![s] = "Timeout"]
     /\ UNCHANGED <<role, sid, chan, adv, pred, bday, peerAdv, peerPred, peerB, nat,
-                   ctr, punchVars, peerDone, fellBack, net, linkUp, knowVars>>
+                   ctr, punchVars, peerDone, fellBack, net, linkUp, knowVars, learnVars>>
 
 LoseSignal(s) ==
     /\ RelayLossy /\ chan[s] /= <<>>
     /\ chan' = [chan EXCEPT ![s] = Tail(@)]
     /\ UNCHANGED <<phase, role, sid, failure, adv, pred, bday, peerAdv, peerPred,
-                   peerB, nat, ctr, punchVars, peerDone, fellBack, net, linkUp, knowVars>>
+                   peerB, nat, ctr, punchVars, peerDone, fellBack, net, linkUp, knowVars,
+                   learnVars>>
 
 \* Model choice M6: a duplicating relay duplicates each signal at most once
 \* (an adversary duplicating forever could starve every later signal).
@@ -583,7 +688,7 @@ DupSignal(s) ==
     /\ duped' = duped \cup {Front(s)}
     /\ UNCHANGED <<phase, role, sid, failure, adv, pred, bday, peerAdv, peerPred,
                    peerB, nat, ctr, punchVars, peerDone, fellBack, net, linkUp,
-                   facSaw, facSessions, strangerSaw, relaySaw, persisted, duped>>
+                   facSaw, facSessions, strangerSaw, relaySaw, persisted, duped, learnVars>>
 
 \* node direct_link_link_removed: any -> none, both ends.
 TearDown ==
@@ -595,7 +700,7 @@ TearDown ==
     /\ UNCHANGED <<role, sid, failure, adv, pred, bday, peerAdv, peerPred, peerB,
                    nat, ctr, open, active, targets, held, knocking, sprayed,
                    punched, heard, acked, tick, escalated, path, peerDone,
-                   fellBack, net, knowVars>>
+                   fellBack, net, knowVars, learnVars>>
 
 \* direct -> relayed: the direct path goes stale (a mapping the keepalive
 \* does not refresh expires) and the link falls back to its relayed path
@@ -608,7 +713,8 @@ FallBack(s) ==
     /\ linkUp /\ phase[s] = "Connected" /\ ~fellBack[s]
     /\ fellBack' = [fellBack EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<phase, role, sid, failure, chan, adv, pred, bday, peerAdv,
-                   peerPred, peerB, nat, ctr, punchVars, peerDone, net, linkUp, knowVars>>
+                   peerPred, peerB, nat, ctr, punchVars, peerDone, net, linkUp, knowVars,
+                   learnVars>>
 
 -----------------------------------------------------------------------------
 \* Named, so the state graph labels each delivery by what it was.
@@ -655,7 +761,7 @@ CapsHeld ==
 \* Where socket k of s, sending to x, appears to the peer.
 Shows(s, k, x) ==
     IF x[1] = "lan" THEN {Lan(s)}
-    ELSE {<<SrcIP(s, m[2]), m[3]>> : m \in {y \in nat[s] : y[1] = k /\ y[2] = x}}
+    ELSE {<<SockIP(s, k, m[2]), m[3]>> : m \in {y \in nat[s] : y[1] = k /\ y[2] = x}}
 
 \* The trust gate holds: no knock, spray or birthday socket from a side the
 \* gate does not let escalate (core direct_link_escalation_allowed, std
@@ -677,7 +783,7 @@ SamePath ==
         /\ path["B"][2] \in Shows("A", path["A"][1], path["A"][2])
 ForgedReflexiveNeverWrongDirect ==
     \A s \in Sides : phase[s] = "Connected" =>
-        \E m \in nat[Other(s)] : <<SrcIP(Other(s), m[2]), m[3]>> = path[s][2] \/ path[s][2] = Lan(Other(s))
+        \E m \in nat[Other(s)] : <<SockIP(Other(s), m[1], m[2]), m[3]>> = path[s][2] \/ path[s][2] = Lan(Other(s))
 
 \* The hijack the review found (item 1): a side settles, even only into the
 \* commit, on the stranger's address. Unreachable on the fixed code;
@@ -719,6 +825,22 @@ NoTokenToStranger == "tokened" \notin strangerSaw
 \* has no action that writes `persisted`, so this holds by construction and
 \* is listed as such in DirectLinkPunch.md.
 NoLearnedAddressPersisted == persisted = {}
+
+\* ---- gap 3 (2026-12-08) ----
+\* The punch leaves the subscriber Headroom ports of its quota (RFC 6888
+\* REQ-4: a CGN refuses new mappings past the quota, which would cut the
+\* subscriber's other flows until our mappings time out).
+QuotaHeadroom == \A s \in Sides : Quota > 0 => Cardinality(Used(s)) <= Quota - Headroom
+\* The spray reaches only the peer NAT's own pool IPs (never a third
+\* party), and with the gap-3 rule only inside the block the peer saw.
+SprayInsidePool == \A s \in Sides : \A a \in sprayed[s] : a[1] \in IPsOf(Other(s))
+SprayInsideBlock == LearnSpray => \A s \in Sides : \A a \in sprayed[s] : a[2] \in peerBlk[s]
+\* Scenario-specific: with the stranger outside the block, nothing reaches it.
+StrangerUntouched == strangerSaw = {}
+\* What a side learned of itself goes to its peer only, in REQUEST/READY
+\* (the facilitator saw only its own probes: FacilitatorKnowledge; nothing
+\* is persisted: NoLearnedAddressPersisted). Each learned IP is its own.
+LearnedIsOwn == \A s \in Sides : ips[s] \subseteq IPsOf(s)
 
 NotStuck == Over \/ ENABLED Next
 

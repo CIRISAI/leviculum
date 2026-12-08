@@ -31,9 +31,11 @@ BASE = dict(
     BINIT="FALSE", RLOSS="FALSE", RDUP="FALSE", NLOSS="FALSE", TEAR="FALSE",
     KEEP="TRUE", HIJACK="FALSE", NAMED="FALSE", MAC="FALSE", HITS="any", BUDGET="TRUE",
     NP="4", W="6", K="1", KF="1", SKEW="0", LAT="0",
+    BLOCK="0", QUOTA="0", QKNOWN="FALSE", HEADROOM="0", LEARN="FALSE", BPRIOR="0",
     INVS="TypeOK CapsHeld PathHeardAndAcked SamePath ForgedReflexiveNeverWrongDirect "
          "NoLoneMove EscalationNeedsTrust AbortLeavesLinkUnchanged FacilitatorCarriesNothing FacilitatorKnowledge "
          "StrangerKnowledge NoTokenToStranger NoPathToStranger NoLearnedAddressPersisted "
+         "QuotaHeadroom SprayInsidePool SprayInsideBlock LearnedIsOwn "
          "NotStuck RecordOutcome",
     PROPS="EventuallyOver LinkPathTransitions",
 )
@@ -120,6 +122,23 @@ def scenarios():
     yield "residual5-edm-eif-fallback", dict(MAPA="EIM", FILTA="APDF", MAPB="EDMrand", FILTB="EIF", OBS="1")
     yield "plant-hijack", dict(hard, STRANGER="TRUE", HIJACK="TRUE")
     yield "plant-named-facilitator", dict(easy, FACB="F2", NAMED="TRUE")
+    # Gap 3 (2026-12-08): CGN reality. Each scenario runs today's spray and
+    # the gap-3 rule (LEARN=TRUE). "spread": each socket's mappings land on
+    # one of two pool IPs (M8); BLOCK: the random side's allocator uses ports
+    # 1..BLOCK only; QUOTA/HEADROOM: the subscriber's port cap and the share
+    # the punch must leave.
+    for learn, tag in [("FALSE", "today"), ("TRUE", "learn")]:
+        g = dict(hard, LEARN=learn)
+        yield f"cgn-{tag}-spread", dict(g, POOL="spread")
+        yield f"cgn-{tag}-spread-hit", dict(g, POOL="spread", HITS="hit")
+        yield f"cgn-{tag}-arbitrary", dict(g, POOL="arbitrary")
+        yield f"cgn-{tag}-block-stranger", dict(g, BLOCK="2", BPRIOR="2", STRANGER="TRUE",
+                                                 INVS=BASE["INVS"] + " StrangerUntouched")
+        yield f"cgn-{tag}-fullrange-prior", dict(g, BPRIOR="2")
+        yield f"cgn-{tag}-quota4", dict(g, NP="5", K="2", KF="2", QUOTA="4", QKNOWN="TRUE", HEADROOM="1")
+        yield f"cgn-{tag}-quota5", dict(g, NP="5", K="2", KF="2", QUOTA="5", QKNOWN="TRUE", HEADROOM="1")
+        yield f"cgn-{tag}-quota4-unknown", dict(g, NP="5", K="2", KF="2", QUOTA="4", HEADROOM="1")
+        yield f"cgn-{tag}-forged-spread", dict(g, POOL="spread", FORGED="TRUE")
 
 
 def cfg_text(params):
@@ -204,7 +223,11 @@ def parse_log(log, params):
         for k, v in json.loads(m).items():
             outcomes[k] = outcomes.get(k, 0) + v
     finished = "Finished in" in logtext
+    depth = re.findall(r"depth of the complete state graph search is (\d+)", logtext)
+    generated = [g.replace(",", "") for g in re.findall(r"([\d,]+) states generated", logtext)]
     return dict(violated=violated, temporal=temporal, finished=finished,
+                depth=int(depth[-1]) if depth else None,
+                generated=int(generated[-1]) if generated else None,
                 distinct=int(distinct[-1]) if distinct else None,
                 outcomes=outcomes, params=params)
 
@@ -237,7 +260,7 @@ def main():
         results[name] = run(outdir, name, params)
         json.dump(results, open(resfile, "w"), indent=1)
         r = results[name]
-        print(name, r["distinct"], r["outcomes"], r["violated"], "temporal" if r["temporal"] else "", flush=True)
+        print(name, r["generated"], r["distinct"], r["depth"], r["outcomes"], r["violated"], "temporal" if r["temporal"] else "", flush=True)
     open(os.path.join(outdir, "matrix.md"), "w").write(table(results))
 
 

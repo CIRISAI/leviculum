@@ -78,19 +78,42 @@ CONSTANTS
     LanStranger,         \* a host on this side's LAN holds the private address
                          \* a peer behind ANOTHER NAT advertised (lit. review 11)
     \* ---- evidence about the hard side's allocator, and the ramp ----
-    PortBlock,           \* its ports cluster in a known block (RFC 7422, RFC 7768;
+    PortBlock,           \* its allocator uses a port block (RFC 7422, RFC 7768;
                          \* Richter 2016; Keller 2022)
     Tranches,            \* birthday tranches (64, 128, 256 sockets x 1,750 knocks)
     \* ---- the Constitution (CC 5.4.6, CC 1.13.3.1; D7, 2026-11-22) ----
     AnonA, AnonB,        \* the side is an Anonymous-Tier identity: only layer and
                          \* rendezvous links, all shaped; it NEVER upgrades
-    Shaped               \* the link is shaped: signals ride inside its constant-
+    Shaped,              \* the link is shaped: signals ride inside its constant-
                          \* size frames at the shaped rate, never as an extra emission
+    \* ---- gap 3: CGN reality (2026-12-08) ----
+    Pooling,             \* "paired" | "arbitrary": the hard side's CGN puts a
+                         \* subscriber's mappings on more than one public IP
+                         \* (RFC 4787 4.1; Richter 2016: 21% of CGNs)
+    LearnOwn,            \* THE GAP-3 RULE: the hard side's sample sockets learn
+                         \* their own public IP and port, so its pooling and port
+                         \* block are EVIDENCE (P5, P12), not assumptions
+    \* ---- gap 4: mobility (2026-12-08; model gap M-N1) ----
+    NetChange,           \* A's network changes once (a new interface or default
+                         \* route: Wi-Fi <-> cellular), to a NAT of class MapA2/FiltA2
+    MapA2, FiltA2,
+    RePunch,             \* THE GAP-4 RULE (b): on the host's network-change signal
+                         \* the attempt or the direct path ends on both ends at once
+                         \* and a new attempt is proposed at once
+    ExpireOnMove         \* ... and the network-epoch evidence expires: the profile
+                         \* and every fact from the old network (EVIDENCE.md, validity
+                         \* class "network epoch")
 
 Sides == {"A", "B"}
 Other(s) == IF s = "A" THEN "B" ELSE "A"
-Map(s)  == IF s = "A" THEN MapA ELSE MapB
-Filt(s) == IF s = "A" THEN FiltA ELSE FiltB
+\* The environment: A's NAT is MapA/FiltA until it moves (NetChange), then
+\* MapA2/FiltA2. `moved` is declared here because the physics reads it.
+VARIABLE moved
+Map(s)  == IF s = "A" THEN (IF moved THEN MapA2 ELSE MapA) ELSE MapB
+Filt(s) == IF s = "A" THEN (IF moved THEN FiltA2 ELSE FiltA) ELSE FiltB
+\* A side's network epoch: a profile is about one epoch (EVIDENCE.md).
+NE(x) == IF x = "A" /\ moved THEN 1 ELSE 0
+Me(x) == <<x, NE(x)>>
 V6(s)   == IF s = "A" THEN V6A ELSE V6B
 Upnp(s) == IF s = "A" THEN UpnpA ELSE UpnpB
 Fac(s)  == IF s = "A" THEN FacA ELSE FacB
@@ -197,10 +220,14 @@ VARIABLES
     facSaw,     \* per facilitator: who probed it
     strangerSaw,\* what reached the stranger: "K" | "tokened"
     relaySaw,   \* signal types the relay carried
-    fooled      \* per side: its liveness was refreshed by a replayed frame
+    fooled,     \* per side: its liveness was refreshed by a replayed frame
+    nstart,     \* the first attempt of the current network epoch (gap 4)
+    mvAtt       \* the attempt during which A moved (0: it has not)
 
+envVars == <<moved, nstart, mvAtt>>
 vars == <<att, ini, ph, knows, ev, ep, ts, el, res, commit, msgs, escUsed,
-          tried, first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+          tried, first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled,
+          moved, nstart, mvAtt>>
 
 \* The initiator controls (decided: initiator nomination in the two-sided
 \* commit, ICE-style, RFC 8445 6.1.1 "controlling agent" and 8.1.1); the
@@ -226,8 +253,8 @@ WorksAt(t, n) ==
       \* DirectLinkPunch matrix.md mac-EDMseq-*: punchable only with MAC'd
       \* frames, and not with strict filtering on both sides
       [] t = "predAB" ->
-            ~SamePub /\ FacBoth /\ MapA = "EDMseq" /\ MapB = "EDMseq" /\ Wire = "mac"
-            /\ ~(FiltA = "APDF" /\ FiltB = "APDF") /\ luck["pred"]
+            ~SamePub /\ FacBoth /\ Map("A") = "EDMseq" /\ Map("B") = "EDMseq" /\ Wire = "mac"
+            /\ ~(Filt("A") = "APDF" /\ Filt("B") = "APDF") /\ luck["pred"]
       [] t \in {"bdayA", "bdayB"} ->
             /\ ~SamePub /\ FacBoth /\ Map(Side(t)) = "EDMrand"
             /\ \/ EIM(Other(Side(t))) /\ luck["bday"] <= TrancheAt(t, n)
@@ -252,7 +279,9 @@ Fact(k, x, t, n) == [k |-> k, x |-> x, t |-> t, n |-> n]
 \* Raw observations live one attempt; inferences and outcomes are history
 \* for Hist attempts more (EVIDENCE.md gives each kind's validity).
 AttemptScoped == {"heard", "acked", "peerDone", "silent"}
-Valid(f, n) == IF f.k \in AttemptScoped THEN f.n = n ELSE f.n <= n /\ n - f.n <= Hist
+Valid(f, n) == /\ IF f.k \in AttemptScoped THEN f.n = n ELSE f.n <= n /\ n - f.n <= Hist
+               \* gap 4: nothing learned on an earlier network is evidence now
+               /\ f.n >= nstart
 ValidAt(F, n) == {f \in F : Valid(f, n)}
 HasF(F, k, x, t) == \E f \in F : f.k = k /\ (x = "*" \/ f.x = x) /\ (t = "*" \/ f.t = t)
 Now(s) == ValidAt(ev[s], att)
@@ -266,8 +295,9 @@ HistKinds == {"otherPort", "heardOnly", "failed", "ok"}
 Carry(F) == {f \in ValidAt(F, att) : f.k \in HistKinds}
 
 \* A view is (kn, F): the profiles held and the VALID facts held.
-Kn(kn, x) == x \in kn
-KAB(kn) == Sides \subseteq kn
+\* A profile is known for the side's CURRENT network epoch only.
+Kn(kn, x) == Me(x) \in kn
+KAB(kn) == \A x \in Sides : Kn(kn, x)
 EDMs == {"EDMseq", "EDMrand", "EDM"}
 \* The mapping class as the evidence says: the classifier (two observers at
 \* distinct IPs) when it ran; else a secondary fact that the side's mapping
@@ -288,8 +318,13 @@ FiltV(kn, F, x) ==
     ELSE IF HasF(F, "heardOnly", Other(x), "plain") THEN "APDF"
     ELSE "unk"
 Gate(kn, x) == Kn(kn, x) /\ Esc(x)
+\* Gap 3: what the evidence says of the hard side's allocator. The block is
+\* known only when its own samples showed it (LearnOwn); pooling shows in
+\* the samples' IPs, or in #100's whole-address comparison (Classify).
+BlockV(kn) == KAB(kn) /\ PortBlock /\ LearnOwn
+PoolV(kn) == IF KAB(kn) /\ (LearnOwn \/ Classify) THEN Pooling ELSE "unk"
 \* R0 (CC 5.4.6, CC 1.13.3.1): an Anonymous-Tier identity on either end.
-AnonV(kn) == \E x \in kn : Anon(x)
+AnonV(kn) == \E x \in kn : Anon(x[1])
 \* The frame wire both ends have shown they speak (rns-rs >= 0.14 HELLO and
 \* HMAC frames; survey section 8). Learned with the profile: AuthV.
 AuthV(kn) == KAB(kn) /\ HelloA /\ HelloB
@@ -384,8 +419,13 @@ Likely(kn, F, n, t) ==
       [] t = "bdaySym" -> "high"       \* tranche 1 from both sides: 82% for the true hard side
       [] t \in {"bdayA", "bdayB"} ->
             IF m(Other(Side(t))) \in EDMs THEN "negligible"
-                \* both hard: 1-exp(-N*M/65536^2) = 0.003% at 256 x 1,750 (survey 4)
-            ELSE IF PortBlock THEN "certain"   \* inside a 1K CGN chunk: ~100% (survey 4)
+                \* both hard: 1-exp(-N*M/65536^2) = 0.0104% at 256 x 1,750 (STRATEGY 12.5)
+            ELSE IF BlockV(kn) THEN "certain"
+                \* a LEARNED block: 99% in 17 knocks at 256 sockets in 1K, 72 at
+                \* 64 (STRATEGY 12.5); per pool IP when pooled
+            ELSE IF PoolV(kn) = "arbitrary" THEN
+                (IF Tranche(t, F, n) = 1 THEN "low" ELSE "high")
+                \* N/k at k = 4: 16 x 1,750: 35%; 32: 58%; 64: 82%
             ELSE IF Tranche(t, F, n) = 1 THEN "high"
                 \* 64 sockets x 1,750 knocks over 64,512 ports: 82%
             ELSE "certain"                     \* 128 x 1,750: 97%; 256 x 1,750: 99.9%
@@ -505,6 +545,7 @@ LuckSet ==
 LuckOf(l) == [map |-> l[1]["map"], pred |-> l[1]["pred"], hh |-> l[1]["hh"], bday |-> l[2]]
 
 Init ==
+    /\ moved = FALSE
     /\ att = 1
     /\ ini \in Sides
     /\ ph = [s \in Sides |-> IF s = ini THEN "gather" ELSE "idle"]
@@ -527,6 +568,8 @@ Init ==
     /\ strangerSaw = {}
     /\ relaySaw = {}
     /\ fooled = [s \in Sides |-> FALSE]
+    /\ nstart = 1
+    /\ mvAtt = 0
 
 -----------------------------------------------------------------------------
 \* The two-sided stop: the current technique has FAILED once the controller
@@ -572,7 +615,7 @@ Probe(s) ==
     /\ ph[s] = "gather"
     /\ ~(Planner = "strategy" /\ Anon(s))
     /\ LET fz == ProbeTarget(s)
-           kn == knows[s] \cup {s}
+           kn == knows[s] \cup {Me(s)}
        IN
        /\ knows' = [knows EXCEPT ![s] = kn]
        /\ facSaw' = [facSaw EXCEPT ![fz] = @ \cup {s}]
@@ -619,7 +662,7 @@ Probe(s) ==
                 /\ msgs' = msgs \cup {Msg("READY", s, 1, p, Carry(ev[s]))}
                 /\ relaySaw' = relaySaw \cup Observe("READY")
                 /\ UNCHANGED <<ifail, tried, first, escUsed>>
-    /\ UNCHANGED <<att, ini, ev, commit, retry, luck, race, strangerSaw, fooled>>
+    /\ UNCHANGED <<att, ini, ev, commit, retry, luck, race, strangerSaw, fooled, envVars>>
 
 \* R0 (CC 5.4.6, CC 1.13.3.1): an Anonymous-Tier end never upgrades: it
 \* probes no facilitator, sends no REQUEST, READY, PLAN or OBS; as the
@@ -635,28 +678,28 @@ AnonRefuse(s) ==
        ELSE UNCHANGED <<msgs, relaySaw>>
     /\ ifail' = IF s = ini THEN "anon" ELSE ifail
     /\ UNCHANGED <<att, ini, knows, ev, ep, ts, el, res, commit, escUsed, tried, first,
-                   retry, luck, race, facSaw, strangerSaw, fooled>>
+                   retry, luck, race, facSaw, strangerSaw, fooled, envVars>>
 
 RecvReqOK(s, m) == s /= ini /\ ph[s] = "idle" /\ m.ty = "REQ" /\ m.fr = ini /\ Tag(m)
 RecvReq(s, m) ==
     /\ m \in msgs /\ RecvReqOK(s, m)
     /\ msgs' = msgs \ {m}
-    /\ knows' = [knows EXCEPT ![s] = @ \cup {m.fr}]
+    /\ knows' = [knows EXCEPT ![s] = @ \cup {Me(m.fr)}]
     /\ ev' = [ev EXCEPT ![s] = @ \cup m.f]
     /\ ph' = [ph EXCEPT ![s] = "gather"]
     /\ UNCHANGED <<att, ini, ep, ts, el, res, commit, escUsed, tried, first, ifail,
-                   retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   retry, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 RecvReadyOK(s, m) == s = ini /\ ph[s] = "wait" /\ m.ty = "READY" /\ m.fr = Other(s) /\ Tag(m)
 RecvReady(s, m) ==
     /\ m \in msgs /\ RecvReadyOK(s, m)
-    /\ knows' = [knows EXCEPT ![s] = @ \cup {m.fr}]
+    /\ knows' = [knows EXCEPT ![s] = @ \cup {Me(m.fr)}]
     /\ ev' = [ev EXCEPT ![s] = @ \cup m.f]
     /\ el' = [el EXCEPT ![s] = 0]
     \* epoch 1 is Row on the two profiles and the carried history, which both
     \* ends now hold: the initiator computes it too (SamePlan checks both got
     \* the same answer; READY's "t" is the responder's)
-    /\ LET p == Row(knows[s] \cup {m.fr}, ValidAt(ev[s] \cup m.f, att), {}, att) IN
+    /\ LET p == Row(knows[s] \cup {Me(m.fr)}, ValidAt(ev[s] \cup m.f, att), {}, att) IN
        IF Planner = "today"
        THEN /\ ph' = [ph EXCEPT ![s] = "run"]
             /\ ts' = [ts EXCEPT ![s] = TodayBase(s)]
@@ -675,13 +718,13 @@ RecvReady(s, m) ==
             /\ tried' = tried \cup {p}
             /\ msgs' = msgs \ {m}
             /\ UNCHANGED relaySaw
-    /\ IF Planner = "strategy" /\ Row(knows[s] \cup {m.fr}, ValidAt(ev[s] \cup m.f, att), {}, att) /= "none"
-       THEN LET p == Row(knows[s] \cup {m.fr}, ValidAt(ev[s] \cup m.f, att), {}, att) IN
+    /\ IF Planner = "strategy" /\ Row(knows[s] \cup {Me(m.fr)}, ValidAt(ev[s] \cup m.f, att), {}, att) /= "none"
+       THEN LET p == Row(knows[s] \cup {Me(m.fr)}, ValidAt(ev[s] \cup m.f, att), {}, att) IN
             /\ first' = p
             /\ escUsed' = escUsed + (IF p \in Escalated THEN 1 ELSE 0)
        ELSE UNCHANGED <<first, escUsed>>
     /\ UNCHANGED <<att, ini, commit, ifail, retry, luck, race, facSaw,
-                   strangerSaw, fooled>>
+                   strangerSaw, fooled, envVars>>
 
 \* The controlled side takes a newer plan. With UntaggedPlant it also takes
 \* one that arrives after its attempt ended.
@@ -698,7 +741,7 @@ RecvPlan(s, m) ==
     /\ res' = [res EXCEPT ![s] = Acquire(s, m.t)]
     /\ el' = [el EXCEPT ![s] = 0]
     /\ UNCHANGED <<att, ini, ph, knows, commit, escUsed, tried, first, ifail, retry,
-                   luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 \* The controller takes the controlled side's report (the asymmetric
 \* partials only it can see), and re-plans on it.
@@ -712,7 +755,7 @@ RecvObs(s, m) ==
        /\ IF ph[s] = "run" THEN Decide(s, F2, msgs \ {m})
           ELSE /\ msgs' = msgs \ {m}
                /\ UNCHANGED <<ph, ep, ts, el, res, tried, first, escUsed, relaySaw, fooled>>
-    /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled>>
+    /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled, envVars>>
 
 -----------------------------------------------------------------------------
 (* The network: hearing and acks on a path both ends take part in.        *)
@@ -748,13 +791,13 @@ Hear(s, t) ==
                /\ relaySaw' = relaySaw \cup Observe("OBS")
                /\ UNCHANGED <<ph, ep, ts, el, res, tried, first, escUsed, fooled>>
           ELSE UNCHANGED <<ph, ep, ts, el, res, tried, first, escUsed, msgs, relaySaw, fooled>>
-    /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled>>
+    /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled, envVars>>
 
 Ack(s, t) ==
     /\ AckEn(s, t)
     /\ ev' = [ev EXCEPT ![s] = @ \cup {Fact("acked", s, t, att)}]
     /\ UNCHANGED <<att, ini, ph, knows, ep, ts, el, res, commit, msgs, escUsed, tried,
-                   first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 \* A knock lands on the stranger's port: it learns a knock arrived (or,
 \* with the plant, gets the token and can answer as "stray").
@@ -772,7 +815,7 @@ StrangerGets(s) ==
        /\ kind \notin strangerSaw
        /\ strangerSaw' = strangerSaw \cup {kind}
     /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, el, res, commit, msgs, escUsed, tried,
-                   first, ifail, retry, luck, race, facSaw, relaySaw, fooled>>
+                   first, ifail, retry, luck, race, facSaw, relaySaw, fooled, envVars>>
 
 \* The LAN host-candidate leak (lit. review 11; leviculum#112 item 2): a
 \* peer behind ANOTHER NAT that shares this side's public IP (a carrier
@@ -784,7 +827,7 @@ StrangerOnLan(s) ==
        /\ kind \notin strangerSaw
        /\ strangerSaw' = strangerSaw \cup {kind}
     /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, el, res, commit, msgs, escUsed, tried,
-                   first, ifail, retry, luck, race, facSaw, relaySaw, fooled>>
+                   first, ifail, retry, luck, race, facSaw, relaySaw, fooled, envVars>>
 
 \* Keepalive replay (survey 8): an observer that holds a captured frame
 \* (on the path, or a stranger that was sent the raw token) replays the
@@ -796,7 +839,7 @@ Replay(s) ==
     /\ EveHasFrame /\ ph[s] = "direct" /\ ph[Other(s)] = "relayed" /\ ~fooled[s]
     /\ fooled' = [fooled EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, el, res, commit, msgs, escUsed, tried,
-                   first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw>>
+                   first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, envVars>>
 
 -----------------------------------------------------------------------------
 (* Time. A timer never runs while a datagram it waits for is on its way   *)
@@ -855,7 +898,7 @@ Tick(s) ==
                      /\ msgs' = msgs \cup {Msg("OBS", s, ep[s], "-", news)}
                      /\ relaySaw' = relaySaw \cup Observe("OBS")
                      /\ UNCHANGED <<ph, ep, ts, res, tried, first, escUsed, fooled>>
-          /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled>>
+          /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled, envVars>>
        \/ \* strategy: the peer's verdict never came (a lost signal): the
           \* controller's own verdict decides, at its deadline
           /\ Planner = "strategy" /\ s = Ctl /\ ph[s] = "run" /\ el[s] + 1 = LimT
@@ -864,7 +907,7 @@ Tick(s) ==
                  F2 == ev[s] \cup {Fact("failed", s, t, att)}
              IN /\ ev' = [ev EXCEPT ![s] = F2]
                 /\ Decide(s, F2, msgs)
-          /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled>>
+          /\ UNCHANGED <<att, ini, knows, commit, ifail, retry, luck, race, facSaw, strangerSaw, fooled, envVars>>
        \/ \* today: ESCALATE_AFTER with nothing heard: predicted ports,
           \* birthday sockets and the spray, all at once
           /\ Planner = "today" /\ ph[s] = "run" /\ el[s] + 1 = EscAt
@@ -876,7 +919,7 @@ Tick(s) ==
              /\ escUsed' = escUsed + (IF x /= {} THEN 1 ELSE 0)
           /\ el' = [el EXCEPT ![s] = @ + 1]
           /\ UNCHANGED <<att, ini, ph, knows, ev, ep, commit, msgs, first, ifail, retry,
-                         luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                         luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
        \/ \* any other tick
           /\ ~(Planner = "strategy" /\ ph[s] = "run" /\ el[s] + 1 = StopT
                /\ \A t \in ts[s] : ~HA(s, t))
@@ -886,7 +929,7 @@ Tick(s) ==
                /\ ~\E t \in Paths : Heard(s, t))
           /\ el' = [el EXCEPT ![s] = @ + 1]
           /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, res, commit, msgs, escUsed,
-                         tried, first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                         tried, first, ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 -----------------------------------------------------------------------------
 (* Committing.                                                              *)
@@ -901,7 +944,7 @@ Nominate(c) ==
        /\ commit' = [commit EXCEPT ![c] = t]
     /\ el' = [el EXCEPT ![c] = 0]
     /\ UNCHANGED <<att, ini, knows, ev, ep, ts, res, msgs, escUsed, tried, first, ifail,
-                   retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   retry, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 \* The controlled side commits to the nominated pair, on which it has
 \* itself heard and been acked, and confirms over the relay.
@@ -914,7 +957,7 @@ RecvNom(s) ==
     /\ msgs' = msgs \cup {Msg("COMPLETE", s, ep[s], commit[Ctl], {})}
     /\ relaySaw' = relaySaw \cup Observe("COMPLETE")
     /\ UNCHANGED <<att, ini, knows, ev, ep, ts, escUsed, tried, first, ifail, retry,
-                   luck, race, facSaw, strangerSaw, fooled>>
+                   luck, race, facSaw, strangerSaw, fooled, envVars>>
 
 \* today: each side settles on the FIRST address it both heard and was
 \* acked on (std punch_inner :1313), and sends COMPLETE (no pair in it).
@@ -931,7 +974,7 @@ PunchOK(s) ==
     /\ msgs' = msgs \cup {Msg("COMPLETE", s, 0, "-", {})}
     /\ relaySaw' = relaySaw \cup Observe("COMPLETE")
     /\ UNCHANGED <<att, ini, knows, ep, ts, escUsed, tried, first, ifail, retry, luck, race,
-                   facSaw, strangerSaw, fooled>>
+                   facSaw, strangerSaw, fooled, envVars>>
 
 RecvCompleteOK(s, m) ==
     /\ m.ty = "COMPLETE" /\ m.fr = Other(s) /\ Tag(m)
@@ -954,7 +997,7 @@ RecvComplete(s, m) ==
                ELSE /\ msgs' = msgs \ {m}
                     /\ UNCHANGED relaySaw
     /\ UNCHANGED <<att, ini, knows, ep, ts, el, commit, escUsed, tried, first, ifail,
-                   retry, luck, race, facSaw, strangerSaw, fooled>>
+                   retry, luck, race, facSaw, strangerSaw, fooled, envVars>>
 
 -----------------------------------------------------------------------------
 (* Ending without a path.                                                   *)
@@ -979,7 +1022,7 @@ PunchFail(s) ==
     /\ relaySaw' = relaySaw \cup Observe("ABORT")
     /\ ifail' = IF s = ini /\ ifail = "-" THEN "own" ELSE ifail
     /\ UNCHANGED <<att, ini, knows, ep, el, escUsed, tried, first, retry, luck, race, facSaw,
-                   strangerSaw, fooled>>
+                   strangerSaw, fooled, envVars>>
 
 \* A phase deadline (core Session::poll): only once nothing it waits for is
 \* in flight to it (M3), unless the relay loses signals.
@@ -998,7 +1041,7 @@ Deadline(s) ==
     /\ relaySaw' = relaySaw \cup Observe("ABORT")
     /\ ifail' = IF s = ini /\ ifail = "-" THEN "timeout" ELSE ifail
     /\ UNCHANGED <<att, ini, knows, ev, ep, el, escUsed, tried, first, retry, luck, race,
-                   facSaw, strangerSaw, fooled>>
+                   facSaw, strangerSaw, fooled, envVars>>
 
 RecvAbortOK(s, m) ==
     m.ty = "ABORT" /\ m.fr = Other(s) /\ Tag(m) /\ ph[s] \in {"gather", "wait", "run", "nom", "cwait"}
@@ -1010,7 +1053,7 @@ RecvAbort(s, m) ==
     /\ Release(s)
     /\ ifail' = IF s = ini /\ ifail = "-" THEN "peer:" \o m.t ELSE ifail
     /\ UNCHANGED <<att, ini, knows, ep, el, escUsed, tried, first, retry, luck, race, facSaw,
-                   strangerSaw, relaySaw, fooled>>
+                   strangerSaw, relaySaw, fooled, envVars>>
 
 Accepted(s, m) == RecvReqOK(s, m) \/ RecvReadyOK(s, m) \/ RecvPlanOK(s, m) \/ RecvObsOK(s, m)
                   \/ RecvCompleteOK(s, m) \/ RecvAbortOK(s, m)
@@ -1020,12 +1063,12 @@ Discard(m) ==
     /\ m \in msgs /\ ~Accepted(Other(m.fr), m)
     /\ msgs' = msgs \ {m}
     /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, el, res, commit, escUsed, tried, first,
-                   ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 LoseSignal(m) ==
     /\ RelayLossy /\ m \in msgs
     /\ msgs' = msgs \ {m}
     /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, el, res, commit, escUsed, tried, first,
-                   ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   ifail, retry, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 \* A lone direct side hears nothing on the direct path and falls back
 \* (direct_udp fast liveness, node direct_link_link_stale).
@@ -1034,7 +1077,7 @@ FallBack(s) ==
     /\ ph' = [ph EXCEPT ![s] = "relayed"]
     /\ Release(s)
     /\ UNCHANGED <<att, ini, knows, ev, ep, el, msgs, escUsed, tried, first, ifail, retry,
-                   luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 \* One side's end of an established path goes (it roams, its mapping
 \* expires): it falls back; the other learns only from silence (FallBack),
@@ -1045,7 +1088,7 @@ LoneLoss(s) ==
     /\ Release(s)
     /\ ifail' = "lost"
     /\ UNCHANGED <<att, ini, knows, ev, ep, el, msgs, escUsed, tried, first, retry, luck, race,
-                   facSaw, strangerSaw, relaySaw, fooled>>
+                   facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 \* An established path dies later (a mapping expires): both fall back.
 PathLost ==
@@ -1056,7 +1099,7 @@ PathLost ==
     /\ commit' = [s \in Sides |-> "-"]
     /\ ifail' = "lost"
     /\ UNCHANGED <<att, ini, knows, ev, ep, el, msgs, escUsed, tried, first, retry, luck, race,
-                   facSaw, strangerSaw, relaySaw, fooled>>
+                   facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 -----------------------------------------------------------------------------
 (* Learning: whether, and how, to propose again.                            *)
@@ -1065,14 +1108,17 @@ Untouched(s) == ph[s] = "idle" /\ ~\E m \in msgs : m.ty = "REQ" /\ m.n = att
 SettledRelayed == \A s \in Sides : ph[s] = "relayed" \/ Untouched(s)
 \* today (core end_direct_link_session): the initiator retries unless it
 \* was REJECTed for a reason other than BUSY, whichever verdict came first.
-TodayRetry == ifail \in {"own", "timeout", "probe", "lost"}
+TodayRetry == ifail \in {"own", "timeout", "probe", "lost", "moved"}
 \* What today's code means to do (its comment: "fails for a reason worth
 \* trying again (the punch, a timeout, the probe...)"): the peer's
 \* PUNCH_FAILED is the punch failing.
-TodayIntent == ifail \in {"own", "timeout", "probe", "lost", "peer:PF"}
+TodayIntent == ifail \in {"own", "timeout", "probe", "lost", "peer:PF", "moved"}
 \* strategy: propose again exactly when the evidence the next attempt will
 \* hold still leaves a technique to try.
-StrategyRetry == Row(knows[ini], ValidAt(ev[ini], att + 1), {}, att + 1) /= "none"
+\* Gap 4: after a move the profile of the new network is not known yet; the
+\* next attempt gathers it.
+StrategyRetry == \/ ifail = "moved"
+                 \/ Row(knows[ini], ValidAt(ev[ini], att + 1), {}, att + 1) /= "none"
 RetryRule == IF Planner = "today" THEN TodayRetry ELSE StrategyRetry
 JustifiedRetry == IF Planner = "today" THEN TodayIntent ELSE StrategyRetry
 
@@ -1081,7 +1127,7 @@ DecideRetry ==
     /\ ~\E m \in msgs : m.n = att
     /\ retry' = IF att < MaxAtt /\ RetryRule THEN "yes" ELSE "no"
     /\ UNCHANGED <<att, ini, ph, knows, ev, ep, ts, el, res, commit, msgs, escUsed, tried,
-                   first, ifail, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+                   first, ifail, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 NewAttempt ==
     /\ SettledRelayed /\ retry = "yes"
@@ -1098,9 +1144,42 @@ NewAttempt ==
     /\ first' = "-"
     /\ ifail' = "-"
     /\ retry' = "-"
-    /\ UNCHANGED <<knows, ev, msgs, escUsed, luck, race, facSaw, strangerSaw, relaySaw, fooled>>
+    /\ UNCHANGED <<knows, ev, msgs, escUsed, luck, race, facSaw, strangerSaw, relaySaw, fooled, envVars>>
 
 -----------------------------------------------------------------------------
+(* Gap 4: A's network changes (model gap M-N1). The environment is A's new *)
+(* NAT from here on. With RePunch, A's host signal ends the attempt or the *)
+(* direct path on both ends at once (an ABORT over the relay) and a new   *)
+(* attempt is decided at once; with ExpireOnMove too, nothing learned on  *)
+(* the old network is evidence any more. Without RePunch (today, 1af9a23) *)
+(* a direct path dies silently (both fall back on silence, as PathLost)   *)
+(* and a running attempt goes on in the new environment.                  *)
+Move ==
+    /\ NetChange /\ ~moved /\ att < MaxAtt
+    /\ moved' = TRUE
+    /\ mvAtt' = att
+    /\ \E r \in (IF \E e \in Sides : OpenEDM(e) /\ EIM(Other(e)) THEN {"reuse", "new"} ELSE {"new"}) :
+         race' = r
+    /\ nstart' = IF RePunch /\ ExpireOnMove THEN att + 1 ELSE nstart
+    /\ IF RePunch
+       THEN /\ ph' = [s \in Sides |-> IF Untouched(s) THEN ph[s] ELSE "relayed"]
+            /\ ts' = [s \in Sides |-> {}]
+            /\ res' = [s \in Sides |-> {}]
+            /\ commit' = [s \in Sides |-> "-"]
+            /\ ifail' = "moved"
+            /\ retry' = "-"
+            /\ msgs' = {m \in msgs : m.n /= att}
+       ELSE IF \A s \in Sides : ph[s] = "direct"
+       THEN /\ ph' = [s \in Sides |-> "relayed"]
+            /\ ts' = [s \in Sides |-> {}]
+            /\ res' = [s \in Sides |-> {}]
+            /\ commit' = [s \in Sides |-> "-"]
+            /\ ifail' = "lost"
+            /\ UNCHANGED <<retry, msgs>>
+       ELSE UNCHANGED <<ph, ts, res, commit, ifail, retry, msgs>>
+    /\ UNCHANGED <<att, ini, knows, ev, ep, el, escUsed, tried, first, luck, facSaw,
+                   strangerSaw, relaySaw, fooled>>
+
 Next ==
     \/ \E s \in Sides :
         \/ Probe(s) \/ Tick(s) \/ Nominate(s) \/ RecvNom(s) \/ PunchOK(s)
@@ -1110,7 +1189,7 @@ Next ==
         \/ \E m \in msgs : RecvReq(s, m) \/ RecvReady(s, m) \/ RecvPlan(s, m)
                            \/ RecvObs(s, m) \/ RecvComplete(s, m) \/ RecvAbort(s, m)
     \/ \E m \in msgs : Discard(m) \/ LoseSignal(m)
-    \/ PathLost \/ DecideRetry \/ NewAttempt
+    \/ PathLost \/ DecideRetry \/ NewAttempt \/ Move
 
 \* Weak fairness on every action except the faults (a lossy relay or
 \* network may lose; it need not).
@@ -1204,8 +1283,12 @@ GateAllows(t) ==
       [] t \in {"bdayA", "bdayB", "predAB", "bdaySym"} -> EscA /\ EscB
       [] OTHER -> TRUE
 \* A technique is recorded failed only if it cannot work (no faults).
+\* (Gap 4: a fact from before or during A's move was about another
+\* environment; it is judged by the one it was observed in, which the
+\* model no longer holds, so it is not judged.)
 NoFalseAbort ==
-    ~Faults => \A s \in Sides : \A f \in ev[s] : f.k = "failed" => ~(WorksAt(f.t, f.n) /\ GateAllows(f.t))
+    ~Faults => \A s \in Sides : \A f \in ev[s] :
+        (f.k = "failed" /\ (moved => f.n > mvAtt)) => ~(WorksAt(f.t, f.n) /\ GateAllows(f.t))
 
 (* Agreement: both ends run the same plan once its signal has landed, and *)
 (* both direct means one pair.                                            *)
@@ -1223,7 +1306,8 @@ ElMax == IF W > LimT THEN W ELSE LimT
 FactCount == Cardinality(ev["A"]) + Cardinality(ev["B"]) + Cardinality(knows["A"])
              + Cardinality(knows["B"]) + Cardinality(strangerSaw)
              + Cardinality({s \in Sides : fooled[s]})
-Measure == << MaxAtt - att,
+Measure == << IF moved THEN 0 ELSE 1,
+              MaxAtt - att,
               PhRank(ph["A"]) + PhRank(ph["B"]),
               IF retry = "-" THEN 1 ELSE 0,
               (20 - ep["A"]) + (20 - ep["B"]),

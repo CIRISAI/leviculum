@@ -13,7 +13,7 @@ VectorOf(c) ==
      stepsA |-> Steps("A"), stepsB |-> Steps("B"),
      v6A |-> V6A, v6B |-> V6B, upnpA |-> UpnpA, upnpB |-> UpnpB,
      facA |-> FacA, facB |-> FacB, samePub |-> SamePub, cands |-> LanWorks,
-     gateA |-> EscA, gateB |-> EscB, authWire |-> AuthV(kn), portBlock |-> PortBlock,
+     gateA |-> EscA, gateB |-> EscB, authWire |-> AuthV(kn), portBlock |-> BlockV(kn), pooling |-> PoolV(kn),
      trancheA |-> Tranche("bdayA", F, att), trancheB |-> Tranche("bdayB", F, att),
      failed |-> Failed(F, att), tried |-> tried, budgetLeft |-> PairBudget - escUsed,
      plan |-> Row(kn, F, tried, att), likelihood |-> Likely(kn, F, att, Row(kn, F, tried, att))]

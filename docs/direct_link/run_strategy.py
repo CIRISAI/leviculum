@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run TLC on Strategy.tla per scenario, and cross-check its oracle.
 
-    python3 docs/direct_link/run_strategy.py OUTDIR [--only SUBSTR]
+    python3 docs/direct_link/run_strategy.py OUTDIR [--only REGEX]
     python3 docs/direct_link/run_strategy.py OUTDIR --oracle --dlp PATH/DirectLinkPunch.tla
     python3 docs/direct_link/run_strategy.py OUTDIR --vectors
 
@@ -57,6 +57,8 @@ BASE = dict(
     MAXATT="2", INVS=INVS, PROPS=PROPS, ACTC=ACTC,
     HIST="3", ANONA="FALSE", ANONB="FALSE", SHAPED="FALSE", HELLOA="FALSE", HELLOB="FALSE", DOWNGRADE="FALSE", ONPATH="FALSE",
     LANSTRANGER="FALSE", PORTBLOCK="FALSE", TRANCHES="1",
+    POOLING="paired", LEARNOWN="FALSE", NETCHANGE="FALSE", MAPA2="EIM", FILTA2="APDF",
+    REPUNCH="FALSE", EXPIRE="FALSE",
 )
 MAPS = ["EIM", "EDMseq", "EDMrand"]
 FILTS = ["EIF", "ADF", "APDF"]
@@ -131,6 +133,27 @@ def environments():
     yield "anon-responder", dict(ANONB="TRUE", V6A="TRUE", V6B="TRUE")
     yield "shaped-hard", dict(hard, SHAPED="TRUE")
     yield "portblock-hard", dict(hard, PORTBLOCK="TRUE")
+    # Gap 3 (2026-12-08): the block and the pooling as learned evidence.
+    yield "portblock-hard-learn", dict(hard, PORTBLOCK="TRUE", LEARNOWN="TRUE")
+    yield "pool-arbitrary-hard", dict(hard, POOLING="arbitrary", CLASSIFY="FALSE")
+    yield "pool-arbitrary-hard-learn", dict(hard, POOLING="arbitrary", CLASSIFY="FALSE", LEARNOWN="TRUE")
+    yield "pool-arbitrary-tranches-learn", dict(hard, POOLING="arbitrary", LEARNOWN="TRUE",
+                                                 TRANCHES="3", MAXATT="3", BUDGET="3")
+    # Gap 4 (2026-12-08): A's network changes once (M-N1). Each with no
+    # rule (today's behaviour), re-punch alone, and re-punch with the old
+    # network's evidence expired.
+    for tag, rule in [("norule", dict()), ("repunch", dict(REPUNCH="TRUE")),
+                      ("repunch-expire", dict(REPUNCH="TRUE", EXPIRE="TRUE"))]:
+        nc = dict(rule, NETCHANGE="TRUE", MAXATT="2")
+        # direct on the old network, direct again on the new one
+        yield f"move-{tag}-easy-to-easy", dict(nc)
+        # nothing worked on the old network (both random); the new one is easy
+        yield f"move-{tag}-bothrandom-to-easy", dict(nc, MAPA="EDMrand", MAPB="EDMrand")
+        # plain failed on the old network (unclassified random side); the new is EIM
+        yield f"move-{tag}-history-to-easy", dict(nc, MAPA="EDMrand", MAPB="EIM", CLASSIFY="FALSE",
+                                                  LUCK="miss", MAPA2="EIM")
+        # an easy network to a random CGN, against a random peer: no direct path
+        yield f"move-{tag}-easy-to-bothrandom", dict(nc, MAPB="EDMrand", MAPA2="EDMrand")
 
 
 def scenarios():
@@ -193,6 +216,10 @@ def parse(text, tag):
                                re.findall(r'<<\s*"' + tag + r'",(.*?)>>\s*\n(?=<<|\S)', text, re.S))
     errors = re.findall(r"^Error: (?!Invariant|Action property|The behavior|The error|Temporal|The following)(.*)$",
                         text, re.M)
+    d = re.findall(r"depth of the complete state graph search is (\d+)", text)
+    parse.depth = int(d[-1]) if d else None
+    g = re.findall(r"([\d,]+) states generated", text)
+    parse.generated = int(g[-1].replace(",", "")) if g else 0
     return viol, states, complete, outs, errors
 
 
@@ -212,15 +239,16 @@ def run_matrix(out, only):
     if os.path.exists(path):
         results = json.load(open(path))
     for name, params in scenarios():
-        if only and only not in name:
+        if only and not re.search(only, name):
             continue
         if name in results and not only:
             continue
         rc, text = tlc(out, name, cfg_text(params), "StrategyMatrix.tla")
         viol, states, complete, outs, errors = parse(text, "OUTCOME")
         results[name] = dict(params=params, violated=viol, states=states, complete=complete,
-                             outcomes=outcome_summary(outs), errors=errors[:3], rc=rc)
-        print(f"{name}: {states} states, {'complete' if complete else 'PARTIAL'}, "
+                             outcomes=outcome_summary(outs), errors=errors[:3], rc=rc,
+                             depth=parse.depth, generated=parse.generated)
+        print(f"{name}: {parse.generated} gen / {states} distinct / depth {parse.depth}, {'complete' if complete else 'PARTIAL'}, "
               f"violated={viol or '-'} outcomes={outcome_summary(outs)} {errors[:1]}", flush=True)
         json.dump(results, open(path, "w"), indent=1, sort_keys=True)
     write_md(out, results)
@@ -313,6 +341,7 @@ def run_oracle(out, dlp):
               IDENT="TRUE", GLARE="FALSE", BINIT="FALSE", RLOSS="FALSE", RDUP="FALSE",
               NLOSS="FALSE", TEAR="FALSE", KEEP="TRUE", HIJACK="FALSE", NAMED="FALSE",
               HITS="any", BUDGET="TRUE", NP="4", W="6", K="1", KF="1", SKEW="0", LAT="0", MAC="FALSE",
+              BLOCK="0", QUOTA="0", QKNOWN="FALSE", HEADROOM="0", LEARN="FALSE", BPRIOR="0",
               INVS="ProbeOracle", PROPS="")
     rows, bad = [], 0
     for ma, fa, mb, fb in itertools.product(MAPS, FILTS, MAPS, FILTS):
