@@ -220,3 +220,72 @@ No surveyed system has a formal model of its traversal. NATCracker calls
 for "some kind of formalism" (§5.1) and gives semi-formal theorems. Ours
 is the first we found that model-checks the technique choice, the pair
 agreement and the abuse properties together.
+
+## 3. New entries (2026-12-08)
+
+These were added by the 2026-12-08 state-of-the-art pass (SURVEY.md §9,
+STRATEGY.md §12, GAP_REVIEW.md "Ranked gaps, 2026-12-08"). They use the
+same tags as section 1, and [V-abs] means the abstract only.
+
+### RFCs and Internet-Drafts
+
+| document | state (date) | used for | tag |
+|---|---|---|---|
+| RFC 10069, Managing Multiple Paths for a QUIC Connection | PS (Nov 2026) | confirmed published (datatracker became-RFC relation; IETF 127 QUIC minutes) | [V] |
+| RFC 6888 §3 REQ-2 (paired pooling by default), REQ-4/5 (per-subscriber limits; state-creation rate), REQ-8 (120 s port reuse hold) | BCP | quota and pooling effects on the birthday (STRATEGY §12.5) | [V] |
+| RFC 7768 §2; RFC 7422 | Info. | random choice INSIDE a port block | [V] |
+| RFC 7723 PCP anycast | PS | PCP server discovery for G1 | [V] |
+| RFC 9308 (QUIC applicability) | Info. | assume NAT state can expire after 30 s | [V] |
+| RFC 8085 §3.5 | BCP | 15 s keepalive floor | [V] |
+| RFC 8863 §4 | PS | PAC 39.5 s | [V] |
+| draft-kozuka-quic-stateless-punch-00 | individual (2026-11-14/15) | client waits one SRTT before PATH_CHALLENGE; one punch per received packet; token-bucket limit; no internal destinations | [V] |
+| draft-seemann-quic-nat-traversal-04 | individual, no WG adoption at IETF 127 | unchanged; §6.4 still TODO | [V] |
+| draft-ietf-masque-connect-udp-listen-16 | RFC Editor queue (2026-10-12) | relay option | [V-meta] |
+| draft-ietf-v6ops-rfc7084bis-08 | v6ops WG (2026-11-01) | W-6 CE WAN PCP client SHOULD; S-1 RFC 6092 SHOULD | [V] |
+| draft-uberti-tsvwg-warp-00 | individual (2026-07) | WebRTC setup 6 → 2 RTT; ICE unchanged | [doc] |
+| IETF 126 and 127 QUIC minutes | 2026-07, 2026-11 | P2P QUIC: no adoption; connection-ID consumption in n0 probing | [V] |
+
+### Papers and measurements
+
+| work | used for | tag |
+|---|---|---|
+| IMC '26 DCUtR study, arXiv 2604.12484 v1 (a revision of arXiv 2510.27500 v1), doi 10.1145/3777912.3809138 | data window 2022-12-01 → 2023-01-01; 70% ± 7.1% conditional; 97.6% first attempt; about 80% of unrestricted successes on QUIC; recommendations (own-NAT RTT in the wait, swap roles on retry, low-TTL priming at TTL 3, birthday, UPnP/PMP for reversal); security paragraph (SYN-flood look, NAT table exhaustion); §7.1 arithmetic | [V] |
+| ProbeLab, "Can libp2p punch through NATs?" (2026-08-03), https://probelab.io/blog/can-libp2p-punch-through-nats/ ; data and report: https://github.com/probe-lab/dcutr-project | per-class success: port-restricted cone 82.9%, APDF with unresolved mapping 37.0%, symmetric 39.7%; 36% of NAT'd peers never reserve a relay | [V] |
+| "On the Evolution of Home Gateways", ITC 36 (2025) | 23 home gateways: UDP timeout low end 30 s; 22/23 port-preserving | [V] |
+| arXiv 2509.04792, "Where Have All the Firewalls Gone? Security Consequences of Residential IPv6 Transition" (v2 2026-09-14) | residential IPv6 reachability (G2) | [V-abs] |
+| arXiv 2608.06517, "Detecting and Characterizing Massively Shared IP Addresses" (2026) | growth of shared IPv4 | [V-abs] |
+| Cloudflare blog, "One IP address, many users" (2025-10-29) | CGNAT addresses rate-limited 3× more often | [V] |
+| arXiv 2311.04658 (2023) | Dutch 5G: 3 of 4 carriers punchable; small sample | [V] |
+| arXiv 2408.01791 (VTC 2024) | QUIC migration saves 2–3 RTT over re-punching | [V-abs] |
+| Research Square doi 10.21203/rs.3.rs-6128432/v1 (2025); arXiv 2309.11903 (2023) | port-prediction work since 2023: simulation only / low quality | [V] |
+| Richter 2016 (arXiv 1605.05606v2), re-read | 21% arbitrary pooling; chunk sizes; cellular median timeout 65 s; "sequential" = < 50 apart | [V] |
+| Keller 2022 (doi 10.1109/ICCE55644.2022.9852092), re-read | 76/78% is progressing ↔ progressing; cone ↔ progressing about 93%; the 3,000-port random result has reversed roles; random carriers use half the range | [V] |
+| Ford 2005, re-read | 82% = share of NATs supporting UDP punching (310/380) | [V] |
+
+### Vendor and OS documentation
+
+| source | used for | tag |
+|---|---|---|
+| Juniper Next Gen Services NAPT / port block allocation (networkingdocs.hpe.com) | block 128, ≤ 8 blocks per user, round-robin from 1024 by default | [V] |
+| Juniper SRX screens, IP sweep and port scan | IDS thresholds (10 ports in 5,000 µs; UDP screen off by default) | [V] |
+| Fortinet hyperscale firewall guide 7.4, PBA | block 128 (64–4,096) | [V] |
+| A10 ACOS AXAPI cgnv6 lsn global | no port batching by default | [V] |
+| F5 BIG-IP CGN 11.5, PBA | no default block size | [V] |
+| Cisco ASR 9000 CGv6 command reference | 100 ports per subscriber default | [NV] (fetch blocked) |
+| Linux `Documentation/networking/nf_conntrack-sysctl.rst` | unreplied UDP 30 s | [V] |
+
+### Source code (HEADs read 2026-12-08)
+
+| system | HEAD / release | used for | tag |
+|---|---|---|---|
+| Tailscale | `1780eab`, v1.106.4 | `87e4d40` CallMeMaybe without endpoints; portmapper metrics `649ca43`, `865435c`; timers `wgengine/magicsock/magicsock.go` :4315-4343; PCP MAP only | [code] |
+| iroh / noq | iroh `5e70436` (v1.6.0); noq `0c53d8f` | QNT unchanged; relay v3; iroh 0.98 re-punch on network change (blog) | [code], [doc] |
+| go-libp2p / rust-libp2p | v0.52.0 / v0.57.1 | DCUtR 3 retries; AutoNAT v2 defaults | [code] |
+| HyperDHT | `9e0a529`, v6.37.0 | constants unchanged; `TRY_LATER` / `PEER_BUSY` (`1b3feb5`) | [code] |
+| ZeroTierOne | `899352e`, 1.16.2 | TTL-2 junk packet on RENDEZVOUS (`node/IncomingPacket.cpp` :722) | [code] |
+| Nebula | `de4321e`, v1.12.0 | FEC-fragmented handshakes (`25e96e7`) | [code] |
+| NetBird | v0.85.0 | go-nat fork: PCP epoch, `OpPeer` unused | [code] |
+| pion/ice | v4.4.10, v5.0.0-rc.10 | SPED, consent enforcement, single Gather | [code] |
+| rns-rs | `3db7d5c` | holepunch unchanged; PoW stamps on link requests | [code] |
+| leviculum `v0.34.0+ciris.5` (`1af9a23`) | this repository | what ships (STRATEGY §12) | [code] |
+| CIRISEdge `src/mesh/direct.rs` (pins `v0.34.0+ciris.5`); CHANGELOG 45.3.0 (dial+1 observer), 47.2.2 (consent gate) | CIRISEdge | edge's proposal policy, retries, the observer | [code] |

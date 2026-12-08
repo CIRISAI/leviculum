@@ -323,3 +323,248 @@ rns-rs never sends the token:
 - Keepalives use a separate key and a monotonic counter checked for freshness.
 
 It does not authenticate the carried Reticulum packets, which carry their own link encryption. Our tokenless 16-byte knocks are a separate, deliberate design and do not need it.
+
+---
+
+## 9. Update, 2026-12-08
+
+This update is by the internal survey pass of 2026-12-08, working for the
+CIRIS team. Sections 1–8 above are the 2026-11-22 survey, kept as they
+were. The tags are the same; [V-abs] means the abstract only. I re-read
+every repository at its HEAD on 2026-12-08 (blobless clones). Release
+dates come from the projects' release pages.
+
+### 9.1 Our own row, now verified against code
+
+Section 1's "Ours (brief)" row restated a brief. It is replaced by the code
+at `v0.34.0+ciris.5` (`1af9a23`, the tag CIRISEdge pins). STRATEGY.md §12
+has the file:line references.
+
+| System | Reflexive | Classify (map/filter) | Sim punch | Port prediction | Birthday / multi-socket | UPnP/PMP/PCP | IPv6 | TCP punch | Same-NAT / LAN | Sync start | Keepalive / consent | Relay fallback | Abuse controls | Formal |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Ours, `1af9a23` [code] | Y RNSP 21 B / STUN; own facilitator only | map Y (facilitator + second observer; dial+1 in edge 45.3.0 shares the facilitator's IP, so port-dependent only) / filter N | Y; two-sided commit; initiator nomination with a link-borne secret | Y sequential, 16 ports, step ≤ 64, after 1.5 s of silence | **Y 256 sockets (tranches of 64 every 500 ms) × 1,750 knocks at 320/s**; per-socket refresh 500 ms; no low TTL | N on the 0.34 line (#101 on 0.35 maps listeners only) | Y global v6 candidate on a dual-stack socket, raced with v4 | N | Y v4 host candidates when the public IPs are equal; prflx ≤ 4 | Y RTT/2, cap 1.5 s | Y 5 s acked / 15 s dead (commit peers); 15 s / 120 s (rns-rs); raw token | link stays relayed | Y trust/consent gate; per-pair, per-target and global budgets; facilitator per-source limits | Y TLA+ (DirectLinkPunch, Strategy) |
+
+### 9.2 Systems: what changed since 2026-11-22
+
+**No system changed its hole-punch mechanism since 2026-11-22.**
+Constants re-read at HEAD are unchanged.
+
+- **Tailscale.** v1.106.4 (2026-12-04); HEAD `1780eab` (2026-12-07). [code]
+  - `87e4d40` (2026-12-04): CallMeMaybe is sent over DERP even with no
+    known endpoints of the peer, at most once per disco ping interval.
+    Pairs whose netmaps lacked each other's endpoints had stayed on DERP
+    for good. https://github.com/tailscale/tailscale/commit/87e4d40
+  - Portmapper metrics:
+    - per-PCP-result-code (`649ca43`);
+    - a census of available mapping protocols weighted by active devices,
+      "to prioritize work in this area" (`865435c`).
+  - Post-quantum (ML-KEM-768 hybrid) WireGuard handshakes on by default
+    from v1.106.3: larger handshake packets. [doc]
+  - Earlier in 2026:
+    - Peer Relays GA on 2026-02-18 (https://tailscale.com/blog/peer-relays-ga);
+    - v1.96.2 fixed "UPnP long-lived mappings including hard NAT" [doc].
+  - Still absent: birthday, prediction, a filtering test, and PCP PEER (MAP
+    only, `net/portmapper/pcp.go` :54).
+  - Timers unchanged (`magicsock.go` :4315-4343 at `1780eab`).
+  - `ProbeUDPLifetime` (cliffs 10/30/60 s, one cycle per 24 h) runs only
+    when control sets the node capability. Production enablement is not
+    public.
+  - Direct share: "well north of 90%", self-reported, 2025-10-15
+    (https://tailscale.com/blog/nat-traversal-improvements-pt-1). [doc]
+- **iroh / noq.** iroh v1.6.0 (2026-12-02; 1.0 was 2026-06-15); HEAD
+  `5e70436`. noq 1.6.0; HEAD `0c53d8f`. [code]
+  - Since 11-22, hardening only:
+    - relay protocol v3 binds the handshake to the relay URL;
+    - a full relay queue drops instead of stalling;
+    - the QAD server refuses streams.
+  - `n0_nat_traversal.rs` unchanged since 2026-10-20: 9 probes per address
+    per round, backoff from initial_rtt/10 capped at 2 s.
+  - iroh 0.98 (2026-04-17) restored re-punch on network change and
+    revalidates paths during NAT rounds
+    (https://iroh.computer/blog/iroh-0-98-0-getting-back-to-traversing-nats).
+  - PCP Announce and Map only; no PEER.
+  - "90%+" success is self-reported in a forum post, not published.
+- **libp2p.** go-libp2p v0.52.0 (2026-11-14); rust-libp2p v0.57.1
+  (2026-10-15); specs: no DCUtR or AutoNAT change in 2026. [code]
+  - DCUtR retries are still 3.
+  - AutoNAT v2 is on by default in rust and opt-in in go
+    (`EnableAutoNATv2`).
+  - New field data: **ProbeLab, "Can libp2p punch through NATs?"
+    (2026-08-03)**, 50,052 peers, 2026-05-25 to 05-29
+    (https://probelab.io/blog/can-libp2p-punch-through-nats/,
+    https://github.com/probe-lab/dcutr-project). [V]
+
+    | class | share of 43,684 classified peers | punch success |
+    |---|---|---|
+    | port-restricted cone | 19.6% | 82.9% (3,042/3,669) |
+    | APDF, mapping unresolved | 42.5% | 37.0% (1,126/3,042) |
+    | confirmed symmetric | 3.9% | 39.7% (213/536; the authors doubt the class) |
+    | unresolved | — | 49.5% (519/1,048) |
+
+    - About 36% of NAT'd peers never get a relay reservation.
+    - Mobile-like clients get one about 0.6% of the time.
+    - Weighted over the probed peers, success is about 59%. The blog
+      says "reproduces 70%" without giving its weighting.
+- **HyperDHT.** v6.37.0 (2026-11-24); HEAD `9e0a529` (2026-12-02).
+  [code]
+  - New since 11-22: a firewall hook may answer busy, which the server
+    sends as `TRY_LATER` and the client reports as `PEER_BUSY` (`1b3feb5`).
+  - Unchanged: `BIRTHDAY_SOCKETS = 256`, `HOLEPUNCH_TTL = 5`, 1,750 tries,
+    `randomPunchInterval` 20 s
+    (https://github.com/holepunchto/hyperdht/blob/9e0a529/lib/holepuncher.js).
+  - Still the only other shipping birthday.
+- **WebRTC.** [code, doc]
+  - pion/ice v4.4.10 and v5.0.0-rc.10 (2026-12-02). v5:
+    - SPED implemented;
+    - renomination races fixed;
+    - consent expiry enforced;
+    - continual gathering replaced by one `Gather`;
+    - hostname candidates.
+  - Since 11-22: unique relay priorities.
+  - draft-uberti-tsvwg-warp-00 (2026-07) combines SNAP, SPED and DTLS 1.3
+    to cut setup from about 6 RTT to 2. ICE gathering is unchanged.
+- **ZeroTier.** 1.16.2 (2026-05-28); HEAD `899352e`, unchanged since the
+  last survey. RENDEZVOUS sends a 4-byte junk packet at **TTL 2**
+  (`node/IncomingPacket.cpp` :722) [code]. Network-specific relays are a
+  preview (1.16.0).
+- **Nebula.** v1.12.0 (2026-10-29); HEAD `de4321e`. [code]
+  - Handshakes over 1,200 B go as Reed-Solomon FEC fragments sized for
+    the v6 minimum MTU (`25e96e7`, 2026-12-03), for post-quantum
+    handshakes.
+  - A relay drops a request naming a different source (v1.12).
+  - punchy unchanged: `respond` (punch_back) off by default.
+- **NetBird.** v0.85.0 (2026-12-07). [code]
+  - ICE through its pion fork.
+  - PCP through its go-nat fork: epoch-based router-restart detection and
+    IPv6 pinhole results. `OpPeer = 2` is defined but unused.
+  - Since 11-22: Management-signed tokens for Signal/Relay, and a
+    per-target relay send queue.
+- **rns-rs.** 84 commits after `f672d64b0f` to `3db7d5c` (2026-12-07).
+  - The holepunch module saw only an error-type change.
+  - New: proof-of-work stamps on link requests, on by default
+    (`361507c`, `90080bb`).
+  - The wire break of section 8 stands.
+- **Others** [V-meta]:
+  - Cloudflare Mesh (the renamed WARP Connector, 2026-04-14) relays, with
+    no documented punching;
+  - Syncthing v2.2.0, Yggdrasil v0.5.15, libjuice v1.7.6: nothing
+    NAT-relevant.
+  - Not re-read: Veilid, Java I2P, platform APIs.
+
+**Who ships what, 2026-12-08:**
+
+- Birthday: HyperDHT and ours.
+- Low-TTL priming: HyperDHT (TTL 5) and ZeroTier (TTL 2).
+- Port prediction: ours only.
+- A filtering test in client code: nobody.
+- PCP PEER: nobody.
+- Lifetime probing: Tailscale, gated by control.
+- Port mapping of the traversal socket: Tailscale, iroh, NetBird,
+  libtorrent (and go-libp2p UPnP/PMP). Ours: no.
+
+### 9.3 Standards: what changed since 2026-11-22
+
+All [V] on datatracker or rfc-editor unless marked. No ICE, STUN, TURN or
+PCP document changed.
+
+- **RFC 10069** (QUIC multipath, Proposed Standard, November 2026)
+  confirmed; announced in the IETF 127 QUIC minutes.
+- **draft-seemann-quic-nat-traversal-04** is still the latest (2026-11-02).
+  - There is no `draft-ietf-quic-nat-traversal`.
+  - IETF 127 (2026-11) recorded no adoption call. The next step is
+    "continue discussion of P2P QUIC" across CCWG, ICCRG, MASQUE and QUIC
+    (https://datatracker.ietf.org/meeting/127/materials/minutes-127-quic-00).
+  - Its §6.4 amplification text is still a TODO.
+- **draft-kozuka-quic-stateless-punch-00** (2026-11-14/15). The client
+  waits **one SRTT of the relayed path** before its PATH_CHALLENGE.
+  Abuse rules:
+  - one punch per received packet, so no amplification;
+  - punches MUST be rate-limited by a token bucket;
+  - no punches to loopback, link-local or internal destinations.
+- **draft-ietf-masque-connect-udp-listen-16**: RFC Editor queue, "Awaiting
+  First editor" (2026-10-12).
+- **draft-ietf-v6ops-rfc7084bis-08** (2026-11-01):
+  - W-6: the CE router's WAN side SHOULD have a PCP client. It does not
+    oblige the router to serve PCP to LAN hosts.
+  - S-1: the RFC 6092 firewall SHOULD be supported, with no default
+    stated.
+- **The expired drafts are unchanged:** ice-renomination, the mDNS ICE
+  candidates draft, draft-li-quic-nat-optimization and
+  draft-mclarty-nat-sub-address-protocol.
+- No draft on CGN port blocks, keepalive intervals or symmetric-NAT
+  traversal.
+
+### 9.4 Literature: what is new or corrected
+
+- **IMC'26 DCUtR study.** arXiv 2510.27500 v1 and 2604.12484 v1, DOI
+  10.1145/3777912.3809138. [V]
+  - There is no v3, and the numbers are identical across the two
+    versions.
+  - The 2026 version calls the 70% ± 7.1% "conditional" and adds:
+    - an ICE comparison;
+    - a CGNAT limitation (CGNAT and single-NAT peers cannot be told
+      apart);
+    - a security paragraph: SYN-flood misdetection and NAT session-table
+      exhaustion.
+  - The data window is **2022-12-01 to 2023-01-01**.
+  - About 80% of unrestricted successes end on QUIC.
+  - Its recommendations:
+    - add each side's RTT to its own NAT to the wait;
+    - swap roles on retries;
+    - prime with low-TTL packets (TTL 3);
+    - try the birthday;
+    - encourage UPnP/PMP so reversal works.
+  - §7.1's 256 × 256 "64%" is 63.3% exactly.
+- **Home gateways, ITC 36 (2025).** 23 devices, lab tests
+  ("On the Evolution of Home Gateways", ITC 36 proceedings). [V]
+  - UDP single-packet timeouts as low as **30 s**, below RFC 4787 REQ-5's
+    2 min.
+  - 22 of 23 preserve the source port.
+- **arXiv 2509.04792 (v2 2026-09-14)**, residential IPv6: 93.8 M
+  responsive addresses, 14.9 M inside homes, 4,412 ASes. Many gateways
+  have no inbound firewall. [V-abs]
+- **arXiv 2608.06517 (2026)**, massively shared IPv4 addresses: over 40%
+  of IPv4 traffic from under 2% of IPs, and rising. [V-abs]
+- **Cloudflare (2025-10-29):** CGNAT addresses are rate-limited 3× as
+  often as others. [V]
+- **CGN port blocks, vendor defaults:**
+  - Juniper Next Gen Services: block 128, at most 8 blocks per user;
+    default assignment round-robin from 1024, i.e. SEQUENTIAL. [V]
+  - Fortinet hyperscale: block 128 (64–4,096). [V]
+  - A10: no port batching by default. [V]
+  - Cisco CGv6: 100 ports per subscriber by default. [NV]
+  - RFC 7768 and RFC 7422 prescribe random choice inside a block. No
+    measurement of the draw inside a block exists beyond the one AS
+    example in Richter 2016.
+- **Linux conntrack:** an unreplied UDP entry lives 30 s
+  (`nf_conntrack_udp_timeout`). [V]
+  https://github.com/torvalds/linux/blob/master/Documentation/networking/nf_conntrack-sysctl.rst
+- **IDS:** a Juniper SRX port-scan screen fires at 10 ports from one
+  source within 5,000 µs, and the UDP screen is off by default. No
+  measurement of carriers flagging UDP sprays was found. [V]
+- **Port prediction, 2023–2026:** nothing substantive. A Research Square
+  simulation (doi 10.21203/rs.3.rs-6128432/v1) and arXiv 2309.11903 are
+  low quality. [V]
+- **Keller 2022, details** [V]:
+  - 76/78% is progressing ↔ progressing; cone ↔ progressing is about 93%.
+  - The 73–83% "random" result had the RANDOM side open 3,000 ports
+    against 30 probes, our roles reversed.
+  - Random carriers use about half the range, clustered at +1/+2.
+  - About 50–60 trials per bar.
+- **Richter 2016, details** [V]:
+  - chunked allocation in 17 ASes;
+  - 21% of CGNs pool arbitrarily;
+  - "sequential" means consecutive TCP ports < 50 apart;
+  - cellular median timeout 65 s.
+
+### 9.5 Corrections to sections 4 and 5
+
+- Section 4's "Ours: 128 × 960" is the pre-ciris.4 configuration. Ours is
+  now 256 × 1,750: 99.9% at the full set, about 99.8% with the shipped
+  ramp. **"Ours, both hard"** at 256 × 1,750 is **0.0104%**; the 0.0029%
+  in the table is for 128 × 960.
+- Section 5, Ford 2005: 82% is the share of NATs (310/380) that support
+  UDP punching, not a pair success rate.
+- Section 5, IMC'26: add "data from Dec 2022; conditional". Add the
+  ProbeLab 2026 row (9.2).
+- Keller row: see 9.4 for which figure is which.
