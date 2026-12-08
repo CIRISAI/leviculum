@@ -40,4 +40,4 @@ pub use wire::{ProbeProtocol, SessionId, Signal};
 /// +ciris: the probe's classes and the punch's counts, for the host. Declared
 /// last so no cited line moves.
 pub mod report;
-pub use report::{EdmEvidence, NatClass, ProbeFindings, PunchCounts};
+pub use report::{EdmEvidence, NatClass, NatFiltering, ProbeFindings, PunchCounts};

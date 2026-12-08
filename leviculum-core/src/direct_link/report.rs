@@ -33,6 +33,41 @@ impl NatClass {
     }
 }
 
+/// +ciris (gap 5): this NAT's filtering, from the facilitator's change
+/// request (RFC 5780 4.4, RFC 4787 5): whether an answer sent from another
+/// port, and from another IP, of the facilitator reached the session socket,
+/// which had sent only to the facilitator's own address and port. Evidence
+/// for the strategy planner; the shipped punch does not act on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NatFiltering {
+    /// An answer from another IP got in: endpoint-independent filtering.
+    EndpointIndependent,
+    /// An answer from another port of the same IP got in, one from another
+    /// IP did not: address-dependent filtering.
+    AddressDependent,
+    /// An answer from another port got in; the facilitator has no second IP
+    /// to test the address with: endpoint-independent or address-dependent.
+    AtMostAddressDependent,
+    /// No answer from another port got in: address-and-port-dependent.
+    AddressAndPortDependent,
+    /// Not tested: the facilitator does not answer change requests (or is
+    /// probed by STUN), the confirmation was lost, or the probe was late.
+    Unknown,
+}
+
+impl NatFiltering {
+    /// The word logged.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NatFiltering::EndpointIndependent => "endpoint_independent",
+            NatFiltering::AddressDependent => "address_dependent",
+            NatFiltering::AtMostAddressDependent => "at_most_address_dependent",
+            NatFiltering::AddressAndPortDependent => "address_and_port_dependent",
+            NatFiltering::Unknown => "unknown",
+        }
+    }
+}
+
 /// On what evidence this node holds its NAT to be a random
 /// endpoint-dependent one (Eric's ruling on review item 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,4 +118,14 @@ pub struct ProbeFindings {
     pub evidence: EdmEvidence,
     /// A second observer answered the probe.
     pub second_observer_answered: bool,
+    /// +ciris (gap 5): an observer at another IP than the facilitator's
+    /// answered. Without one an equal mapping (`EndpointIndependent`) rules
+    /// out only a port-dependent mapping, not an address-dependent one, and
+    /// the node keeps its own-evidence fallback.
+    pub distinct_ip_observer: bool,
+    /// +ciris (gap 5): the observers saw the mapping on another public IP
+    /// than the facilitator did (arbitrary pooling, RFC 4787 4.1).
+    pub pooled: bool,
+    /// +ciris (gap 5): the NAT's filtering.
+    pub filtering: NatFiltering,
 }

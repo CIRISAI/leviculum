@@ -338,9 +338,12 @@ fn event_json(role: &str, ev: &NodeEvent) -> Option<Value> {
             predicted,
             birthday,
             second_observer_answered,
+            distinct_ip_observer,
+            pooled,
+            filtering,
             ..
         } => {
-            json!({"role": role, "kind": "event", "event": "DirectLinkProbed", "mapping": mapping.as_str(), "evidence": evidence.as_str(), "predicted": predicted, "birthday": birthday, "second_observer_answered": second_observer_answered})
+            json!({"role": role, "kind": "event", "event": "DirectLinkProbed", "mapping": mapping.as_str(), "evidence": evidence.as_str(), "predicted": predicted, "birthday": birthday, "second_observer_answered": second_observer_answered, "distinct_ip_observer": distinct_ip_observer, "pooled": pooled, "filtering": filtering.as_str()})
         }
         NodeEvent::DirectLinkLost { .. } => {
             json!({"role": role, "kind": "event", "event": "DirectLinkLost"})

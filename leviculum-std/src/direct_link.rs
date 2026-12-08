@@ -66,6 +66,22 @@ pub struct DirectLinkSettings {
     /// default; a facilitator meant to be both observers (the canonical)
     /// turns it on (`probe_second_port = yes`).
     pub facilitator_second_port: bool,
+    /// +ciris (gap 5): observers (`host:port`) at IPs other than the
+    /// facilitator's, probed from the session socket after it. Only one at
+    /// another IP can tell an address-dependent mapping, or arbitrary IP
+    /// pooling, from an endpoint-independent one (RFC 5780 4.3); the
+    /// facilitator's second port cannot. Supplied by the host, which answers
+    /// for each being a party allowed to see this node's address (CC 5.4.6:
+    /// its own facilitator, the relay, or an observer the signed bundle
+    /// names). Empty by default: the node never asks a party it was not told
+    /// to. At most [`MAX_OBSERVERS`] are probed.
+    pub observers: Vec<String>,
+    /// How to probe `observers`.
+    pub observers_protocol: ProbeProtocol,
+    /// +ciris (gap 5): a second local IP of this facilitator's host, from
+    /// which it answers a prober's change request "from another IP" (the
+    /// filtering test). Unset, it answers "from another port" only.
+    pub facilitator_alt_ip: Option<std::net::IpAddr>,
 }
 
 impl DirectLinkSettings {
@@ -137,6 +153,39 @@ impl DirectLinkSettings {
                     )))
                 }
             },
+            observers: config
+                .direct_link
+                .probe_observers
+                .as_deref()
+                .map(|list| {
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            observers_protocol: match config
+                .direct_link
+                .probe_observers_protocol
+                .as_deref()
+                .map(str::trim)
+            {
+                None | Some("") | Some("rnsp") => ProbeProtocol::Rnsp,
+                Some("stun") => ProbeProtocol::Stun,
+                Some(other) => {
+                    return Err(Error::Config(format!(
+                        "probe_observers_protocol must be rnsp or stun, not {other:?}"
+                    )))
+                }
+            },
+            facilitator_alt_ip: match config.direct_link.probe_alt_ip.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(ip) => Some(ip.parse().map_err(|_| {
+                    // No address in the error: it can reach the INFO log.
+                    Error::Config("probe_alt_ip must be an IP address".to_string())
+                })?),
+            },
         })
     }
 
@@ -180,6 +229,17 @@ pub struct DirectLinkKeys {
     /// (see `DirectLinkSettings::facilitator_second_port`).
     #[serde(default)]
     pub probe_second_port: Option<String>,
+    /// +ciris (gap 5): observers at other IPs, comma-separated `host:port`
+    /// (see `DirectLinkSettings::observers`).
+    #[serde(default)]
+    pub probe_observers: Option<String>,
+    /// How to probe `probe_observers`: `rnsp` (default) or `stun`.
+    #[serde(default)]
+    pub probe_observers_protocol: Option<String>,
+    /// +ciris (gap 5): the facilitator's second local IP for the filtering
+    /// test (see `DirectLinkSettings::facilitator_alt_ip`).
+    #[serde(default)]
+    pub probe_alt_ip: Option<String>,
     /// An INI `probe_port` that did not parse, kept so validation refuses it
     /// (TOML rejects a bad value while parsing).
     #[serde(skip)]
@@ -215,6 +275,11 @@ pub(crate) fn apply_ini_key(config: &mut crate::config::ReticulumConfig, key: &s
         "probe_second_port" => {
             config.direct_link.probe_second_port = Some(value.trim().to_ascii_lowercase())
         }
+        "probe_observers" => config.direct_link.probe_observers = Some(value.trim().to_string()),
+        "probe_observers_protocol" => {
+            config.direct_link.probe_observers_protocol = Some(value.trim().to_ascii_lowercase())
+        }
+        "probe_alt_ip" => config.direct_link.probe_alt_ip = Some(value.trim().to_string()),
         _ => {}
     }
 }
@@ -256,6 +321,25 @@ const PROBE_WAIT: Duration = Duration::from_secs(2);
 /// and the allocation probes are skipped, so the whole discovery (at most
 /// about 3 s + 0.5 s + 1 s) stays well inside the peer's 10 s wait.
 pub(crate) const DISCOVERY_EXTRAS_UNTIL: Duration = Duration::from_secs(3);
+/// +ciris (gap 5): no extra (the filtering wait, the observers, the
+/// allocation probes) runs past this into discovery: the main probe's own
+/// worst case (every attempt waited out), so the extras never make a
+/// discovery longer than an unanswered main probe already could.
+pub(crate) const DISCOVERY_DEADLINE: Duration =
+    Duration::from_millis(PROBE_WAIT.as_millis() as u64 * PROBE_ATTEMPTS as u64);
+/// +ciris (gap 5): an extra with less than this left before
+/// [`DISCOVERY_DEADLINE`] is skipped.
+const MIN_EXTRA_BUDGET: Duration = Duration::from_millis(300);
+/// +ciris (gap 5): how long the filtering test waits for the changed answers
+/// once the main probe is answered (the facilitator sends them with its
+/// confirmation), per round.
+const FILTER_GRACE: Duration = Duration::from_millis(250);
+/// +ciris (gap 5): change requests per discovery: one lost changed answer
+/// would otherwise read as strict filtering.
+const FILTER_ROUNDS: usize = 2;
+/// +ciris (gap 5): observers probed per discovery, the second observer
+/// included.
+pub const MAX_OBSERVERS: usize = 4;
 
 /// One probe request and what identifies its answer.
 enum ProbeAttempt {
@@ -371,6 +455,324 @@ pub(crate) async fn probe_with_stats(
         io::ErrorKind::TimedOut,
         "the facilitator did not answer",
     ))
+}
+
+// Classification (+ciris, gap 5)
+
+/// What the facilitator's change request showed the session socket, which
+/// had sent to nothing but the facilitator's own address and port.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FilterSeen {
+    /// The facilitator's confirmation: which changed answers it sent.
+    pub(crate) sent: Option<u8>,
+    /// A changed answer from the facilitator's IP on another port got in.
+    pub(crate) other_port: bool,
+    /// A changed answer from another IP got in.
+    pub(crate) other_ip: bool,
+    /// The test ran to its end: every changed answer sent got in, or the
+    /// wait for them was not cut short.
+    pub(crate) complete: bool,
+}
+
+impl FilterSeen {
+    /// Note one answer to a change request, by where it actually came from
+    /// (the kind byte is the facilitator's word; the source is what the NAT
+    /// let in).
+    fn note(&mut self, src: SocketAddr, server: SocketAddr, kind: u8) {
+        let (src, server) = (canonical(src), canonical(server));
+        if kind & wire::RNSP_CHANGE_CONFIRM != 0 {
+            if src == server {
+                self.sent = Some(kind & wire::RNSP_CHANGE_ALL);
+            }
+        } else if src.ip() != server.ip() {
+            self.other_ip = true;
+        } else if src.port() != server.port() {
+            self.other_port = true;
+        }
+    }
+
+    /// Every changed answer the facilitator says it sent got in.
+    fn all_in(&self) -> bool {
+        self.sent.is_some_and(|sent| {
+            (sent & wire::RNSP_CHANGE_PORT == 0 || self.other_port || self.other_ip)
+                && (sent & wire::RNSP_CHANGE_IP == 0 || self.other_ip)
+        })
+    }
+}
+
+/// +ciris (gap 5): the filtering class from what the change request showed
+/// (RFC 5780 4.4). Only a test that ran to its end says a changed answer was
+/// refused; an answer that got in says so whenever it arrived.
+pub(crate) fn classify_filtering(seen: FilterSeen) -> NatFiltering {
+    let Some(sent) = seen.sent else {
+        return NatFiltering::Unknown;
+    };
+    if seen.other_ip {
+        return NatFiltering::EndpointIndependent;
+    }
+    if seen.other_port {
+        return if sent & wire::RNSP_CHANGE_IP != 0 && seen.complete {
+            NatFiltering::AddressDependent
+        } else {
+            NatFiltering::AtMostAddressDependent
+        };
+    }
+    if sent & wire::RNSP_CHANGE_PORT != 0 && seen.complete {
+        NatFiltering::AddressAndPortDependent
+    } else {
+        NatFiltering::Unknown
+    }
+}
+
+/// +ciris (gap 5): the session socket's main probe, with the filtering test
+/// beside it: with each of the first [`FILTER_ROUNDS`] attempts (RNSP only)
+/// a change request goes to the same facilitator address, so the socket
+/// sends to nothing else until the test is over. Once the main probe is
+/// answered, the test waits [`FILTER_GRACE`] for the changed answers (a
+/// round trip more for a request re-sent after a confirmation whose changed
+/// answers did not all come), unless the answer came past
+/// `extras_until` (a late probe keeps only what already arrived). Never
+/// past `deadline`. Returns the answer, the test, and whether it was late.
+pub(crate) async fn probe_session(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    protocol: ProbeProtocol,
+    extras_until: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> (Option<(SocketAddr, ProbeStats)>, FilterSeen, bool) {
+    let filter = protocol == ProbeProtocol::Rnsp;
+    let mut rng = rand_core::OsRng;
+    let mut buf = [0u8; 576];
+    let mut seen = FilterSeen::default();
+    let mut nonces: Vec<[u8; 16]> = Vec::new();
+    let target = on_socket(socket, server);
+    let mut found = None;
+    'attempts: for attempt_no in 1..=PROBE_ATTEMPTS {
+        let attempt = ProbeAttempt::new(protocol, &mut rng);
+        if socket.send_to(&attempt.request(), target).await.is_err() {
+            break;
+        }
+        let sent_at = tokio::time::Instant::now();
+        if filter && nonces.len() < FILTER_ROUNDS {
+            let mut nonce = [0u8; 16];
+            rng.fill_bytes(&mut nonce);
+            let request = wire::rnsp_change_request(&nonce, wire::RNSP_CHANGE_ALL);
+            if socket.send_to(&request, target).await.is_ok() {
+                nonces.push(nonce);
+            }
+        }
+        let until = sent_at + PROBE_WAIT;
+        loop {
+            match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+                Err(_) | Ok(Err(_)) => break,
+                Ok(Ok((len, src))) => {
+                    let data = &buf[..len];
+                    if let Some((_, kind)) = nonces
+                        .iter()
+                        .find_map(|n| wire::parse_rnsp_change_response(data, n))
+                    {
+                        seen.note(src, server, kind);
+                        continue;
+                    }
+                    if canonical(src) != canonical(server) {
+                        continue;
+                    }
+                    if let Some(public) = attempt.answer(data) {
+                        let stats = ProbeStats {
+                            attempts: attempt_no,
+                            rtt_ms: sent_at.elapsed().as_millis() as u64,
+                        };
+                        found = Some((public, stats));
+                        break 'attempts;
+                    }
+                }
+            }
+        }
+    }
+    let now = tokio::time::Instant::now();
+    let late = now > extras_until;
+    let Some((_, stats)) = found else {
+        return (None, seen, late);
+    };
+    if nonces.is_empty() || late {
+        seen.complete = seen.all_in();
+        return (found, seen, late);
+    }
+    let rtt = Duration::from_millis(stats.rtt_ms);
+    let mut round_end = (now + FILTER_GRACE).min(deadline);
+    loop {
+        if seen.all_in() {
+            seen.complete = true;
+            break;
+        }
+        match tokio::time::timeout_at(round_end, socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, src))) => {
+                let data = &buf[..len];
+                if let Some((_, kind)) = nonces
+                    .iter()
+                    .find_map(|n| wire::parse_rnsp_change_response(data, n))
+                {
+                    seen.note(src, server, kind);
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {
+                let now = tokio::time::Instant::now();
+                // Re-sent only for a facilitator that confirmed: one that
+                // never does (an older one) costs a single grace.
+                if seen.sent.is_some()
+                    && nonces.len() < FILTER_ROUNDS
+                    && now + rtt + FILTER_GRACE <= deadline
+                {
+                    let mut nonce = [0u8; 16];
+                    rng.fill_bytes(&mut nonce);
+                    let request = wire::rnsp_change_request(&nonce, wire::RNSP_CHANGE_ALL);
+                    if socket.send_to(&request, target).await.is_ok() {
+                        nonces.push(nonce);
+                        round_end = now + rtt + FILTER_GRACE;
+                        continue;
+                    }
+                }
+                // Waited out: a changed answer the confirmation names and
+                // that never came was refused (or lost twice).
+                seen.complete = round_end < deadline || seen.all_in();
+                break;
+            }
+        }
+    }
+    (found, seen, late)
+}
+
+/// +ciris (gap 5): probe each observer once per attempt from the session
+/// socket, all at once: the mapping each saw, `None` for one that never
+/// answered. Each answer must come from its observer.
+pub(crate) async fn probe_observers(
+    socket: &UdpSocket,
+    observers: &[(SocketAddr, ProbeProtocol)],
+    attempts: u32,
+    wait: Duration,
+) -> Vec<(SocketAddr, Option<SocketAddr>)> {
+    let mut rng = rand_core::OsRng;
+    let mut buf = [0u8; 576];
+    let mut seen: Vec<(SocketAddr, Option<SocketAddr>)> =
+        observers.iter().map(|(o, _)| (*o, None)).collect();
+    for _ in 0..attempts {
+        let mut pending = Vec::new();
+        for (i, (observer, protocol)) in observers.iter().enumerate() {
+            if seen[i].1.is_some() {
+                continue;
+            }
+            let attempt = ProbeAttempt::new(*protocol, &mut rng);
+            if socket
+                .send_to(&attempt.request(), on_socket(socket, *observer))
+                .await
+                .is_ok()
+            {
+                pending.push((i, attempt));
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let until = tokio::time::Instant::now() + wait;
+        while !pending.is_empty() {
+            match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+                Err(_) | Ok(Err(_)) => break,
+                Ok(Ok((len, src))) => {
+                    let hit = pending.iter().position(|(i, attempt)| {
+                        canonical(src) == canonical(observers[*i].0)
+                            && attempt.answer(&buf[..len]).is_some()
+                    });
+                    if let Some(k) = hit {
+                        let (i, attempt) = pending.swap_remove(k);
+                        seen[i].1 = attempt.answer(&buf[..len]);
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// +ciris (gap 5): this NAT's mapping as the facilitator (`first`) and the
+/// observers (`answers`: observer, mapping seen) saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Classification {
+    pub(crate) class: NatClass,
+    /// An observer at another IP than the facilitator's answered in the
+    /// facilitator's family.
+    pub(crate) distinct_ip: bool,
+    /// An observer saw the mapping on another public IP.
+    pub(crate) pooled: bool,
+    /// Any observer answered.
+    pub(crate) answered: bool,
+}
+
+/// +ciris (gap 5): classify from the facilitator's answer and the observers'
+/// (RFC 5780 4.3, main's leviculum#100 rule). A moved mapping is
+/// endpoint-dependent whoever saw it (a same-IP observer sees a
+/// port-dependent one); an equal one says endpoint-independent, and only an
+/// observer at another IP makes that cover address-dependent mapping too
+/// (`distinct_ip`). Answers in another family than the facilitator's are
+/// another socket's worth of NAT and are left out.
+pub(crate) fn classify_observed(
+    server: SocketAddr,
+    first: Option<SocketAddr>,
+    answers: &[(SocketAddr, Option<SocketAddr>)],
+    local: &[SocketAddr],
+) -> Classification {
+    let server = canonical(server);
+    let same_family: Vec<(SocketAddr, SocketAddr)> = answers
+        .iter()
+        .filter_map(|(o, m)| m.map(|m| (canonical(*o), canonical(m))))
+        .filter(|(o, _)| o.is_ipv4() == server.is_ipv4())
+        .collect();
+    let answered = !same_family.is_empty();
+    let mut out = Classification {
+        class: classify_nat(first, same_family.first().map(|(_, m)| *m), local),
+        distinct_ip: false,
+        pooled: false,
+        answered,
+    };
+    let Some(first) = first.map(canonical) else {
+        return out;
+    };
+    if out.class == NatClass::NoNat || !answered {
+        return out;
+    }
+    out.distinct_ip = same_family.iter().any(|(o, _)| o.ip() != server.ip());
+    out.pooled = same_family.iter().any(|(_, m)| m.ip() != first.ip());
+    out.class = if same_family.iter().any(|(_, m)| *m != first) {
+        NatClass::EndpointDependent
+    } else {
+        NatClass::EndpointIndependent
+    };
+    out
+}
+
+/// +ciris (gap 5): [`decide`] on a [`Classification`]. An equal mapping seen
+/// only from the facilitator's own IP does not rule out an address-dependent
+/// one, so it leaves the node on its own evidence (the fallback) as no
+/// observer would: in Strategy.tla only `Classify` (observers at distinct
+/// IPs) replaces the own steps in `TodayB`.
+pub(crate) fn decide_classified(
+    c: Classification,
+    steps: Option<AllocationSteps>,
+) -> (Vec<u16>, bool, EdmEvidence) {
+    if c.class == NatClass::EndpointIndependent && !c.distinct_ip {
+        decide(NatClass::Unknown, steps)
+    } else {
+        decide(c.class, steps)
+    }
+}
+
+/// +ciris (gap 5): the wait per attempt of an extra probe: twice the main
+/// probe's round trip, at least the old fixed half-second, at most a main
+/// probe's own wait. A slow uplink no longer loses its extras to a wait
+/// shorter than its round trip.
+pub(crate) fn extra_wait(rtt: Option<Duration>) -> Duration {
+    let floor = ALLOCATION_DEADLINE / 2;
+    rtt.map_or(floor, |r| (r * 2).clamp(floor, PROBE_WAIT))
 }
 
 // Punch
@@ -1922,11 +2324,34 @@ pub(crate) struct AllocationSteps {
 /// Probe `server` from two fresh sockets after the session socket's probe
 /// mapped to `base_port`: the steps between the three mappings. `None` when
 /// either probe went unanswered.
+#[cfg(test)]
 async fn allocation_steps(
     server: SocketAddr,
     protocol: ProbeProtocol,
     base_port: u16,
     base_local: Option<u16>,
+) -> Option<AllocationSteps> {
+    allocation_steps_within(
+        server,
+        protocol,
+        base_port,
+        base_local,
+        ALLOCATION_DEADLINE / 2,
+        ALLOCATION_DEADLINE,
+    )
+    .await
+}
+
+/// +ciris (gap 5): [`allocation_steps`] with each probe's wait and the whole
+/// measurement's budget given (a slow uplink's round trip, what is left
+/// before [`DISCOVERY_DEADLINE`]).
+async fn allocation_steps_within(
+    server: SocketAddr,
+    protocol: ProbeProtocol,
+    base_port: u16,
+    base_local: Option<u16>,
+    wait: Duration,
+    budget: Duration,
 ) -> Option<AllocationSteps> {
     let bind = if server.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
@@ -1941,11 +2366,11 @@ async fn allocation_steps(
     // the measurement cannot eat DISCOVER_TIMEOUT; no answer, no prediction.
     let both = async {
         tokio::join!(
-            probe_with(&s1, server, protocol, 2, ALLOCATION_DEADLINE / 2),
-            probe_with(&s2, server, protocol, 2, ALLOCATION_DEADLINE / 2),
+            probe_with(&s1, server, protocol, 2, wait),
+            probe_with(&s2, server, protocol, 2, wait),
         )
     };
-    let (a, b) = tokio::time::timeout(ALLOCATION_DEADLINE, both).await.ok()?;
+    let (a, b) = tokio::time::timeout(budget, both).await.ok()?;
     let (a, b) = (a.ok()?.port(), b.ok()?.port());
     let mut steps = steps_from(base_port, a, b);
     let locals = (
@@ -1993,7 +2418,7 @@ const ALLOCATION_DEADLINE: Duration = Duration::from_millis(1_000);
 /// +ciris (review item 6): this NAT's mapping, and on what evidence it is
 /// held random; defined in core so `NodeEvent::DirectLinkProbed` carries
 /// them.
-pub use leviculum_core::direct_link::{EdmEvidence, NatClass};
+pub use leviculum_core::direct_link::{EdmEvidence, NatClass, NatFiltering};
 
 /// Classify from what the two observers saw (`first`, `second`) and this
 /// socket's host candidates.
@@ -2501,7 +2926,8 @@ fn log_probe_diag(
     socket: &UdpSocket,
     public: Option<SocketAddr>,
     local: &[SocketAddr],
-    class: NatClass,
+    c: Classification,
+    filtering: NatFiltering,
     evidence: EdmEvidence,
     steps: Option<AllocationSteps>,
     predicted: usize,
@@ -2537,12 +2963,10 @@ fn log_probe_diag(
         no_nat = word(no_nat),
         host_v4 = local.iter().filter(|a| a.is_ipv4()).count(),
         host_v6 = local.iter().filter(|a| a.is_ipv6()).count(),
-        mapping = match class {
-            NatClass::NoNat => "no_nat",
-            NatClass::EndpointIndependent => "endpoint_independent",
-            NatClass::EndpointDependent => "endpoint_dependent",
-            NatClass::Unknown => "unknown",
-        },
+        mapping = c.class.as_str(),
+        distinct_ip_observer = c.distinct_ip,
+        pooled = c.pooled,
+        filtering = filtering.as_str(),
         edm_evidence = evidence.as_str(),
         alloc_measured = steps.is_some(),
         alloc_step1 = steps.map_or(0, |s| s.step1),
@@ -2766,16 +3190,82 @@ fn host_candidates(socket: &UdpSocket, server: SocketAddr) -> Vec<SocketAddr> {
 
 /// Answer RNSP and STUN Binding requests on `port`, telling each prober the
 /// address its datagram arrived from. Stateless; runs until aborted.
-pub(crate) async fn spawn_facilitator(port: u16) -> io::Result<AbortHandle> {
+///
+/// +ciris (gap 5): it answers change requests (the filtering test) from
+/// another port always, and from `alt_ip` (a second local IP of this host)
+/// when given.
+pub(crate) async fn spawn_facilitator_with(
+    port: u16,
+    alt_ip: Option<std::net::IpAddr>,
+) -> io::Result<AbortHandle> {
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
-    Ok(serve_facilitator(socket))
+    let other_ip = match alt_ip {
+        Some(ip) => match UdpSocket::bind(SocketAddr::new(ip, 0)).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                // No address in the line (the no-addresses rule).
+                tracing::warn!(
+                    "direct link: the facilitator cannot answer from its second IP: {e}"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    Ok(serve_facilitator_with(socket, other_ip))
 }
 
-/// [`spawn_facilitator`] on a socket the caller holds: a test that picks a
+/// [`spawn_facilitator_with`] on a socket the caller holds: a test that picks a
 /// free port, lets it go and binds it again can lose it to another test.
+#[cfg(test)]
 fn serve_facilitator(socket: UdpSocket) -> AbortHandle {
+    serve_facilitator_with(socket, None)
+}
+
+/// +ciris (gap 5): a socket on the facilitator's own IP and another port,
+/// for the changed answers "from another port".
+fn other_port_socket(primary: &UdpSocket) -> Option<UdpSocket> {
+    let ip = primary.local_addr().ok()?.ip();
+    let socket = std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    UdpSocket::from_std(socket).ok()
+}
+
+/// +ciris (gap 5): answer a change request: each changed answer asked for
+/// that this facilitator can send, then the confirmation naming them, from
+/// the address probed. Every answer is an RNSP answer plus one byte, so the
+/// three together are never larger than the request
+/// ([`wire::RNSP_CHANGE_REQUEST_LEN`]).
+async fn answer_change_request(
+    socket: &UdpSocket,
+    other_port: Option<&UdpSocket>,
+    other_ip: Option<&UdpSocket>,
+    nonce: &[u8; 16],
+    changes: u8,
+    src: SocketAddr,
+) {
+    let mut sent = 0u8;
+    for (bit, from) in [
+        (wire::RNSP_CHANGE_PORT, other_port),
+        (wire::RNSP_CHANGE_IP, other_ip),
+    ] {
+        let Some(from) = from.filter(|_| changes & bit != 0) else {
+            continue;
+        };
+        let answer = wire::rnsp_change_response(nonce, &src, bit);
+        if from.send_to(&answer, on_socket(from, src)).await.is_ok() {
+            sent |= bit;
+        }
+    }
+    let confirm = wire::rnsp_change_response(nonce, &src, wire::RNSP_CHANGE_CONFIRM | sent);
+    let _ = socket.send_to(&confirm, src).await;
+}
+
+/// [`serve_facilitator`], with a socket on a second IP for change requests.
+fn serve_facilitator_with(socket: UdpSocket, other_ip: Option<UdpSocket>) -> AbortHandle {
     // By role, never by number (the no-addresses rule covers ports).
     tracing::info!("direct link: facilitator listening (udp)");
+    let other_port = other_port_socket(&socket);
     let task = tokio::spawn(async move {
         let mut buf = [0u8; 576];
         let mut limit = ReplyLimit::new();
@@ -2795,6 +3285,17 @@ fn serve_facilitator(socket: UdpSocket) -> AbortHandle {
             let request = &buf[..len];
             let answer = if let Some(nonce) = wire::parse_rnsp_request(request) {
                 wire::rnsp_response(&nonce, &src)
+            } else if let Some((nonce, changes)) = wire::parse_rnsp_change_request(request) {
+                answer_change_request(
+                    &socket,
+                    other_port.as_ref(),
+                    other_ip.as_ref(),
+                    &nonce,
+                    changes,
+                    src,
+                )
+                .await;
+                continue;
             } else if let Some(txn) = wire::parse_stun_binding_request(request) {
                 wire::stun_binding_response(&txn, &src)
             } else {
@@ -2922,6 +3423,12 @@ pub(crate) enum Outcome {
         class: NatClass,
         /// +ciris: a second observer answered this probe.
         second_answered: bool,
+        /// +ciris (gap 5): an observer at another IP answered.
+        distinct_ip: bool,
+        /// +ciris (gap 5): an observer saw another public IP (pooling).
+        pooled: bool,
+        /// +ciris (gap 5): the NAT's filtering.
+        filtering: NatFiltering,
     },
     Punched {
         session: SessionId,
@@ -2951,6 +3458,10 @@ pub(crate) struct PunchJobPlan {
     nomination: Option<Role>,
     nomination_secret: Option<wire::NominationSecret>,
 }
+
+/// +ciris (gap 5): the host's observers, one slot each, filled as each
+/// resolves.
+type ObserverSlots = Arc<std::sync::Mutex<Vec<Option<(SocketAddr, ProbeProtocol)>>>>;
 
 /// The sockets and tasks behind the node's direct-link sessions. Owned by
 /// the event loop.
@@ -2982,6 +3493,11 @@ pub(crate) struct DirectLinkRuntime {
     /// until it resolves (or none configured): the fallback decides alone.
     observer2: Arc<std::sync::Mutex<Option<(SocketAddr, ProbeProtocol)>>>,
     observer2_resolver: Option<AbortOnDrop>,
+    /// +ciris (gap 5): the host's observers at other IPs, each resolved in
+    /// the background like the second observer; a slot stays `None` until
+    /// its observer resolves.
+    observers: ObserverSlots,
+    observer_resolvers: Vec<AbortOnDrop>,
 }
 
 impl DirectLinkRuntime {
@@ -2999,7 +3515,65 @@ impl DirectLinkRuntime {
             birthday: HashMap::new(),
             observer2: Arc::new(std::sync::Mutex::new(None)),
             observer2_resolver: None,
+            observers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            observer_resolvers: Vec::new(),
         }
+    }
+
+    /// +ciris (gap 5): the host's observers at other IPs (at most
+    /// [`MAX_OBSERVERS`]), each resolved now and every RESOLVE_REFRESH
+    /// (RESOLVE_RETRY while it does not resolve), each lookup bounded.
+    pub(crate) fn set_observers(&mut self, observers: Vec<String>, protocol: ProbeProtocol) {
+        self.observer_resolvers.clear();
+        let observers: Vec<String> = observers.into_iter().take(MAX_OBSERVERS).collect();
+        *self.observers.lock().unwrap_or_else(|e| e.into_inner()) = vec![None; observers.len()];
+        for (slot, addr) in observers.into_iter().enumerate() {
+            let cache = Arc::clone(&self.observers);
+            self.observer_resolvers.push(AbortOnDrop(
+                tokio::spawn(async move {
+                    loop {
+                        let wait = match resolve_facilitator(&addr).await {
+                            Ok(resolved) => {
+                                if let Some(s) = cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_mut(slot)
+                                {
+                                    *s = Some((resolved, protocol));
+                                }
+                                RESOLVE_REFRESH
+                            }
+                            Err(_) => RESOLVE_RETRY,
+                        };
+                        tokio::time::sleep(wait).await;
+                    }
+                })
+                .abort_handle(),
+            ));
+        }
+    }
+
+    /// +ciris (gap 5): every observer resolved so far, the second observer
+    /// first, each once, at most [`MAX_OBSERVERS`].
+    fn observers_cached(&self) -> Vec<(SocketAddr, ProbeProtocol)> {
+        let mut out: Vec<(SocketAddr, ProbeProtocol)> = Vec::new();
+        let rest = self
+            .observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for o in self
+            .observer2_cached()
+            .into_iter()
+            .chain(rest.into_iter().flatten())
+        {
+            if out.len() < MAX_OBSERVERS
+                && !out.iter().any(|(a, _)| canonical(*a) == canonical(o.0))
+            {
+                out.push(o);
+            }
+        }
+        out
     }
 
     /// +ciris (review item 6, re-review 8): the second observer, from the
@@ -3103,6 +3677,9 @@ impl DirectLinkRuntime {
                     evidence: EdmEvidence::None,
                     class: NatClass::Unknown,
                     second_answered: false,
+                    distinct_ip: false,
+                    pooled: false,
+                    filtering: NatFiltering::Unknown,
                 });
                 return;
             }
@@ -3110,74 +3687,97 @@ impl DirectLinkRuntime {
         self.sockets.insert(session, Arc::clone(&socket));
         // Resolved in the background and cached (re-review item 8): never
         // a lookup per session.
-        let observer2 = self.observer2_cached();
+        let observers = self.observers_cached();
         let task = tokio::spawn(async move {
             let probe_start = tokio::time::Instant::now();
-            let (public, stats) =
-                match probe_with_stats(&socket, server, protocol, PROBE_ATTEMPTS, PROBE_WAIT).await
-                {
-                    Ok((public, stats)) => {
-                        tracing::info!("direct link: the facilitator answered the probe");
-                        (Some(public), Some(stats))
-                    }
-                    Err(e) => {
-                        tracing::info!("direct link: probe failed: {e}");
-                        (None, None)
-                    }
-                };
-            // +ciris (fourth review F): a responder's READY must beat the
-            // initiator's READY_TIMEOUT (10 s). A main probe that already
-            // took past DISCOVERY_EXTRAS_UNTIL (a lost attempt or two) skips
-            // the second observer and the allocation probes: no class, so no
-            // "q" and no two-observer "b", but the READY is in time.
-            let late = probe_start.elapsed() > DISCOVERY_EXTRAS_UNTIL;
+            let deadline = probe_start + DISCOVERY_DEADLINE;
+            // +ciris (gap 5): the main probe and, beside it, the filtering
+            // test, before the socket sends to anything else.
+            let (found, filter_seen, late) = probe_session(
+                &socket,
+                server,
+                protocol,
+                probe_start + DISCOVERY_EXTRAS_UNTIL,
+                deadline,
+            )
+            .await;
+            let (public, stats) = match found {
+                Some((public, stats)) => {
+                    tracing::info!("direct link: the facilitator answered the probe");
+                    (Some(public), Some(stats))
+                }
+                None => {
+                    tracing::info!("direct link: probe failed: the facilitator did not answer");
+                    (None, None)
+                }
+            };
+            let filtering = classify_filtering(filter_seen);
+            let wait = extra_wait(stats.map(|s| Duration::from_millis(s.rtt_ms)));
             let local = host_candidates(&socket, server);
-            // +ciris (review item 6): the same session socket toward a second
-            // observer (the facilitator's second probe port, or one the
-            // operator configured); never a third party chosen here. Only
-            // the same address family as the facilitator, and another
-            // endpoint (re-review 6): across families nothing is compared.
-            let second = match (observer2, public) {
-                (Some((server2, protocol2)), Some(_))
-                    if !late && second_observer_usable(server, server2) =>
-                {
-                    probe_with(&socket, server2, protocol2, 2, ALLOCATION_DEADLINE / 2)
+            // +ciris (review item 6, gap 5): the same session socket toward
+            // the observers (the facilitator's second probe port, and those
+            // the host supplied at other IPs); never a third party chosen
+            // here. Only the facilitator's address family, and other
+            // endpoints (re-review 6). +ciris (fourth review F): a responder's
+            // READY must beat the initiator's READY_TIMEOUT (10 s), so a main
+            // probe that took past DISCOVERY_EXTRAS_UNTIL skips them.
+            let usable: Vec<(SocketAddr, ProbeProtocol)> = observers
+                .into_iter()
+                .filter(|(o, _)| second_observer_usable(server, *o))
+                .collect();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let answers = match public {
+                Some(_) if !late && !usable.is_empty() && left >= MIN_EXTRA_BUDGET => {
+                    tokio::time::timeout(left, probe_observers(&socket, &usable, 2, wait))
                         .await
-                        .ok()
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let c = classify_observed(server, public, &answers, &local);
+            // Our own allocation steps: on EDM, and as the fallback's
+            // evidence when no observer at another IP could tell (a NAT that
+            // did not keep the port and is not "no NAT"). +ciris (gap 5): a
+            // late probe measures them too, inside what is left of
+            // DISCOVERY_DEADLINE: before, it measured none and so had no
+            // fallback spray at all (the ciris.5 known limit).
+            let local_port = socket.local_addr().map(|a| a.port()).ok();
+            let unclassified = c.class == NatClass::Unknown
+                || (c.class == NatClass::EndpointIndependent && !c.distinct_ip);
+            let measure = match (c.class, public) {
+                (NatClass::EndpointDependent, Some(_)) => true,
+                (_, Some(p)) if unclassified => Some(p.port()) != local_port,
+                _ => false,
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let steps = match public {
+                Some(p) if measure && left >= MIN_EXTRA_BUDGET => {
+                    allocation_steps_within(
+                        server,
+                        protocol,
+                        p.port(),
+                        local_port,
+                        wait,
+                        left.min(wait * 2),
+                    )
+                    .await
                 }
                 _ => None,
             };
-            let class = classify_nat(public, second, &local);
-            // Our own allocation steps: on two-observer EDM, and as the
-            // fallback's evidence when no observer could tell (a NAT that
-            // did not keep the port and is not "no NAT").
-            let local_port = socket.local_addr().map(|a| a.port()).ok();
-            let measure = match (class, public) {
-                (NatClass::EndpointDependent, Some(_)) => true,
-                (NatClass::Unknown, Some(p)) => Some(p.port()) != local_port,
-                _ => false,
-            };
-            let steps = match (measure && !late, public) {
-                (true, Some(p)) => allocation_steps(server, protocol, p.port(), local_port).await,
-                _ => None,
-            };
-            // +ciris: only an ANSWER ends the own-evidence fallback. A second
-            // observer that answered classifies the NAT (`class` is never
-            // Unknown with an answer, since one is asked only after the
-            // first answered); one configured but silent, or skipped on a
-            // late probe, leaves this node where a node with none is. The
-            // third review's N1d ended the fallback once one merely resolved
-            // (2cf992a8a), to hold weak evidence to fewer birthday sockets;
-            // the fourth review's G made the caps equal on both kinds, and a
-            // silenced observer gives nothing an unconfigured node does not,
-            // behind the same trust gate.
-            let (predicted, birthday, evidence) = decide(class, steps);
+            // +ciris: only an ANSWER ends the own-evidence fallback, and
+            // (gap 5) only one from another IP when it saw the mapping
+            // unchanged. A second observer that answered from the
+            // facilitator's IP rules out a port-dependent mapping, not an
+            // address-dependent one; one configured but silent, or skipped
+            // on a late probe, leaves this node where a node with none is.
+            let (predicted, birthday, evidence) = decide_classified(c, steps);
             log_probe_diag(
                 &session,
                 &socket,
                 public,
                 &local,
-                class,
+                c,
+                filtering,
                 evidence,
                 steps,
                 predicted.len(),
@@ -3194,8 +3794,11 @@ impl DirectLinkRuntime {
                     predicted,
                     birthday,
                     evidence,
-                    class,
-                    second_answered: second.is_some(),
+                    class: c.class,
+                    second_answered: c.answered,
+                    distinct_ip: c.distinct_ip,
+                    pooled: c.pooled,
+                    filtering,
                 })
                 .await;
         });
@@ -5578,6 +6181,12 @@ mod tests {
             ("direct_connect_policy", "identified_only"),
             ("probe_addr2", "rns2.example.org:4343"),
             ("probe_protocol2", "rnsp"),
+            (
+                "probe_observers",
+                "obs1.example.org:4343, obs2.example.org:4343",
+            ),
+            ("probe_observers_protocol", "stun"),
+            ("probe_alt_ip", "192.0.2.10"),
         ]))
         .unwrap();
         assert_eq!(
@@ -5590,9 +6199,24 @@ mod tests {
                 facilitator2: Some("rns2.example.org:4343".into()),
                 protocol2: ProbeProtocol::Rnsp,
                 facilitator_second_port: false,
+                observers: vec![
+                    "obs1.example.org:4343".into(),
+                    "obs2.example.org:4343".into()
+                ],
+                observers_protocol: ProbeProtocol::Stun,
+                facilitator_alt_ip: Some("192.0.2.10".parse().unwrap()),
             }
         );
         assert!(on.active());
+        for (key, bad) in [
+            ("probe_alt_ip", "rns.example.org"),
+            ("probe_observers_protocol", "ice"),
+        ] {
+            assert!(
+                DirectLinkSettings::from_config(&reticulum(&[(key, bad)])).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -5727,12 +6351,12 @@ mod tests {
         drop(silent);
     }
 
-    /// +ciris (GAP 2): a late probe (the main probe took past
-    /// DISCOVERY_EXTRAS_UNTIL) skips the second observer AND the
-    /// allocation probes, so it holds no own evidence either way: with an
-    /// observer configured it ends exactly where it ends with none. A parity
-    /// pin: the old code agreed here too, since without steps there was no
-    /// fallback to suppress.
+    /// +ciris (GAP 2, gap 5): a late probe (the main probe took past
+    /// DISCOVERY_EXTRAS_UNTIL) skips the second observer, so with an
+    /// observer configured it ends exactly where it ends with none. Since
+    /// gap 5 it still measures its allocation steps inside
+    /// DISCOVERY_DEADLINE, so a random NAT keeps its fallback spray: before,
+    /// a slow probe (a lost attempt on a cellular uplink) had none at all.
     #[tokio::test]
     async fn a_late_probe_ends_as_if_no_observer_were_configured() {
         let late = DISCOVERY_EXTRAS_UNTIL + Duration::from_millis(300);
@@ -5747,9 +6371,399 @@ mod tests {
         assert_eq!(with_observer, without);
         assert_eq!(
             without,
-            (false, EdmEvidence::None, NatClass::Unknown, false),
-            "late: no steps were measured"
+            (
+                true,
+                EdmEvidence::FallbackSilenceRandom,
+                NatClass::Unknown,
+                false
+            ),
+            "late: the steps are measured, and they look random"
         );
         drop(silent);
+    }
+
+    /// +ciris (gap 5): a discovery never runs past DISCOVERY_DEADLINE, the
+    /// main probe's own worst case, however late its answer came.
+    #[tokio::test]
+    async fn a_late_probe_keeps_the_discovery_deadline() {
+        // Attempts go out at 0, 2 and 4 s; only the third is answered.
+        let (server, _f) = random_nat_facilitator(Duration::from_millis(3_500)).await;
+        let started = tokio::time::Instant::now();
+        let (birthday, evidence, _, _) = probe_outcome(server, None, [65u8; 16]).await;
+        assert!(started.elapsed() <= DISCOVERY_DEADLINE + Duration::from_millis(200));
+        // Answered past 4 s: what is left before the deadline still covers
+        // the allocation probes.
+        assert!(birthday);
+        assert_eq!(evidence, EdmEvidence::FallbackSilenceRandom);
+    }
+
+    /// A second loopback address, standing in for a facilitator's or an
+    /// observer's other IP; `None` where the host has none (not Linux).
+    async fn second_loopback() -> Option<UdpSocket> {
+        UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 0, 2), 0))
+            .await
+            .ok()
+    }
+
+    /// An observer that reports every probe as coming from `seen`: the
+    /// mapping a NAT gave the session socket toward this observer.
+    async fn scripted_observer(socket: UdpSocket, seen: SocketAddr) -> AbortOnDrop {
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 576];
+            loop {
+                let Ok((len, src)) = socket.recv_from(&mut buf).await else {
+                    continue;
+                };
+                if let Some(nonce) = wire::parse_rnsp_request(&buf[..len]) {
+                    let _ = socket
+                        .send_to(&wire::rnsp_response(&nonce, &seen), src)
+                        .await;
+                }
+            }
+        });
+        AbortOnDrop(task.abort_handle())
+    }
+
+    /// +ciris (gap 5): pure classification. An equal mapping from the
+    /// facilitator's own IP rules out only a port-dependent mapping, so it
+    /// keeps the own-evidence fallback; from another IP it is a verdict; a
+    /// moved mapping is endpoint-dependent from either, and one on another
+    /// IP is pooling.
+    #[test]
+    fn only_an_observer_at_another_ip_ends_the_fallback_on_an_equal_mapping() {
+        let server: SocketAddr = "203.0.113.1:4343".parse().unwrap();
+        let dial1: SocketAddr = "203.0.113.1:4344".parse().unwrap();
+        let other: SocketAddr = "203.0.113.77:4343".parse().unwrap();
+        let other_v6: SocketAddr = "[2001:db8::77]:4343".parse().unwrap();
+        let host: SocketAddr = "192.0.2.200:50000".parse().unwrap();
+        let m = |p: u16| SocketAddr::from(([198, 51, 100, 9], p));
+        let pooled = SocketAddr::from(([198, 51, 100, 10], 40000));
+        let c = |answers: &[(SocketAddr, Option<SocketAddr>)]| {
+            classify_observed(server, Some(m(40000)), answers, &[host])
+        };
+        let same_ip = c(&[(dial1, Some(m(40000)))]);
+        assert_eq!(
+            (same_ip.class, same_ip.distinct_ip, same_ip.answered),
+            (NatClass::EndpointIndependent, false, true)
+        );
+        let distinct = c(&[(dial1, Some(m(40000))), (other, Some(m(40000)))]);
+        assert_eq!(
+            (distinct.class, distinct.distinct_ip),
+            (NatClass::EndpointIndependent, true)
+        );
+        let adm = c(&[(dial1, Some(m(40000))), (other, Some(m(40007)))]);
+        assert_eq!(
+            (adm.class, adm.distinct_ip, adm.pooled),
+            (NatClass::EndpointDependent, true, false)
+        );
+        let pdm = c(&[(dial1, Some(m(40001)))]);
+        assert_eq!(pdm.class, NatClass::EndpointDependent);
+        let pool = c(&[(other, Some(pooled))]);
+        assert_eq!(
+            (pool.class, pool.pooled),
+            (NatClass::EndpointDependent, true)
+        );
+        // Another family, or no answer, is no observer at all.
+        let none = c(&[(other_v6, Some(m(40000))), (other, None)]);
+        assert_eq!(
+            (none.class, none.answered, none.distinct_ip),
+            (NatClass::Unknown, false, false)
+        );
+        let no_nat = classify_observed(server, Some(host), &[(other, Some(host))], &[host]);
+        assert_eq!(no_nat.class, NatClass::NoNat);
+
+        // What each verdict lets the node do with random steps of its own.
+        let random = steps(40000, 41000, 9000);
+        assert_eq!(
+            decide_classified(same_ip, Some(random)),
+            (Vec::new(), true, EdmEvidence::FallbackSilenceRandom),
+            "dial + 1 saw no move: an address-dependent NAT keeps its fallback"
+        );
+        assert_eq!(
+            decide_classified(distinct, Some(random)),
+            (Vec::new(), false, EdmEvidence::None)
+        );
+        assert_eq!(
+            decide_classified(adm, Some(random)),
+            (Vec::new(), true, EdmEvidence::TwoObserver)
+        );
+    }
+
+    /// +ciris (gap 5): the filtering class from what got in. Refusal counts
+    /// only for a test that ran to its end, after a confirmation.
+    #[test]
+    fn the_filtering_class_follows_what_got_in() {
+        let all = Some(wire::RNSP_CHANGE_ALL);
+        let port_only = Some(wire::RNSP_CHANGE_PORT);
+        let f = |sent, other_port, other_ip, complete| {
+            classify_filtering(FilterSeen {
+                sent,
+                other_port,
+                other_ip,
+                complete,
+            })
+        };
+        assert_eq!(f(all, true, true, true), NatFiltering::EndpointIndependent);
+        assert_eq!(f(all, true, false, true), NatFiltering::AddressDependent);
+        assert_eq!(
+            f(all, true, false, false),
+            NatFiltering::AtMostAddressDependent,
+            "cut short: the other IP's answer may still have been on its way"
+        );
+        assert_eq!(
+            f(port_only, true, false, true),
+            NatFiltering::AtMostAddressDependent
+        );
+        assert_eq!(
+            f(all, false, false, true),
+            NatFiltering::AddressAndPortDependent
+        );
+        assert_eq!(f(all, false, false, false), NatFiltering::Unknown);
+        assert_eq!(
+            f(None, true, true, true),
+            NatFiltering::Unknown,
+            "no confirmation"
+        );
+        assert_eq!(
+            f(Some(wire::RNSP_CHANGE_IP), false, false, true),
+            NatFiltering::Unknown
+        );
+    }
+
+    /// +ciris (gap 5): the real facilitator against a socket with no NAT in
+    /// front: every changed answer gets in. With a second IP that is
+    /// endpoint-independent filtering; with none, the most the test can say
+    /// is "at most address-dependent".
+    #[tokio::test]
+    async fn the_facilitator_answers_a_change_request_from_another_port_and_ip() {
+        let Some(other_ip) = second_loopback().await else {
+            return;
+        };
+        for alt in [true, false] {
+            let facilitator = loopback().await;
+            let server = facilitator.local_addr().unwrap();
+            let task = serve_facilitator_with(
+                facilitator,
+                alt.then(|| {
+                    let s = std::net::UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 0, 2), 0))
+                        .unwrap();
+                    s.set_nonblocking(true).unwrap();
+                    UdpSocket::from_std(s).unwrap()
+                }),
+            );
+            let socket = loopback().await;
+            let now = tokio::time::Instant::now();
+            let (found, seen, late) = probe_session(
+                &socket,
+                server,
+                ProbeProtocol::Rnsp,
+                now + DISCOVERY_EXTRAS_UNTIL,
+                now + DISCOVERY_DEADLINE,
+            )
+            .await;
+            task.abort();
+            assert!(found.is_some() && !late);
+            let expected = if alt {
+                NatFiltering::EndpointIndependent
+            } else {
+                NatFiltering::AtMostAddressDependent
+            };
+            assert_eq!(classify_filtering(seen), expected, "alt ip {alt}: {seen:?}");
+            // STUN probes run no filtering test.
+            let (found, seen, _) = probe_session(
+                &socket,
+                "127.0.0.1:9".parse().unwrap(),
+                ProbeProtocol::Stun,
+                now,
+                now + Duration::from_millis(10),
+            )
+            .await;
+            assert!(found.is_none());
+            assert_eq!(seen, FilterSeen::default());
+        }
+        drop(other_ip);
+    }
+
+    /// A facilitator standing in for the facilitator plus the prober's NAT
+    /// filter: it answers plain probes and change requests, confirms both
+    /// changed answers, and sends only those `filter` would let in.
+    async fn filtered_facilitator(filter: NatFiltering) -> Option<(SocketAddr, AbortOnDrop)> {
+        let other_ip = second_loopback().await?;
+        let fac = loopback().await;
+        let other_port = loopback().await;
+        let addr = fac.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 576];
+            loop {
+                let Ok((len, src)) = fac.recv_from(&mut buf).await else {
+                    continue;
+                };
+                if let Some(nonce) = wire::parse_rnsp_request(&buf[..len]) {
+                    let _ = fac.send_to(&wire::rnsp_response(&nonce, &src), src).await;
+                } else if let Some((nonce, _)) = wire::parse_rnsp_change_request(&buf[..len]) {
+                    let (port_in, ip_in) = match filter {
+                        NatFiltering::EndpointIndependent => (true, true),
+                        NatFiltering::AddressDependent => (true, false),
+                        _ => (false, false),
+                    };
+                    let port = wire::rnsp_change_response(&nonce, &src, wire::RNSP_CHANGE_PORT);
+                    let ip = wire::rnsp_change_response(&nonce, &src, wire::RNSP_CHANGE_IP);
+                    if port_in {
+                        let _ = other_port.send_to(&port, src).await;
+                    }
+                    if ip_in {
+                        let _ = other_ip.send_to(&ip, src).await;
+                    }
+                    let confirm = wire::rnsp_change_response(
+                        &nonce,
+                        &src,
+                        wire::RNSP_CHANGE_CONFIRM | wire::RNSP_CHANGE_ALL,
+                    );
+                    let _ = fac.send_to(&confirm, src).await;
+                }
+            }
+        });
+        Some((addr, AbortOnDrop(task.abort_handle())))
+    }
+
+    /// +ciris (gap 5): each filtering class reads as itself, and a strict
+    /// filter costs the discovery only its bounded wait.
+    #[tokio::test]
+    async fn the_filtering_test_tells_the_three_classes_apart() {
+        for filter in [
+            NatFiltering::EndpointIndependent,
+            NatFiltering::AddressDependent,
+            NatFiltering::AddressAndPortDependent,
+        ] {
+            let Some((server, _f)) = filtered_facilitator(filter).await else {
+                return;
+            };
+            let socket = loopback().await;
+            let now = tokio::time::Instant::now();
+            let (found, seen, _) = probe_session(
+                &socket,
+                server,
+                ProbeProtocol::Rnsp,
+                now + DISCOVERY_EXTRAS_UNTIL,
+                now + DISCOVERY_DEADLINE,
+            )
+            .await;
+            assert!(found.is_some());
+            assert_eq!(classify_filtering(seen), filter, "{seen:?}");
+            assert!(now.elapsed() < Duration::from_millis(1_500));
+        }
+    }
+
+    /// +ciris (gap 5): a late probe keeps what already arrived but never
+    /// reads a missing changed answer as a refusal.
+    #[tokio::test]
+    async fn a_late_probe_never_reads_strict_filtering() {
+        let Some((server, _f)) = filtered_facilitator(NatFiltering::AddressAndPortDependent).await
+        else {
+            return;
+        };
+        let socket = loopback().await;
+        let now = tokio::time::Instant::now();
+        let (found, seen, late) = probe_session(
+            &socket,
+            server,
+            ProbeProtocol::Rnsp,
+            now, // every answer is past it: late
+            now + DISCOVERY_DEADLINE,
+        )
+        .await;
+        assert!(found.is_some() && late);
+        assert_eq!(classify_filtering(seen), NatFiltering::Unknown);
+    }
+
+    /// +ciris (gap 5): the address-dependent NAT the dial + 1 observer
+    /// cannot see. The facilitator and its second port see one mapping;
+    /// an observer at another IP sees the next. With dial + 1 alone the node
+    /// now keeps its own-evidence fallback (it was classified EIM and got no
+    /// spray); with the other IP's observer it is endpoint-dependent on two
+    /// observers' evidence, and reports so.
+    #[tokio::test]
+    async fn an_observer_at_another_ip_sees_the_address_dependent_mapping() {
+        let Some(other) = second_loopback().await else {
+            return;
+        };
+        let other_addr = other.local_addr().unwrap();
+        let seen_first = SocketAddr::from(([198, 51, 100, 9], 20_000));
+        let dial1 = loopback().await;
+        let dial1_addr = dial1.local_addr().unwrap();
+        let _dial1 = scripted_observer(dial1, seen_first).await;
+        let _other = scripted_observer(other, SocketAddr::from(([198, 51, 100, 9], 20_001))).await;
+
+        let run = |extra: Option<SocketAddr>, session: SessionId| async move {
+            let (server, _f) = random_nat_facilitator(Duration::ZERO).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut rt = DirectLinkRuntime::new(tx);
+            *rt.observer2.lock().unwrap() = Some((dial1_addr, ProbeProtocol::Rnsp));
+            if let Some(o) = extra {
+                *rt.observers.lock().unwrap() = vec![Some((o, ProbeProtocol::Rnsp))];
+            }
+            rt.run(DirectLinkJob::Probe {
+                session,
+                server,
+                protocol: ProbeProtocol::Rnsp,
+            });
+            match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                Ok(Some(Outcome::Probed {
+                    public: Some(_),
+                    birthday,
+                    evidence,
+                    class,
+                    distinct_ip,
+                    pooled,
+                    ..
+                })) => (birthday, evidence, class, distinct_ip, pooled),
+                other => panic!("no probe outcome: {other:?}"),
+            }
+        };
+        let (dial1_only, with_other) =
+            tokio::join!(run(None, [66u8; 16]), run(Some(other_addr), [67u8; 16]));
+        assert_eq!(
+            dial1_only,
+            (
+                true,
+                EdmEvidence::FallbackSilenceRandom,
+                NatClass::EndpointIndependent,
+                false,
+                false
+            )
+        );
+        assert_eq!(
+            with_other,
+            (
+                true,
+                EdmEvidence::TwoObserver,
+                NatClass::EndpointDependent,
+                true,
+                false
+            )
+        );
+    }
+
+    /// +ciris (gap 5): the host's observers are probed at most
+    /// MAX_OBSERVERS, each once, the second observer first.
+    #[tokio::test]
+    async fn the_observers_are_capped_and_deduplicated() {
+        let (tx, _rx) = mpsc::channel(4);
+        let rt = DirectLinkRuntime::new(tx);
+        let a: SocketAddr = "192.0.2.1:4343".parse().unwrap();
+        *rt.observer2.lock().unwrap() = Some((a, ProbeProtocol::Rnsp));
+        *rt.observers.lock().unwrap() = (0..6u8)
+            .map(|i| {
+                Some((
+                    SocketAddr::from(([192, 0, 2, i], 4343)),
+                    ProbeProtocol::Rnsp,
+                ))
+            })
+            .chain([None])
+            .collect();
+        let got = rt.observers_cached();
+        assert_eq!(got.len(), MAX_OBSERVERS);
+        assert_eq!(got[0].0, a);
+        assert_eq!(got.iter().filter(|(o, _)| *o == a).count(), 1);
     }
 }

@@ -5236,15 +5236,24 @@ async fn run_event_loop(
             .clone()
             .map(|addr| (addr, direct_link.protocol2)),
     );
+    // +ciris (gap 5): the host's observers at other IPs.
+    direct_links.set_observers(
+        direct_link.observers.clone(),
+        direct_link.observers_protocol,
+    );
     let _facilitator = match direct_link.facilitator_port {
-        Some(port) => match crate::direct_link::spawn_facilitator(port).await {
-            Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
-            Err(e) => {
-                // No port number in the line (the no-addresses rule).
-                tracing::warn!("direct link: cannot run a facilitator: {e}");
-                None
+        Some(port) => {
+            match crate::direct_link::spawn_facilitator_with(port, direct_link.facilitator_alt_ip)
+                .await
+            {
+                Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
+                Err(e) => {
+                    // No port number in the line (the no-addresses rule).
+                    tracing::warn!("direct link: cannot run a facilitator: {e}");
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
     // +ciris: the facilitator's second probe port (udp), the second
@@ -5253,7 +5262,9 @@ async fn run_event_loop(
     // is another service.
     let _facilitator2 = match direct_link.facilitator_port.and_then(|p| p.checked_add(1)) {
         Some(port2) if direct_link.facilitator_second_port => {
-            match crate::direct_link::spawn_facilitator(port2).await {
+            match crate::direct_link::spawn_facilitator_with(port2, direct_link.facilitator_alt_ip)
+                .await
+            {
                 Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
                 Err(e) => {
                     tracing::warn!(
@@ -5683,12 +5694,18 @@ async fn run_event_loop(
                         evidence,
                         class,
                         second_answered,
+                        distinct_ip,
+                        pooled,
+                        filtering,
                     } => {
                         direct_links.note_birthday(session, evidence);
                         let findings = leviculum_core::direct_link::ProbeFindings {
                             mapping: class,
                             evidence,
                             second_observer_answered: second_answered,
+                            distinct_ip_observer: distinct_ip,
+                            pooled,
+                            filtering,
                         };
                         Some(inner.lock_recover().direct_link_probed_found(
                             &session, public, local, predicted, birthday, findings,
