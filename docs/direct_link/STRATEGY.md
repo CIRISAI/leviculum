@@ -147,7 +147,8 @@ expected success from the cited arithmetic, as a class:
 **The floor: no plan uses a negligible row, however reachable**
 (`NoNegligibleRow`). Example: with MAC'd frames, the mechanism model's NP=4
 "opens" EDMrand against EDMrand. In 16 bits that is the squared model,
-1−exp(−N·M/65536²) ≈ 0.003% at 256 x 1,750 (SURVEY.md §4).
+1−exp(−N·M/65536²) ≈ 0.01% at 256 x 1,750 (SURVEY.md §4; corrected
+2026-12-08: 0.003% was the old 128 x 960 figure, see section 12.5).
 
 "Auth" below means the HMAC wire is negotiated (section 9). The class
 column refers to REFERENCES.md §2.
@@ -165,7 +166,7 @@ column refers to REFERENCES.md §2.
 | **R6b** both sequential | both EDM-sequential, **Auth**, not both filtering strictly (P3), both gates, budget | `predAB` | low: NATCracker §5.9.3 (PRC-PRC success "drops significantly"); DirectLinkPunch reaches it only with MAC'd frames and not both-APDF | formalizes NATCracker §5.8; the Auth precondition is from DLP | silent past `Stop` | to R8 |
 | **R7** one random EDM | X EDM-random (P1); or, on own evidence, random steps on exactly ONE side, class unknown, and plain failed; the other EIM or unknown; both gates; budget | `bdayX` at tranche k | tranche 1 (64 sockets x 1,750): 82%; 2 (128): 97%; 3 (256): 99.9% (over 64,512 ports, uniform). Inside a known port block (S9, S10, P12): ~100% (SURVEY.md §4). Assumes the mappings live through the window (refresh; S17 lifetime) | formalizes; the tranches are **ours** | the knocks spent and one refresh later, or a hit | heard on the session socket: stay. A miss: the next attempt runs tranche k+1 |
 | **R7b** ambiguous own evidence, trusted peer (D4) | random allocation steps on BOTH sides, no class, plain failed; both gates allow (a trusted peer: the host's decision under ask_host); budget left | `bdaySym`: one symmetric birthday, both sides holding a first tranche (64) and both spraying, ONCE; then Learning decides | high for whichever side is truly random: 82% at tranche 1. **The costliest row** (cost 24: twice a birthday) | ours (D4); the symmetric case is today's behaviour, now gated | the knocks spent and one refresh later | never toward an untrusted peer (R8). The first row to replace once a distinct-IP observer (P1) exists |
-| **R8** nothing above the floor | otherwise: e.g. both random (negligible: 0.003%); both EDM with filtering known closed; no v6, mapping or candidates; or every row failed or gated | **none**: "no direct path" at once, the link unchanged, handed to #1024 (multi-reflector relaying; RFC 5128 §3.1) | — | formalizes (HyperDHT; Tailscale; NATCracker §5.8.3) | at once | — |
+| **R8** nothing above the floor | otherwise: e.g. both random (negligible: 0.01%); both EDM with filtering known closed; no v6, mapping or candidates; or every row failed or gated | **none**: "no direct path" at once, the link unchanged, handed to #1024 (multi-reflector relaying; RFC 5128 §3.1) | — | formalizes (HyperDHT; Tailscale; NATCracker §5.8.3) | at once | — |
 
 Notes:
 
@@ -435,7 +436,7 @@ DirectLinkPunch `acb936328`.
 3. **Below the floor (NoNegligibleRow, 10 runs)**: today runs the birthday
    against a random or sequential EDM peer, the squared model. With MAC'd
    frames it is even reachable (`bothrandom-mac-reachable` reaches direct),
-   but at about 0.003%.
+   but at about 0.01%.
 4. **The cheaper technique ignored (UsesEvidence, 60 runs)**:
    - a facilitator's silence ends the session although v6 or a router
      mapping would work; real (`core probe_failed` :461-474);
@@ -561,3 +562,157 @@ NoSpam hold on every view in every run.
 An explicit "unproven" class can replace their absence once they are
 added: a fifth likelihood class below the floor, so `NoNegligibleRow` keeps
 them out until a witness moves them.
+
+## 12. Situation → technique, against the literature (2026-12-08)
+
+This section compares what SHIPS with what the design above calls for
+(sections 2–3) and with the best technique the literature or a shipping
+system offers. Literature and system facts are from the 2026-12-08 update
+of SURVEY.md (§9) and REFERENCES.md (§3). The ranked gaps are in
+GAP_REVIEW.md, "Ranked gaps, 2026-12-08".
+
+### 12.1 What "shipped" means here
+
+"Shipped" means it is in tag `v0.34.0+ciris.5` (commit `1af9a23`), the tag
+CIRISEdge pins (edge `Cargo.toml` :85-86). File:line references are at
+`1af9a23`. Abbreviations:
+
+- `std` is `leviculum-std/src/direct_link.rs`;
+- `core` is `leviculum-core/src/direct_link/session.rs`;
+- `wire` is `leviculum-core/src/direct_link/wire.rs`;
+- `node` is `leviculum-core/src/node/direct_link.rs`;
+- `udp` is `leviculum-std/src/interfaces/direct_udp.rs`;
+- `edge` is CIRISEdge `src/mesh/direct.rs` at the edge head that pins
+  `1af9a23`.
+
+**The planner of sections 1–11 is NOT shipped.** None of `Row`, PLAN, OBS,
+epochs, the two-sided stop, per-peer history or R0 is in `1af9a23`. What
+ships is the ciris.4/ciris.5 punch:
+
+- every target is punched at once;
+- after 1.0–1.5 s of silence it escalates on its own evidence: predicted
+  ports, the spray and birthday tranches (`std` :1139-1156);
+- the two-sided commit;
+- initiator nomination (`wire` :849, :901-919; `std` :1543).
+
+Port mapping (#101) and NAT typing from two distinct peers (#100) are on
+the 0.35 line (`v0.35.0+ciris.2`), not on the line edge pins.
+
+### 12.2 The table
+
+Expected success uses the classes of section 3: certain ≥ 95%, high
+50–95%, low 1–50%, negligible < 1%.
+
+| # | situation | our technique as shipped | shipped? (`1af9a23`) | best known technique, source | expected success (ours / best) | gap |
+|---|---|---|---|---|---|---|
+| T0 | either end is Anonymous-Tier | none in leviculum; edge never proposes for an anonymous end and gates every answer on consent (edge rule D1, `may_go_direct`: an accepted contact since edge 47.2.2) | edge only. leviculum has no R0 rule (section 10, item 8) | none: no surveyed system has an anonymity tier | — | R0 inside leviculum (defence in depth); low priority while edge's gate holds |
+| T1 | one LAN (same public IP, private host candidates) | tokened punches to the peer's v4 host candidates when the public IPs are equal; the hairpin (target 0) races beside them | yes: `core` :134-149; `std` :2736-2767, :2720-2728 | ICE host candidates first (RFC 8445 §5.1.2); host addresses from every interface, mDNS-hidden (pion, libwebrtc); HyperDHT LAN prefix match | certain / certain | only the default-route interface is offered (`std` :2747); the hairpin still races (D2 not shipped); host addresses are sent in clear to the peer (no mDNS hiding, which is within CC 5.4.6 to a consented peer) |
+| T2 | same carrier NAT, different home LANs, or both directly on CGN shared addresses | the same rule: equal public IP means "same NAT", so each punches the other's HOME LAN address | partly. Correct only when the CGN-side address is the host's own interface (a phone on cellular); wrong for two homes behind one CGN | carrier-side (RFC 6598) candidates. No surveyed system offers them (still true 2026-12-08); RFC 6888 REQ-9 says a CGN MUST hairpin, so the hairpin is the literature's answer | high when the interface is on the CGN, else the hairpin's luck / high (hairpin on a compliant CGN) | queued follow-up "CGNAT shared-range host candidates": NOT shipped. Tokened frames still go onto our own LAN for the two-homes case (`lan-leak-cgn-raw`) |
+| T3 | both have a global IPv6 address | v6 host candidate raced beside v4 on a dual-stack socket; nomination picks one pair | yes: `core` :140-146, :174; `std` :2696-2716, :2755-2764; agreement via nomination (`std` :5016 test) | ICE pairs v6 first (RFC 8445 §5.1.2; RFC 8305 prefer v6); a residential-IPv6 scan found 14.9 M reachable in-home addresses and many gateways with the firewall off (arXiv 2509.04792) | high, unmeasured by us / high | v6-first or v6-exclusive (R2) not shipped; only the default-route v6 address |
+| T4 | the v4 facilitator is silent (v6-only or NAT64 network, UDP to the facilitator blocked) | the session ends at once: no punch, even with v6 or a mapping available | yes, and that is the gap: `core` :586-598 (`probe_failed`) | ICE goes on with the candidates it has (RFC 8445 §5.1.1); iroh and Tailscale punch v6 independently | 0 / high on v6 | the design's S14 rule ("only rows that need a reflexive address drop out") is not shipped |
+| T5 | one side reachable (no NAT, EIM with EIF, or a router mapping) | treated as a plain punch: both send at once | no `rev` (R3b) | connection reversal (RFC 5128 §3.2; Nebula punch_back; BEP 55). The IMC'26 DCUtR study recommends UPnP/PMP so reversal works | certain either way, since a plain punch also opens | none in success; reversal only saves the other side's punch traffic |
+| T6 | the home router answers PCP / NAT-PMP / UPnP-IGD | none on the session socket; #101 maps only listeners and the facilitator port, and only on the 0.35 line | no `map` (R5); no local-port guess (P16) | map the punch socket and advertise it (Tailscale, iroh, NetBird, libtorrent all ship UPnP/PMP/PCP; Tailscale 2026 fixed "UPnP long-lived mappings including hard NAT" and added a portmapper availability census). PCP PEER (RFC 6887 §12): shipped by nobody (NetBird's go-nat defines the opcode but does not use it) | high, assumed / high | the largest cheap gap for home EDM routers (GAP_REVIEW G1) |
+| T7 | both EIM, apart, any filtering | plain simultaneous punch, 100 ms pacing, peer-reflexive learning, RTT/2 start | yes: `std` :386, :424, :1599; `node` :1609-1615 (start at RTT/2, capped 1.5 s at :75) | the same everywhere (ICE, DCUtR, Tailscale, iroh). ProbeLab 2026: port-restricted cone 82.9% (3,042/3,669) | certain in our live runs (EIM pairs 100%); field: high | none in technique. the IMC'26 DCUtR study suggests adding each side's RTT to its own NAT to the wait; kozuka-00 waits one SRTT |
+| T8 | EIM against an EDM with open filtering (EIF/ADF) | plain; the open-EDM reuse race usually wins it | yes (plain) | plain (RFC 4787 §5; NATCracker SHP) | high / high | none |
+| T9 | EIM (strict filtering) against a sequential EDM | knocks to the EDM side's 16 predicted ports after 1.5 s of silence | yes: `std` :1925-1963, :2084-2104, :1139; `core` :155-170 | port prediction (RFC 5128 §3.5; NATCracker PRC). **No surveyed system ships it** (ZeroTier removed it after 1.2.x). Keller 2022 measured cone ↔ progressing at about 93% | high (93%, see 12.5) / the same | prediction starts only after 1.5 s of silence (R6 says from tick 0); the step's freshness across the relay round is unbounded; the second observer at the facilitator's IP cannot see address-dependent mapping |
+| T10 | both sequential EDM | each side knocks the other's predictions (raw wire) | partly: knocks only; no interleaved authenticated punch (R6b needs the HMAC wire) | NATCracker interleaved PRC-PRC; Keller 2022 progressing ↔ progressing 76–78% | low per the model / high per Keller | R6b not shipped (HMAC wire, leviculum#112). Keller's number disagrees with our "low" class (12.5) |
+| T11 | EIM against a random EDM, paired pooling, full port range | birthday: the random side opens 64 sockets at +1.0 s (two observers) or +1.5 s (own evidence), +64 every 500 ms to 256, each punching every 500 ms; the easy side sends 1,750 knocks at 320/s from +1.5 s; first hit wins | yes: `std` :1150-1156, :1866-1892, :1471-1539, :1089, :1895-1897; caps `wire` :58-73 | the same design as HyperDHT, the only other shipping birthday (256 sockets, 1,750 probes, TTL-5 priming; unchanged at `9e0a529`, 2026-12-02). Tailscale, iroh, libp2p, NetBird: none; they relay | about 99.8% with the shipped ramp, 99.9% at the full set (12.5) / the same | no low-TTL priming (HyperDHT TTL 5; ZeroTier TTL 2; recommended by the IMC'26 study); tranches open within ONE attempt, not one per attempt as in section 2 |
+| T12 | the same, behind a CGN with port blocks or a per-subscriber quota | the same spray over 1024–65535; the ramp stops at the first failed bind (`std` :1886-1889) | partly: the quota stop ships; block targeting does not | spray inside the block. Knocks needed for 99% inside a 1K block: 17 at 256 sockets, 72 at 64 (12.5). RFC 7768 and RFC 7422 prescribe random choice INSIDE the block. Vendor PBA defaults are 128-port blocks (Juniper NGS, Fortinet); Cisco's default limit is 100 ports per subscriber (not verified) | ≥ 93% at a 100-port quota (N ≈ 100) / about 100% inside a known block | no block learning (P12, S9, S10): the birthday sockets never learn their own mapped ports |
+| T13 | the same, with arbitrary IP pooling (21% of CGNs, Richter 2016) | the spray targets only the advertised IP | no | learn each birthday socket's public IP (a probe from a few sockets), then spray the IPs actually used | about N/k effective sockets for k pool IPs, e.g. 82% at k = 4 / near the paired case | pooling is not detected (`std` targets the advertised IP); the model has no pooling constant |
+| T14 | both random EDM, or both EDM with strict filtering | today both sides escalate on their own evidence and can both spray (the "below the floor" runs, section 10 item 3) | yes, and that is wrong per R8 | no direct path: relay (HyperDHT, Tailscale, NATCracker §5.8.3). The both-hard birthday is 0.01% at 256 x 1,750 | 0.01% / 0.01% | R8 not shipped. The waste is bounded by the budgets (`std` :692-728). Unpunchable pairs go to #1024 (open) |
+| T15 | UDP blocked | none | — | relay (TURN RFC 8656; DERP; MASQUE connect-udp-listen, in the RFC Editor queue) | 0 / 0 direct | out of scope; the link stays relayed |
+| T16 | an established path: NAT idle timeout | acked probe every 5 s, dead after 15 s, with commit peers; 15 s / 120 s with rns-rs peers | yes: `udp` :47-57. The host-set keepalive (#99) is on 0.34.1/0.35 only | measure the lifetime and set the keepalive from it (RFC 5780 §4.6; Tailscale ProbeUDPLifetime cliffs at 10/30/60 s, gated by control). Floors: RFC 8445 Tr ≥ 15 s; RFC 8085 15 s; RFC 9308 assumes 30 s | survives every measured timeout (the lowest are 10 s at a CGN, Richter 2016; 30 s at home gateways, ITC 36 2025; 30 s unreplied in Linux conntrack) / the same | 5 s is three times the ICE floor and keeps a cellular radio awake (leviculum#99). No lifetime measurement (S17) |
+| T17 | an established path: NAT rebinding or a network change | path dead after 15 s, back to the relay, edge re-proposes after its backoff (60 s base; 1 h after `PunchFailed`) | yes: `udp` :57; `edge` :192-195 | accept a token-proven new source (roaming; RFC 9000 §9 migration); re-punch on a network change (iroh 0.98 restored it; Tailscale re-STUNs on link change) | relayed for at least the backoff / direct again in seconds | roaming and network-change detection not shipped (model gap M-N1) |
+| T18 | the NAT is not classified (no second observer answers, or the probe took over 3 s) | own evidence: random steps plus 1.5 s of silence means birthday sockets; a probe over 3 s measures no steps, so there is no fallback at all | yes: `std` :2028-2058; the late-probe limit is in the ciris.5 CHANGELOG ("Known limits"). The dial+1 observer (edge 45.3.0) answers only once the bridge publishes the UDP port | two observers at distinct IPs (RFC 5780 §4.3; libp2p AutoNAT v2; #100 on 0.35) | the fallback works for one random side; ADM and pooling are invisible / classified | dial+1 shares the facilitator's IP, so it cannot see address-dependent mapping. A slow cellular probe loses the spray entirely |
+
+### 12.3 Designed but not shipped (design → `1af9a23`)
+
+| design element (sections) | at `1af9a23` |
+|---|---|
+| `Row` R0–R8, PLAN, OBS, epochs, SamePlan (1–3) | absent. Every target is punched at once and escalated on silence |
+| R0 Anonymous Tier inside leviculum | absent. Edge enforces it at the host |
+| R2 v6 alone | absent. v6 races v4; nomination keeps the pair consistent |
+| R3 hairpin only after R1 | absent. The hairpin is always target 0 |
+| R3b connection reversal | absent |
+| R5 map the session socket; P16 local-port guess | absent. #101 exists on 0.35 for listeners only |
+| R6 prediction from tick 0 | partial. It starts after 1.5 s of silence |
+| R6b authenticated interleaved prediction | absent. Needs the HMAC wire |
+| R7 one tranche per attempt (64 → 128 → 256 over 3 attempts) | different. All four tranches open within one attempt (+1.0 to +2.5 s), up to 256 |
+| R7 per-socket refresh | shipped. Every 500 ms (`std` :1156) |
+| R7 low-TTL priming (S18) | absent |
+| R7 port-block targeting (P12) | absent |
+| R7b gated symmetric birthday; R8 no punch | absent. Both random still escalate when the trust gate allows |
+| Two-sided stop; history and learning (5, 8) | partial. The two-sided commit (#89) ships; there is no per-peer history, and retries are a fixed backoff (`node` :52; edge 1 h) |
+| Nomination (6) | shipped (initiator nominates with a secret) |
+| HMAC wire, HELLO (9) | absent (leviculum#112). The raw-token wire remains |
+| P3 filtering test, P4 hairpin test, S17 lifetime, S8 ICMP | absent |
+| P1 distinct-IP classification driving the punch | absent on 0.34. 0.35's #100 is telemetry only |
+
+### 12.4 The queued follow-ups (2026-11-22), as of `1af9a23` and edge 47.2.2
+
+| follow-up | status |
+|---|---|
+| direct-link keepalive against about 30 s NAT idle timeouts | **Already below 30 s on the LTS**: 5 s acked, or 15 s toward rns-rs peers (`udp` :47-57). The host-set interval (#99) is only on 0.34.1/0.35. Lifetime measurement is NOT shipped. The open problem is now the other direction: 5 s is battery cost (leviculum#99), not too slow |
+| RFC 5780 filtering classification | NOT shipped |
+| DCUtR-style RTT/2 synchronised start | shipped: the responder starts at relay RTT/2, capped at 1.5 s (`node` :1609-1615, :75). It predates 11-22. The refinements in the literature (own-NAT RTT, one SRTT) are not adopted |
+| CGNAT shared-range host candidates for same-carrier peers | NOT shipped (`core` :134-149 keys on equal public IPs only) |
+| multi-reflector striping for unpunchable pairs (CIRISEdge#1024) | NOT shipped; the issue is open |
+| the canonical's dial+1 second observer | shipped in edge 45.3.0 (probes the bundle's serve host at dial port + 1). leviculum ciris.5 fixed the silent-observer case (only an observer that ANSWERS ends the fallback). Whether the bridge publishes the UDP port and the firewall allows it is an operations step that cannot be checked from the repositories. It shares the facilitator's IP, so it detects port-dependent mapping only |
+
+### 12.5 Numbers re-checked against newer evidence
+
+- **256 x 1,750 → 99.9%.** The arithmetic is right: 1−(1−256/64,512)^1,750
+  = 99.905%, and 99.914% without replacement. Two corrections:
+  - The shipped ramp lowers it slightly. Knocks start at +1.5 s, while
+    sockets reach 256 only at +2.5 s, giving about 99.8%.
+  - The 99.9% holds only under three conditions: paired pooling, a full
+    allocation range, and all 256 mappings actually made. Under a
+    per-subscriber quota of about 100 ports, N ≈ 100 gives about 93%.
+    Under arbitrary pooling over k IPs, N/k: k = 4 gives 82%.
+    Non-uniform allocation (Keller 2022: random carriers use half the
+    range and cluster at +1/+2) does NOT lower the uniform spray's odds.
+    Our N ports are still N of the 64,512 sprayed.
+- **"85% at 128".** That was 128 x 960, the pre-ciris.4 configuration. It
+  and GAP_REVIEW's "38% in production (32-socket fallback)" are stale:
+  ciris.4 made the caps 256 / 1,750 on both kinds of evidence. 64 x 1,750
+  = 82.4% and 128 x 1,750 = 96.9% stand.
+- **Both hard: "0.003% at 256 x 1,750"** was wrong: 1−exp(−448,000/65,536²)
+  = 0.0104%. 0.003% is 128 x 960. Still negligible, so the floor and R8
+  stand. Corrected above. `natcracker.md`, `natcracker_compare.py` :108 and
+  the comment at `Strategy.tla` :387 still say 0.003%; they are left to the
+  model's owner, since a model or generator change is outside this docs
+  branch.
+- **R4 "82% (Ford 2005)"** is the share of NATs that support UDP punching
+  (310 of 380), not a pair success rate. For pair rates, the IMC'26 study
+  gives 70% ± 7.1%, but:
+  - it is conditional on a relay reservation and address discovery (about
+    29% of attempts fail before that);
+  - its data is from December 2022.
+
+  ProbeLab 2026, the newest per-class field data, gives:
+  - port-restricted cone 82.9%;
+  - APDF with unresolved mapping 37.0%;
+  - symmetric 39.7%;
+  - weighted over the classes it probed, about 59%.
+- **R6 "76–78% (Keller 2022)"** is Keller's PROGRESSING ↔ PROGRESSING
+  figure. One sequential side against a cone (R6's case) measured about
+  93%. So R6 is understated, though still "high".
+- **R6b "low" (NATCracker: PRC-PRC "drops significantly")** disagrees with
+  Keller's 76–78% for progressing ↔ progressing on German mobile carriers.
+  Those carriers' filtering class was not measured, so this is evidence
+  for D10's witness, not a verdict. Moving R6b to "high" changes `Likely`
+  in `Strategy.tla`, so the model changes first (CONFORMANCE.md).
+- **R7 "Keller: random with 3,000 ports 73–83%"** had the roles reversed:
+  the random side opened 3,000 ports against 30 probes. It is not a
+  measurement of our configuration.
+- **Timeouts.** Richter 2016's 10–200 s (74% ≤ 1 min; cellular median
+  65 s, non-cellular 35 s) stands, and no newer CGN measurement exists. A
+  2025 home-gateway study (ITC 36) measured a low end of 30 s, below
+  RFC 4787's 120 s. Linux conntrack keeps an unreplied UDP entry 30 s. Our
+  500 ms birthday refresh and 5 s / 15 s keepalives are inside all of
+  these.
+- **EDM prevalence.** The IMC'26 study derives 19.6% mixed pairs and 1.2%
+  both-EDM pairs from a 2011 Tribler figure of 11% EDM. ProbeLab 2026
+  confirmed symmetric for 3.9% of the peers it classified, but left 42.5%
+  with mapping unresolved. Neither is a measured pair-class distribution;
+  ours (P9 priors) has none either.
