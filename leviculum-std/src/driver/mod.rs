@@ -1631,6 +1631,9 @@ pub struct ReticulumNode {
     pub(crate) metrics_baseline: Mutex<crate::telemetry::CounterBaseline>, // leviculum#77
     /// Direct-link upgrade settings (+ciris, leviculum#70).
     pub(crate) direct_link: crate::direct_link::DirectLinkSettings,
+    /// +ciris (gap 1): punch port mapping's counters, shared with each
+    /// run's direct-link runtime; kept across runs.
+    pub(crate) punch_port_map: Arc<crate::port_mapping::session::Counters>,
     /// Merged event receiver for consuming events. `None` either because the
     /// node was built with `without_events()`, or because
     /// `take_event_receiver()` already handed it out.
@@ -1832,6 +1835,7 @@ impl ReticulumNode {
             max_assembled_resource_size: segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             metrics_baseline: Mutex::default(),
             direct_link: crate::direct_link::DirectLinkSettings::default(),
+            punch_port_map: Arc::default(),
             event_rx,
             run: Mutex::new(lifecycle::RunState::new(action_dispatch_tx)),
             corrupt_every,
@@ -2390,6 +2394,7 @@ impl ReticulumNode {
         let max_assembled_resource_size = self.max_assembled_resource_size;
         let plane_counters = Arc::clone(&self.plane_counters);
         let direct_link = self.direct_link.clone();
+        let punch_port_map = Arc::clone(&self.punch_port_map);
 
         // Spawn the runner
         let runner_handle = tokio::spawn(async move {
@@ -2431,6 +2436,7 @@ impl ReticulumNode {
                 max_assembled_resource_size,
                 plane_counters,
                 direct_link,
+                punch_port_map,
             )
             .await;
         });
@@ -3545,6 +3551,13 @@ impl ReticulumNode {
     }
 
     /// Get the node's identity hash (16 bytes)
+    /// +ciris (gap 1): punch port mapping's counters (see
+    /// [`crate::port_mapping::PunchPortMapStats`]). `enabled` says whether
+    /// the running run maps; the rest count since the node was built.
+    pub fn punch_port_mapping_stats(&self) -> crate::port_mapping::PunchPortMapStats {
+        self.punch_port_map.snapshot()
+    }
+
     pub fn identity_hash(&self) -> [u8; 16] {
         *self.inner.lock_recover().identity().hash()
     }
@@ -5183,6 +5196,7 @@ async fn run_event_loop(
     max_assembled_resource_size: usize,
     plane_counters: Arc<PlaneCounters>,
     direct_link: crate::direct_link::DirectLinkSettings,
+    punch_port_map: Arc<crate::port_mapping::session::Counters>,
 ) {
     // A slot rather than the bare box: a panicking hook is detached from
     // inside its own call frame, several `dispatch_output` frames down from
@@ -5230,6 +5244,12 @@ async fn run_event_loop(
     let (direct_outcome_tx, mut direct_outcome_rx) =
         mpsc::channel::<crate::direct_link::Outcome>(64);
     let mut direct_links = crate::direct_link::DirectLinkRuntime::new(direct_outcome_tx);
+    // +ciris (gap 1): punch port mapping, when the host turned it on.
+    direct_links.set_port_map_counters(punch_port_map);
+    if direct_link_active {
+        let identity_hash = *inner.lock_recover().identity().hash();
+        direct_links.set_port_mapping(direct_link.punch_port_mapping, &identity_hash);
+    }
     direct_links.set_second_observer(
         direct_link
             .facilitator2
@@ -5683,8 +5703,11 @@ async fn run_event_loop(
                         evidence,
                         class,
                         second_answered,
+                        reachable,
                     } => {
                         direct_links.note_birthday(session, evidence);
+                        // +ciris (gap 1): before the REQUEST or READY goes.
+                        inner.lock_recover().note_direct_link_reachable(&session, reachable);
                         let findings = leviculum_core::direct_link::ProbeFindings {
                             mapping: class,
                             evidence,
@@ -6246,6 +6269,9 @@ async fn run_event_loop(
                     // carrier holds peer-visible connection state (BLE links)
                     // closes it now, while the runtime still polls its task.
                     teardown_carriers_on_shutdown(&mut registry).await;
+                    // +ciris (gap 1): delete every router mapping this run
+                    // holds, bounded, while the runtime still runs.
+                    direct_links.release_port_mappings().await;
                     // Join any in-flight storage flush before breaking: stop()
                     // begins the shutdown flush the moment the runner joins,
                     // and an unjoined background write could rename an older
@@ -11834,6 +11860,7 @@ mod tests {
             segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             Arc::new(PlaneCounters::default()),
             crate::direct_link::DirectLinkSettings::default(),
+            Arc::default(),
         ));
 
         FlushLoopHarness {

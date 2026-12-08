@@ -130,6 +130,10 @@ pub mod direct_link;
 /// The per-node egress scheduler (+ciris). Declared last so the fork moves
 /// no line an upstream citation points at.
 pub mod egress;
+/// Router port mapping for the direct-link punch (+ciris, gap 1, on
+/// leviculum#101's clients). Declared last so the fork moves no line an
+/// upstream citation points at.
+pub mod port_mapping;
 pub use egress::{
     EgressClass, EgressClassCounters, EgressClassDepth, EgressDepth, EgressFloor, EgressStats,
     MediaKind,

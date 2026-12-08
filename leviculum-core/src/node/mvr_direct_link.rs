@@ -1448,6 +1448,8 @@ fn a_session_id_in_use_on_another_link_is_refused() {
         initiator_birthday: false,
         initiator_nominates: false,
         nomination_secret: None,
+        initiator_reachable: None,
+        initiator_reverses: false,
     };
     let now = crate::traits::Clock::now_ms(pair.a.transport.clock());
     assert!(pair
@@ -1692,6 +1694,8 @@ fn a_peer_cannot_propose_again_inside_the_cooldown() {
         initiator_birthday: false,
         initiator_nominates: false,
         nomination_secret: None,
+        initiator_reachable: None,
+        initiator_reverses: false,
     };
     pair.a.transport.clock().advance(1_000);
     pair.b.transport.clock().advance(1_000);
@@ -2462,6 +2466,8 @@ fn a_session_already_punching_stays_busy() {
         initiator_birthday: false,
         initiator_nominates: false,
         nomination_secret: None,
+        initiator_reachable: None,
+        initiator_reverses: false,
     };
     pair.b.transport.clock().advance(1_000);
     pair.a.transport.clock().advance(1_000);
@@ -2532,6 +2538,8 @@ fn an_old_style_link_initiators_busy_finds_the_responder_already_yielded() {
         initiator_birthday: false,
         initiator_nominates: false,
         nomination_secret: None,
+        initiator_reachable: None,
+        initiator_reverses: false,
     };
     let busy = crate::direct_link::Signal::Reject {
         session: b_session,
@@ -3068,6 +3076,7 @@ fn the_closing_event_carries_the_punch_counts() {
         knocks: 7,
         sprayed_ports: 5,
         birthday_sockets: 3,
+        ..Default::default()
     };
     // Success: A counted, B did not.
     let mut pair = Pair::new();

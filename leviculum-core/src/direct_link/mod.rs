@@ -34,7 +34,7 @@ pub const DIRECT_LINK_MTU: u32 = 1400;
 pub mod session;
 pub mod wire;
 
-pub use session::{Failure, Phase, Role, Session, Step};
+pub use session::{Failure, Phase, Reversal, Role, Session, Step};
 pub use wire::{ProbeProtocol, SessionId, Signal};
 
 /// +ciris: the probe's classes and the punch's counts, for the host. Declared

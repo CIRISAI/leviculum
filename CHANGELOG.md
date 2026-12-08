@@ -11,6 +11,36 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+### Added
+
+- Punch port mapping and connection reversal (NAT gap 1; leviculum#101,
+  leviculum#112 item 3; STRATEGY.md rows R5 and R3b). Off by default:
+  `[reticulum] punch_port_mapping = yes`, or
+  `DirectLinkSettings::punch_port_mapping`. Design and limits:
+  docs/src/concepts/punch-port-mapping.md.
+  - Each direct-link session asks the router to forward a UDP port to its
+    session socket while the socket probes the facilitator: PCP, then
+    NAT-PMP, then UPnP-IGD (#101's clients, IPv4 only), with the method
+    that worked first next time and a silent one skipped for 10 minutes.
+    The mapping is renewed at half-life while the punch and then the
+    direct interface use the socket, deleted when either ends and on a
+    clean stop; a crash's UPnP leftovers are deleted when the gateway is
+    next found. A router behind another NAT is detected and its mapping
+    deleted.
+  - Wire: REQUEST and READY carry `"m"` (the session socket's reachable
+    address: the mapping, or its own address on no NAT; only with the
+    switch on) and `"w"` (reversal understood; every build). Older peers
+    skip both.
+  - The peer's `"m"` is punched first. With `"w"` from both ends the
+    reachable end listens (`core::direct_link::Reversal`): for
+    `max(600 ms, 2 x RTT)`, capped at 3 s, it punches only sources it
+    heard from and escalates no sooner; then it punches as before. Both
+    reachable: the initiator dials.
+  - `ReticulumNode::punch_port_mapping_stats` (`port_mapping::PunchPortMapStats`)
+    and `PunchCounts::{path_on_reachable, reversal_heard_in_hold}`. No
+    address at info or above.
+  - New default cargo feature `port-mapping` (crab_nat, igd-next).
+
 ## [0.34.0+ciris.5] — CIRIS fork
 
 ### Added
