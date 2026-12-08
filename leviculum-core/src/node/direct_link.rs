@@ -826,7 +826,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         s.set_own_birthday(birthday);
                         s.probed_with_candidates(addr, local, predicted, now_ms)
                     }
-                    None => s.probe_failed(),
+                    // +ciris (leviculum#121, S14): a silent facilitator
+                    // ends only the rows that need a reflexive address;
+                    // with global IPv6 on both ends the session goes on.
+                    None => {
+                        s.set_own_birthday(false);
+                        s.probe_silent(local, now_ms)
+                    }
                 },
                 None => Vec::new(),
             };

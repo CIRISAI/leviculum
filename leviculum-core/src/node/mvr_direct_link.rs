@@ -3093,3 +3093,91 @@ fn the_closing_event_carries_the_punch_counts() {
         NodeEvent::DirectLinkFailed { punch, .. } if *punch == counts
     )));
 }
+
+/// +ciris (leviculum#121; the strategy model's `fac-silent-a-v6` row): the
+/// facilitator answers neither end, and both have global IPv6. Today's code
+/// ended the session at the first silent probe. Now each end goes on with
+/// its IPv6 host address in place of a reflexive one, both punch IPv6 only,
+/// and the link moves onto the direct path.
+#[test]
+fn a_silent_facilitator_with_v6_on_both_ends_still_goes_direct() {
+    let a_v6: SocketAddr = "[2001:db8:a::1]:40001".parse().unwrap();
+    let b_v6: SocketAddr = "[2001:db8:b::1]:50002".parse().unwrap();
+    let a_lan: SocketAddr = "192.0.2.50:40001".parse().unwrap();
+    let b_lan: SocketAddr = "192.0.2.60:50002".parse().unwrap();
+
+    let mut pair = Pair::new();
+    pair.configure(DirectLinkPolicy::AcceptAll);
+    pair.propose();
+    let session = only_probe(&pair.a.take_direct_link_jobs());
+
+    // A's probe gets no answer; its REQUEST still goes out.
+    let out = pair
+        .a
+        .direct_link_probed_with_local(&session, None, std::vec![a_lan, a_v6]);
+    assert!(
+        !out.events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::DirectLinkFailed { .. })),
+        "a silent facilitator no longer ends the session"
+    );
+    pair.pump_from_a(packets(&out));
+    assert_eq!(only_probe(&pair.b.take_direct_link_jobs()), session);
+
+    // B's probe gets no answer either.
+    let out = pair
+        .b
+        .direct_link_probed_with_local(&session, None, std::vec![b_v6, b_lan]);
+    let (b_session, b_peer, _) = only_punch(&pair.b.take_direct_link_jobs());
+    pair.pump_from_b(packets(&out));
+    let (a_session, a_peer, _) = only_punch(&pair.a.take_direct_link_jobs());
+    assert_eq!((a_session, b_session), (session, session));
+    assert_eq!(a_peer, b_v6, "A punches B's IPv6 host address");
+    assert_eq!(b_peer, a_v6, "B punches A's IPv6 host address");
+
+    let a_direct = add_iface(&mut pair.a, "A_direct");
+    let b_direct = add_iface(&mut pair.b, "B_direct");
+    punch_both(&mut pair, &session, a_direct, b_direct);
+    assert_eq!(pair.a.direct_link_interface(&pair.link), Some(a_direct));
+    assert_eq!(pair.b.direct_link_interface(&pair.link), Some(b_direct));
+}
+
+/// +ciris (leviculum#121): the facilitator is silent for A, and B has no
+/// IPv6. B refuses, as it did before, and both sessions end. The link stays
+/// on the relay.
+#[test]
+fn a_silent_facilitator_without_v6_on_the_peer_stays_relayed() {
+    let a_v6: SocketAddr = "[2001:db8:a::1]:40001".parse().unwrap();
+    let mut pair = Pair::new();
+    pair.configure(DirectLinkPolicy::AcceptAll);
+    pair.propose();
+    let session = only_probe(&pair.a.take_direct_link_jobs());
+    let out = pair
+        .a
+        .direct_link_probed_with_local(&session, None, std::vec![a_v6]);
+    pair.pump_from_a(packets(&out));
+    assert_eq!(only_probe(&pair.b.take_direct_link_jobs()), session);
+    // B's probe answers, but all B has is IPv4: it punches A's IPv6 (B
+    // cannot know it has no route). A, holding no reflexive address, finds
+    // nothing of B's to punch and refuses.
+    let out = pair.b.direct_link_probed(&session, Some(b_public()));
+    let _ = pair.b.take_direct_link_jobs();
+    pair.pump_from_b(packets(&out));
+    assert!(
+        !pair
+            .a
+            .take_direct_link_jobs()
+            .iter()
+            .any(|j| matches!(j, DirectLinkJob::Punch { .. })),
+        "A never punches B's reflexive IPv4 address"
+    );
+    assert!(pair.a_events.iter().any(|e| matches!(
+        e,
+        NodeEvent::DirectLinkFailed {
+            failure: Failure::ProbeFailed,
+            ..
+        }
+    )));
+    assert_eq!(pair.a.direct_link_interface(&pair.link), None);
+    assert_eq!(pair.b.direct_link_interface(&pair.link), None);
+}

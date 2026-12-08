@@ -1092,6 +1092,57 @@ pub(crate) const SPRAY_PER_TICK: usize = 32;
 /// acked, for nominations; a punch has at most PUNCH_TARGETS_MAX targets.
 const ACKED_SOURCES_MAX: usize = wire::PUNCH_TARGETS_MAX;
 
+/// +ciris (leviculum#121, #112 item 7): a punch target's priority, lowest
+/// first. IPv6 first, then an IPv4 host address (private, shared or
+/// link-local), then a reflexive one (RFC 8445 §5.1.2 host first; RFC 8305
+/// IPv6 first). Each round sends in this order, and an initiator under
+/// nomination prefers the lowest rank among the pairs it has proven.
+pub(crate) fn target_rank(addr: &SocketAddr) -> u8 {
+    match canonical(*addr).ip() {
+        IpAddr::V6(_) => 0,
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            // 100.64.0.0/10, the carrier side of a CGN (RFC 6598).
+            let shared = o[0] == 100 && (o[1] & 0xc0) == 64;
+            if ip.is_private() || ip.is_link_local() || ip.is_loopback() || shared {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// +ciris (leviculum#121): how long an initiator under nomination, having
+/// proven an IPv4 pair, waits for an IPv6 pair it has punched before it
+/// nominates the IPv4 one. RFC 8305's recommended Connection Attempt Delay.
+pub(crate) const V6_FIRST_DELAY: Duration = Duration::from_millis(250);
+
+/// +ciris (leviculum#121): the pair an initiator under nomination settles
+/// on now, or `None` to keep waiting. That is the best-ranked pair it has
+/// heard and acked ([`target_rank`]). If that pair is not IPv6 while an
+/// IPv6 target was punched, it waits up to [`V6_FIRST_DELAY`], starting
+/// from the first proven pair, and never past `latest`.
+fn initiator_choice(
+    acked: &[SocketAddr],
+    heard: &[SocketAddr],
+    punched: &[SocketAddr],
+    wait_until: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    latest: tokio::time::Instant,
+) -> Option<SocketAddr> {
+    let best = acked
+        .iter()
+        .filter(|a| heard.contains(a))
+        .min_by_key(|a| target_rank(a))
+        .copied()?;
+    if target_rank(&best) == 0 || !punched.iter().any(|t| target_rank(t) == 0) {
+        return Some(best);
+    }
+    let until = *wait_until.get_or_insert_with(|| (now + V6_FIRST_DELAY).min(latest));
+    (now >= until).then_some(best)
+}
+
 /// +ciris (review 6 finding 7): remember `src` as a source this socket
 /// acked, at most [`ACKED_SOURCES_MAX`]. The list is what a nomination is
 /// taken from, and an observer holding the cleartext token could fill it
@@ -1606,6 +1657,8 @@ async fn punch_inner(
     // +ciris (pair agreement): the initiator's settled pair, being
     // nominated until the responder acks a nomination on it.
     let mut nominating: Option<SocketAddr> = None;
+    // +ciris (leviculum#121): while the initiator waits for an IPv6 pair.
+    let mut v6_wait: Option<tokio::time::Instant> = None;
     // +ciris (review pass 5, item 2): sources whose punch this socket has
     // acked, the only ones a nomination is taken from.
     let mut acked_sources: Vec<SocketAddr> = Vec::new();
@@ -1664,6 +1717,23 @@ async fn punch_inner(
                     }
                 }
                 counter = counter.wrapping_add(1);
+                // +ciris (leviculum#121): a v6 wait that ran out settles
+                // on the proven pair; the block below nominates it.
+                if nominating.is_none() && nomination == Some(Role::Initiator) && v6_wait.is_some() {
+                    let now = tokio::time::Instant::now();
+                    if let Some(path) = initiator_choice(
+                        &acked,
+                        &heard,
+                        &punched,
+                        &mut v6_wait,
+                        now,
+                        deadline.checked_sub(PUNCH_INTERVAL).unwrap_or(now),
+                    ) {
+                        diag.path = Some(path);
+                        nominating = Some(path);
+                        deadline = deadline.max(now + NOMINATION_GRACE);
+                    }
+                }
                 if let Some(path) = nominating {
                     // +ciris (pair agreement): only the settled pair, each
                     // punch on it a nomination, until one is acked.
@@ -1675,7 +1745,10 @@ async fn punch_inner(
                     diag.nominations += 1;
                     continue;
                 }
-                for (index, target) in targets.iter().enumerate() {
+                // +ciris (leviculum#121): IPv6, then host, then reflexive.
+                let mut order: Vec<usize> = (0..targets.len()).collect();
+                order.sort_by_key(|&i| target_rank(&targets[i]));
+                for (index, target) in order.into_iter().map(|i| (i, &targets[i])) {
                     let frame = wire::punch_frame(
                         PunchKind::Punch,
                         session,
@@ -1839,7 +1912,22 @@ async fn punch_inner(
                 if nominating.is_some() || nomination == Some(Role::Responder) {
                     continue;
                 }
-                if let Some(path) = acked.iter().find(|a| heard.contains(a)).copied() {
+                // +ciris (leviculum#121): the initiator under nomination
+                // takes the best-ranked proven pair, IPv6 first.
+                let choice = if nomination == Some(Role::Initiator) {
+                    let now = tokio::time::Instant::now();
+                    initiator_choice(
+                        &acked,
+                        &heard,
+                        &punched,
+                        &mut v6_wait,
+                        now,
+                        deadline.checked_sub(PUNCH_INTERVAL).unwrap_or(now),
+                    )
+                } else {
+                    acked.iter().find(|a| heard.contains(a)).copied()
+                };
+                if let Some(path) = choice {
                     diag.path = Some(path);
                     if nomination == Some(Role::Initiator) {
                         // Nominate at once, then every tick until acked.
@@ -2727,12 +2815,16 @@ fn alloc_targets(peer: SocketAddr, alternates: &[SocketAddr]) -> Vec<SocketAddr>
     targets
 }
 
-/// +ciris — this socket's host candidates, on its port: the local IPv4
-/// address the OS would send from toward `server`, and, on a dual-stack
-/// socket, the global IPv6 address it would send from toward the IPv6
-/// internet. Each is learned by connecting a throwaway UDP socket, which
+/// +ciris — this socket's host candidates, on its port: on a dual-stack
+/// socket the global IPv6 address the OS would send from toward the IPv6
+/// internet, then the local IPv4 address it would send from toward
+/// `server`. Each is learned by connecting a throwaway UDP socket, which
 /// sends nothing. Unspecified, loopback and non-global IPv6 addresses are
 /// left out: no peer on another host can reach them.
+///
+/// +ciris (leviculum#121, #112 item 7): after those, one address per
+/// family from each OTHER interface, so a multi-homed host is not offered
+/// on its default route alone. See [`host_candidates_from`].
 fn host_candidates(socket: &UdpSocket, server: SocketAddr) -> Vec<SocketAddr> {
     let Ok(local) = socket.local_addr() else {
         return Vec::new();
@@ -2742,23 +2834,117 @@ fn host_candidates(socket: &UdpSocket, server: SocketAddr) -> Vec<SocketAddr> {
         probe.connect(toward).ok()?;
         Some(probe.local_addr().ok()?.ip())
     };
-    let mut out = Vec::new();
     let v4_bind = SocketAddr::from(([0, 0, 0, 0], 0));
-    if let Some(ip) = route(v4_bind, canonical(server)).filter(|ip| ip.is_ipv4()) {
-        if !ip.is_unspecified() && !ip.is_loopback() {
-            out.push(SocketAddr::new(ip, local.port()));
-        }
-    }
-    if local.is_ipv6() {
+    let route_v4 = route(v4_bind, canonical(server)).and_then(|ip| match ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    });
+    let route_v6 = if local.is_ipv6() {
         // A public resolver's address; only the route to it is looked up.
         let v6_internet: SocketAddr = "[2001:4860:4860::8888]:53".parse().expect("literal");
         let v6_bind = SocketAddr::from(([0u16; 8], 0));
-        if let Some(std::net::IpAddr::V6(ip)) = route(v6_bind, v6_internet) {
-            if leviculum_core::direct_link::session::is_global_v6(&ip) {
-                out.push(SocketAddr::new(ip.into(), local.port()));
+        match route(v6_bind, v6_internet) {
+            Some(IpAddr::V6(ip)) => Some(ip),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let interfaces: Vec<(String, IpAddr)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| {
+            let ip = i.ip();
+            (i.name, ip)
+        })
+        .collect();
+    host_candidates_from(
+        local.port(),
+        local.is_ipv6(),
+        route_v4,
+        route_v6,
+        &interfaces,
+    )
+}
+
+/// +ciris (leviculum#121, #112 item 7) — the host candidates on `port`,
+/// IPv6 first (RFC 8305, RFC 8445 §5.1.2), at most
+/// [`wire::MAX_LOCAL_CANDIDATES`]:
+/// 1. the default route's global IPv6 address (`dual` sockets only);
+/// 2. the default route's IPv4 address;
+/// 3. one global IPv6 address from each other interface (`dual` only);
+/// 4. one IPv4 address from each other interface.
+///
+/// Only one address per family is taken from each interface. An interface
+/// holding the route's IPv6 address offers no other, so its stable address
+/// is not sent beside the temporary one the OS chose. Loopback,
+/// unspecified and non-global IPv6 addresses are left out, and from the
+/// other interfaces link-local, multicast and broadcast IPv4 too. Each
+/// candidate goes only to the consented peer of one session
+/// and is never stored.
+pub(crate) fn host_candidates_from(
+    port: u16,
+    dual: bool,
+    route_v4: Option<std::net::Ipv4Addr>,
+    route_v6: Option<std::net::Ipv6Addr>,
+    interfaces: &[(String, IpAddr)],
+) -> Vec<SocketAddr> {
+    use leviculum_core::direct_link::session::is_global_v6;
+    let v4_ok = |ip: &std::net::Ipv4Addr| {
+        !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+    };
+    // The route's own address as before: only unspecified and loopback
+    // are left out (a link-local one may be all two hosts on one LAN have).
+    let route_v4 = route_v4.filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+    let route_v6 = route_v6.filter(|ip| dual && is_global_v6(ip));
+    let iface_of = |ip: IpAddr| {
+        interfaces
+            .iter()
+            .find(|(_, a)| *a == ip)
+            .map(|(n, _)| n.as_str())
+    };
+    let v4_iface = route_v4.and_then(|ip| iface_of(ip.into()));
+    let v6_iface = route_v6.and_then(|ip| iface_of(ip.into()));
+
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let push = |out: &mut Vec<SocketAddr>, ip: IpAddr| {
+        let a = SocketAddr::new(ip, port);
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+    if let Some(ip) = route_v6 {
+        push(&mut out, ip.into());
+    }
+    if let Some(ip) = route_v4 {
+        push(&mut out, ip.into());
+    }
+    // Interfaces in the order the OS lists them, each once per family.
+    let mut seen_v6: Vec<&str> = v6_iface.into_iter().collect();
+    let mut seen_v4: Vec<&str> = v4_iface.into_iter().collect();
+    if dual {
+        for (name, ip) in interfaces {
+            if let IpAddr::V6(v6) = ip {
+                if is_global_v6(v6) && !seen_v6.contains(&name.as_str()) {
+                    seen_v6.push(name);
+                    push(&mut out, *ip);
+                }
             }
         }
     }
+    for (name, ip) in interfaces {
+        if let IpAddr::V4(v4) = ip {
+            if v4_ok(v4) && !seen_v4.contains(&name.as_str()) {
+                seen_v4.push(name);
+                push(&mut out, *ip);
+            }
+        }
+    }
+    out.truncate(wire::MAX_LOCAL_CANDIDATES);
     out
 }
 
@@ -3132,6 +3318,20 @@ impl DirectLinkRuntime {
             // "q" and no two-observer "b", but the READY is in time.
             let late = probe_start.elapsed() > DISCOVERY_EXTRAS_UNTIL;
             let local = host_candidates(&socket, server);
+            if public.is_none() {
+                // +ciris (leviculum#121, S14): families only, no address.
+                let v6 = local
+                    .iter()
+                    .filter(|a| match a.ip() {
+                        IpAddr::V6(ip) => leviculum_core::direct_link::session::is_global_v6(&ip),
+                        IpAddr::V4(_) => false,
+                    })
+                    .count();
+                tracing::info!(
+                    host_v6 = v6,
+                    "direct link: no reflexive address; the session goes on over IPv6 only if both ends have global IPv6"
+                );
+            }
             // +ciris (review item 6): the same session socket toward a second
             // observer (the facilitator's second probe port, or one the
             // operator configured); never a third party chosen here. Only
@@ -5750,6 +5950,255 @@ mod tests {
             (false, EdmEvidence::None, NatClass::Unknown, false),
             "late: no steps were measured"
         );
+        drop(silent);
+    }
+
+    // +ciris (leviculum#121): IPv6 continuation and candidate priority.
+
+    #[test]
+    fn host_candidates_put_v6_first_and_take_one_per_interface() {
+        let v6 = |s: &str| -> std::net::Ipv6Addr { s.parse().unwrap() };
+        let v4 = |s: &str| -> std::net::Ipv4Addr { s.parse().unwrap() };
+        let ifaces: Vec<(String, IpAddr)> = vec![
+            ("lo".into(), IpAddr::from(v4("127.0.0.1"))),
+            ("lo".into(), IpAddr::from(v6("::1"))),
+            ("wlan".into(), IpAddr::from(v4("192.0.2.10"))),
+            // The stable address on the route's interface: never offered
+            // beside the temporary one the OS chose.
+            ("wlan".into(), IpAddr::from(v6("2001:db8:1::aaaa"))),
+            ("wlan".into(), IpAddr::from(v6("2001:db8:1::1"))),
+            ("wlan".into(), IpAddr::from(v6("fe80::1"))),
+            ("eth".into(), IpAddr::from(v4("169.254.3.3"))),
+            ("eth".into(), IpAddr::from(v4("192.0.2.20"))),
+            ("eth".into(), IpAddr::from(v6("2001:db8:2::1"))),
+            ("eth".into(), IpAddr::from(v6("2001:db8:2::2"))),
+            ("wwan".into(), IpAddr::from(v6("2001:db8:3::1"))),
+        ];
+        let got = host_candidates_from(
+            4000,
+            true,
+            Some(v4("192.0.2.10")),
+            Some(v6("2001:db8:1::1")),
+            &ifaces,
+        );
+        let want: Vec<SocketAddr> = [
+            "[2001:db8:1::1]:4000",
+            "192.0.2.10:4000",
+            "[2001:db8:2::1]:4000",
+            "[2001:db8:3::1]:4000",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        assert_eq!(
+            got, want,
+            "route v6, route v4, then one v6 per other interface, capped"
+        );
+        assert_eq!(got.len(), wire::MAX_LOCAL_CANDIDATES);
+
+        // Room left: other interfaces' IPv4 follow, link-local never.
+        let got = host_candidates_from(4000, true, Some(v4("192.0.2.10")), None, &ifaces[..9]);
+        assert_eq!(
+            got,
+            [
+                "192.0.2.10:4000",
+                "[2001:db8:1::aaaa]:4000",
+                "[2001:db8:2::1]:4000",
+                "192.0.2.20:4000"
+            ]
+            .iter()
+            .map(|a| a.parse::<SocketAddr>().unwrap())
+            .collect::<Vec<_>>()
+        );
+
+        // An IPv4-only socket offers no IPv6 at all.
+        let got = host_candidates_from(
+            4000,
+            false,
+            Some(v4("192.0.2.10")),
+            Some(v6("2001:db8:1::1")),
+            &ifaces,
+        );
+        assert!(got.iter().all(|a| a.is_ipv4()), "{got:?}");
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn targets_rank_v6_then_host_then_reflexive() {
+        let r = |s: &str| target_rank(&s.parse().unwrap());
+        assert_eq!(r("[2001:db8::1]:1"), 0);
+        assert_eq!(
+            r("[::ffff:192.0.2.1]:1"),
+            2,
+            "a mapped IPv4 address ranks as IPv4"
+        );
+        assert_eq!(r("10.1.2.3:1"), 1);
+        assert_eq!(r("100.64.1.1:1"), 1, "the carrier side of a CGN");
+        assert_eq!(r("192.0.2.1:1"), 2);
+        assert_eq!(r("198.51.100.1:1"), 2);
+    }
+
+    #[test]
+    fn the_initiator_waits_briefly_for_a_v6_pair() {
+        let v4: SocketAddr = "198.51.100.1:1".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let t0 = tokio::time::Instant::now();
+        let latest = t0 + Duration::from_secs(10);
+        // v4 proven, v6 punched but not yet proven: wait.
+        let mut wait = None;
+        assert_eq!(
+            initiator_choice(&[v4], &[v4], &[v4, v6], &mut wait, t0, latest),
+            None
+        );
+        assert_eq!(wait, Some(t0 + V6_FIRST_DELAY));
+        // v6 proves within the delay: it wins.
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(
+            initiator_choice(&[v4, v6], &[v4, v6], &[v4, v6], &mut wait, t1, latest),
+            Some(v6)
+        );
+        // It never does: v4 once the delay is out, and the delay never
+        // passes `latest`.
+        let mut wait = None;
+        assert_eq!(
+            initiator_choice(&[v4], &[v4], &[v4, v6], &mut wait, t0, latest),
+            None
+        );
+        assert_eq!(
+            initiator_choice(
+                &[v4],
+                &[v4],
+                &[v4, v6],
+                &mut wait,
+                t0 + V6_FIRST_DELAY,
+                latest
+            ),
+            Some(v4)
+        );
+        let mut wait = None;
+        let soon = t0 + Duration::from_millis(50);
+        assert_eq!(
+            initiator_choice(&[v4], &[v4], &[v4, v6], &mut wait, t0, soon),
+            None
+        );
+        assert_eq!(wait, Some(soon));
+        // No v6 target was punched (no route): no wait at all.
+        let mut wait = None;
+        assert_eq!(
+            initiator_choice(&[v4], &[v4], &[v4], &mut wait, t0, latest),
+            Some(v4)
+        );
+        assert_eq!(wait, None);
+    }
+
+    /// A dual-stack pair where both families pass and A lists IPv4 first:
+    /// under nomination both ends settle on the IPv6 pair.
+    #[tokio::test]
+    async fn a_dual_stack_pair_with_both_families_open_settles_on_v6() {
+        let dual = || async {
+            let s = bind_session_socket("127.0.0.1:1".parse().unwrap()).ok()?;
+            let s = UdpSocket::from_std(s).ok()?;
+            s.local_addr().ok()?.is_ipv6().then_some(s)
+        };
+        let (Some(a), Some(b)) = (dual().await, dual().await) else {
+            return; // no dual-stack sockets on this host
+        };
+        let (pa, pb) = (
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        );
+        let v4 = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+        let v6 = |p: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], p));
+        let Some(r6) = PathRelay::new("[::1]:0", v6(pa), v6(pb), None, None).await else {
+            return; // no IPv6 loopback
+        };
+        let r4 = PathRelay::new("127.0.0.1:0", v4(pa), v4(pb), None, None)
+            .await
+            .unwrap();
+        let a_targets = [r4.to_b, r6.to_b];
+        let b_targets = [r4.to_a, r6.to_a];
+        let (ga, gb) = punch_over(&a, &b, &a_targets, &b_targets, true, [0x62; 16]).await;
+        assert_eq!(
+            (ga, gb),
+            (Some(r6.to_b), Some(r6.to_a)),
+            "one pair, the IPv6 one"
+        );
+    }
+
+    /// The model's `fac-silent-a-v6` row at the socket level, both ends
+    /// silent: the facilitator never answers, so each probe reports no
+    /// reflexive address. The session socket stays with the session, and
+    /// the punch from it over IPv6 alone (the targets `probe_silent` hands
+    /// out) completes on both ends under nomination.
+    #[tokio::test]
+    async fn after_a_silent_facilitator_the_session_socket_punches_over_v6() {
+        let silent = loopback().await;
+        let server = silent.local_addr().unwrap();
+        // One session on one link, seen from its two ends.
+        let session = [0x71u8; 16];
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (mut rt_a, mut rt_b) = (DirectLinkRuntime::new(tx_a), DirectLinkRuntime::new(tx_b));
+        for rt in [&mut rt_a, &mut rt_b] {
+            rt.run(DirectLinkJob::Probe {
+                session,
+                server,
+                protocol: ProbeProtocol::Rnsp,
+            });
+        }
+        for rx in [&mut rx_a, &mut rx_b] {
+            match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                Ok(Some(Outcome::Probed { public: None, .. })) => {}
+                other => panic!("expected a silent probe, got {other:?}"),
+            }
+        }
+        let addr = |rt: &DirectLinkRuntime| rt.sockets.get(&session).unwrap().local_addr().unwrap();
+        let (a_addr, b_addr) = (addr(&rt_a), addr(&rt_b));
+        if !a_addr.is_ipv6() || UdpSocket::bind("[::1]:0").await.is_err() {
+            return; // no dual-stack socket or no IPv6 loopback on this host
+        }
+        let v6 = |p: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], p));
+        let token = [0x5Au8; 32];
+        let plan = |role| PunchJobPlan {
+            spray: false,
+            escalate: false,
+            link: [0x73; 16],
+            identity: None,
+            escalated_window: false,
+            nomination: Some(role),
+            nomination_secret: Some(wire::NominationSecret(
+                [0x4Eu8; wire::NOMINATION_SECRET_LEN],
+            )),
+        };
+        rt_a.start_punch(
+            session,
+            v6(b_addr.port()),
+            Vec::new(),
+            Vec::new(),
+            token,
+            Duration::ZERO,
+            plan(Role::Initiator),
+        );
+        rt_b.start_punch(
+            session,
+            v6(a_addr.port()),
+            Vec::new(),
+            Vec::new(),
+            token,
+            Duration::ZERO,
+            plan(Role::Responder),
+        );
+        for (rx, want) in [
+            (&mut rx_a, v6(b_addr.port())),
+            (&mut rx_b, v6(a_addr.port())),
+        ] {
+            match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                Ok(Some(Outcome::Punched { peer, .. })) => {
+                    assert_eq!(peer, Some(want), "punched through over IPv6");
+                }
+                other => panic!("no punch outcome: {other:?}"),
+            }
+        }
         drop(silent);
     }
 }

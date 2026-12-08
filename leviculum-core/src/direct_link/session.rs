@@ -175,6 +175,36 @@ pub fn is_global_v6(ip: &core::net::Ipv6Addr) -> bool {
     ip.segments()[0] & 0xe000 == 0x2000
 }
 
+/// +ciris (leviculum#121, S14) — `addr` is a global IPv6 candidate with a
+/// port: one a peer elsewhere can punch with no reflexive address at all.
+fn is_global_v6_candidate(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        core::net::IpAddr::V6(ip) => is_global_v6(&ip) && addr.port() != 0,
+        core::net::IpAddr::V4(_) => false,
+    }
+}
+
+/// +ciris (leviculum#121, R2) — the punch targets of a session that has no
+/// reflexive address: the peer's global IPv6 candidates only, its
+/// advertised address first when that is one. `None` when the peer has
+/// none, so there is nothing to punch without the facilitator.
+fn v6_only_targets(
+    peer_public: SocketAddr,
+    peer_local: &[SocketAddr],
+) -> Option<(SocketAddr, Vec<SocketAddr>)> {
+    let mut all: Vec<SocketAddr> = Vec::new();
+    for a in core::iter::once(&peer_public).chain(peer_local) {
+        if is_global_v6_candidate(a) && !all.contains(a) {
+            all.push(*a);
+        }
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let peer = all.remove(0);
+    Some((peer, all))
+}
+
 /// Something the caller must do for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -262,6 +292,11 @@ pub struct Session {
     /// +ciris (pair agreement): the nomination secret, the initiator's own
     /// or the one its REQUEST carried; nomination needs it.
     nomination_secret: Option<super::wire::NominationSecret>,
+    /// +ciris (leviculum#121, S14): the facilitator did not answer this
+    /// node, which goes on with its global IPv6 host candidate as its
+    /// address. Only the peer's global IPv6 candidates are punched (R2):
+    /// every row that needs a reflexive address drops out.
+    v6_only: bool,
 }
 
 impl Session {
@@ -294,6 +329,7 @@ impl Session {
             own_predicted: false,
             nominate: true,
             nomination_secret: None,
+            v6_only: false,
         };
         let steps = alloc::vec![Step::Probe {
             server: facilitator,
@@ -339,6 +375,7 @@ impl Session {
             // Agreed only if the REQUEST offered it: see `set_nominate`.
             nominate: false,
             nomination_secret: None,
+            v6_only: false,
         };
         let steps = alloc::vec![
             Step::Send(Signal::Accept { session: id }),
@@ -553,9 +590,18 @@ impl Session {
                 let Some(peer) = self.peer_public else {
                     return alloc::vec![Step::Failed(Failure::Timeout)];
                 };
+                let (peer, alternates, knock) = if self.v6_only {
+                    // `probe_silent` checked the peer has one.
+                    let Some((peer, alternates)) = v6_only_targets(peer, &self.peer_local) else {
+                        return self.probe_failed();
+                    };
+                    (peer, alternates, Vec::new())
+                } else {
+                    let alternates = same_nat_alternates(public, peer, &self.peer_local);
+                    let knock = predicted_targets(&alternates, peer, &self.peer_predicted);
+                    (peer, alternates, knock)
+                };
                 self.enter(Phase::Punching, now_ms);
-                let alternates = same_nat_alternates(public, peer, &self.peer_local);
-                let knock = predicted_targets(&alternates, peer, &self.peer_predicted);
                 alloc::vec![
                     Step::Send(Signal::Ready {
                         session: self.id,
@@ -571,13 +617,56 @@ impl Session {
                         peer,
                         alternates,
                         predicted: knock,
-                        spray: self.peer_birthday,
+                        spray: self.peer_birthday && !self.v6_only,
                         escalated_window: self.escalated_window(),
                         nomination: self.nomination(),
                     },
                 ]
             }
         }
+    }
+
+    /// +ciris (leviculum#121, S14) — the probe got no answer, and this
+    /// node's host candidates are `local`. A silent facilitator removes
+    /// only the rows that need a reflexive address. With a global IPv6 host
+    /// candidate the session goes on, using that address as this node's
+    /// own, and punches the peer's global IPv6 candidates only (R2). A
+    /// responder whose peer offered none fails, as does a node with none.
+    /// Either way it ends as [`Self::probe_failed`] does.
+    ///
+    /// Only global IPv6 candidates are sent on. With no reflexive address
+    /// this node cannot tell whether it shares the peer's NAT, so its IPv4
+    /// host addresses would serve no row. The flags that set the punch
+    /// window are kept as exchanged, so both ends still get the same window.
+    pub fn probe_silent(&mut self, local: Vec<SocketAddr>, now_ms: u64) -> Vec<Step> {
+        if self.phase != Phase::Discovering {
+            return Vec::new();
+        }
+        let mut own: Vec<SocketAddr> = Vec::new();
+        for a in local.iter().filter(|a| is_global_v6_candidate(a)) {
+            if !own.contains(a) {
+                own.push(*a);
+            }
+        }
+        let peer_has_v6 = match (self.role, self.peer_public) {
+            (Role::Initiator, _) => true,
+            (Role::Responder, Some(peer)) => v6_only_targets(peer, &self.peer_local).is_some(),
+            (Role::Responder, None) => false,
+        };
+        if own.is_empty() || !peer_has_v6 {
+            return self.probe_failed();
+        }
+        let public = own.remove(0);
+        self.v6_only = true;
+        // No reflexive mapping, so nothing to spray toward or predict.
+        self.own_birthday = false;
+        self.probed_with_candidates(public, own, Vec::new(), now_ms)
+    }
+
+    /// +ciris (leviculum#121): the session went on over IPv6 alone after a
+    /// silent facilitator.
+    pub fn v6_only(&self) -> bool {
+        self.v6_only
     }
 
     /// The probe got no answer.
@@ -645,22 +734,42 @@ impl Session {
                 self.nominate = self.nominate && *responder_nominated && *responder_holds_secret;
                 self.peer_public = Some(*responder_public);
                 self.peer_local.clone_from(responder_local);
-                self.enter(Phase::Punching, now_ms);
-                let alternates = match self.own_public {
-                    Some(own) => same_nat_alternates(own, *responder_public, responder_local),
-                    None => Vec::new(),
-                };
+                // Kept as exchanged even when v6-only: the punch window is
+                // derived from them on both ends.
                 self.peer_predicted = responder_predicted.clone();
                 self.peer_predicted
                     .truncate(super::wire::MAX_PREDICTED_PORTS);
-                let predicted =
-                    predicted_targets(&alternates, *responder_public, &self.peer_predicted);
                 self.peer_birthday = *responder_birthday;
+                let (peer, alternates, predicted) = if self.v6_only {
+                    // +ciris (leviculum#121, R2): no reflexive address here,
+                    // so only the responder's global IPv6 candidates.
+                    let Some((peer, alternates)) =
+                        v6_only_targets(*responder_public, responder_local)
+                    else {
+                        return alloc::vec![
+                            Step::Send(Signal::Reject {
+                                session: self.id,
+                                reason: REJECT_UNSUPPORTED,
+                            }),
+                            Step::Failed(Failure::ProbeFailed),
+                        ];
+                    };
+                    (peer, alternates, Vec::new())
+                } else {
+                    let alternates = match self.own_public {
+                        Some(own) => same_nat_alternates(own, *responder_public, responder_local),
+                        None => Vec::new(),
+                    };
+                    let predicted =
+                        predicted_targets(&alternates, *responder_public, &self.peer_predicted);
+                    (*responder_public, alternates, predicted)
+                };
+                self.enter(Phase::Punching, now_ms);
                 alloc::vec![Step::Punch {
-                    peer: *responder_public,
+                    peer,
                     alternates,
                     predicted,
-                    spray: self.peer_birthday,
+                    spray: self.peer_birthday && !self.v6_only,
                     escalated_window: self.escalated_window(),
                     nomination: self.nomination(),
                 }]
@@ -1453,5 +1562,287 @@ mod tests {
             Session::respond(ID, TOKEN, t(), a_pub(), Vec::new(), ProbeProtocol::Rnsp, 0);
         b.probed(b_pub(), 1);
         assert_eq!(b.punched(false, 2), [Step::Failed(Failure::PunchFailed)]);
+    }
+
+    // +ciris (leviculum#121, S14 and R2): a silent facilitator ends only
+    // the rows that need a reflexive address.
+
+    fn a_v6() -> SocketAddr {
+        "[2001:db8:a::1]:5000".parse().unwrap()
+    }
+    fn b_v6() -> SocketAddr {
+        "[2001:db8:b::1]:6000".parse().unwrap()
+    }
+    fn b_v6_other() -> SocketAddr {
+        "[2001:db8:b:1::1]:6000".parse().unwrap()
+    }
+    fn a_lan() -> SocketAddr {
+        "192.0.2.50:5000".parse().unwrap()
+    }
+
+    fn the_punch(steps: &[Step]) -> (SocketAddr, Vec<SocketAddr>, Vec<SocketAddr>, bool, bool) {
+        steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Punch {
+                    peer,
+                    alternates,
+                    predicted,
+                    spray,
+                    escalated_window,
+                    ..
+                } => Some((
+                    *peer,
+                    alternates.clone(),
+                    predicted.clone(),
+                    *spray,
+                    *escalated_window,
+                )),
+                _ => None,
+            })
+            .expect("a punch")
+    }
+
+    fn request_of(steps: &[Step]) -> Signal {
+        steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Send(sig @ Signal::Request { .. }) => Some(sig.clone()),
+                _ => None,
+            })
+            .expect("a REQUEST")
+    }
+
+    /// The model's `fac-silent-a-v6` row, from both sides at once: neither
+    /// facilitator answers and both ends have global IPv6. The session goes
+    /// on, each end offering its v6 host address, and both punch v6 only.
+    #[test]
+    fn both_facilitators_silent_with_global_v6_punch_over_v6() {
+        let (mut a, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        let a_steps = a.probe_silent(alloc::vec![a_lan(), a_v6()], 1);
+        assert!(a.v6_only());
+        assert_eq!(a.phase(), Phase::Proposing);
+        let Signal::Request {
+            initiator_public,
+            initiator_local,
+            initiator_predicted,
+            initiator_birthday,
+            ..
+        } = request_of(&a_steps)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            initiator_public,
+            a_v6(),
+            "the v6 host address, not a reflexive one"
+        );
+        assert!(
+            initiator_local.is_empty(),
+            "no v4 host address without a reflexive one"
+        );
+        assert!(initiator_predicted.is_empty() && !initiator_birthday);
+
+        let (mut b, _) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            initiator_public,
+            initiator_local,
+            ProbeProtocol::Rnsp,
+            2,
+        );
+        let b_steps = b.probe_silent(alloc::vec![b_v6(), b_v6_other()], 3);
+        assert!(b.v6_only());
+        assert_eq!(b.phase(), Phase::Punching);
+        assert_eq!(
+            the_punch(&b_steps),
+            (a_v6(), Vec::new(), Vec::new(), false, false)
+        );
+
+        deliver(&[Step::Send(Signal::Accept { session: ID })], &mut a, 4);
+        let a_punch = deliver(&b_steps, &mut a, 5);
+        assert_eq!(a.phase(), Phase::Punching);
+        assert_eq!(
+            the_punch(&a_punch),
+            (b_v6(), alloc::vec![b_v6_other()], Vec::new(), false, false)
+        );
+
+        // And it completes as any punch does.
+        let a_done = a.punched(true, 6);
+        let b_done = b.punched(true, 6);
+        deliver(&a_done, &mut b, 7);
+        deliver(&b_done, &mut a, 7);
+        assert_eq!((a.phase(), b.phase()), (Phase::Connected, Phase::Connected));
+    }
+
+    /// Without a global IPv6 address of its own, a silent facilitator still
+    /// ends the session exactly as before.
+    #[test]
+    fn a_silent_facilitator_without_own_v6_fails_as_before() {
+        let (mut a, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        let link_local: SocketAddr = "[fe80::1]:5000".parse().unwrap();
+        assert_eq!(
+            a.probe_silent(alloc::vec![a_lan(), link_local], 1),
+            [Step::Failed(Failure::ProbeFailed)]
+        );
+        assert!(!a.v6_only());
+
+        let (mut b, _) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            a_pub(),
+            alloc::vec![a_v6()],
+            ProbeProtocol::Rnsp,
+            0,
+        );
+        assert_eq!(
+            b.probe_silent(Vec::new(), 1),
+            [
+                Step::Send(Signal::Reject {
+                    session: ID,
+                    reason: REJECT_UNSUPPORTED
+                }),
+                Step::Failed(Failure::ProbeFailed)
+            ]
+        );
+    }
+
+    /// A responder whose facilitator is silent goes on only when the
+    /// initiator offered global IPv6 too; else it rejects as before.
+    #[test]
+    fn a_silent_responder_needs_the_initiators_v6() {
+        let (mut b, _) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            a_pub(),
+            alloc::vec![a_lan()],
+            ProbeProtocol::Rnsp,
+            0,
+        );
+        assert_eq!(
+            b.probe_silent(alloc::vec![b_v6()], 1),
+            [
+                Step::Send(Signal::Reject {
+                    session: ID,
+                    reason: REJECT_UNSUPPORTED
+                }),
+                Step::Failed(Failure::ProbeFailed)
+            ]
+        );
+
+        // The initiator's probe answered (a v4 reflexive address) and it
+        // sent its v6 host address: the silent responder punches that only.
+        let (mut b, _) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            a_pub(),
+            alloc::vec![a_lan(), a_v6()],
+            ProbeProtocol::Rnsp,
+            0,
+        );
+        b.set_peer_birthday(true);
+        b.set_peer_predicted(alloc::vec![5001, 5002]);
+        let steps = b.probe_silent(alloc::vec![b_v6()], 1);
+        let (peer, alternates, predicted, spray, _) = the_punch(&steps);
+        assert_eq!(
+            (peer, alternates, predicted, spray),
+            (a_v6(), Vec::new(), Vec::new(), false)
+        );
+        let ready = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Send(Signal::Ready {
+                    responder_public, ..
+                }) => Some(*responder_public),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(ready, b_v6());
+    }
+
+    /// The initiator went on over v6; a responder that answers with no
+    /// global IPv6 leaves nothing to punch: the initiator rejects rather
+    /// than punch a reflexive v4 address it never paired with one of its own.
+    #[test]
+    fn a_v6_only_initiator_rejects_a_responder_without_v6() {
+        let (mut a, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        a.probe_silent(alloc::vec![a_v6()], 1);
+        a.signal(&Signal::Accept { session: ID }, 2);
+        let ready = Signal::Ready {
+            session: ID,
+            responder_public: b_pub(),
+            responder_local: alloc::vec!["192.0.2.60:6000".parse().unwrap()],
+            commit: true,
+            responder_predicted: alloc::vec![6001],
+            responder_birthday: true,
+            responder_nominated: false,
+            responder_holds_secret: false,
+        };
+        assert_eq!(
+            a.signal(&ready, 3),
+            [
+                Step::Send(Signal::Reject {
+                    session: ID,
+                    reason: REJECT_UNSUPPORTED
+                }),
+                Step::Failed(Failure::ProbeFailed)
+            ]
+        );
+    }
+
+    /// The v6-only initiator against a responder whose probe answered and
+    /// which asked for spray and predicted ports: only the responder's v6
+    /// candidate is punched, nothing is sprayed or knocked, and the punch
+    /// window still matches the responder's (both derive it from the same
+    /// exchanged flags).
+    #[test]
+    fn a_v6_only_initiator_drops_the_reflexive_rows_and_keeps_the_window() {
+        let (mut a, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        a.set_nomination_secret(Some(super::super::wire::NominationSecret(
+            [7; super::super::wire::NOMINATION_SECRET_LEN],
+        )));
+        let request = request_of(&a.probe_silent(alloc::vec![a_v6()], 1));
+        let Signal::Request {
+            initiator_public,
+            initiator_local,
+            nomination_secret,
+            ..
+        } = request
+        else {
+            unreachable!()
+        };
+        let (mut b, _) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            initiator_public,
+            initiator_local,
+            ProbeProtocol::Rnsp,
+            2,
+        );
+        b.set_commit(true);
+        b.set_nominate(true);
+        b.set_nomination_secret(nomination_secret);
+        b.set_own_birthday(true);
+        let b_steps =
+            b.probed_with_candidates(b_pub(), alloc::vec![b_v6()], alloc::vec![6001, 6002], 3);
+        let (b_peer, _, b_knock, b_spray, b_window) = the_punch(&b_steps);
+        assert_eq!((b_peer, b_knock, b_spray), (a_v6(), Vec::new(), false));
+
+        deliver(&[Step::Send(Signal::Accept { session: ID })], &mut a, 4);
+        let a_steps = deliver(&b_steps, &mut a, 5);
+        let (a_peer, a_alt, a_knock, a_spray, a_window) = the_punch(&a_steps);
+        assert_eq!(
+            a_peer,
+            b_v6(),
+            "the responder's v6 host address, not its v4 reflexive one"
+        );
+        assert!(a_alt.is_empty() && a_knock.is_empty() && !a_spray);
+        assert!(b_window, "the responder advertised predicted ports");
+        assert_eq!(a_window, b_window, "both ends get the same punch window");
     }
 }
