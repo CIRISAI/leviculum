@@ -96,18 +96,20 @@ async fn main() -> Result<(), BoxError> {
                     ingress_control: Some(false),
                     ..Default::default()
                 })
-                .direct_link(DirectLinkSettings {
-                    facilitator_port: Some(probe),
-                    ..Default::default()
+                .direct_link({
+                    let mut s = DirectLinkSettings::default();
+                    s.facilitator_port = Some(probe);
+                    s
                 }))
             .await?;
             tokio::signal::ctrl_c().await?;
         }
         "facilitator" => {
             let port: u16 = arg(&args, 2)?.parse()?;
-            let _node = run(ReticulumNodeBuilder::new().direct_link(DirectLinkSettings {
-                facilitator_port: Some(port),
-                ..Default::default()
+            let _node = run(ReticulumNodeBuilder::new().direct_link({
+                let mut s = DirectLinkSettings::default();
+                s.facilitator_port = Some(port);
+                s
             }))
             .await?;
             tokio::signal::ctrl_c().await?;
@@ -129,10 +131,11 @@ async fn peer(args: &[String]) -> Result<(), BoxError> {
     let mut node = run(ReticulumNodeBuilder::new()
         .enable_transport(false)
         .add_tcp_client(relay)
-        .direct_link(DirectLinkSettings {
-            policy: DirectLinkPolicy::AcceptAll,
-            facilitator: Some(facilitator),
-            ..Default::default()
+        .direct_link({
+            let mut s = DirectLinkSettings::default();
+            s.policy = DirectLinkPolicy::AcceptAll;
+            s.facilitator = Some(facilitator);
+            s
         })
         .nat_probe_servers(vec![second]))
     .await?;

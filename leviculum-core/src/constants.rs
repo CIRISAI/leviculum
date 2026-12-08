@@ -540,6 +540,36 @@ pub const CHANNEL_RTT_TIMEOUT_MULTIPLIER: f64 = 2.5;
 /// Exponential backoff base for channel retries
 pub const CHANNEL_BACKOFF_BASE: f64 = 1.5;
 
+/// +ciris (leviculum#113): the longest wait between retransmits of a message
+/// the channel holds past [`CHANNEL_MAX_TRIES`] because the link is visibly
+/// alive (authenticated inbound since the message was first sent). The
+/// backoff keeps growing 1.5x a try, but no wait exceeds this (or the wait
+/// at the last ordinary try, if that is longer): a held message is retried
+/// at least a few times before the link's stale bound (5 on a short path's
+/// 10 s), at one retransmit per message per 2 s into a queue that is
+/// already full, and a link whose queue drains recovers within 2 s instead
+/// of waiting out one very long timer.
+pub const CHANNEL_HELD_RETRY_MAX_MS: u64 = 2_000;
+
+/// +ciris (leviculum#113): `NodeCore::note_peer_evidence` records at most
+/// one host-vouched evidence time per link per this interval. The hold it
+/// feeds is judged against a message's first send and retry waits of 100 ms
+/// and up, so a finer grain adds nothing; a 30 Hz media stream costs one
+/// lookup a frame.
+pub const PEER_EVIDENCE_MIN_INTERVAL_MS: u64 = 100;
+
+/// +ciris: how long one epoch of the path's RTT floor lasts at least. The
+/// floor is the minimum over the running epoch and the one before, so a
+/// value lives one to two epochs: no queue episode shorter than this can
+/// raise the floor, and a path that slowed is followed within two. BBR's
+/// 10 s is too short here: the queues measured on a capped call last 90 s
+/// and more, and nothing drains them on purpose as BBR's PROBE_RTT does.
+pub const CHANNEL_RTT_FLOOR_EPOCH_MS: u64 = 120_000;
+
+/// +ciris: how many samples one epoch of the RTT floor holds at least: a
+/// sparse link does not forget its floor on one or two samples.
+pub const CHANNEL_RTT_FLOOR_EPOCH_SAMPLES: u32 = 8;
+
 /// Microseconds per millisecond (for time conversion)
 pub const US_PER_MS: u64 = 1000;
 

@@ -62,7 +62,7 @@ transport off, a shared instance named `default`, log level 4,
 - Every interface section carries an origin, `configured` or `default`
   (`InterfaceOrigin`, `leviculum-std/src/config.rs:704`). lnsd logs one
   `IFACE_CONFIG name= type= enabled= origin=` line per section before it
-  builds any (`leviculum-std/src/driver/mod.rs:2671`), and once
+  builds any (`leviculum-std/src/driver/mod.rs:2675`), and once
   `CONFIG source=file|default path=` (`leviculum-cli/src/lnsd.rs:229`).
 - `interface_stats` serves the origin as the `origin` key
   (`leviculum-std/src/rpc/handlers.rs:694`), and `lnstatus` prints it,
@@ -364,7 +364,7 @@ clear log line, not a silent skip.
 An attached LNode, and the M9, gets `interface_mode = gateway` on its
 interface: the board behind the line asks paths for itself and only a
 discovering mode looks for them onwards
-(`leviculum-core/src/transport.rs:13242`); in full mode a board's join
+(`leviculum-core/src/transport.rs:13246`); in full mode a board's join
 to its home ends in `NoPath` (1439, measured on the bench).
 
 All found boards are attached. Two RNodes on one frequency in one room

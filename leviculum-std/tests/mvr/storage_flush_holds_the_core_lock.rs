@@ -62,8 +62,8 @@ use leviculum_std::test_support::event_log::init_event_log;
 const KNOWN_DESTINATIONS: usize = 87_000;
 
 /// The runtime identities the field node holds: `known_identities: 50000`,
-/// which is the cap. A node loads every known destination it has on disk,
-/// so the cap keeps the last 50 000 in hash order.
+/// which is the cap. The flush holds the known-destinations file to it too
+/// (leviculum#49), so the file the test seeds with 87,000 keeps 50,000.
 const IDENTITY_CAP: usize = 50_000;
 
 /// The field node's path table and announce cache (`PATH_TABLE` last=16815,

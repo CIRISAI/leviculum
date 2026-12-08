@@ -144,18 +144,31 @@ impl Message for RawBytesMessage<'_> {
     }
 }
 
+/// +ciris (leviculum#113): the most receipts one channel message keeps, one
+/// per attempt: CHANNEL_MAX_TRIES and some held retries past it.
+pub(super) const RECEIPT_ATTEMPTS_MAX: usize = 8;
+
 /// Tracks channel message receipts awaiting delivery proofs.
 ///
 /// Each entry records a sent link packet: its packet hashes, link, optional
-/// channel sequence number, and absolute proof deadline. A single
-/// `Vec<ReceiptEntry>` replaces the three
-/// separate maps that previously encoded this relationship in different
-/// directions (`data_receipts`, `channel_receipt_keys`, `channel_hash_to_seq`).
+/// channel sequence number, and absolute proof deadline.
 ///
-/// Every datum exists exactly once. Lookups are linear scans, n is bounded
-/// by channel window size × active links (realistically < 100, typically < 20).
+/// +ciris (review 6 finding 5): keyed, not scanned. With per-attempt
+/// receipts a message keeps up to [`RECEIPT_ATTEMPTS_MAX`] (plus spent
+/// ones), so the one Vec scanned on every send, retransmit and proof under
+/// the core lock grew about 8x in a retransmit storm. The entries live in
+/// one map by truncated hash (the lookup a proof makes); three indexes,
+/// each holding only keys, serve the other operations: the attempts of one
+/// message (register, confirm), the entries of one link (link teardown) and
+/// the deadlines (expiry, the next wakeup). Every datum exists once, in
+/// `by_hash`; the indexes are updated with it in `insert` and `remove`.
 pub(super) struct ReceiptTracker {
-    entries: Vec<ReceiptEntry>,
+    by_hash: BTreeMap<[u8; TRUNCATED_HASHBYTES], ReceiptEntry>,
+    by_message: BTreeMap<(LinkId, u16), Vec<[u8; TRUNCATED_HASHBYTES]>>,
+    by_link: alloc::collections::BTreeSet<(LinkId, [u8; TRUNCATED_HASHBYTES])>,
+    by_deadline: alloc::collections::BTreeSet<(u64, [u8; TRUNCATED_HASHBYTES])>,
+    /// Entries that are not spent (what `len` reports).
+    outstanding: usize,
 }
 
 pub(super) struct ReceiptEntry {
@@ -165,22 +178,106 @@ pub(super) struct ReceiptEntry {
     /// Channel sequence, or `None` for a raw link packet such as LXMF.
     pub(super) sequence: Option<u16>,
     pub(super) deadline_ms: u64,
+    /// +ciris (leviculum#113): which attempt of the channel message this
+    /// packet was (1 = the first send; 0 for a raw link packet), and when it
+    /// went out: a proof for it is an unambiguous RTT sample of that attempt
+    /// (`Channel::mark_delivered_attempt`).
+    pub(super) attempt: u8,
+    pub(super) sent_ms: u64,
+    /// +ciris (leviculum#113): another attempt of this message was already
+    /// proved. Kept until its own proof or its deadline: that proof is
+    /// fresh evidence the peer is alive (the retransmission was a probe the
+    /// peer answered), and confirms nothing.
+    ///
+    /// Why a replay cannot use it: the entry is bound to the exact packet
+    /// hash of one attempt THIS node sent on THIS link (a proof must name
+    /// that hash, match this link id and verify under the peer's link key,
+    /// `handle_data_proof`), and the first such proof removes it
+    /// (`confirm_delivery_attempt` swap_removes the matched entry, spent or
+    /// not). A second copy of the same proof, replayed, finds no receipt
+    /// and is dropped before it can count. It also expires at its own
+    /// deadline (DATA_RECEIPT_TIMEOUT_MS from that attempt's send).
+    pub(super) spent: bool,
+}
+
+/// +ciris (leviculum#113): what a verified proof confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ConfirmedReceipt {
+    /// Channel sequence, or `None` for a raw link packet.
+    pub(super) sequence: Option<u16>,
+    /// The attempt the proof answers (1 = the first send).
+    pub(super) attempt: u8,
+    /// When that attempt was sent.
+    pub(super) sent_ms: u64,
+    /// The message was already confirmed by another attempt's proof: this
+    /// one is evidence only (no delivery, no event).
+    pub(super) spent: bool,
 }
 
 impl ReceiptTracker {
     pub(super) fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            by_hash: BTreeMap::new(),
+            by_message: BTreeMap::new(),
+            by_link: alloc::collections::BTreeSet::new(),
+            by_deadline: alloc::collections::BTreeSet::new(),
+            outstanding: 0,
         }
     }
 
-    /// Estimated heap bytes of the tracker's entry spine (#388 census).
+    /// Estimated heap bytes of the tracker's map and indexes (#388 census).
     pub(super) fn heap_bytes(&self) -> usize {
-        crate::heap_census::vec_bytes(&self.entries)
+        use crate::heap_census::{btree_map_bytes, btree_set_bytes};
+        btree_map_bytes(&self.by_hash)
+            + btree_map_bytes(&self.by_message)
+            + self
+                .by_message
+                .values()
+                .map(crate::heap_census::vec_bytes)
+                .sum::<usize>()
+            + btree_set_bytes(&self.by_link)
+            + btree_set_bytes(&self.by_deadline)
     }
 
-    /// Register a receipt for a channel message, replacing any existing entry
-    /// for the same `(link_id, sequence)`.
+    /// Add `entry` with its indexes (replacing one of the same hash).
+    fn insert(&mut self, entry: ReceiptEntry) {
+        let key = entry.truncated_hash;
+        let _ = self.remove(&key);
+        if let Some(sequence) = entry.sequence {
+            self.by_message
+                .entry((entry.link_id, sequence))
+                .or_default()
+                .push(key);
+        }
+        self.by_link.insert((entry.link_id, key));
+        self.by_deadline.insert((entry.deadline_ms, key));
+        if !entry.spent {
+            self.outstanding += 1;
+        }
+        self.by_hash.insert(key, entry);
+    }
+
+    /// Remove the entry of `key` and its index keys.
+    fn remove(&mut self, key: &[u8; TRUNCATED_HASHBYTES]) -> Option<ReceiptEntry> {
+        let entry = self.by_hash.remove(key)?;
+        if let Some(sequence) = entry.sequence {
+            let slot = (entry.link_id, sequence);
+            if let Some(attempts) = self.by_message.get_mut(&slot) {
+                attempts.retain(|k| k != key);
+                if attempts.is_empty() {
+                    self.by_message.remove(&slot);
+                }
+            }
+        }
+        self.by_link.remove(&(entry.link_id, *key));
+        self.by_deadline.remove(&(entry.deadline_ms, *key));
+        if !entry.spent {
+            self.outstanding -= 1;
+        }
+        Some(entry)
+    }
+
+    /// Register a receipt for one attempt of a channel message.
     pub(super) fn register(
         &mut self,
         packet_data: &[u8],
@@ -188,8 +285,48 @@ impl ReceiptTracker {
         sequence: u16,
         now_ms: u64,
     ) {
-        self.entries
-            .retain(|e| !(e.link_id == link_id && e.sequence == Some(sequence)));
+        self.register_attempt(packet_data, link_id, sequence, 1, now_ms);
+    }
+
+    /// [`Self::register`] for attempt `attempt` (1 = the first send) of a
+    /// channel message.
+    ///
+    /// +ciris (leviculum#113): every attempt's receipt is KEPT, not replaced.
+    /// A retransmit is re-encrypted, so each attempt has its own packet hash,
+    /// and on a queueing uplink it is the ORIGINAL send that gets through
+    /// late: replacing its receipt dropped that attempt's proof as unknown,
+    /// so a delivered message counted as undelivered, was resent, and its
+    /// link died ChannelExhausted. A valid proof for any attempt confirms the
+    /// sequence ([`Self::confirm_delivery_attempt`]). At most
+    /// [`RECEIPT_ATTEMPTS_MAX`] unspent per `(link_id, sequence)`: past it
+    /// the second-oldest goes, never the original (the likeliest to arrive).
+    /// Freed on its proof, on expiry, and with the link.
+    pub(super) fn register_attempt(
+        &mut self,
+        packet_data: &[u8],
+        link_id: LinkId,
+        sequence: u16,
+        attempt: u8,
+        now_ms: u64,
+    ) {
+        let mut mine: Vec<(u64, [u8; TRUNCATED_HASHBYTES])> = self
+            .by_message
+            .get(&(link_id, sequence))
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|k| self.by_hash.get(k).map(|e| (e, *k)))
+                    .filter(|(e, _)| !e.spent)
+                    .map(|(e, k)| (e.sent_ms, k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if mine.len() >= RECEIPT_ATTEMPTS_MAX {
+            // Keep the first, drop the next.
+            mine.sort_unstable();
+            if let Some(&(_, second)) = mine.get(1) {
+                let _ = self.remove(&second);
+            }
+        }
 
         let full_hash = packet_hash(packet_data);
         let mut truncated_hash = [0u8; TRUNCATED_HASHBYTES];
@@ -202,12 +339,15 @@ impl ReceiptTracker {
             "link_mgr: registered channel receipt"
         );
 
-        self.entries.push(ReceiptEntry {
+        self.insert(ReceiptEntry {
             truncated_hash,
             full_hash,
             link_id,
             sequence: Some(sequence),
             deadline_ms: now_ms.saturating_add(DATA_RECEIPT_TIMEOUT_MS),
+            attempt,
+            sent_ms: now_ms,
+            spent: false,
         });
     }
 
@@ -221,13 +361,15 @@ impl ReceiptTracker {
         let full_hash = packet_hash(packet_data);
         let mut truncated_hash = [0u8; TRUNCATED_HASHBYTES];
         truncated_hash.copy_from_slice(&full_hash[..TRUNCATED_HASHBYTES]);
-        self.entries.retain(|entry| entry.full_hash != full_hash);
-        self.entries.push(ReceiptEntry {
+        self.insert(ReceiptEntry {
             truncated_hash,
             full_hash,
             link_id,
             sequence: None,
             deadline_ms,
+            attempt: 0,
+            sent_ms: 0,
+            spent: false,
         });
         full_hash
     }
@@ -237,65 +379,112 @@ impl ReceiptTracker {
         &self,
         truncated: &[u8; TRUNCATED_HASHBYTES],
     ) -> Option<(LinkId, [u8; 32])> {
-        self.entries
-            .iter()
-            .find(|e| e.truncated_hash == *truncated)
+        self.by_hash
+            .get(truncated)
             .map(|e| (e.link_id, e.full_hash))
     }
 
-    /// Remove the entry matching `truncated_hash` and return its sequence number.
+    /// Remove the entry matching `truncated_hash` and return its sequence
+    /// number; for a channel message, every other attempt's receipt of the
+    /// same `(link_id, sequence)` goes too (+ciris, leviculum#113).
+    #[cfg(test)]
     pub(super) fn confirm_delivery(
         &mut self,
         truncated: &[u8; TRUNCATED_HASHBYTES],
     ) -> Option<Option<u16>> {
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| e.truncated_hash == *truncated)?;
-        let entry = self.entries.swap_remove(idx);
-        Some(entry.sequence)
+        self.confirm_delivery_attempt(truncated)
+            .map(|confirmed| confirmed.sequence)
+    }
+
+    /// [`Self::confirm_delivery`], also naming the attempt the proof answers
+    /// and when it was sent (+ciris, leviculum#113).
+    pub(super) fn confirm_delivery_attempt(
+        &mut self,
+        truncated: &[u8; TRUNCATED_HASHBYTES],
+    ) -> Option<ConfirmedReceipt> {
+        let entry = self.remove(truncated)?;
+        if let (Some(sequence), false) = (entry.sequence, entry.spent) {
+            // The other attempts' receipts stay, spent: their late proofs
+            // are evidence the peer is alive, each counted once.
+            if let Some(keys) = self.by_message.get(&(entry.link_id, sequence)) {
+                for key in keys {
+                    if let Some(e) = self.by_hash.get_mut(key) {
+                        if !e.spent {
+                            e.spent = true;
+                            self.outstanding -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some(ConfirmedReceipt {
+            sequence: entry.sequence,
+            attempt: entry.attempt,
+            sent_ms: entry.sent_ms,
+            spent: entry.spent,
+        })
     }
 
     /// Remove all entries for a given link.
     pub(super) fn remove_for_link(&mut self, link_id: &LinkId) {
-        self.entries.retain(|e| e.link_id != *link_id);
+        let keys: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+            .by_link
+            .range((*link_id, [0u8; TRUNCATED_HASHBYTES])..=(*link_id, [0xFF; TRUNCATED_HASHBYTES]))
+            .map(|(_, k)| *k)
+            .collect();
+        for key in keys {
+            let _ = self.remove(&key);
+        }
     }
 
     /// Remove and return entries whose proof deadline has elapsed.
     pub(super) fn expire(&mut self, now_ms: u64) -> Vec<ReceiptEntry> {
-        let mut expired = Vec::new();
-        let mut index = 0;
-        while index < self.entries.len() {
-            if now_ms >= self.entries[index].deadline_ms {
-                expired.push(self.entries.swap_remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        expired
+        let keys: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+            .by_deadline
+            .range(..=(now_ms, [0xFF; TRUNCATED_HASHBYTES]))
+            .map(|(_, k)| *k)
+            .collect();
+        keys.iter().filter_map(|k| self.remove(k)).collect()
     }
 
-    /// Number of tracked receipts.
+    /// Number of receipts awaiting a delivery proof (spent ones, kept only
+    /// as evidence, are not counted).
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.outstanding
     }
 
     /// Earliest expiry deadline across all entries, if any.
     pub(super) fn earliest_expiry(&self) -> Option<u64> {
-        self.entries.iter().map(|e| e.deadline_ms).min()
+        self.by_deadline.first().map(|(deadline, _)| *deadline)
     }
 
     #[cfg(test)]
     pub(crate) fn count_for_link(&self, link_id: &LinkId) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.link_id == *link_id)
+        self.by_link
+            .range((*link_id, [0u8; TRUNCATED_HASHBYTES])..=(*link_id, [0xFF; TRUNCATED_HASHBYTES]))
+            .filter(|(_, k)| self.by_hash.get(k).is_some_and(|e| !e.spent))
             .count()
     }
 
     #[cfg(test)]
     pub(crate) fn contains_truncated(&self, truncated: &[u8; TRUNCATED_HASHBYTES]) -> bool {
-        self.entries.iter().any(|e| e.truncated_hash == *truncated)
+        self.by_hash.contains_key(truncated)
+    }
+
+    /// The tracker's indexes agree with its entries (test invariant).
+    #[cfg(test)]
+    pub(crate) fn check_indexes(&self) {
+        assert_eq!(self.by_link.len(), self.by_hash.len());
+        assert_eq!(self.by_deadline.len(), self.by_hash.len());
+        let indexed: usize = self.by_message.values().map(Vec::len).sum();
+        let sequenced = self
+            .by_hash
+            .values()
+            .filter(|e| e.sequence.is_some())
+            .count();
+        assert_eq!(indexed, sequenced);
+        let outstanding = self.by_hash.values().filter(|e| !e.spent).count();
+        assert_eq!(self.outstanding, outstanding);
     }
 }
 
@@ -1237,6 +1426,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             srtt_ms: ch.map(|c| c.srtt_ms()).filter(|s| *s > 0.0),
             rttvar_ms: ch.filter(|c| c.srtt_ms() > 0.0).map(|c| c.rttvar_ms()),
             min_rtt_ms: ch.and_then(|c| c.min_rtt_ms()),
+            learned_srtt_ms: ch.map(|c| c.learned_srtt_ms()).filter(|s| *s > 0.0),
+            retransmits: ch.map(|c| c.retransmits()).unwrap_or(0),
+            retransmitted_bytes: ch.map(|c| c.retransmitted_bytes()).unwrap_or(0),
             rtt_ms: link.rtt_us().map(|us| us / 1000),
             busy_rejections: ch.map(|c| c.busy_rejections()).unwrap_or(0),
             pacing_rejections: ch.map(|c| c.pacing_rejections()).unwrap_or(0),
@@ -1735,12 +1927,26 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             self.try_recover_stale(link_id, now_ms);
             if let Some(link) = self.links.get_mut(link_id) {
                 link.record_inbound(now_ms);
+                // +ciris (leviculum#113): the proof verified.
+                link.record_authenticated_inbound(now_ms);
             }
 
             // confirm_delivery removes the entry entirely (fixes orphan path #1).
             // Event only fires when the receipt still exists, a valid proof for
             // an already-expired/removed receipt is silently dropped.
-            if let Some(sequence) = self.receipt_tracker.confirm_delivery(&truncated) {
+            let confirmed = self.receipt_tracker.confirm_delivery_attempt(&truncated);
+            // A spent receipt (the message was already proved by another
+            // attempt) was evidence only, recorded above: nothing to confirm.
+            // It still tells RACK how far the peer has caught up.
+            if let Some(spent) = confirmed.filter(|c| c.spent) {
+                let now_ms = self.transport.clock().now_ms();
+                if let Some(ch) = self.links.get_mut(link_id).and_then(|l| l.channel_mut()) {
+                    if let Some(sequence) = spent.sequence {
+                        ch.note_proved_transmission(sequence, spent.sent_ms, now_ms);
+                    }
+                }
+            }
+            if let Some(confirmed) = confirmed.filter(|c| !c.spent) {
                 crate::tracing::debug!(
                     receipts = self.receipt_tracker.len(),
                     ctx = ?context,
@@ -1749,10 +1955,20 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
                 let now_ms = self.transport.clock().now_ms();
                 let rtt_ms = self.links.get(link_id).map(|l| l.rtt_ms()).unwrap_or(500);
-                if let Some(sequence) = sequence {
+                if let Some(sequence) = confirmed.sequence {
                     if let Some(link) = self.links.get_mut(link_id) {
                         if let Some(ch) = link.channel_mut() {
-                            ch.mark_delivered(sequence, now_ms, rtt_ms);
+                            // +ciris (leviculum#113): the proof names its
+                            // attempt, so it is an RTT sample even for a
+                            // retransmitted message, and shows which
+                            // retransmissions were spurious.
+                            ch.mark_delivered_attempt(
+                                sequence,
+                                confirmed.attempt,
+                                confirmed.sent_ms,
+                                now_ms,
+                                rtt_ms,
+                            );
                         }
                     }
                 }
@@ -2194,6 +2410,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // What the channel refuses (ring full, malformed) is not kept and so
         // not proven: the sender's retransmit is its only copy.
         let mut rx_ring_full = false;
+        // +ciris (leviculum#113): whether the channel took a NEW sequence.
+        let mut advanced = false;
         // Direct-link signals (leviculum#70) are delivered and proofed like
         // any message, then handled by the node instead of the application.
         let mut direct_link_signals: Vec<(u16, Vec<u8>)> = Vec::new();
@@ -2215,6 +2433,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             };
             match received {
                 Ok(ReceiveOutcome::Delivered(envelope)) => {
+                    advanced = true;
                     crate::tracing::debug!(
                         seq = envelope.sequence,
                         msgtype = envelope.msgtype,
@@ -2253,6 +2472,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     }
                 }
                 Ok(ReceiveOutcome::Buffered) => {
+                    advanced = true;
                     crate::tracing::debug!(
                         held = hold,
                         "link_mgr: channel message buffered (out-of-order or held for the host)"
@@ -2283,6 +2503,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
 
         // 3. Post-processing (link borrow released)
+        // +ciris (leviculum#113): evidence for the hold only when the channel
+        // took a NEW sequence. Channel packets are exempt from the packet-
+        // hash dedup and link tokens carry no replay protection, so a
+        // replayed frame decrypts: a duplicate (AlreadyDelivered,
+        // DuplicateBuffered) or a refused one counts for nothing.
+        if advanced {
+            if let Some(link) = self.links.get_mut(&link_id) {
+                link.record_authenticated_inbound(now_ms);
+            }
+        }
         // The packet decrypted under the link key: authenticated traffic
         // (leviculum#70).
         self.direct_link_authenticated(&link_id, now_ms);
@@ -4485,6 +4715,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                             }
                         }
                         self.link_id_aliases.insert(link_id, new_link_id);
+                        // +ciris (fourth review item 4): the host's
+                        // escalation decision moves with the link, so a
+                        // "no" given before establishment stays a "no".
+                        self.direct_link_rekeyed(&link_id, &new_link_id);
                         // Event boundary: outbound events for this link
                         // report the ORIGINAL caller-visible id.
                         let origin = self.link_origin_ids.remove(&link_id).unwrap_or(link_id);
@@ -4734,13 +4968,69 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .map(|(id, _)| *id)
             .collect();
 
+        // +ciris (leviculum#113, form 1): the newest authenticated inbound
+        // per PROVEN peer identity, over every link. Transition: a link
+        // whose far end proved the same identity key as another's
+        // (Link::proven_peer_key) takes that other link's authenticated
+        // inbound as its own evidence of life for the #113 hold. It applies
+        // only to links with a proven key, never to an unproven one; it
+        // never extends a hold past the stale bound (poll_with_inbound
+        // still bounds it from the message's first send); a peer silent on
+        // every link gives no evidence and is torn down as before.
+        //
+        // Built only when it can matter (review 6 finding 6): some channel
+        // message on a link with a proven peer key is due now. Not on every
+        // tick under the core lock. The due a link reports uses the evidence
+        // of its last poll, which only grows, so a message due by it is due
+        // at least as early as by the fresh evidence: nothing is missed.
+        let mut peer_latest: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let needed = channel_link_ids.iter().any(|id| {
+            self.links.get(id).is_some_and(|link| {
+                link.proven_peer_key().is_some()
+                    && link
+                        .channel()
+                        .and_then(|ch| ch.next_retransmit_due_ms(link.rtt_ms()))
+                        .is_some_and(|due| due <= now_ms)
+            })
+        });
+        if needed {
+            #[cfg(test)]
+            {
+                self.peer_evidence_scans += 1;
+            }
+            for link in self.links.values() {
+                if let (Some(key), Some(t)) =
+                    (link.proven_peer_key(), link.last_authenticated_inbound_ms())
+                {
+                    let slot = peer_latest.entry(key).or_insert(t);
+                    *slot = (*slot).max(t);
+                }
+            }
+        }
+
         for link_id in channel_link_ids {
             // Get link, extract RTT, poll channel, actions is owned Vec, releasing borrow
             let actions = match self.links.get_mut(&link_id) {
                 Some(link) => {
                     let rtt_ms = link.rtt_ms();
+                    // +ciris (leviculum#113): a link visibly alive (an
+                    // authenticated packet since the message was sent, on
+                    // this link or on another to the same proven peer, or
+                    // vouched by the host: NodeCore::note_peer_evidence) is
+                    // not torn down for late acks before its stale bound.
+                    let own = link.last_authenticated_inbound_ms();
+                    let peer = link
+                        .proven_peer_key()
+                        .and_then(|key| peer_latest.get(&key).copied());
+                    let authenticated = match (own, peer) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let hold_bound_ms = link.stale_time_ms();
                     match link.channel_mut() {
-                        Some(ch) => ch.poll(now_ms, rtt_ms),
+                        Some(ch) => {
+                            ch.poll_with_inbound(now_ms, rtt_ms, authenticated, hold_bound_ms)
+                        }
                         None => continue,
                     }
                 }
@@ -4789,7 +5079,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         if let Some(packet) = packet {
                             // Register receipt for the re-encrypted packet
                             self.receipt_tracker
-                                .register(&packet, link_id, sequence, now_ms);
+                                .register_attempt(&packet, link_id, sequence, tries, now_ms);
 
                             self.events.push(NodeEvent::ChannelRetransmit {
                                 link_id,
@@ -5223,8 +5513,87 @@ mod receipt_tracker_tests {
         LinkId::new([b; 16])
     }
 
+    /// +ciris (review 6 finding 5): the keyed tracker behaves as the Vec
+    /// did, and its indexes stay consistent, under a storm: 200 links × 16
+    /// messages × up to 10 attempts (the cap of 8 applies), raw receipts,
+    /// confirms of the original or a later attempt (the rest spent),
+    /// spent proofs consumed once, expiry and link teardown.
     #[test]
-    fn test_register_retransmit_replaces_entry() {
+    fn the_keyed_receipt_tracker_survives_a_storm_with_consistent_indexes() {
+        let mut tracker = ReceiptTracker::new();
+        // Real packets differ past their two header bytes (what packet_hash
+        // hashes); so do these.
+        let packet =
+            |l: u8, seq: u16, a: u8| alloc::vec![0, 0, l, (seq >> 8) as u8, seq as u8, a, 0x55];
+        let trunc = |p: &[u8]| {
+            let full = packet_hash(p);
+            let mut t = [0u8; TRUNCATED_HASHBYTES];
+            t.copy_from_slice(&full[..TRUNCATED_HASHBYTES]);
+            t
+        };
+        let links: Vec<LinkId> = (0..200u8).map(|i| LinkId::new([i; 16])).collect();
+        for (li, link) in links.iter().enumerate() {
+            for seq in 0..16u16 {
+                for a in 1..=10u8 {
+                    tracker.register_attempt(
+                        &packet(li as u8, seq, a),
+                        *link,
+                        seq,
+                        a,
+                        1_000 + u64::from(a),
+                    );
+                }
+            }
+            let _ = tracker.register_raw(&packet(li as u8, 999, 0), *link, 50_000);
+        }
+        tracker.check_indexes();
+        assert_eq!(tracker.len(), 200 * 16 * RECEIPT_ATTEMPTS_MAX + 200);
+        // Confirm each message by its ORIGINAL (attempt 1, kept by the cap).
+        for (li, _) in links.iter().enumerate() {
+            for seq in 0..16u16 {
+                let c = tracker
+                    .confirm_delivery_attempt(&trunc(&packet(li as u8, seq, 1)))
+                    .expect("the original is kept");
+                assert_eq!((c.sequence, c.attempt, c.spent), (Some(seq), 1, false));
+            }
+        }
+        tracker.check_indexes();
+        assert_eq!(tracker.len(), 200, "only the raw receipts are outstanding");
+        // A spent attempt's proof counts once, confirming nothing.
+        let spent = trunc(&packet(0, 0, 10));
+        assert!(tracker.confirm_delivery_attempt(&spent).unwrap().spent);
+        assert!(
+            tracker.confirm_delivery_attempt(&spent).is_none(),
+            "consumed"
+        );
+        // Teardown of one link frees all of its entries, and only those.
+        tracker.remove_for_link(&links[7]);
+        assert_eq!(tracker.count_for_link(&links[7]), 0);
+        // (attempts 2 and 3 went to the cap of 8; 10 is kept, spent.)
+        assert!(!tracker.contains_truncated(&trunc(&packet(7, 3, 10))));
+        assert!(tracker.contains_truncated(&trunc(&packet(8, 3, 10))));
+        tracker.check_indexes();
+        // Expiry: the channel receipts first, the raw ones at their deadline.
+        assert_eq!(
+            tracker.earliest_expiry(),
+            Some(1_004 + DATA_RECEIPT_TIMEOUT_MS)
+        );
+        let gone = tracker.expire(1_010 + DATA_RECEIPT_TIMEOUT_MS);
+        assert!(gone.iter().all(|e| e.sequence.is_some()));
+        tracker.check_indexes();
+        assert_eq!(tracker.len(), 199);
+        let gone = tracker.expire(50_000);
+        assert_eq!(gone.len(), 199);
+        assert_eq!(tracker.len(), 0);
+        assert_eq!(tracker.earliest_expiry(), None);
+        tracker.check_indexes();
+    }
+
+    #[test]
+    fn test_register_retransmit_keeps_every_attempt() {
+        // +ciris (leviculum#113): a retransmit no longer replaces the
+        // original's receipt; a proof for either attempt confirms the
+        // sequence, and the confirm clears both.
         let mut tracker = ReceiptTracker::new();
         let link = make_link_id(0xAA);
 
@@ -5237,19 +5606,26 @@ mod receipt_tracker_tests {
 
         // Re-register same (link, seq) with different data
         tracker.register(&data_v2, link, 1, 2000);
-        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.len(), 2);
 
-        // Entry should have the new hashes
-        let new_hash = packet_hash(&data_v2);
-        let mut new_truncated = [0u8; TRUNCATED_HASHBYTES];
-        new_truncated.copy_from_slice(&new_hash[..TRUNCATED_HASHBYTES]);
-        assert!(tracker.contains_truncated(&new_truncated));
+        let truncated = |d: &[u8]| {
+            let h = packet_hash(d);
+            let mut t = [0u8; TRUNCATED_HASHBYTES];
+            t.copy_from_slice(&h[..TRUNCATED_HASHBYTES]);
+            t
+        };
+        assert!(tracker.contains_truncated(&truncated(&data_v2)));
+        assert!(
+            tracker.contains_truncated(&truncated(&data_v1)),
+            "the original stays"
+        );
 
-        // Old entry should be gone
-        let old_hash = packet_hash(&data_v1);
-        let mut old_truncated = [0u8; TRUNCATED_HASHBYTES];
-        old_truncated.copy_from_slice(&old_hash[..TRUNCATED_HASHBYTES]);
-        assert!(!tracker.contains_truncated(&old_truncated));
+        // The ORIGINAL's proof confirms the sequence and clears both.
+        assert_eq!(
+            tracker.confirm_delivery(&truncated(&data_v1)),
+            Some(Some(1))
+        );
+        assert_eq!(tracker.len(), 0);
     }
 
     #[test]
@@ -5271,9 +5647,9 @@ mod receipt_tracker_tests {
         let link_a = make_link_id(0xAA);
         let link_b = make_link_id(0xBB);
 
-        tracker.register(b"a1", link_a, 1, 1000);
-        tracker.register(b"a2", link_a, 2, 1000);
-        tracker.register(b"b1", link_b, 1, 1000);
+        tracker.register(b"\0\0pkt-a1", link_a, 1, 1000);
+        tracker.register(b"\0\0pkt-a2", link_a, 2, 1000);
+        tracker.register(b"\0\0pkt-b1", link_b, 1, 1000);
         assert_eq!(tracker.count_for_link(&link_a), 2);
         assert_eq!(tracker.count_for_link(&link_b), 1);
 

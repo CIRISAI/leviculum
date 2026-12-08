@@ -730,6 +730,7 @@ async fn serve_accepted(
     info.ingress_control = Some(child.ingress_control);
     let handle = InterfaceHandle {
         next_tag: None,
+        egress: Default::default(),
         info,
         incoming: incoming_rx,
         outgoing: outgoing_tx,
@@ -851,6 +852,7 @@ pub(crate) fn spawn_ws_client_with_reconnect(config: WsClientConfig) -> Interfac
     ));
     InterfaceHandle {
         next_tag: None,
+        egress: Default::default(),
         info,
         incoming: incoming_rx,
         outgoing: outgoing_tx,

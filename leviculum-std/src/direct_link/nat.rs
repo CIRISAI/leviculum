@@ -27,7 +27,7 @@
 //! only a request padded to the largest answer's size, so its answer is
 //! never larger than the request; an old peer ignores it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -325,7 +325,9 @@ pub(crate) async fn probe_nat_type(
     NatReport::from_probes(probes, local_port, candidates, 0, None)
 }
 
-/// A token bucket: `burst` at once, one more per `refill`.
+/// A token bucket: `burst` at once, one more per `refill`. Paces a direct
+/// interface's answers to its peer's NAT probes; the facilitator's answers
+/// are paced by `ReplyLimit` instead (consolidation).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Bucket {
     tokens: u32,
@@ -364,48 +366,6 @@ impl Bucket {
         }
         self.tokens -= 1;
         true
-    }
-
-    fn is_full(&mut self, now: Instant) -> bool {
-        self.top_up(now);
-        self.tokens == self.burst
-    }
-}
-
-/// A [`Bucket`] per source address, for the facilitator. At most
-/// [`SOURCES_MAX`] sources are tracked; past that, idle ones are dropped,
-/// and a new source waits until one is.
-pub(crate) struct PerSource {
-    buckets: HashMap<IpAddr, Bucket>,
-    burst: u32,
-    refill: Duration,
-}
-
-/// Sources a facilitator tracks at once.
-const SOURCES_MAX: usize = 4096;
-
-impl PerSource {
-    pub(crate) fn new(burst: u32, refill: Duration) -> Self {
-        PerSource {
-            buckets: HashMap::new(),
-            burst,
-            refill,
-        }
-    }
-
-    /// Whether `ip` may be answered now.
-    pub(crate) fn take(&mut self, ip: IpAddr, now: Instant) -> bool {
-        if !self.buckets.contains_key(&ip) && self.buckets.len() >= SOURCES_MAX {
-            self.buckets.retain(|_, b| !b.is_full(now));
-            if self.buckets.len() >= SOURCES_MAX {
-                return false;
-            }
-        }
-        let (burst, refill) = (self.burst, self.refill);
-        self.buckets
-            .entry(ip)
-            .or_insert_with(|| Bucket::new(burst, refill))
-            .take(now)
     }
 }
 
@@ -822,11 +782,6 @@ mod tests {
         assert!(!b.take(t0 + Duration::from_secs(1)));
         assert!(b.take(t0 + Duration::from_secs(2)));
         assert!(!b.take(t0 + Duration::from_secs(3)));
-        let mut sources = PerSource::new(2, Duration::from_secs(2));
-        let (x, y) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
-        assert!(sources.take(x, t0) && sources.take(x, t0));
-        assert!(!sources.take(x, t0), "x spent its burst");
-        assert!(sources.take(y, t0), "y has its own");
     }
 
     #[test]

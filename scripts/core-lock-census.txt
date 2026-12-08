@@ -27,7 +27,7 @@
 #
 # Baseline measured 2026-09-17 (Codeberg #199).
 
-TOTAL 97
+TOTAL 104
 
 driver::ReticulumNode::accept_direct_link
 driver::ReticulumNode::accept_resource
@@ -69,6 +69,7 @@ driver::ReticulumNode::link_negotiated_mtu
 driver::ReticulumNode::link_outgoing_resource_progress
 driver::ReticulumNode::link_stats
 driver::ReticulumNode::next_hop_link_profile
+driver::ReticulumNode::note_peer_evidence
 driver::ReticulumNode::now_ms
 driver::ReticulumNode::path_count
 driver::ReticulumNode::path_table_entries
@@ -95,6 +96,7 @@ driver::ReticulumNode::send_response
 driver::ReticulumNode::send_response_resource_with
 driver::ReticulumNode::send_single_packet
 driver::ReticulumNode::set_announce_control
+driver::ReticulumNode::set_direct_link_escalation
 driver::ReticulumNode::set_direct_link_retry
 driver::ReticulumNode::set_interface_announce_cap
 driver::ReticulumNode::set_link_keepalive
@@ -106,6 +108,7 @@ driver::ReticulumNode::unregister_destination
 driver::nat_report::ReticulumNode::direct_link_outcomes
 driver::nat_report::ReticulumNode::nat_report
 driver::nat_report::ReticulumNode::probe_nat
+driver::egress::ReticulumNode::set_link_egress_class
 driver::relay_route::ReticulumNode::connect_via
 driver::relay_route::ReticulumNode::forward_refusals
 driver::relay_route::ReticulumNode::forwarded_links
@@ -119,8 +122,12 @@ driver::seq_stats::ReticulumNode::link_seq_stats
 driver::stream::LinkHandle::close
 driver::stream::LinkHandle::send
 driver::stream::LinkHandle::try_send
+driver::stream::class::LinkHandle::send_as
+driver::stream::class::LinkHandle::try_send_as
 driver::stream::datagram::LinkHandle::send_unordered
+driver::stream::datagram::LinkHandle::send_unordered_as
 driver::stream::datagram::LinkHandle::try_send_unordered
+driver::stream::datagram::LinkHandle::try_send_unordered_as
 driver::stream::datagram::ReticulumNode::link_datagram_mdu
 driver::stream::datagram::ReticulumNode::link_datagram_stats
 driver::stream::send_seq::LinkHandle::try_send_seq

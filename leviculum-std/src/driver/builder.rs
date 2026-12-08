@@ -1358,13 +1358,22 @@ impl ReticulumNodeBuilder {
         node_core.set_datagram_sink_reserve(leviculum_core::node::datagram_sink_reserve_for(
             data_channel_capacity,
         ));
-        // The facilitator address is resolved at each proposal; until then
-        // the core knows only the policy and the probe protocol.
-        node_core.set_direct_link_config(leviculum_core::node::DirectLinkConfig {
-            policy: direct_link.policy,
-            facilitator: None,
-            protocol: direct_link.protocol,
-        });
+        // The facilitator address is resolved at each proposal and, +ciris
+        // (CC 5.4.6, re-review A), by the event loop in the background: at
+        // start, again every RESOLVE_REFRESH, and every RESOLVE_RETRY while it
+        // does not resolve, because a responder probes its OWN facilitator
+        // and a node may answer before it ever proposes. Never here: a
+        // blocking lookup inside an async build.
+        // Configured but unresolved until then: a proposal meanwhile is
+        // refused BUSY, which the peer retries (fourth review item 1).
+        node_core.set_direct_link_config(
+            leviculum_core::node::DirectLinkConfig::new(
+                direct_link.policy,
+                None,
+                direct_link.protocol,
+            )
+            .with_facilitator_configured(direct_link.facilitator.is_some()),
+        );
         // +ciris (leviculum#91): the relay table is off in core (boards);
         // a std node keeps it.
         node_core.set_relay_route_bounds(

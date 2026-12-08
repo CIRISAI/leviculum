@@ -13,7 +13,7 @@ The core declares its platform needs as traits in
 `leviculum-core/src/traits.rs` and takes implementations from the
 driver:
 
-- **`Clock`** (`traits.rs:531`) — supplies the monotonic `now_ms()`
+- **`Clock`** (`traits.rs:543`) — supplies the monotonic `now_ms()`
   and, only where the platform has a real wall clock,
   `wall_unix_secs()` (default `None`). The core never calls a system
   clock; time is handed in. `now_ms()` is a timer, not a calendar —
@@ -22,9 +22,9 @@ driver:
   timer (`leviculum-nrf/firmware/src/clock.rs:12`). Which wire fields need
   calendar time instead, and where a clockless node gets it, is the
   subject of [Time and Clocks](time-and-clocks.md).
-- **`Storage`** (`traits.rs:612`) — supplies persistence and lookup
+- **`Storage`** (`traits.rs:624`) — supplies persistence and lookup
   for every collection the protocol maintains. `flush()` defaults to a
-  no-op (`traits.rs:1010`) so a RAM-only backend needs to implement
+  no-op (`traits.rs:1022`) so a RAM-only backend needs to implement
   nothing extra.
 - **`Interface`** (`traits.rs:323`) — supplies framing and the wire (see
   [Interface Isolation](interface-isolation.md) and the
@@ -53,7 +53,7 @@ page before changing the trait surface.
 
 The same `NodeCore` is parameterised over its `Storage`
 implementation, so embedding is a matter of choosing a backend
-(`leviculum-core/src/node/mod.rs:564`,
+(`leviculum-core/src/node/mod.rs:596`,
 `NodeCore<R: CryptoRngCore, C: Clock, S: Storage>`):
 
 | Backend | Where | Behaviour |

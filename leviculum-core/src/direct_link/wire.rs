@@ -2,7 +2,8 @@
 //!
 //! Three families, all fixed by the rns-rs DirectLink protocol so a
 //! leviculum node and an rns-rs node can upgrade a link between them and
-//! share a facilitator:
+//! share a facilitator. Wire-compatible with rns-rs through rns-net v0.13.0
+//! (rns-rs changed its wire in v0.14; that later wire is not implemented):
 //!
 //! - **Signals**: channel messages on the existing link, MSGTYPE
 //!   `0xFE00..=0xFE04`, each body a msgpack map keyed by one-letter strings.
@@ -48,6 +49,28 @@ pub const REJECT_UNSUPPORTED: u8 = 0x03;
 
 /// +ciris: the most host candidates a signal carries or a decoder keeps.
 pub const MAX_LOCAL_CANDIDATES: usize = 4;
+
+/// +ciris: the most predicted ports a REQUEST or READY carries (`"q"`). The
+/// sender's NAT allocates a new port per destination (endpoint-dependent
+/// mapping) in steps it measured; these are where its mapping toward the
+/// peer will likely land, on its public IP. The peer punches each, so the
+/// bound is also the most extra targets one session can make it punch.
+pub const MAX_PREDICTED_PORTS: usize = 16;
+
+/// +ciris: the most distinct ports one punch sprays on a peer's public IP
+/// when the peer asked for it (`"b"`): its NAT allocates at random, and the
+/// peer holds [`MAX_BIRTHDAY_SOCKETS`] mappings open toward this node. Over
+/// a full 16-bit range a spray this wide hits one with probability
+/// 1 - exp(-256 * 1750 / 64512), about 99.9% (more on a NAT with a narrower
+/// pool), once all [`MAX_BIRTHDAY_SOCKETS`] are open. A hard cap, as
+/// approved (Eric, matching HyperDHT's birthday caps): no more than this,
+/// and only on the direct path.
+pub const MAX_SPRAY_PORTS: usize = 1_750;
+
+/// +ciris: the most extra sockets a node behind a random NAT opens toward
+/// the peer for one punch, each one mapping. A hard cap; the punch opens
+/// them in tranches while it hears nothing (see leviculum-std).
+pub const MAX_BIRTHDAY_SOCKETS: usize = 256;
 
 /// +ciris (leviculum#88): the largest host payload a REQUEST carries. Big
 /// enough for a hybrid-signed CIRIS contact grant (ML-DSA-65, about 6-8 KiB);
@@ -117,8 +140,13 @@ pub enum WireError {
 }
 
 /// One upgrade signal, as carried on the link's channel.
+///
+/// +ciris: REQUEST and READY are `#[non_exhaustive]`, since the fork keeps
+/// adding keys an rns-rs decoder skips: outside this crate build them with
+/// [`Signal::request`] and [`Signal::ready`], and match them with `..`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
+    #[non_exhaustive]
     Request {
         session: SessionId,
         facilitator: SocketAddr,
@@ -132,6 +160,24 @@ pub enum Signal {
         /// +ciris (leviculum#88): opaque bytes for the responder's host to
         /// decide on (CIRIS: the requester's signed contact grant).
         host_payload: Option<Vec<u8>>,
+        /// +ciris: ports the initiator predicts its NAT will map toward the
+        /// responder, on `initiator_public`'s IP ([`MAX_PREDICTED_PORTS`] at
+        /// most); empty when its NAT kept one mapping or showed no steady
+        /// step.
+        initiator_predicted: Vec<u16>,
+        /// +ciris: the initiator's NAT maps per destination at random, so
+        /// no port can be predicted: it opens extra sockets toward the
+        /// responder and asks the responder to spray its public IP
+        /// ([`MAX_SPRAY_PORTS`] at most) to hit one of them.
+        initiator_birthday: bool,
+        /// +ciris (pair agreement): the initiator offers nomination (`"n"`):
+        /// it names the pair both ends use by a flagged punch on it
+        /// ([`punch_seq`]), and a responder that agrees settles only on that.
+        initiator_nominates: bool,
+        /// +ciris (pair agreement, `"k"`): the nomination secret. It travels
+        /// only here, inside the encrypted link, never on the punch path; a
+        /// nomination proves it ([`nomination_frame`]). Sent with `"n"`.
+        nomination_secret: Option<NominationSecret>,
     },
     Accept {
         session: SessionId,
@@ -140,6 +186,7 @@ pub enum Signal {
         session: SessionId,
         reason: u8,
     },
+    #[non_exhaustive]
     Ready {
         session: SessionId,
         responder_public: SocketAddr,
@@ -148,6 +195,19 @@ pub enum Signal {
         /// +ciris (leviculum#89): the responder agrees to the two-sided
         /// commit (it offers it only when the REQUEST did).
         commit: bool,
+        /// +ciris: the responder's predicted ports, as in REQUEST.
+        responder_predicted: Vec<u16>,
+        /// +ciris: the responder's NAT is random, as in REQUEST.
+        responder_birthday: bool,
+        /// +ciris (pair agreement): the responder agrees to nomination (only
+        /// when the REQUEST offered it).
+        responder_nominated: bool,
+        /// +ciris (review 6 finding 8, `"v"`): the responder holds the
+        /// nomination secret the REQUEST carried ("k"), so it parses the
+        /// 72-byte nominated punch frame. A responder from a build that knew
+        /// "n" but not "k" answers "n" without this; the initiator then
+        /// punches plain instead of sending frames it would drop.
+        responder_holds_secret: bool,
     },
     Complete {
         session: SessionId,
@@ -160,6 +220,42 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// +ciris: a REQUEST as rns-rs sends it: none of the fork's keys.
+    pub fn request(
+        session: SessionId,
+        facilitator: SocketAddr,
+        initiator_public: SocketAddr,
+        protocol: ProbeProtocol,
+    ) -> Self {
+        Signal::Request {
+            session,
+            facilitator,
+            initiator_public,
+            protocol,
+            initiator_local: Vec::new(),
+            commit: false,
+            host_payload: None,
+            initiator_predicted: Vec::new(),
+            initiator_birthday: false,
+            initiator_nominates: false,
+            nomination_secret: None,
+        }
+    }
+
+    /// +ciris: a READY as rns-rs sends it: none of the fork's keys.
+    pub fn ready(session: SessionId, responder_public: SocketAddr) -> Self {
+        Signal::Ready {
+            session,
+            responder_public,
+            responder_local: Vec::new(),
+            commit: false,
+            responder_predicted: Vec::new(),
+            responder_birthday: false,
+            responder_nominated: false,
+            responder_holds_secret: false,
+        }
+    }
+
     /// The channel MSGTYPE this signal travels under.
     pub fn msgtype(&self) -> u16 {
         match self {
@@ -198,6 +294,10 @@ impl Signal {
                 initiator_local,
                 commit,
                 host_payload,
+                initiator_predicted,
+                initiator_birthday,
+                initiator_nominates,
+                nomination_secret,
             } => {
                 let stun = *protocol != ProbeProtocol::Rnsp;
                 let local = !initiator_local.is_empty();
@@ -206,7 +306,11 @@ impl Signal {
                     3 + u8::from(stun)
                         + u8::from(local)
                         + u8::from(*commit)
-                        + u8::from(host_payload.is_some()),
+                        + u8::from(host_payload.is_some())
+                        + u8::from(!initiator_predicted.is_empty())
+                        + u8::from(*initiator_birthday)
+                        + u8::from(*initiator_nominates)
+                        + u8::from(nomination_secret.is_some()),
                 );
                 write_session(&mut buf, session);
                 msgpack::write_fixstr(&mut buf, "f");
@@ -221,6 +325,13 @@ impl Signal {
                     write_local(&mut buf, initiator_local);
                 }
                 write_extras(&mut buf, *commit, host_payload.as_deref());
+                write_predicted(&mut buf, initiator_predicted);
+                write_birthday(&mut buf, *initiator_birthday);
+                write_flag(&mut buf, "n", *initiator_nominates);
+                if let Some(secret) = nomination_secret {
+                    msgpack::write_fixstr(&mut buf, "k");
+                    msgpack::write_bin(&mut buf, &secret.0);
+                }
             }
             Signal::Accept { session } => {
                 msgpack::write_fixmap_header(&mut buf, 1);
@@ -242,9 +353,21 @@ impl Signal {
                 responder_public,
                 responder_local,
                 commit,
+                responder_predicted,
+                responder_birthday,
+                responder_nominated,
+                responder_holds_secret,
             } => {
                 let local = !responder_local.is_empty();
-                msgpack::write_fixmap_header(&mut buf, 2 + u8::from(local) + u8::from(*commit));
+                msgpack::write_fixmap_header(
+                    &mut buf,
+                    2 + u8::from(local)
+                        + u8::from(*commit)
+                        + u8::from(!responder_predicted.is_empty())
+                        + u8::from(*responder_birthday)
+                        + u8::from(*responder_nominated)
+                        + u8::from(*responder_holds_secret),
+                );
                 write_session(&mut buf, session);
                 msgpack::write_fixstr(&mut buf, "a");
                 write_endpoint(&mut buf, responder_public);
@@ -252,6 +375,10 @@ impl Signal {
                     write_local(&mut buf, responder_local);
                 }
                 write_extras(&mut buf, *commit, None);
+                write_predicted(&mut buf, responder_predicted);
+                write_birthday(&mut buf, *responder_birthday);
+                write_flag(&mut buf, "n", *responder_nominated);
+                write_flag(&mut buf, "v", *responder_holds_secret);
             }
         }
         buf
@@ -279,6 +406,10 @@ impl Signal {
                 initiator_local: fields.local,
                 commit: fields.commit,
                 host_payload: fields.host_payload,
+                initiator_predicted: fields.predicted,
+                initiator_birthday: fields.birthday,
+                initiator_nominates: fields.nominate,
+                nomination_secret: fields.nomination_secret,
             },
             MSG_UPGRADE_ACCEPT => Signal::Accept { session },
             MSG_UPGRADE_REJECT => Signal::Reject {
@@ -293,6 +424,10 @@ impl Signal {
                 responder_public: fields.address.ok_or(WireError::Malformed)?,
                 responder_local: fields.local,
                 commit: fields.commit,
+                responder_predicted: fields.predicted,
+                responder_birthday: fields.birthday,
+                responder_nominated: fields.nominate,
+                responder_holds_secret: fields.holds_secret,
             },
             _ => Signal::Complete {
                 session,
@@ -315,6 +450,11 @@ struct Fields {
     commit: bool,
     host_payload: Option<Vec<u8>>,
     mtu: Option<u32>,
+    predicted: Vec<u16>,
+    birthday: bool,
+    nominate: bool,
+    holds_secret: bool,
+    nomination_secret: Option<NominationSecret>,
 }
 
 impl Fields {
@@ -335,6 +475,14 @@ impl Fields {
                 b"r" => fields.reason = Some(msgpack::read_msgpack_uint(data, &mut pos)?),
                 b"l" => fields.local = read_local(data, &mut pos)?,
                 b"c" => fields.commit = msgpack::read_bool(data, &mut pos)?,
+                b"q" => fields.predicted = read_predicted(data, &mut pos)?,
+                b"b" => fields.birthday = msgpack::read_bool(data, &mut pos)?,
+                b"n" => fields.nominate = msgpack::read_bool(data, &mut pos)?,
+                b"v" => fields.holds_secret = msgpack::read_bool(data, &mut pos)?,
+                b"k" => {
+                    let bin = msgpack::read_msgpack_bin(data, &mut pos)?;
+                    fields.nomination_secret = Some(NominationSecret(bin.try_into().ok()?));
+                }
                 b"h" => {
                     let bin = msgpack::read_msgpack_bin(data, &mut pos)?;
                     if bin.len() > MAX_HOST_PAYLOAD {
@@ -377,6 +525,58 @@ fn write_extras(buf: &mut Vec<u8>, commit: bool, host_payload: Option<&[u8]>) {
         msgpack::write_fixstr(buf, "h");
         msgpack::write_bin(buf, payload);
     }
+}
+
+/// +ciris: `"q"`, the sender's predicted ports, as an array of uints.
+/// Written only when there are any, so a signal without them is byte for
+/// byte what it was; an older decoder skips the unknown key.
+fn write_predicted(buf: &mut Vec<u8>, ports: &[u16]) {
+    if ports.is_empty() {
+        return;
+    }
+    let ports = &ports[..ports.len().min(MAX_PREDICTED_PORTS)];
+    msgpack::write_fixstr(buf, "q");
+    // Not a fixarray: that holds 15 at most, under the cap.
+    msgpack::write_array_header(buf, ports.len());
+    for port in ports {
+        msgpack::write_uint(buf, u64::from(*port));
+    }
+}
+
+/// +ciris: `"b"`, written only when set (see [`Signal::Request`]'s
+/// `initiator_birthday`); an older decoder skips it.
+fn write_birthday(buf: &mut Vec<u8>, birthday: bool) {
+    if birthday {
+        msgpack::write_fixstr(buf, "b");
+        msgpack::write_bool(buf, true);
+    }
+}
+
+/// +ciris: a boolean key, written only when set; an older decoder skips it.
+fn write_flag(buf: &mut Vec<u8>, key: &str, value: bool) {
+    if value {
+        msgpack::write_fixstr(buf, key);
+        msgpack::write_bool(buf, true);
+    }
+}
+
+/// Ports past [`MAX_PREDICTED_PORTS`], below 1024 (well-known, never a NAT
+/// mapping worth knocking on) and over 65535 are skipped, not kept.
+fn read_predicted(data: &[u8], pos: &mut usize) -> Option<Vec<u16>> {
+    let len = msgpack::read_array_len(data, pos)?;
+    let mut out = Vec::new();
+    for _ in 0..len {
+        let port = msgpack::read_msgpack_uint(data, pos)?;
+        if out.len() < MAX_PREDICTED_PORTS {
+            if let Ok(port) = u16::try_from(port) {
+                // +ciris (review item 2): never a well-known port.
+                if port >= 1024 && !out.contains(&port) {
+                    out.push(port);
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// +ciris: `"l"`, the sender's host candidates, as an array of endpoints.
@@ -648,6 +848,43 @@ pub const PUNCH_FRAME_LEN: usize = 4 + 16 + 32 + 4;
 /// The sequence number a keepalive carries; ordinary punches count up from 0.
 pub const KEEPALIVE_SEQ: u32 = u32::MAX;
 
+/// +ciris (pair agreement): how many low bits of a punch's sequence number
+/// name the target it was sent to (an index into the sender's own target
+/// list). The ack echoes the number, so the sender can tell an ack for a
+/// punch it sent to THAT address (a symmetric pair, RFC 8445 7.2.5.2.1) from
+/// one for a punch it sent elsewhere.
+pub const PUNCH_TARGET_BITS: u32 = 5;
+/// +ciris (pair agreement): the most targets a punch can name.
+pub const PUNCH_TARGETS_MAX: usize = 1 << PUNCH_TARGET_BITS;
+/// +ciris (pair agreement): the bit that makes a punch a NOMINATION: the
+/// initiator, once settled, sends it on the pair it chose, and a responder
+/// that agreed to nomination takes the address it arrived from. Bit 31 stays
+/// clear in every punch sequence number, so none is ever [`KEEPALIVE_SEQ`]
+/// or an MTU probe's.
+pub const NOMINATE_BIT: u32 = 1 << 30;
+const PUNCH_COUNTER_MAX: u32 = 1 << (30 - PUNCH_TARGET_BITS);
+
+/// +ciris (pair agreement): the sequence number of a punch: `counter` (taken
+/// modulo its width), the index of the target it goes to, and whether it
+/// nominates. A peer that predates this echoes it like any other number.
+pub const fn punch_seq(counter: u32, target: usize, nominate: bool) -> u32 {
+    let index = (target as u32) & (PUNCH_TARGETS_MAX as u32 - 1);
+    let flag = if nominate { NOMINATE_BIT } else { 0 };
+    flag | ((counter % PUNCH_COUNTER_MAX) << PUNCH_TARGET_BITS) | index
+}
+
+/// +ciris (pair agreement): the target index a punch's (or its ack's)
+/// sequence number names.
+pub const fn punch_seq_target(seq: u32) -> usize {
+    (seq & (PUNCH_TARGETS_MAX as u32 - 1)) as usize
+}
+
+/// +ciris (pair agreement): whether a punch's (or its ack's) sequence
+/// number nominates. Never true for a keepalive or an MTU probe.
+pub const fn punch_seq_nominates(seq: u32) -> bool {
+    seq & (1 << 31) == 0 && seq & NOMINATE_BIT != 0
+}
+
 /// Which of the two punch frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PunchKind {
@@ -675,6 +912,63 @@ pub fn punch_frame(
     out
 }
 
+/// +ciris (pair agreement): the nomination secret's length (`"k"`).
+pub const NOMINATION_SECRET_LEN: usize = 16;
+
+/// +ciris (pair agreement): the nomination secret (`"k"`). Its `Debug` says
+/// only that one is there, so no log line, diagnostic or panic message can
+/// print it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NominationSecret(pub [u8; NOMINATION_SECRET_LEN]);
+
+impl core::fmt::Debug for NominationSecret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("NominationSecret(..)")
+    }
+}
+/// +ciris (pair agreement): a nomination: a punch frame (its token, its
+/// nominate-flagged sequence number) and a 16-byte proof of the nomination
+/// secret over those 56 bytes. Parsed as a punch by every leviculum parser,
+/// so a direct interface acks it like one.
+pub const NOMINATION_FRAME_LEN: usize = PUNCH_FRAME_LEN + 16;
+const NOMINATION_INFO: &[u8] = b"leviculum direct-link nomination";
+
+fn nomination_proof(frame: &[u8], secret: &NominationSecret) -> [u8; 16] {
+    let mut proof = [0u8; 16];
+    derive_key(&secret.0, Some(frame), Some(NOMINATION_INFO), &mut proof);
+    proof
+}
+
+/// +ciris (pair agreement): the nomination for `seq` (which carries
+/// [`NOMINATE_BIT`]): the punch frame, then the proof of `secret` over it.
+pub fn nomination_frame(
+    session: &SessionId,
+    token: &[u8; 32],
+    seq: u32,
+    secret: &NominationSecret,
+) -> [u8; NOMINATION_FRAME_LEN] {
+    let punch = punch_frame(PunchKind::Punch, session, token, seq);
+    let mut out = [0u8; NOMINATION_FRAME_LEN];
+    out[..PUNCH_FRAME_LEN].copy_from_slice(&punch);
+    out[PUNCH_FRAME_LEN..].copy_from_slice(&nomination_proof(&punch, secret));
+    out
+}
+
+/// +ciris (pair agreement): whether `frame` is a nomination that proves
+/// `secret`. A punch with the nominate bit and no (or a wrong) proof is not.
+pub fn nomination_proven(frame: &[u8], secret: &NominationSecret) -> bool {
+    if frame.len() != NOMINATION_FRAME_LEN {
+        return false;
+    }
+    // Compared in constant time: how far a guess matched never shows.
+    let expected = nomination_proof(&frame[..PUNCH_FRAME_LEN], secret);
+    frame[PUNCH_FRAME_LEN..]
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 /// The kind and sequence of a frame that belongs to this session.
 pub fn parse_punch_frame(
     data: &[u8],
@@ -697,7 +991,10 @@ pub fn parse_punch_frame(
 /// transport. No Reticulum packet can look like one: its second byte would
 /// be a hop count of 78.
 pub fn punch_frame_kind(data: &[u8]) -> Option<PunchKind> {
-    if data.len() != PUNCH_FRAME_LEN {
+    // +ciris (pair agreement): a nomination is a punch frame with a proof
+    // appended; only a peer that negotiated "n" is ever sent one.
+    let nomination = data.len() == NOMINATION_FRAME_LEN && &data[..4] == PUNCH_MAGIC;
+    if data.len() != PUNCH_FRAME_LEN && !nomination {
         return None;
     }
     match &data[..4] {
@@ -705,6 +1002,28 @@ pub fn punch_frame_kind(data: &[u8]) -> Option<PunchKind> {
         m if m == ACK_MAGIC => Some(PunchKind::Ack),
         _ => None,
     }
+}
+
+/// +ciris: length of a knock: 16 random bytes. Recognised by its length
+/// alone, which no other datagram on a punch or direct socket has: a punch or
+/// ack frame is [`PUNCH_FRAME_LEN`] (56), an MTU probe larger, an RNSP
+/// request 21, a STUN request 20, and no Reticulum packet is shorter than 19
+/// (a 2-byte header, a 16-byte address, the context byte).
+pub const KNOCK_LEN: usize = 16;
+
+/// +ciris (review items 1, D/E): a knock, sent to ports that may belong to
+/// anyone on the peer's NAT (the spray, the predicted ports). Its only job is
+/// to open this node's own NAT filter toward that port, so the peer's tokened
+/// punch from it gets in. It is `pad`, 16 random bytes: no session id, no
+/// token and no fixed magic, nothing a stranger on that IP could tie to a
+/// session, replay or fingerprint as leviculum. A peer ignores it.
+pub fn knock_frame(pad: &[u8; KNOCK_LEN]) -> [u8; KNOCK_LEN] {
+    *pad
+}
+
+/// +ciris: whether `data` is a knock (never a punch, an ack or data).
+pub fn is_knock(data: &[u8]) -> bool {
+    data.len() == KNOCK_LEN
 }
 
 /// +ciris (leviculum#104): the magic of a path-MTU probe.
@@ -833,7 +1152,11 @@ mod tests {
             protocol: ProbeProtocol::Rnsp,
             initiator_local: Vec::new(),
             commit: false,
+            initiator_predicted: alloc::vec::Vec::new(),
             host_payload: None,
+            initiator_birthday: false,
+            initiator_nominates: false,
+            nomination_secret: None,
         };
         let golden = hex(
             "83a173c41011111111111111111111111111111111a16692c404cb007107cd10f7a16192c404c6336417cd9c40",
@@ -851,7 +1174,11 @@ mod tests {
             protocol: ProbeProtocol::Stun,
             initiator_local: Vec::new(),
             commit: false,
+            initiator_predicted: alloc::vec::Vec::new(),
             host_payload: None,
+            initiator_birthday: false,
+            initiator_nominates: false,
+            nomination_secret: None,
         };
         let golden = hex(
             "84a173c41011111111111111111111111111111111a16692c404cb007107cd10f7a16192c41020010db800000000000000000000000105a17001",
@@ -880,6 +1207,10 @@ mod tests {
                     responder_public: public_v4(),
                     responder_local: Vec::new(),
                     commit: false,
+                    responder_predicted: alloc::vec::Vec::new(),
+                    responder_birthday: false,
+                    responder_nominated: false,
+                    responder_holds_secret: false,
                 },
                 "82a173c41011111111111111111111111111111111a16192c404c6336417cd9c40",
             ),
@@ -924,8 +1255,185 @@ mod tests {
                 responder_public: public_v6(),
                 responder_local: Vec::new(),
                 commit: false,
+                responder_predicted: alloc::vec::Vec::new(),
+                responder_birthday: false,
+                responder_nominated: false,
+                responder_holds_secret: false,
             })
         );
+    }
+
+    /// +ciris: predicted ports ride `"q"` on REQUEST and READY, round-trip,
+    /// are capped at [`MAX_PREDICTED_PORTS`], and drop port 0 and repeats.
+    #[test]
+    fn predicted_ports_round_trip_and_are_capped() {
+        let many: Vec<u16> = (40_000..40_000 + 2 * MAX_PREDICTED_PORTS as u16).collect();
+        let request = Signal::Request {
+            session: SESSION,
+            facilitator: public_v6(),
+            initiator_public: public_v6(),
+            protocol: ProbeProtocol::Rnsp,
+            initiator_local: Vec::new(),
+            commit: true,
+            host_payload: None,
+            initiator_predicted: many.clone(),
+            initiator_birthday: false,
+            initiator_nominates: false,
+            nomination_secret: None,
+        };
+        let Ok(Signal::Request {
+            initiator_predicted,
+            ..
+        }) = Signal::decode(MSG_UPGRADE_REQUEST, &request.encode())
+        else {
+            panic!("decodes");
+        };
+        assert_eq!(initiator_predicted, many[..MAX_PREDICTED_PORTS]);
+        let ready = Signal::Ready {
+            session: SESSION,
+            responder_public: public_v6(),
+            responder_local: Vec::new(),
+            commit: false,
+            // Port 0, a well-known port and a repeat are all dropped.
+            responder_predicted: alloc::vec![0, 80, 41_000, 41_000, 41_001],
+            responder_birthday: false,
+            responder_nominated: false,
+            responder_holds_secret: false,
+        };
+        let Ok(Signal::Ready {
+            responder_predicted,
+            ..
+        }) = Signal::decode(MSG_UPGRADE_READY, &ready.encode())
+        else {
+            panic!("decodes");
+        };
+        assert_eq!(responder_predicted, [41_000, 41_001]);
+    }
+
+    /// +ciris (review item 1): a knock carries neither the session nor the
+    /// token, parses as no punch frame, and is told apart.
+    #[test]
+    fn a_knock_carries_no_session_and_no_token() {
+        let token = [0xA7u8; 32];
+        let pad = [0x5Cu8; KNOCK_LEN];
+        let knock = knock_frame(&pad);
+        // Nothing but the random pad: no session, no token, no magic.
+        assert_eq!(knock, pad);
+        assert!(is_knock(&knock));
+        assert_eq!(punch_frame_kind(&knock), None);
+        assert_eq!(parse_punch_frame(&knock, &SESSION, &token), None);
+        // Told apart by length from every other frame on these sockets.
+        let punch = punch_frame(PunchKind::Punch, &SESSION, &token, 1);
+        assert!(!is_knock(&punch));
+        assert!(!is_knock(&rnsp_request(&[1u8; 16])));
+        assert!(!is_knock(&stun_binding_request(&[1u8; 12])));
+        assert!(!is_knock(&[0u8; 19]), "the shortest Reticulum packet");
+    }
+
+    /// +ciris: `"b"` rides REQUEST and READY only when set, and round-trips.
+    #[test]
+    fn the_birthday_flag_round_trips_and_is_absent_when_unset() {
+        let ready = |birthday| Signal::Ready {
+            session: SESSION,
+            responder_public: public_v6(),
+            responder_local: Vec::new(),
+            commit: false,
+            responder_predicted: Vec::new(),
+            responder_birthday: birthday,
+            responder_nominated: false,
+            responder_holds_secret: false,
+        };
+        for birthday in [false, true] {
+            let bytes = ready(birthday).encode();
+            assert_eq!(
+                bytes.windows(2).any(|w| w == [0xa1, b'b']),
+                birthday,
+                "the key is written only when set"
+            );
+            assert_eq!(
+                Signal::decode(MSG_UPGRADE_READY, &bytes),
+                Ok(ready(birthday))
+            );
+        }
+        let request = Signal::Request {
+            session: SESSION,
+            facilitator: public_v6(),
+            initiator_public: public_v6(),
+            protocol: ProbeProtocol::Rnsp,
+            initiator_local: Vec::new(),
+            commit: true,
+            host_payload: None,
+            initiator_predicted: Vec::new(),
+            initiator_birthday: true,
+            initiator_nominates: false,
+            nomination_secret: None,
+        };
+        assert_eq!(
+            Signal::decode(MSG_UPGRADE_REQUEST, &request.encode()),
+            Ok(request)
+        );
+    }
+
+    /// +ciris: a signal with no predicted ports is byte for byte what it was
+    /// before `"q"` existed, so an older peer sees nothing new; one with
+    /// them only adds a key that older decoders skip.
+    #[test]
+    fn no_predicted_ports_leave_the_signal_unchanged() {
+        let ready = Signal::Ready {
+            session: SESSION,
+            responder_public: public_v6(),
+            responder_local: Vec::new(),
+            commit: true,
+            responder_predicted: Vec::new(),
+            responder_birthday: false,
+            responder_nominated: false,
+            responder_holds_secret: false,
+        };
+        let mut old = Vec::new();
+        msgpack::write_fixmap_header(&mut old, 3);
+        write_session(&mut old, &SESSION);
+        msgpack::write_fixstr(&mut old, "a");
+        write_endpoint(&mut old, &public_v6());
+        write_extras(&mut old, true, None);
+        assert_eq!(ready.encode(), old);
+        let with = Signal::Ready {
+            session: SESSION,
+            responder_public: public_v6(),
+            responder_local: Vec::new(),
+            commit: true,
+            responder_predicted: alloc::vec![41_000],
+            responder_birthday: false,
+            responder_nominated: false,
+            responder_holds_secret: false,
+        };
+        let bytes = with.encode();
+        assert_eq!(bytes[0], 0x80 | 4, "one more map entry");
+        assert!(bytes.windows(2).any(|w| w == [0xa1, b'q']));
+    }
+
+    /// +ciris (review 6 finding 8): `"v"` (the responder holds the
+    /// nomination secret) round-trips on READY, and a READY from a build
+    /// without it ("n" only) decodes as not holding it.
+    #[test]
+    fn ready_says_whether_the_responder_holds_the_secret() {
+        let ready = |holds| Signal::Ready {
+            session: SESSION,
+            responder_public: public_v6(),
+            responder_local: Vec::new(),
+            commit: true,
+            responder_predicted: Vec::new(),
+            responder_birthday: false,
+            responder_nominated: true,
+            responder_holds_secret: holds,
+        };
+        for holds in [true, false] {
+            let bytes = ready(holds).encode();
+            assert_eq!(bytes.windows(2).any(|w| w == [0xa1, b'v']), holds);
+            assert_eq!(
+                Signal::decode(MSG_UPGRADE_READY, &bytes).unwrap(),
+                ready(holds)
+            );
+        }
     }
 
     /// +ciris: host candidates ride `"l"` on REQUEST and READY, round-trip,
@@ -940,7 +1448,11 @@ mod tests {
             protocol: ProbeProtocol::Rnsp,
             initiator_local: alloc::vec![lan(10)],
             commit: false,
+            initiator_predicted: alloc::vec::Vec::new(),
             host_payload: None,
+            initiator_birthday: false,
+            initiator_nominates: false,
+            nomination_secret: None,
         };
         assert_eq!(
             Signal::decode(MSG_UPGRADE_REQUEST, &request.encode()),
@@ -952,6 +1464,10 @@ mod tests {
             responder_public: public_v6(),
             responder_local: many.clone(),
             commit: false,
+            responder_predicted: alloc::vec::Vec::new(),
+            responder_birthday: false,
+            responder_nominated: false,
+            responder_holds_secret: false,
         };
         assert_eq!(
             Signal::decode(MSG_UPGRADE_READY, &ready.encode()),
@@ -960,6 +1476,10 @@ mod tests {
                 responder_public: public_v6(),
                 responder_local: many[..MAX_LOCAL_CANDIDATES].to_vec(),
                 commit: false,
+                responder_predicted: alloc::vec::Vec::new(),
+                responder_birthday: false,
+                responder_nominated: false,
+                responder_holds_secret: false,
             })
         );
     }
@@ -1134,5 +1654,113 @@ mod tests {
                 Ok(Signal::Accept { session: SESSION })
             );
         }
+    }
+
+    /// +ciris (pair agreement): "n" travels in REQUEST and READY when set,
+    /// and a body without it (rns-rs, an older leviculum) reads as off.
+    #[test]
+    fn nomination_round_trips_and_defaults_off() {
+        let mut request = Signal::request(SESSION, facilitator(), public_v4(), ProbeProtocol::Rnsp);
+        let plain = request.encode();
+        if let Signal::Request {
+            initiator_nominates,
+            commit,
+            ..
+        } = &mut request
+        {
+            *initiator_nominates = true;
+            *commit = true;
+        }
+        let with = request.encode();
+        assert!(with.len() > plain.len());
+        assert_eq!(Signal::decode(MSG_UPGRADE_REQUEST, &with), Ok(request));
+        assert!(matches!(
+            Signal::decode(MSG_UPGRADE_REQUEST, &plain),
+            Ok(Signal::Request {
+                initiator_nominates: false,
+                nomination_secret: None,
+                ..
+            })
+        ));
+        let mut ready = Signal::ready(SESSION, public_v6());
+        if let Signal::Ready {
+            responder_nominated,
+            ..
+        } = &mut ready
+        {
+            *responder_nominated = true;
+        }
+        assert_eq!(
+            Signal::decode(MSG_UPGRADE_READY, &ready.encode()),
+            Ok(ready)
+        );
+    }
+
+    /// +ciris (pair agreement): the nomination secret travels in REQUEST
+    /// ("k"), and a nomination proves it: the right secret passes, a wrong
+    /// one, a tampered frame and a plain flagged punch do not; every parser
+    /// still reads it as a punch of this session.
+    #[test]
+    fn a_nomination_proves_the_secret_only_the_link_carried() {
+        let secret = NominationSecret([0x2Fu8; NOMINATION_SECRET_LEN]);
+        let mut request = Signal::request(SESSION, facilitator(), public_v4(), ProbeProtocol::Rnsp);
+        if let Signal::Request {
+            initiator_nominates,
+            nomination_secret,
+            commit,
+            ..
+        } = &mut request
+        {
+            *initiator_nominates = true;
+            *commit = true;
+            *nomination_secret = Some(secret);
+        }
+        assert_eq!(
+            Signal::decode(MSG_UPGRADE_REQUEST, &request.encode()),
+            Ok(request)
+        );
+        let token = [7u8; 32];
+        let seq = punch_seq(3, 1, true);
+        let frame = nomination_frame(&SESSION, &token, seq, &secret);
+        assert!(nomination_proven(&frame, &secret));
+        assert!(!nomination_proven(
+            &frame,
+            &NominationSecret([0x30u8; NOMINATION_SECRET_LEN])
+        ));
+        assert_eq!(
+            alloc::format!("{secret:?}"),
+            "NominationSecret(..)",
+            "never printed"
+        );
+        let mut tampered = frame;
+        tampered[55] ^= 1;
+        assert!(!nomination_proven(&tampered, &secret), "the seq is covered");
+        let plain = punch_frame(PunchKind::Punch, &SESSION, &token, seq);
+        assert!(!nomination_proven(&plain, &secret));
+        assert_eq!(
+            parse_punch_frame(&frame, &SESSION, &token),
+            Some((PunchKind::Punch, seq))
+        );
+        assert!(!is_knock(&frame) && !is_mtu_probe(&frame));
+    }
+
+    /// +ciris (pair agreement): a punch's sequence number carries its
+    /// target's index and the nomination bit, and is never a keepalive's
+    /// or an MTU probe's.
+    #[test]
+    fn a_punch_sequence_names_its_target_and_its_nomination() {
+        for counter in [0u32, 1, 7, u32::MAX / 2, u32::MAX] {
+            for target in [0usize, 1, 5, PUNCH_TARGETS_MAX - 1] {
+                for nominate in [false, true] {
+                    let seq = punch_seq(counter, target, nominate);
+                    assert_eq!(punch_seq_target(seq), target);
+                    assert_eq!(punch_seq_nominates(seq), nominate);
+                    assert_ne!(seq, KEEPALIVE_SEQ);
+                    assert_eq!(mtu_probe_acked_size(seq), None);
+                }
+            }
+        }
+        assert!(!punch_seq_nominates(KEEPALIVE_SEQ));
+        assert!(!punch_seq_nominates(mtu_probe_seq(1280)));
     }
 }

@@ -477,6 +477,12 @@ pub struct Link {
     stale_time_ms: u64,
     /// Time of last inbound packet (clock milliseconds)
     last_inbound_ms: u64,
+    /// +ciris (leviculum#113): the last inbound packet on this link that
+    /// passed the link's own authentication (it decrypted under the link key,
+    /// or its proof verified). `last_inbound_ms` moves on any link packet,
+    /// as Python's does, so anyone who can address the link moves it; only
+    /// this one may hold a link the channel would tear down.
+    last_authenticated_inbound_ms: Option<u64>,
     /// Whether any inbound packet has been recorded. Distinguishes "no inbound
     /// yet" from a genuine `last_inbound` of 0 (a link established in the node's
     /// first uptime second, where the monotonic clock still reads 0), so the
@@ -655,6 +661,7 @@ impl Link {
             keepalive_override: None,
             stale_time_ms: LINK_KEEPALIVE_SECS * LINK_STALE_FACTOR * MS_PER_SECOND,
             last_inbound_ms: 0,
+            last_authenticated_inbound_ms: None,
             had_inbound: false,
             last_data_ms: None,
             last_outbound_ms: 0,
@@ -793,6 +800,7 @@ impl Link {
             keepalive_override: None,
             stale_time_ms: LINK_KEEPALIVE_SECS * LINK_STALE_FACTOR * MS_PER_SECOND,
             last_inbound_ms: 0,
+            last_authenticated_inbound_ms: None,
             had_inbound: false,
             last_data_ms: None,
             last_outbound_ms: 0,
@@ -1130,8 +1138,18 @@ impl Link {
     }
 
     /// Set the interface this link is attached to
+    ///
+    /// +ciris: a link that MOVES (a direct path gained or lost) starts its
+    /// channel's RTT floor and RACK's RTT over: both are the path's.
     pub fn set_attached_interface(&mut self, iface: usize) {
+        let moved = self.attached_interface.is_some_and(|old| old != iface);
         self.attached_interface = Some(iface);
+        if moved {
+            let handshake_rtt_ms = self.rtt_ms();
+            if let Some(channel) = self.channel.as_mut() {
+                channel.path_changed(handshake_rtt_ms);
+            }
+        }
     }
 
     /// Record a send rejected by the attached interface's airtime/next-slot
@@ -1676,6 +1694,40 @@ impl Link {
         self.last_inbound_ms = now_ms;
         self.had_inbound = true;
         self.last_data_ms = Some(now_ms);
+    }
+
+    /// +ciris (leviculum#113): evidence the far end is alive now: an inbound
+    /// packet that passed the link key AND advanced state (a new channel
+    /// sequence, a fresh datagram, a proof of an outstanding receipt), or
+    /// the host's `NodeCore::note_peer_evidence`. Never a replay within one
+    /// channel sequence lap (65,536 messages; past it see leviculum#118 and
+    /// `Channel::poll_with_inbound`, bounded by the stale bound).
+    pub fn record_authenticated_inbound(&mut self, now_ms: u64) {
+        self.last_authenticated_inbound_ms = Some(now_ms);
+    }
+
+    /// +ciris (leviculum#113): when an authenticated packet last arrived.
+    pub fn last_authenticated_inbound_ms(&self) -> Option<u64> {
+        self.last_authenticated_inbound_ms
+    }
+
+    /// +ciris (leviculum#113): the Ed25519 key of the identity this link's
+    /// far end has PROVEN it holds, or `None`. An initiator's peer proved its
+    /// destination's identity key by signing the link proof (only once the
+    /// link established); a responder's peer only if it identified
+    /// (LINKIDENTIFY, a signature binding its identity to this link). Two
+    /// links with the same key have the same party at their far ends, so an
+    /// authenticated packet on either is evidence that party is alive
+    /// (`NodeCore::check_channel_timeouts`).
+    pub fn proven_peer_key(&self) -> Option<[u8; 32]> {
+        if self.is_initiator() {
+            self.established_at_ms?;
+            self.peer_verifying_key.as_ref().map(|k| k.to_bytes())
+        } else {
+            self.remote_identity
+                .as_ref()
+                .map(|identity| identity.ed25519_verifying().to_bytes())
+        }
     }
 
     /// Record an inbound keepalive: it keeps the link alive but is not

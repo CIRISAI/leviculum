@@ -87,6 +87,22 @@ fn pow_f64(base: f64, exp: u32) -> f64 {
     result
 }
 
+/// +ciris (RACK, re-review 8 R4): `a` comes after `b` in 16-bit serial
+/// order (RFC 1982); the ring never holds more than a window, far below 2^15.
+fn seq_after(a: u16, b: u16) -> bool {
+    let d = a.wrapping_sub(b);
+    d != 0 && d < 0x8000
+}
+
+/// +ciris (RACK, re-review 8 R4): `outbound`'s last transmission was sent
+/// before the one sent at `latest` with sequence `latest_seq`: earlier in
+/// time, or in the same millisecond and earlier in sequence order (RFC 8985
+/// breaks ties by send order; a poll's retransmissions share one `now`).
+fn sent_before(outbound: &OutboundEnvelope, latest: u64, latest_seq: u16) -> bool {
+    outbound.sent_at_ms < latest
+        || (outbound.sent_at_ms == latest && seq_after(latest_seq, outbound.envelope.sequence))
+}
+
 /// Calculate retransmit timeout with additive queue delay.
 ///
 /// Formula: (base_rto + queue_delay) * BACKOFF_BASE^(tries-1)
@@ -130,6 +146,50 @@ pub enum MessageState {
     Failed,
 }
 
+/// +ciris: the path's RTT floor: the minimum over two epochs, the running
+/// one and the one before (see [`crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS`]).
+/// It falls at once on a lower sample and rises only when an epoch that held
+/// the lower one ages out, or when the link moves to another interface.
+#[derive(Debug, Default)]
+struct RttFloor {
+    previous: Option<u64>,
+    current: Option<u64>,
+    started_ms: u64,
+    samples: u32,
+    /// The first epoch on this path is full (its time and its samples):
+    /// until then a queue may be all the floor has seen.
+    seasoned: bool,
+}
+
+impl RttFloor {
+    fn value(&self) -> Option<u64> {
+        match (self.previous, self.current) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn record(&mut self, sent_ms: u64, now_ms: u64) {
+        let rtt = now_ms.saturating_sub(sent_ms);
+        if rtt == 0 {
+            return;
+        }
+        let epoch_over = self.samples >= crate::constants::CHANNEL_RTT_FLOOR_EPOCH_SAMPLES
+            && now_ms.saturating_sub(self.started_ms)
+                >= crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS;
+        if epoch_over {
+            self.seasoned = true;
+            self.previous = self.current.take();
+            self.samples = 0;
+        }
+        if self.samples == 0 {
+            self.started_ms = now_ms;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.current = Some(self.current.map_or(rtt, |m| m.min(rtt)));
+    }
+}
+
 /// Outbound envelope tracking
 #[derive(Debug)]
 struct OutboundEnvelope {
@@ -141,10 +201,32 @@ struct OutboundEnvelope {
     tries: u8,
     /// When the envelope was last sent (milliseconds)
     sent_at_ms: u64,
+    /// +ciris (leviculum#113, RACK while held): when its timer was last
+    /// armed: at each send, and at a timeout that did not resend it (a
+    /// queued message). `sent_at_ms` stays the last real transmission.
+    armed_at_ms: u64,
+    /// +ciris (RACK while held, re-review 8 R1): its #94 deadline passed and
+    /// the MSG_EXPIRED marker that replaced it has not been sent yet: it is
+    /// resent at its next timer whatever RACK says, so a receiver waiting
+    /// on that sequence is released.
+    marker_unsent: bool,
+    /// +ciris (leviculum#113): when it was first sent: the start of its
+    /// retry span.
+    first_sent_ms: u64,
     /// tx_ring length at the time this envelope was first sent.
     /// Used for timeout calculation to avoid death-spiral where growing
     /// queue inflates timeouts during drain.
     queue_len_at_send: usize,
+    /// +ciris (leviculum#113, review 6 finding 2): the window when it was
+    /// first sent, before any of its retransmissions shrank it: what a
+    /// proof showing them spurious restores, and no more.
+    window_at_send: usize,
+    /// +ciris (re-review 7 N1): the window decrements this message's own
+    /// timeouts actually APPLIED, by retransmission (index 0 = the timeout
+    /// that sent attempt 2; the last slot gathers every one past 8). A
+    /// timeout at the window floor applies none. What a proof showing those
+    /// retransmissions spurious gives back, and no more.
+    applied_decrements: [u8; 8],
     /// +ciris (leviculum#94): past this, retransmit a [`timed::MSG_EXPIRED`]
     /// in the frame's place.
     deadline_ms: Option<u64>,
@@ -157,7 +239,12 @@ impl OutboundEnvelope {
             state: MessageState::New,
             tries: 0,
             sent_at_ms: 0,
+            armed_at_ms: 0,
+            marker_unsent: false,
+            first_sent_ms: 0,
             queue_len_at_send: 0,
+            window_at_send: 0,
+            applied_decrements: [0; 8],
             deadline_ms: None,
         }
     }
@@ -230,10 +317,28 @@ pub struct Channel {
     srtt_ms: f64,
     /// RTT variance (f64, milliseconds). 0.0 = not yet measured.
     rttvar_ms: f64,
-    /// Minimum RTT observed across Karn-valid delivery samples (milliseconds).
-    /// `None` until the first sample. Telemetry only (leviculum#35) — never
-    /// consulted by window/pacing logic.
-    min_rtt_ms: Option<u64>,
+    /// Minimum RTT observed across unambiguous delivery samples: Karn-valid
+    /// ones and, +ciris (leviculum#113), every attempt-tagged one
+    /// ([`Channel::mark_delivered_attempt`]) (milliseconds).
+    /// `None` until the first sample. Telemetry (leviculum#35) and, +ciris,
+    /// what pacing divides by the window ([`Self::pacing_rtt_ms`]): so it is
+    /// the floor of the path the link is on NOW, not of the link's life.
+    rtt_floor: RttFloor,
+    /// +ciris: the latest clock value this channel was handed.
+    last_seen_ms: u64,
+    /// +ciris: the link moved to another interface when the clock read this.
+    /// A transmission sent no later went out on the path it left: its proof
+    /// measures neither the new path's floor nor RACK's RTT, and RACK judges
+    /// it with the slower of the two paths' RTTs ([`Self::old_path_rtt_ms`]).
+    path_since_ms: Option<u64>,
+    /// +ciris (review 10 D8): RACK's RTT on the path the link left, kept at
+    /// the move (the handshake RTT stands in when that path had no proof).
+    /// A transmission sent before the move is lost at its send plus the
+    /// larger of this and the new path's RACK RTT, plus the reorder window:
+    /// a relay's window is not judged by a direct path's 5 ms (D7), and a
+    /// window lost on a dead direct path is resent together once the relay
+    /// proves a later transmission, not one per held wait (D8).
+    old_path_rtt_ms: u64,
     /// Cumulative bytes confirmed delivered on this channel: the packed size
     /// of every envelope removed from `tx_ring` by a delivery proof. The
     /// BBR-style delivery-rate numerator (leviculum#35); callers sample this
@@ -246,6 +351,30 @@ pub struct Channel {
     /// (`ChannelError::PacingDelay`) — backpressure, but from pacing rather
     /// than a full window (leviculum#35).
     pacing_rejections: u64,
+    /// +ciris (leviculum#113): the link's stale bound as last handed to
+    /// [`Channel::poll_with_inbound`], 0 until then. It bounds the RTT
+    /// estimate ([`Channel::srtt_cap_ms`]).
+    hold_bound_ms: u64,
+    /// +ciris (leviculum#113, review 6 finding 4): the LEARNED RTT estimate,
+    /// fed by every attempt-tagged proof ([`Channel::mark_delivered_attempt`])
+    /// and capped at [`Channel::srtt_cap_ms`]; 0.0 when there is none.
+    /// `srtt_ms` keeps today's meaning (first-try samples only, Karn): it
+    /// drives pacing and the COLD ladder.
+    learned_srtt_ms: f64,
+    /// When the last attempt-tagged sample arrived (the learned estimate is
+    /// dropped one stale bound after it).
+    last_learned_sample_ms: u64,
+    /// The newest evidence that the peer is alive, as last handed to
+    /// [`Channel::poll_with_inbound`]: it picks the ladder per message.
+    last_evidence_ms: Option<u64>,
+    /// +ciris (leviculum#113): retransmissions this channel sent, and their
+    /// packed envelope bytes: what a host attributes its uplink by.
+    retransmits: u64,
+    retransmitted_bytes: u64,
+    /// +ciris (leviculum#113, RACK while held, RFC 8985): the latest
+    /// transmission time among the transmissions a proof has answered
+    /// (confirming or spent), and that proof's RTT; `None` before any.
+    rack: Option<(u64, u64, u16)>,
 }
 
 impl Default for Channel {
@@ -270,10 +399,20 @@ impl Channel {
             next_send_at_ms: 0,
             srtt_ms: 0.0,
             rttvar_ms: 0.0,
-            min_rtt_ms: None,
+            rtt_floor: RttFloor::default(),
+            last_seen_ms: 0,
+            path_since_ms: None,
+            old_path_rtt_ms: 0,
             delivered_bytes: 0,
             busy_rejections: 0,
             pacing_rejections: 0,
+            hold_bound_ms: 0,
+            learned_srtt_ms: 0.0,
+            last_learned_sample_ms: 0,
+            last_evidence_ms: None,
+            retransmits: 0,
+            retransmitted_bytes: 0,
+            rack: None,
         }
     }
 
@@ -363,19 +502,98 @@ impl Channel {
         self.srtt_ms
     }
 
+    /// +ciris (leviculum#113): the learned RTT estimate (every attempt-tagged
+    /// proof, the queue delay included, capped at [`Self::srtt_cap_ms`]), or
+    /// 0.0 when there is none. The retransmission timer uses it only for a
+    /// message with evidence of the peer since its first send; `srtt_ms` is
+    /// the first-try estimate it uses otherwise.
+    pub fn learned_srtt_ms(&self) -> f64 {
+        self.learned_srtt_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_learned_srtt_for_test(&mut self, srtt_ms: f64, sampled_at_ms: u64) {
+        self.learned_srtt_ms = srtt_ms;
+        self.last_learned_sample_ms = sampled_at_ms;
+    }
+
     /// Get the RTT variance in milliseconds (0.0 if not yet measured)
     pub fn rttvar_ms(&self) -> f64 {
         self.rttvar_ms
     }
 
-    /// Minimum Karn-valid delivery RTT observed, in milliseconds (leviculum#35).
+    /// Minimum unambiguous delivery RTT of the link's current path, in
+    /// milliseconds (leviculum#35; attempt-tagged samples count,
+    /// leviculum#113). +ciris: over the last one to two epochs of
+    /// [`crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS`], and from the start
+    /// when the link moves to another interface.
     pub fn min_rtt_ms(&self) -> Option<u64> {
-        self.min_rtt_ms
+        self.rtt_floor.value()
+    }
+
+    /// +ciris: the link moved to another interface (a direct path gained or
+    /// lost): the old path's floor and RACK's RTT say nothing about this
+    /// one, and transmissions already out when it moved are not its samples
+    /// (RACK judged a whole relayed window lost by the first direct proof).
+    /// The old path's RACK RTT is kept for judging those transmissions
+    /// ([`Self::rack_rtt_for`]). Pacing follows at once, off the handshake
+    /// RTT: neither the old path's backed-off interval nor a next send it
+    /// put far out carries over.
+    pub(crate) fn path_changed(&mut self, handshake_rtt_ms: u64) {
+        self.rtt_floor = RttFloor::default();
+        self.old_path_rtt_ms = self.rack.map_or(handshake_rtt_ms, |(_, rtt, _)| rtt);
+        self.rack = None;
+        self.path_since_ms = Some(self.last_seen_ms);
+        let pacing_rtt = self.pacing_rtt_ms(handshake_rtt_ms);
+        self.recalculate_pacing(pacing_rtt);
+        self.pull_in_next_send(true, self.last_seen_ms);
+    }
+
+    /// `sent_ms` is a transmission on the path the link is on now.
+    fn on_this_path(&self, sent_ms: u64) -> bool {
+        self.path_since_ms.is_none_or(|since| sent_ms > since)
+    }
+
+    /// +ciris (review 10 D8): the RTT RACK judges the transmission sent at
+    /// `sent_ms` by, given the current path's RACK RTT `rtt_ms`: that RTT
+    /// for one sent on this path; for one sent before the move, the larger
+    /// of it and the old path's ([`Self::old_path_rtt_ms`]), so neither a
+    /// faster new path (D7) nor a dead old one (D8) misjudges it.
+    fn rack_rtt_for(&self, sent_ms: u64, rtt_ms: u64) -> u64 {
+        if self.on_this_path(sent_ms) {
+            rtt_ms
+        } else {
+            rtt_ms.max(self.old_path_rtt_ms)
+        }
+    }
+
+    /// Take one floor sample; a floor that FELL also pulls in the next send,
+    /// which an older, higher floor (a queue longer than an epoch) may have
+    /// put seconds away.
+    fn note_rtt_floor(&mut self, sent_ms: u64, now_ms: u64) -> bool {
+        if !self.on_this_path(sent_ms) {
+            return false;
+        }
+        let before = self.rtt_floor.value();
+        self.rtt_floor.record(sent_ms, now_ms);
+        matches!((before, self.rtt_floor.value()), (Some(b), Some(a)) if a < b)
     }
 
     /// Cumulative confirmed-delivered envelope bytes (leviculum#35).
     pub fn delivered_bytes(&self) -> u64 {
         self.delivered_bytes
+    }
+
+    /// +ciris (leviculum#113): retransmissions sent so far (each counted
+    /// once, whether the link built it or not).
+    pub fn retransmits(&self) -> u64 {
+        self.retransmits
+    }
+
+    /// +ciris (leviculum#113): the packed envelope bytes of those
+    /// retransmissions (before link encryption and the packet header).
+    pub fn retransmitted_bytes(&self) -> u64 {
+        self.retransmitted_bytes
     }
 
     /// Cumulative window-full send rejections (leviculum#35).
@@ -405,6 +623,11 @@ impl Channel {
     #[cfg(test)]
     pub(crate) fn set_window_for_test(&mut self, w: usize) {
         self.window = w;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_srtt_for_test(&mut self, srtt_ms: f64) {
+        self.srtt_ms = srtt_ms;
     }
 
     #[cfg(test)]
@@ -462,6 +685,76 @@ impl Channel {
             rttvar = self.rttvar_ms,
             "channel: srtt updated"
         );
+    }
+
+    /// +ciris (leviculum#113): the RTT the learned ladder uses: the learned
+    /// estimate, never below the cold one.
+    fn effective_learned_rtt_ms(&self, fallback_rtt_ms: u64) -> u64 {
+        let cold = self.effective_rtt_ms(fallback_rtt_ms);
+        if self.learned_srtt_ms > 0.0 {
+            cold.max(self.learned_srtt_ms as u64)
+        } else {
+            cold
+        }
+    }
+
+    /// +ciris (the post-drain pacing jam): the RTT pacing divides by the
+    /// window. The path's floor, `min_rtt_ms` (the minimum of every
+    /// unambiguous sample of one to two epochs on this path: a queue shorter
+    /// than an epoch never raises it, one fast proof after a longer queue
+    /// brings it back, and a path that slowed is followed within two epochs,
+    /// at once when the link moved interface), with a quarter's margin;
+    /// before the first sample, today's effective RTT. Not SRTT: a queue
+    /// episode's first-try proofs carry the queue's delay into SRTT, which
+    /// comes down only 1/8 of its excess per new first-try sample, and each
+    /// of those can only be sent at the pacing SRTT itself set: after a 3 to
+    /// 15 s queue every link sat at seconds per message for tens of seconds.
+    /// Timeouts keep their own estimates (cold Karn SRTT, the learned one);
+    /// SRTT keeps its other readers (LinkStats, the FFI).
+    fn pacing_rtt_ms(&self, fallback_rtt_ms: u64) -> u64 {
+        match self.pacing_floor_ms(fallback_rtt_ms) {
+            Some(floor) => (floor + floor / 4).max(1),
+            None => self.effective_rtt_ms(fallback_rtt_ms),
+        }
+    }
+
+    /// +ciris (review 9 D1): the floor pacing may use. Until the first epoch
+    /// on this path is full, all its samples may come out of one queue (a
+    /// link whose first channel message goes out behind datagram media; a
+    /// link that moves mid-media, which is when a punch completes), so the
+    /// floor counts only up to the handshake RTT, and after a move, before
+    /// any sample, the handshake RTT stands in (SRTT may hold the old path's
+    /// queue). The handshake was measured on the path the link was made on,
+    /// the relay's where a direct path is gained: slower than the direct one,
+    /// so a conservative figure, yet never a queue this channel sat in. That
+    /// "nothing else of this channel was outstanding" would not tell a queue
+    /// apart: it is other traffic's. The price: a path really slower than the
+    /// handshake is paced too fast for that one epoch (the window still
+    /// bounds what is out); after it the measured floor stands alone.
+    fn pacing_floor_ms(&self, handshake_rtt_ms: u64) -> Option<u64> {
+        let handshake = (handshake_rtt_ms > 0).then_some(handshake_rtt_ms);
+        match self.min_rtt_ms() {
+            Some(floor) if self.rtt_floor.seasoned => Some(floor),
+            Some(floor) => Some(handshake.map_or(floor, |h| floor.min(h))),
+            None => handshake.filter(|_| self.path_since_ms.is_some()),
+        }
+    }
+
+    /// +ciris: the most multiplicative decrease may stretch the pacing
+    /// interval: SRTT as it always was (never slower on a clear path), but no
+    /// more than 4 x the path's floor (`pacing_floor_ms`): SRTT grows with a
+    /// queue, and a storm drove pacing to seconds per message. Why 4: four
+    /// floors per message is a quarter of the rate a clear path carries at
+    /// window 1, a strong back-off that still lets enough proofs through to
+    /// measure the path again. An SRTT still below the floor is the path the
+    /// link left (a move): the floor stands.
+    fn pacing_cap_ms(&self, fallback_rtt_ms: u64) -> u64 {
+        let srtt = self.effective_rtt_ms(fallback_rtt_ms);
+        match self.pacing_floor_ms(fallback_rtt_ms) {
+            Some(floor) => floor.saturating_mul(4).min(srtt.max(floor)),
+            None => srtt,
+        }
+        .max(1)
     }
 
     /// Return the effective RTT: SRTT if measured, else fallback.
@@ -610,6 +903,7 @@ impl Channel {
             });
         }
 
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
         let sequence = self.next_sequence();
         // Unreachable while the mdu() cap holds (checked above), but a length
         // that slipped through must surface as TooLarge, never as the
@@ -622,7 +916,10 @@ impl Channel {
         outbound.state = MessageState::Sent;
         outbound.tries = 1;
         outbound.sent_at_ms = now_ms;
+        outbound.armed_at_ms = now_ms;
+        outbound.first_sent_ms = now_ms;
         outbound.queue_len_at_send = self.tx_ring.len() + 1; // +1 for this entry
+        outbound.window_at_send = self.window;
 
         self.tx_ring.push_back(outbound);
         self.next_send_at_ms = now_ms.saturating_add(self.pacing_interval_ms);
@@ -874,6 +1171,8 @@ impl Channel {
             // Karn's algorithm: update SRTT only from non-retransmitted messages
             let sent_at = self.tx_ring[pos].sent_at_ms;
             let tries = self.tx_ring[pos].tries;
+            self.last_seen_ms = self.last_seen_ms.max(now_ms);
+            let mut floor_fell = false;
             if tries == 1 {
                 let sample_rtt = now_ms.saturating_sub(sent_at);
                 if sample_rtt > 0 {
@@ -881,10 +1180,7 @@ impl Channel {
                     // Telemetry (leviculum#35): track the floor of Karn-valid
                     // samples — the conservative propagation-delay estimate a
                     // delivery-rate consumer wants alongside the smoothed RTT.
-                    self.min_rtt_ms = Some(match self.min_rtt_ms {
-                        Some(m) => m.min(sample_rtt),
-                        None => sample_rtt,
-                    });
+                    floor_fell = self.note_rtt_floor(sent_at, now_ms);
                 }
             }
 
@@ -899,9 +1195,11 @@ impl Channel {
             // SRTT from proof round-trips can be much lower than the true
             // end-to-end RTT, causing spurious promotion to FAST tier.
             self.adjust_window(true, rtt_ms);
-            // Overwrite pacing with SRTT (adjust_window used handshake RTT)
-            let eff_rtt = self.effective_rtt_ms(rtt_ms);
-            self.recalculate_pacing(eff_rtt);
+            // Overwrite pacing with the pacing RTT (adjust_window used
+            // handshake RTT): the path's floor, not its queue (+ciris).
+            let pacing_rtt = self.pacing_rtt_ms(rtt_ms);
+            self.recalculate_pacing(pacing_rtt);
+            self.pull_in_next_send(floor_fell, now_ms);
             crate::tracing::debug!(
                 seq = sequence,
                 tx_ring = self.tx_ring.len(),
@@ -920,31 +1218,362 @@ impl Channel {
         }
     }
 
+    /// +ciris (leviculum#113): a delivery proof that names the ATTEMPT it
+    /// answers. Every retransmit is re-encrypted, so each attempt has its own
+    /// packet hash and its own receipt, and the receipt says which attempt
+    /// (`attempt`, 1 = the first send) went out when (`attempt_sent_ms`).
+    /// That is what TCP's timestamp option gives a sender (RFC 7323 §4; the
+    /// Eifel detection of RFC 3522 rests on it): Karn's ambiguity (RFC 6298
+    /// §5), which [`mark_delivered`](Self::mark_delivered) honours by taking
+    /// no sample from a retransmitted message, does not arise. So:
+    ///
+    /// - every proof is an RTT sample, `now_ms - attempt_sent_ms`, fed to the
+    ///   RFC 6298 estimator. On a queueing uplink the sample is the queue
+    ///   delay, and the retransmission timeout (`max(srtt × 2.5, 100 ms) ×
+    ///   1.5^(tries-1)`, Python's `Channel.py:551` without its tx-ring
+    ///   factor) grows to cover it instead of spending the message's five
+    ///   tries in about 1.3 s on a short path. Once the queue drains, proofs
+    ///   of first sends come back fast and the same estimator brings it down
+    ///   again: each sample takes 1/8 of the excess off SRTT.
+    /// - the estimate is bounded ([`Self::srtt_cap_ms`]): SRTT never exceeds
+    ///   the value whose ordinary retry span (all `max_tries` waits, the
+    ///   queue term included) equals the link's stale bound. A channel whose
+    ///   peer then falls silent gives the link up no later than the link's
+    ///   own stale check would, however long the queue it learned was.
+    /// - a proof for an attempt EARLIER than the latest shows the later
+    ///   retransmissions were spurious (the attempt was queued, not lost: the
+    ///   detection of RFC 3522 and, by other means, RFC 5682 F-RTO). The
+    ///   message is confirmed, and the window decrements the spurious
+    ///   retransmissions cost are given back (RFC 3522's response restores
+    ///   the congestion state likewise). The messages queued BEHIND that
+    ///   attempt keep their tries: the proof is itself authenticated inbound
+    ///   (`record_authenticated_inbound` runs before the confirm), so the
+    ///   hold of [`poll_with_inbound`](Self::poll_with_inbound) already keeps
+    ///   every message first sent before it from being torn down for its
+    ///   tries until the stale bound; a per-message credit for the same
+    ///   evidence would change nothing.
+    /// - a link with no authenticated inbound gets no samples, so its timeout
+    ///   is what it was and it is torn down exactly as before.
+    ///
+    /// Python Reticulum (`Channel.py:551`) instead scales every timeout by
+    /// the tx ring's length and never updates its RTT after the handshake
+    /// (`Link.py:540`); that grows the timeout with the number of messages
+    /// outstanding, not with the delay they meet.
+    ///
+    /// Returns `true` if the sequence was outstanding.
+    pub fn mark_delivered_attempt(
+        &mut self,
+        sequence: u16,
+        attempt: u8,
+        attempt_sent_ms: u64,
+        now_ms: u64,
+        rtt_ms: u64,
+    ) -> bool {
+        let Some(pos) = self
+            .tx_ring
+            .iter()
+            .position(|e| e.envelope.sequence == sequence)
+        else {
+            crate::tracing::debug!(
+                seq = sequence,
+                attempt,
+                "channel: delivered — seq not found (duplicate ACK?)"
+            );
+            return false;
+        };
+        let tries = self.tx_ring[pos].tries;
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
+        let mut floor_fell = false;
+        self.note_proved_transmission(sequence, attempt_sent_ms, now_ms);
+        let sample_rtt = now_ms.saturating_sub(attempt_sent_ms);
+        if sample_rtt > 0 {
+            // Today's estimator: first-try samples only (Karn), as before.
+            if attempt == 1 && tries == 1 {
+                self.update_srtt(sample_rtt);
+            }
+            // The learned one: every attempt-tagged sample, capped.
+            let prior = if self.learned_srtt_ms > 0.0 {
+                self.learned_srtt_ms
+            } else if self.srtt_ms > 0.0 {
+                self.srtt_ms
+            } else {
+                sample_rtt as f64
+            };
+            let mut learned = 0.875 * prior + 0.125 * sample_rtt as f64;
+            if let Some(cap) = self.srtt_cap_ms(rtt_ms) {
+                learned = learned.min(cap);
+            }
+            self.learned_srtt_ms = learned;
+            self.last_learned_sample_ms = now_ms;
+            floor_fell = self.note_rtt_floor(attempt_sent_ms, now_ms);
+        }
+        let spurious = if attempt >= 1 {
+            tries.saturating_sub(attempt)
+        } else {
+            0
+        };
+        self.delivered_bytes = self
+            .delivered_bytes
+            .saturating_add(self.tx_ring[pos].envelope.packed_size() as u64);
+        let window_at_send = self.tx_ring[pos].window_at_send;
+        let applied = self.tx_ring[pos].applied_decrements;
+        self.tx_ring.remove(pos);
+        if spurious > 0 {
+            // Transition (review 6 finding 2, re-review 7 N1; the Eifel
+            // response, RFC 3522 section 3): a proof of attempt k shows the
+            // retransmissions after it (attempts k+1..=tries) spurious. Give
+            // back the window decrements THOSE timeouts of THIS message
+            // actually applied (none for a timeout at the floor), and never
+            // more than the window was at this message's first send. Both
+            // clamps: crediting one step per spurious try opened the window
+            // past where it was before the loss (16 -> 48 in about 7 proofs);
+            // restoring the whole window at send undid every OTHER message's
+            // decrements too (16 -> 48 in one proof, while the queue still
+            // held the retransmits). A window already at or above the cap is
+            // kept as it is.
+            let first = usize::from(attempt.max(1)) - 1;
+            let last = usize::from(tries).saturating_sub(2);
+            let give: usize = if first <= last {
+                applied[first.min(7)..=last.min(7)]
+                    .iter()
+                    .map(|d| usize::from(*d))
+                    .sum()
+            } else {
+                0
+            };
+            self.update_window_for_rtt(rtt_ms);
+            let cap = window_at_send.min(self.window_max);
+            if self.window < cap {
+                self.window = (self.window + give).min(cap);
+            }
+            self.recalculate_pacing(rtt_ms);
+        } else {
+            self.adjust_window(true, rtt_ms);
+        }
+        let pacing_rtt = self.pacing_rtt_ms(rtt_ms);
+        self.recalculate_pacing(pacing_rtt);
+        self.pull_in_next_send(floor_fell, now_ms);
+        crate::tracing::debug!(
+            seq = sequence,
+            attempt,
+            tries,
+            sample_rtt,
+            spurious,
+            tx_ring = self.tx_ring.len(),
+            window = self.window,
+            srtt = self.srtt_ms,
+            "channel: delivered (attempt-tagged)"
+        );
+        true
+    }
+
+    /// +ciris (leviculum#113, RACK while held): a proof answered the
+    /// transmission sent at `xmit_ms` (an attempt that confirmed its
+    /// message, or a spent one: `NodeCore`'s proof handler reports both).
+    /// RACK keeps the latest such transmission and its RTT (RFC 8985 6.2).
+    pub(crate) fn note_proved_transmission(&mut self, sequence: u16, xmit_ms: u64, now_ms: u64) {
+        if !self.on_this_path(xmit_ms) {
+            return;
+        }
+        let newer = self.rack.is_none_or(|(latest, _, latest_seq)| {
+            xmit_ms > latest || (xmit_ms == latest && seq_after(sequence, latest_seq))
+        });
+        if newer {
+            self.rack = Some((xmit_ms, now_ms.saturating_sub(xmit_ms), sequence));
+        }
+    }
+
+    /// +ciris (RACK while held): the peer is shown alive by evidence within
+    /// the stale bound (as last handed to poll_with_inbound).
+    fn evidence_fresh(&self, now_ms: u64) -> bool {
+        self.hold_bound_ms > 0
+            && self
+                .last_evidence_ms
+                .is_some_and(|t| now_ms < t.saturating_add(self.hold_bound_ms))
+    }
+
+    /// +ciris (RACK while held): the oldest message out is OVERDUE: its proof
+    /// is later than the path explains, 2 x the latest measured RTT since its
+    /// FIRST send (its own probes do not move that: on a FIFO path the
+    /// original is what arrives). On a path the link just moved to, with
+    /// nothing measured yet, 2 x the handshake RTT (review 9 D7: a direct
+    /// path's 5 ms on the relay it fell back to switched head-of-line off);
+    /// with no RTT measured ever, at once.
+    fn oldest_overdue(&self, now_ms: u64, handshake_rtt_ms: u64) -> bool {
+        let Some(oldest) = self.tx_ring.iter().find(|e| e.state == MessageState::Sent) else {
+            return true;
+        };
+        let rtt = match self.rack {
+            Some((_, rtt, _)) => rtt,
+            None if self.path_since_ms.is_some() => handshake_rtt_ms,
+            None => return true,
+        };
+        now_ms >= oldest.first_sent_ms.saturating_add(rtt.saturating_mul(2))
+    }
+
+    /// +ciris (RACK while held): the reorder window, a quarter of the
+    /// learned RTT, at least 20 ms (RFC 8985 6.2: min_rtt / 4).
+    fn reorder_window_ms(&self, rtt_ms: u64) -> u64 {
+        (self.effective_learned_rtt_ms(rtt_ms) / 4).max(20)
+    }
+
+    /// +ciris (RACK while held): `outbound` is LOST: a transmission sent
+    /// after its last one was proved, and the RTT that proof measured plus
+    /// the reorder window has passed since its last one (RFC 8985 6.2).
+    fn rack_lost(&self, outbound: &OutboundEnvelope, now_ms: u64, reo_ms: u64) -> bool {
+        self.rack.is_some_and(|(latest, rtt, latest_seq)| {
+            sent_before(outbound, latest, latest_seq)
+                && now_ms
+                    >= outbound
+                        .sent_at_ms
+                        .saturating_add(self.rack_rtt_for(outbound.sent_at_ms, rtt))
+                        .saturating_add(reo_ms)
+        })
+    }
+
+    /// +ciris (leviculum#113): the most an RTT sample may raise SRTT to, once
+    /// the link's stale bound is known (`None` before): the SRTT whose
+    /// ordinary retry span, every one of `max_tries` waits at the largest
+    /// queue term (`queue_len ≤ window`, so `base + queue ≤ (2.5 + 1) ×
+    /// SRTT`), equals the stale bound. On a short path's 10 s bound that is
+    /// 216.7 ms (a 540 ms base timeout, a 7.1 s span without the queue
+    /// term, 10 s with it at its largest). Never below the
+    /// handshake RTT `rtt_ms`, so it can only hold a learned queue back,
+    /// never shorten a timeout below what the path itself measured.
+    pub fn srtt_cap_ms(&self, rtt_ms: u64) -> Option<f64> {
+        if self.hold_bound_ms == 0 {
+            return None;
+        }
+        let span: f64 = (0..u32::from(self.max_tries))
+            .map(|k| pow_f64(CHANNEL_BACKOFF_BASE, k))
+            .sum();
+        let per_srtt = (CHANNEL_RTT_TIMEOUT_MULTIPLIER + 1.0) * span;
+        Some((self.hold_bound_ms as f64 / per_srtt).max(rtt_ms as f64))
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 3): the longest wait ordinary
+    /// try `tries` may take, once the stale bound is known: its share of the
+    /// bound, `bound × 1.5^(tries-1) / Σ_{j<max_tries} 1.5^j`, so the
+    /// `max_tries` ordinary waits add up to at most the bound WHATEVER their
+    /// terms. srtt_cap_ms alone did not guarantee it: the queue term divides
+    /// `queue_len_at_send` (up to the tier's window_max) by the CURRENT
+    /// window, which retransmissions shrink to window_min, so a wait reached
+    /// (2.5 + max/min) × SRTT: 5.5 on the fast tier (a 15.7 s span against a
+    /// 10 s bound), 8.5 on the medium tier (about 199 s against 82 s).
+    ///
+    /// It does not bind today's cold ladder on any ordinary link: that span
+    /// is at most (2.5 + max/min) × 13.19 × RTT (72.5 × RTT on the fast
+    /// tier, 112 × on the medium), and the stale bound is 2 × the keepalive
+    /// (411 × RTT, at least 10 s, at most 720 s), so it binds only past an
+    /// RTT of about 6.4 s (720 s / 112), where the link's own stale check
+    /// already ends it at the bound.
+    fn wait_share_ms(&self, tries: u8) -> Option<u64> {
+        if self.hold_bound_ms == 0 {
+            return None;
+        }
+        let span: f64 = (0..u32::from(self.max_tries))
+            .map(|k| pow_f64(CHANNEL_BACKOFF_BASE, k))
+            .sum();
+        let k = u32::from(tries.clamp(1, self.max_tries)) - 1;
+        Some((self.hold_bound_ms as f64 * pow_f64(CHANNEL_BACKOFF_BASE, k) / span) as u64)
+    }
+
     /// When `outbound` times out and [`poll`](Self::poll) retransmits it, or
     /// `None` if it is not awaiting a proof.
-    fn retransmit_due_ms(&self, outbound: &OutboundEnvelope, eff_rtt: u64) -> Option<u64> {
+    ///
+    /// +ciris (leviculum#113, review 6 finding 4), the ladder per message:
+    /// - observable: evidence the peer is alive (own link, the same proven
+    ///   peer on another link, or the host) NEWER than this message's first
+    ///   send. Action: the LEARNED ladder: the learned RTT, each ordinary
+    ///   wait capped at its share of the stale bound (finding 3), and never
+    ///   shorter than the cold ladder's wait (learning only lengthens).
+    /// - observable: no such evidence. Action: the COLD ladder, exactly
+    ///   today's: the first-try (Karn) RTT, no share cap. A peer that died,
+    ///   whatever delay its link learned before, is given up at today's
+    ///   time; a party that delays proofs to pin the learned RTT gains
+    ///   nothing once the peer is silent.
+    ///
+    /// Never: the learned RTT without evidence; a learned ordinary span past
+    /// the stale bound.
+    ///
+    /// Evidence is state-advancing packets only (finding 1), which needs the
+    /// per-attempt receipts: on a queueing path the late proof of an EARLIER
+    /// attempt is the evidence a link has; with that attempt's receipt
+    /// replaced it matches nothing, every message runs the cold ladder, and
+    /// the link dies. Never ship one without the other.
+    fn retransmit_due_ms(
+        &self,
+        outbound: &OutboundEnvelope,
+        eff_cold: u64,
+        eff_learned: u64,
+    ) -> Option<u64> {
         if outbound.state != MessageState::Sent {
             return None;
         }
+        let learned = self
+            .last_evidence_ms
+            .is_some_and(|t| t > outbound.first_sent_ms);
         // Use queue_len from when message was sent, not current tx_ring size.
         // Prevents death spiral: growing queue → inflated timeout → no retransmit → queue stays.
-        let timeout = calculate_timeout(
-            outbound.tries,
-            eff_rtt,
-            outbound.queue_len_at_send,
-            self.window,
-        );
-        Some(outbound.sent_at_ms.saturating_add(timeout))
+        // The wait for ordinary try `tries`: the cold ladder's, or with
+        // evidence the learned one capped at its share of the bound, never
+        // below the cold one (learning only ever lengthens a wait).
+        let wait = |tries: u8| {
+            let cold = calculate_timeout(tries, eff_cold, outbound.queue_len_at_send, self.window);
+            if !learned {
+                return cold;
+            }
+            let long =
+                calculate_timeout(tries, eff_learned, outbound.queue_len_at_send, self.window);
+            let long = match self.wait_share_ms(tries) {
+                Some(share) => long.min(share),
+                None => long,
+            };
+            cold.max(long)
+        };
+        // +ciris (leviculum#113): a message held past max_tries keeps
+        // backing off, but never waits longer than CHANNEL_HELD_RETRY_MAX_MS
+        // (or the last ordinary try's wait, if that was longer).
+        let timeout = if outbound.tries > self.max_tries {
+            let held = calculate_timeout(
+                outbound.tries,
+                if learned { eff_learned } else { eff_cold },
+                outbound.queue_len_at_send,
+                self.window,
+            );
+            held.min(crate::constants::CHANNEL_HELD_RETRY_MAX_MS.max(wait(self.max_tries)))
+        } else {
+            wait(outbound.tries)
+        };
+        Some(outbound.armed_at_ms.saturating_add(timeout))
     }
 
     /// The earliest time [`poll`](Self::poll) has an envelope to time out, so
     /// the timer can wake for it instead of at the next whole second (749).
     pub fn next_retransmit_due_ms(&self, rtt_ms: u64) -> Option<u64> {
         let eff_rtt = self.effective_rtt_ms(rtt_ms);
-        self.tx_ring
+        let eff_learned = self.effective_learned_rtt_ms(rtt_ms);
+        let timers = self
+            .tx_ring
             .iter()
-            .filter_map(|outbound| self.retransmit_due_ms(outbound, eff_rtt))
-            .min()
+            .filter_map(|outbound| self.retransmit_due_ms(outbound, eff_rtt, eff_learned));
+        // +ciris (RACK while held): wake when a message behind a proved
+        // later transmission becomes lost.
+        let reo = self.reorder_window_ms(rtt_ms);
+        let rack = self
+            .rack
+            .filter(|_| self.last_evidence_ms.is_some() && self.hold_bound_ms > 0);
+        let losses = self.tx_ring.iter().filter_map(move |outbound| {
+            let (latest, rtt, latest_seq) = rack?;
+            (outbound.state == MessageState::Sent && sent_before(outbound, latest, latest_seq))
+                .then(|| {
+                    outbound
+                        .sent_at_ms
+                        .saturating_add(self.rack_rtt_for(outbound.sent_at_ms, rtt))
+                        .saturating_add(reo)
+                })
+        });
+        timers.chain(losses).min()
     }
 
     /// Poll for timeouts and get actions to take
@@ -955,25 +1584,190 @@ impl Channel {
     /// * `now_ms` - Current time in milliseconds
     /// * `rtt_ms` - Round-trip time in milliseconds
     pub fn poll(&mut self, now_ms: u64, rtt_ms: u64) -> Vec<ChannelAction> {
+        self.poll_with_inbound(now_ms, rtt_ms, None, 0)
+    }
+
+    /// +ciris (leviculum#113): [`poll`](Self::poll), told when an
+    /// AUTHENTICATED packet last arrived on the link
+    /// (`authenticated_inbound_ms`) and the link's stale bound
+    /// (`hold_bound_ms`). A message out of tries is not the end of the link
+    /// while the link is visibly alive: when an authenticated packet arrived
+    /// after the message was first sent, and the stale bound since then has
+    /// not passed, the channel keeps retransmitting it (each wait capped at
+    /// [`crate::constants::CHANNEL_HELD_RETRY_MAX_MS`]) instead of tearing
+    /// the link down. Its acks are late, not lost: they queue behind the
+    /// peer's (or this node's) own traffic in a capped uplink. A silent link
+    /// (`None`, or nothing since the first send) is torn down exactly when it
+    /// always was; a held one at the stale bound at the latest.
+    ///
+    /// What counts, and what it covers: evidence a replay cannot produce
+    /// within one sequence lap (review 6 finding 1: link tokens carry no
+    /// replay protection and channel packets are exempt from the packet-hash
+    /// dedup, so a captured frame decrypts again). A channel frame counts
+    /// only when the channel takes it as a NEW sequence (delivered or
+    /// buffered; a duplicate, an already-delivered or a refused one counts
+    /// for nothing); a datagram only when its replay window takes it as
+    /// fresh; a proof only for an outstanding (or spent) receipt it
+    /// verifies, which it consumes. Plus, from the node: the same for any
+    /// other link whose far end proved the same identity key, and the
+    /// host's `NodeCore::note_peer_evidence`. A link whose peer sends
+    /// nothing that counts while this node's message is out is NOT held: it
+    /// is torn down at its 5th timeout, as before.
+    ///
+    /// RACK while held (RFC 8985; leviculum#113, the queued link's uplink):
+    /// with the peer shown alive by evidence within the stale bound, a
+    /// timer that runs out is not a loss signal on a queued path: every
+    /// message behind a 3 to 15 s queue would be resent, and each resend
+    /// would join the same queue. Transitions:
+    /// - observable: a transmission sent after this message's last one was
+    ///   proved (confirming or spent), and that proof's RTT plus the reorder
+    ///   window (a quarter of the learned RTT, at least 20 ms) has passed
+    ///   since its last one. Action: LOST, resent at once (not waiting for
+    ///   its timer). Once resent it is not lost again until something sent
+    ///   after the resend is proved.
+    /// - observable: its timer, nothing sent after it proved. Action: the
+    ///   OLDEST message out is resent at every one of its own timers
+    ///   (backed off, each held wait capped at CHANNEL_HELD_RETRY_MAX_MS:
+    ///   RFC 8985's RTO backstop, so a lost tail message is retried as
+    ///   often as before, re-review 8 R1); any other is QUEUED behind it:
+    ///   not resent, no window taken, but the timeout still counts toward
+    ///   the ladder. An expired frame's MSG_EXPIRED marker always goes out
+    ///   at its next timer. Ties in send time break by sequence order.
+    /// - head-of-line: observable, an older message out that is not
+    ///   OVERDUE (its proof is not yet later than 2 x the latest measured
+    ///   RTT since its first send). Action: this message's own timer does not
+    ///   end the link: on a FIFO path it cannot be proved before the older
+    ///   one is, so its timer says nothing about the peer. The oldest keeps
+    ///   today's rule (out of tries and not alive: torn down), and once it
+    ///   is overdue every message's does again. Must never: let a link
+    ///   outlive the stale bound (every hold ends there); delay the
+    ///   detection of a peer silent on every link past the later of the
+    ///   cold ladder of the first message sent after it fell silent and the
+    ///   oldest message's overdue point, plus at most one held wait: the
+    ///   overdue point is not a wake, a message already out of tries is
+    ///   judged at its next timer (review 9 D2: up to 2 s on the fast tier;
+    ///   elsewhere up to its 5th wait, about 6 s at an RTT of 500 ms, 25 s at
+    ///   2 s, 56 s there with a full queue term). A peer that dies mid-queue
+    ///   is so found once the queue it left behind should have drained, not
+    ///   at the stale bound.
+    /// - no fresh evidence: exactly today's cold ladder, a resend at every
+    ///   timeout; a silent link dies as fast as ever.
+    ///
+    /// The stale bound still ends every hold. A peer (upstream Python
+    /// included) sees nothing new on the wire, only fewer resends.
+    ///
+    /// Known limits, each bounded by the hold's own bound, a message's first
+    /// send plus the stale bound:
+    /// - queue onset (review 9 D4; HeadOfLineDeep.cfg): the RTT the overdue
+    ///   point uses was measured before the queue, so while a queue more than
+    ///   doubles between two proofs (10 ms to seconds at its onset) the oldest
+    ///   is overdue at once and head-of-line protects nothing: a message sent
+    ///   after the last evidence can end a live link at its cold ladder.
+    ///   Evidence from elsewhere (the same peer's other link, the host's
+    ///   `note_peer_evidence`) is what covers it.
+    /// - a lost message behind the oldest (review 9 D6) that nothing later
+    ///   proves lost waits for the oldest's proof plus the rest of the wait
+    ///   it had re-armed as queued (2 s on the fast tier, its 5th wait
+    ///   elsewhere: 6 to 79 s at an RTT of 500 ms, 25 to 276 s at 2 s), then
+    ///   is resent at its own timers as the oldest.
+    /// - the sequence lap (N2, leviculum#118): the 16-bit channel sequence
+    ///   wraps after 65,536 messages, and a frame is "backward" only when it
+    ///   is 32,768 or more behind, so on a link older than one lap a frame
+    ///   recorded a lap earlier is taken as NEW and counts. Only an on-path
+    ///   party that recorded that lap can do it, and the worst it gains is a
+    ///   dead peer detected at the stale bound instead of the cold ladder's
+    ///   time. (The same party can already freeze the stale check itself, by
+    ///   replaying anything addressed to the link: `record_inbound` runs
+    ///   before decrypt, as upstream does.)
+    /// - not evidence, by design (N3): requests, responses, resource
+    ///   advertisements, parts and their controls, LINKIDENTIFY and
+    ///   keepalives (sent unencrypted). A link whose peer is busy with only
+    ///   those while this node's message is out runs the cold ladder: the
+    ///   upstream timing.
+    /// - withheld, not replayed (N4): authentic packets an on-path party held
+    ///   back while the peer lived (proofs within their receipt's 30 s,
+    ///   out-of-order frames, datagrams within the window) still advance
+    ///   state when it releases them, so they count when they arrive. A
+    ///   message first sent after the peer died can be held by them, at most
+    ///   to its bound.
+    pub fn poll_with_inbound(
+        &mut self,
+        now_ms: u64,
+        rtt_ms: u64,
+        authenticated_inbound_ms: Option<u64>,
+        hold_bound_ms: u64,
+    ) -> Vec<ChannelAction> {
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
+        if hold_bound_ms > 0 {
+            self.hold_bound_ms = hold_bound_ms;
+        }
+        // Re-review 8 R2: evidence only grows. A poll on a tick where the
+        // node built no per-peer map hands only this link's own evidence;
+        // never let it overwrite the newer evidence an earlier poll had.
+        let authenticated_inbound_ms = match (self.last_evidence_ms, authenticated_inbound_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.last_evidence_ms = authenticated_inbound_ms;
+        // +ciris (leviculum#113, review 6 finding 4): the learned estimate
+        // decays to nothing one stale bound after its last sample: a link
+        // that has proved nothing for that long has nothing current to say
+        // about its queue.
+        if self.learned_srtt_ms > 0.0
+            && self.hold_bound_ms > 0
+            && now_ms
+                >= self
+                    .last_learned_sample_ms
+                    .saturating_add(self.hold_bound_ms)
+        {
+            self.learned_srtt_ms = 0.0;
+        }
         let mut actions = self.expire_due(now_ms);
-        let mut window_decrements = 0usize;
+        // Whose timeout each window decrement is (None: the teardown's).
+        let mut decrement_for: Vec<Option<(usize, u8)>> = Vec::new();
         let mut pacing_doublings = 0usize;
         let eff_rtt = self.effective_rtt_ms(rtt_ms);
+        let eff_learned = self.effective_learned_rtt_ms(rtt_ms);
 
-        // First pass: collect indices that need processing and their current tries
-        let mut timed_out: Vec<(usize, u8)> = Vec::new();
+        // +ciris (leviculum#113, RACK while held): with the peer shown alive,
+        // a message is resent only on loss evidence, not because a timer
+        // ran out behind a queue (see the method doc).
+        let fresh = self.evidence_fresh(now_ms);
+        let reo = self.reorder_window_ms(rtt_ms);
+        let oldest = self
+            .tx_ring
+            .iter()
+            .position(|e| e.state == MessageState::Sent);
+        let oldest_overdue = self.oldest_overdue(now_ms, rtt_ms);
+
+        // First pass: collect indices that need processing and their current
+        // tries, and whether only RACK (not the timer) flagged them.
+        let mut timed_out: Vec<(usize, u8, bool)> = Vec::new();
         for (i, outbound) in self.tx_ring.iter().enumerate() {
-            if let Some(due) = self.retransmit_due_ms(outbound, eff_rtt) {
-                if now_ms >= due {
-                    timed_out.push((i, outbound.tries));
-                }
+            let timer = self
+                .retransmit_due_ms(outbound, eff_rtt, eff_learned)
+                .is_some_and(|due| now_ms >= due);
+            if timer {
+                timed_out.push((i, outbound.tries, false));
+            } else if fresh
+                && outbound.state == MessageState::Sent
+                && self.rack_lost(outbound, now_ms, reo)
+            {
+                timed_out.push((i, outbound.tries, true));
             }
         }
 
         // Second pass: process timed out envelopes
-        for (i, tries) in timed_out {
+        for (i, tries, rack_only) in timed_out {
             // Timeout occurred
-            if tries >= self.max_tries {
+            let first = self.tx_ring[i].first_sent_ms;
+            let alive = authenticated_inbound_ms.is_some_and(|t| t > first)
+                && now_ms < first.saturating_add(hold_bound_ms);
+            // +ciris (RACK while held): head-of-line liveness, see the
+            // method doc. Behind an oldest message that is not overdue, a
+            // message's own timer says nothing about the peer.
+            let behind_oldest = fresh && oldest != Some(i) && !oldest_overdue;
+            if !rack_only && !behind_oldest && tries >= self.max_tries && !alive {
                 let seq = self.tx_ring[i].envelope.sequence;
                 crate::tracing::debug!(
                     seq,
@@ -983,22 +1777,54 @@ impl Channel {
                 );
                 self.tx_ring[i].state = MessageState::Failed;
                 actions.push(ChannelAction::TearDownLink);
-                window_decrements += 1;
+                decrement_for.push(None);
                 break; // Link is being torn down, no point continuing
             }
 
-            let new_tries = tries + 1;
+            let new_tries = tries.saturating_add(1);
             let tx_ring_len = self.tx_ring.len(); // snapshot before mutation
+
+            if fresh {
+                let outbound = &self.tx_ring[i];
+                let lost = self.rack_lost(outbound, now_ms, reo);
+                // Re-review 8 R1: the OLDEST message out resends at every one
+                // of its own (backed-off, held-capped) timers, as the cold
+                // ladder does: that is RFC 8985's RTO backstop, and one resend
+                // per held wait per link still breaks the queue's feedback.
+                // An expired frame's marker always goes out.
+                let resend = lost || (!rack_only && (oldest == Some(i) || outbound.marker_unsent));
+                if !resend {
+                    // Queued, not lost: a message behind the oldest, nothing
+                    // sent after it proved (or the reorder window not passed).
+                    // The timeout counts toward the ladder (the hold and the
+                    // teardown are unchanged) but nothing is resent, no window
+                    // is taken.
+                    let outbound = &mut self.tx_ring[i];
+                    outbound.tries = new_tries;
+                    outbound.armed_at_ms = now_ms;
+                    crate::tracing::debug!(
+                        seq = outbound.envelope.sequence,
+                        tries = new_tries,
+                        "channel: queued behind traffic, not resent"
+                    );
+                    continue;
+                }
+            }
 
             // Mutate the outbound envelope
             let outbound = &mut self.tx_ring[i];
             outbound.tries = new_tries;
             outbound.sent_at_ms = now_ms;
+            outbound.armed_at_ms = now_ms;
+            outbound.marker_unsent = false;
 
             let seq = outbound.envelope.sequence;
+            let data = outbound.envelope.pack();
+            self.retransmits = self.retransmits.saturating_add(1);
+            self.retransmitted_bytes = self.retransmitted_bytes.saturating_add(data.len() as u64);
             actions.push(ChannelAction::Retransmit {
                 sequence: seq,
-                data: outbound.envelope.pack(),
+                data,
                 tries: new_tries,
             });
 
@@ -1011,7 +1837,7 @@ impl Channel {
                 "channel: retransmit"
             );
 
-            window_decrements += 1; // always — matches Python
+            decrement_for.push(Some((i, new_tries))); // always — matches Python
             if tries >= 2 {
                 pacing_doublings += 1; // only 2nd+ retry triggers pacing MD
             }
@@ -1019,15 +1845,29 @@ impl Channel {
 
         // Apply window adjustments after iteration is complete.
         // Window tiers use handshake RTT (conservative), not SRTT.
-        for _ in 0..window_decrements {
+        // +ciris (re-review 7 N1): each message records the decrement its
+        // timeout actually applied (0 at the floor), for the give-back.
+        let window_decrements = decrement_for.len();
+        for owner in decrement_for {
+            let before = self.window;
             self.adjust_window(false, rtt_ms);
+            let applied = before.saturating_sub(self.window).min(usize::from(u8::MAX)) as u8;
+            if let Some((i, new_tries)) = owner {
+                let slot = usize::from(new_tries.saturating_sub(2)).min(7);
+                let d = &mut self.tx_ring[i].applied_decrements[slot];
+                *d = d.saturating_add(applied);
+            }
         }
-        // Overwrite pacing with SRTT (adjust_window used handshake RTT)
+        // Overwrite pacing with the pacing RTT (adjust_window used handshake
+        // RTT): the path's floor, not its queue (+ciris).
+        let pacing_rtt = self.pacing_rtt_ms(rtt_ms);
         if window_decrements > 0 {
-            self.recalculate_pacing(eff_rtt);
+            self.recalculate_pacing(pacing_rtt);
         }
 
-        // Multiplicative decrease: double pacing per retransmit, capped at eff_rtt.
+        // Multiplicative decrease: double pacing per retransmit, capped (+ciris)
+        // at pacing_cap_ms: SRTT, but no more than 4 x the path's floor once a
+        // queue inflated it; never below the base (window 1: 1.25 floors).
         // adjust_window() already called recalculate_pacing(), so pacing_interval_ms > 0
         // (assuming RTT is known). If still 0 (no RTT yet), skip, no timing data to pace with.
         // Only 2nd+ retransmits trigger MD, first retransmit may be spurious (jitter).
@@ -1036,11 +1876,11 @@ impl Channel {
             self.pacing_interval_ms = self
                 .pacing_interval_ms
                 .saturating_mul(1u64 << doublings)
-                .min(eff_rtt.max(1));
+                .min(self.pacing_cap_ms(rtt_ms).max(self.pacing_interval_ms));
             crate::tracing::debug!(
                 pacing_ms = self.pacing_interval_ms,
                 doublings,
-                eff_rtt,
+                pacing_rtt,
                 "channel: pacing backoff"
             );
         }
@@ -1075,6 +1915,16 @@ impl Channel {
         }
         let base = rtt_ms / self.window as u64;
         self.pacing_interval_ms = base.clamp(1, rtt_ms);
+    }
+
+    /// +ciris: after the floor fell, the next send is at most one interval
+    /// away (see [`Self::note_rtt_floor`]).
+    fn pull_in_next_send(&mut self, floor_fell: bool, now_ms: u64) {
+        if floor_fell {
+            self.next_send_at_ms = self
+                .next_send_at_ms
+                .min(now_ms.saturating_add(self.pacing_interval_ms));
+        }
     }
 
     /// Clear all pending outbound envelopes
@@ -2044,11 +2894,12 @@ mod tests {
         let msg = TestMessage { data: vec![1] };
         channel.send(&msg, MDU, 1000, rtt_ms).unwrap();
 
-        // Deliver → window goes to 6, pacing = 500/6 = 83
+        // Deliver → window goes to 6, pacing = the path's floor (the 500 ms
+        // sample) x 1.25 over the window = 625/6 = 104 (+ciris: was SRTT/6)
         channel.mark_delivered(0, 1500, rtt_ms);
 
         assert_eq!(channel.window(), 6);
-        assert_eq!(channel.pacing_interval_ms(), 83); // 500/6 = 83
+        assert_eq!(channel.pacing_interval_ms(), 104);
     }
 
     #[test]
@@ -2301,6 +3152,1239 @@ mod tests {
         );
     }
 
+    /// Drive one message to its 5th timeout, the given authenticated-inbound
+    /// time and stale bound passed on every poll; the actions of that poll.
+    fn exhaust(authenticated: Option<u64>, bound: u64) -> (Channel, u64, Vec<ChannelAction>) {
+        let mut channel = Channel::new();
+        let rtt_ms = 10;
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, 1_000, rtt_ms)
+            .unwrap();
+        for _ in 0..4 {
+            let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            let actions = channel.poll_with_inbound(t, rtt_ms, authenticated, bound);
+            // The only message out is the oldest: resent at every timeout,
+            // held or not (re-review 8 R1).
+            assert!(
+                matches!(&actions[0], ChannelAction::Retransmit { .. }),
+                "{actions:?}"
+            );
+        }
+        let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+        let actions = channel.poll_with_inbound(t, rtt_ms, authenticated, bound);
+        (channel, t, actions)
+    }
+
+    /// +ciris (leviculum#113): a silent link (no authenticated inbound at
+    /// all, or none since the message was first sent) is torn down at its
+    /// 5th timeout, exactly as before: about 1.3 s on a short path.
+    #[test]
+    fn a_silent_link_is_torn_down_as_fast_as_ever() {
+        for authenticated in [None, Some(500)] {
+            let (_, t, actions) = exhaust(authenticated, 10_000);
+            assert!(
+                matches!(&actions[0], ChannelAction::TearDownLink),
+                "{authenticated:?}"
+            );
+            assert!(t - 1_000 < 1_500, "{} ms", t - 1_000);
+        }
+        // `poll` is the same as no inbound.
+        let mut channel = Channel::new();
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, 0, 10)
+            .unwrap();
+        let mut last = Vec::new();
+        for _ in 0..5 {
+            let t = channel.next_retransmit_due_ms(10).unwrap();
+            last = channel.poll(t, 10);
+        }
+        assert!(matches!(&last[0], ChannelAction::TearDownLink));
+    }
+
+    /// +ciris (leviculum#113): a link that is visibly alive (an
+    /// authenticated packet after the message was first sent) is not torn
+    /// down for late acks: its timer keeps running, each wait capped at
+    /// CHANNEL_HELD_RETRY_MAX_MS, and an ack that comes late still lands.
+    /// It is the oldest message out, so RACK while held still resends it at
+    /// every held timer (re-review 8 R1: the RTO backstop).
+    #[test]
+    fn a_link_with_inbound_survives_late_acks() {
+        let (mut channel, mut t, actions) = exhaust(Some(1_200), 10_000);
+        assert!(
+            matches!(&actions[0], ChannelAction::Retransmit { tries: 6, .. }),
+            "{actions:?}"
+        );
+        let mut timeouts = 0;
+        while t < 1_000 + 9_000 {
+            let due = channel.next_retransmit_due_ms(10).unwrap();
+            assert!(
+                due - t <= crate::constants::CHANNEL_HELD_RETRY_MAX_MS,
+                "a held wait of {} ms",
+                due - t
+            );
+            t = due;
+            let actions = channel.poll_with_inbound(t, 10, Some(t - 1), 10_000);
+            if t < 1_000 + 10_000 {
+                // The oldest (only) message: a resend at every held timeout.
+                assert!(matches!(&actions[0], ChannelAction::Retransmit { .. }));
+                timeouts += 1;
+            }
+        }
+        assert!(timeouts >= 4, "retried {timeouts} times before the bound");
+    }
+
+    /// +ciris (leviculum#113): a held link still dies at its stale bound,
+    /// however much inbound it sees: nothing waits forever.
+    #[test]
+    fn a_held_link_dies_at_the_stale_bound() {
+        let bound = 4_000;
+        let (mut channel, _, actions) = exhaust(Some(1_200), bound);
+        assert!(!actions.contains(&ChannelAction::TearDownLink));
+        let mut t;
+        loop {
+            t = channel.next_retransmit_due_ms(10).unwrap();
+            let actions = channel.poll_with_inbound(t, 10, Some(t - 1), bound);
+            if actions.contains(&ChannelAction::TearDownLink) {
+                break;
+            }
+            assert!(t < 1_000 + bound, "held past the bound at {t}");
+        }
+        assert!(t >= 1_000 + bound);
+        assert!(t < 1_000 + bound + crate::constants::CHANNEL_HELD_RETRY_MAX_MS);
+    }
+
+    /// The learned ladder's base timeout `max(srtt × 2.5, 100)` now.
+    fn base_rto_ms(channel: &Channel, rtt_ms: u64) -> u64 {
+        calculate_timeout(1, channel.effective_learned_rtt_ms(rtt_ms), 0, 1)
+    }
+
+    /// Teach `channel` one delay `sample` through a RETRANSMITTED message
+    /// (sent at `*t`, retransmitted once, its original proved): only the
+    /// learned estimate sees it (today's first-try estimate takes no sample
+    /// from a retransmitted message).
+    fn learn(channel: &mut Channel, t: &mut u64, seq: u16, sample: u64, rtt_ms: u64) {
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, *t, rtt_ms)
+            .unwrap();
+        let due = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+        let _ = channel.poll(due, rtt_ms);
+        assert!(channel.mark_delivered_attempt(seq, 1, *t, *t + sample, rtt_ms));
+        *t += sample + 1;
+    }
+
+    /// +ciris (leviculum#113): a proof that names an attempt is an RTT
+    /// sample even for a retransmitted message (no Karn exclusion: the
+    /// attempt is known), so the LEARNED estimate takes the queue's delay. A
+    /// proof of the ORIGINAL send, 1.4 s late, after four retransmissions,
+    /// raises the learned base timeout from the 100 ms floor; a proof of the
+    /// LATEST attempt is a sample of that attempt. Today's first-try
+    /// estimate takes neither.
+    #[test]
+    fn an_attempt_tagged_proof_is_an_rtt_sample_for_a_retransmitted_message() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, 10_000);
+        assert_eq!(base_rto_ms(&channel, rtt_ms), 100);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, 1_000, rtt_ms)
+            .unwrap();
+        for _ in 0..4 {
+            let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            let _ = channel.poll_with_inbound(t, rtt_ms, None, 10_000);
+        }
+        assert!(channel.mark_delivered_attempt(0, 1, 1_000, 2_400, rtt_ms));
+        // 0.875 × 10 + 0.125 × 1400 = 183.75
+        assert!(
+            (channel.learned_srtt_ms() - 183.75).abs() < 0.01,
+            "{}",
+            channel.learned_srtt_ms()
+        );
+        assert_eq!(base_rto_ms(&channel, rtt_ms), 457);
+        assert_eq!(channel.srtt_ms(), 10.0, "today's estimate: no sample");
+
+        // The latest attempt's proof: a sample of that attempt alone.
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, 0, rtt_ms)
+            .unwrap();
+        let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+        let _ = channel.poll(t, rtt_ms);
+        assert!(channel.mark_delivered_attempt(0, 2, t, t + 30, rtt_ms));
+        assert!((channel.learned_srtt_ms() - (0.875 * 10.0 + 0.125 * 30.0)).abs() < 0.01);
+    }
+
+    /// Drive one message sent at `first` to its teardown, `evidence` handed
+    /// to every poll; the teardown's time after `first`.
+    fn time_to_teardown(
+        channel: &mut Channel,
+        first: u64,
+        evidence: Option<u64>,
+        bound: u64,
+    ) -> u64 {
+        let rtt_ms = 10;
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, first, rtt_ms)
+            .unwrap();
+        loop {
+            let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            let actions = channel.poll_with_inbound(t, rtt_ms, evidence, bound);
+            if actions.contains(&ChannelAction::TearDownLink) {
+                return t - first;
+            }
+        }
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 4): the learned timeout is
+    /// conditional on evidence. Learn a 30 s queue delay (SRTT to the cap,
+    /// 216.7 ms on a 10 s bound), then the peer goes silent on every link:
+    /// the next message has no evidence since its first send, runs the COLD
+    /// ladder, and is torn down exactly when a link that never learned
+    /// anything is: 1318 ms on this 10 ms path (100 + 150 + 225 + 337 + 506),
+    /// not the ~7 s the learned ladder would take. The cap still bounds what
+    /// was learned.
+    #[test]
+    fn a_link_that_learned_a_long_delay_still_gives_a_silent_peer_up_at_todays_time() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let fresh = || {
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+            channel
+        };
+        let mut channel = fresh();
+        let cap = channel.srtt_cap_ms(rtt_ms).unwrap();
+        assert!((cap - 216.7).abs() < 0.1, "cap {cap}");
+        let mut t = 1_000;
+        for seq in 0..40u16 {
+            learn(&mut channel, &mut t, seq, 30_000, rtt_ms);
+        }
+        assert!((channel.learned_srtt_ms() - cap).abs() < 0.01, "at the cap");
+        // Today's ladder: a channel that learned nothing, in the same window.
+        let mut today = fresh();
+        today.set_window_bounds_for_test(channel.window, channel.window_min, channel.window_max);
+        let cold = time_to_teardown(&mut today, 1_000, None, bound);
+        assert!((1_318..1_330).contains(&cold), "cold ladder {cold} ms");
+        // Silent: the only evidence is older than the message.
+        let first = t;
+        let silent = time_to_teardown(&mut channel, first, Some(first - 1), bound);
+        assert_eq!(silent, cold, "the cold ladder, exactly");
+        // With evidence since the send, the learned ladder applies (and the
+        // hold, to the bound): the two ladders do differ.
+        let mut held = fresh();
+        let mut t = 1_000;
+        for seq in 0..40u16 {
+            learn(&mut held, &mut t, seq, 30_000, rtt_ms);
+        }
+        let first = t;
+        let learned = time_to_teardown(&mut held, first, Some(first + 1), bound);
+        assert!(learned >= bound, "learned and held: {learned} ms");
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 4): with no attempt-tagged
+    /// sample for one stale bound, the learned estimate is dropped and the
+    /// learned ladder falls back to today's estimate.
+    #[test]
+    fn the_learned_estimate_decays_after_a_stale_bound_without_samples() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+        let mut t = 1_000;
+        learn(&mut channel, &mut t, 0, 3_000, rtt_ms);
+        assert!(channel.learned_srtt_ms() > 100.0);
+        let _ = channel.poll_with_inbound(t - 1 + bound - 1, rtt_ms, None, bound);
+        assert!(channel.learned_srtt_ms() > 100.0, "not before the bound");
+        let _ = channel.poll_with_inbound(t - 1 + bound, rtt_ms, None, bound);
+        assert_eq!(channel.learned_srtt_ms(), 0.0, "dropped at the bound");
+        assert_eq!(base_rto_ms(&channel, rtt_ms), 100);
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 3): on every window tier, a
+    /// message queued at the tier's window_max with the learned SRTT at the
+    /// cap and the window then shrunk to window_min by retransmissions (the
+    /// worst queue term, (2.5 + max/min) × SRTT), whose peer showed itself
+    /// once after the send and then fell silent, is torn down by the stale
+    /// bound plus one held wait: the learned ordinary waits fit the bound.
+    /// The bounds are the link's for each tier's RTT: 2 × clamp(RTT × 360 /
+    /// 1.75 s, 5 s, 360 s).
+    #[test]
+    fn on_every_tier_the_worst_queued_message_on_a_silent_link_dies_by_the_stale_bound() {
+        for (rtt_ms, min, max) in [
+            (10u64, CHANNEL_WINDOW_MIN_FAST, CHANNEL_WINDOW_MAX_FAST),
+            (200, CHANNEL_WINDOW_MIN_SLOW, CHANNEL_WINDOW_MAX_MEDIUM),
+            (1_000, CHANNEL_WINDOW_MIN_SLOW, CHANNEL_WINDOW_MAX_SLOW),
+            (
+                2_500,
+                CHANNEL_WINDOW_MIN_VERY_SLOW,
+                CHANNEL_WINDOW_MAX_VERY_SLOW,
+            ),
+        ] {
+            let keepalive = ((rtt_ms as f64 * 360.0 / 1.75) as u64).clamp(5_000, 360_000);
+            let bound = 2 * keepalive;
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+            channel.update_window_for_rtt(rtt_ms);
+            channel.set_window_bounds_for_test(max, min, max);
+            let cap = channel.srtt_cap_ms(rtt_ms).unwrap();
+            channel.set_learned_srtt_for_test(cap, 1_000);
+            let first = 1_000;
+            for i in 0..max {
+                channel.set_pacing_for_test(0, 0);
+                channel
+                    .send(&TestMessage { data: vec![1] }, MDU, first, rtt_ms)
+                    .unwrap_or_else(|e| panic!("send {i} at rtt {rtt_ms}: {e:?}"));
+            }
+            // Only the last (queue_len_at_send = max) stays out.
+            for seq in 0..(max as u16 - 1) {
+                channel.tx_ring.retain(|e| e.envelope.sequence != seq);
+            }
+            assert_eq!(channel.tx_ring[0].queue_len_at_send, max);
+            channel.set_window_for_test(min);
+            let mut t;
+            loop {
+                t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+                let actions = channel.poll_with_inbound(t, rtt_ms, Some(first + 1), bound);
+                channel.set_window_for_test(min);
+                if actions.contains(&ChannelAction::TearDownLink) {
+                    break;
+                }
+            }
+            let held_wait = crate::constants::CHANNEL_HELD_RETRY_MAX_MS
+                .max(channel.wait_share_ms(channel.max_tries).unwrap());
+            assert!(
+                t - first <= bound + held_wait,
+                "rtt {rtt_ms} ms: torn down {} ms after the send, bound {bound} ms + {held_wait}",
+                t - first
+            );
+        }
+    }
+
+    /// +ciris (leviculum#113): the recovery direction. Once the queue
+    /// drains, proofs of first sends come back fast and the learned timeout
+    /// comes down again: from the cap (SRTT 216.7 ms, base 540 ms) to the
+    /// 100 ms floor within 15 samples of 10 ms (each takes 1/8 of the
+    /// excess off: 206.7 × 0.875^15 < 31).
+    #[test]
+    fn the_learned_timeout_comes_back_down_within_15_samples_after_the_queue_drains() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, 10_000);
+        let mut t = 1_000;
+        let mut seq = 0u16;
+        for _ in 0..10 {
+            learn(&mut channel, &mut t, seq, 4_000, rtt_ms);
+            seq += 1;
+        }
+        assert_eq!(base_rto_ms(&channel, rtt_ms), 540, "at the cap");
+        let mut samples = 0;
+        while base_rto_ms(&channel, rtt_ms) > 100 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+                .unwrap();
+            assert!(channel.mark_delivered_attempt(seq, 1, t, t + 10, rtt_ms));
+            seq += 1;
+            t += 11;
+            samples += 1;
+            assert!(samples <= 15, "still {} ms", base_rto_ms(&channel, rtt_ms));
+        }
+        assert!(
+            samples >= 10,
+            "came down in {samples}: faster than the estimator"
+        );
+    }
+
+    /// +ciris (leviculum#113, RFC 3522 / RFC 5682): a proof of an EARLIER
+    /// attempt shows the later retransmissions were spurious: the window is
+    /// RESTORED to what it was at the first send (review 6 finding 2), where
+    /// a proof of the latest attempt is one ordinary success.
+    #[test]
+    fn a_spurious_retransmission_restores_the_window_it_cost() {
+        let rtt_ms = 10;
+        let mut windows = Vec::new();
+        for attempt in [1u8, 4] {
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            channel.set_window_bounds_for_test(30, 16, 48);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, 1_000, rtt_ms)
+                .unwrap();
+            let mut sent = [0u64; 5];
+            sent[1] = 1_000;
+            for slot in sent.iter_mut().skip(2) {
+                let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+                let _ = channel.poll(t, rtt_ms);
+                *slot = t;
+            }
+            let shrunk = channel.window();
+            assert!(channel.mark_delivered_attempt(
+                0,
+                attempt,
+                sent[usize::from(attempt)],
+                sent[4] + 5,
+                rtt_ms
+            ));
+            windows.push((shrunk, channel.window()));
+        }
+        let (shrunk, after_original) = windows[0];
+        let (_, after_latest) = windows[1];
+        assert_eq!(shrunk, 27, "three retransmissions, three decrements");
+        assert_eq!(after_latest, shrunk + 1, "the latest attempt: one success");
+        assert_eq!(
+            after_original, 30,
+            "the original: restored to the send's 30"
+        );
+    }
+
+    /// +ciris (leviculum#113, RACK while held, RFC 8985): a really lost
+    /// message on a clear path. M1's frame is dropped, M2 (sent 10 ms
+    /// later) is proved 5 ms after its send: a transmission sent after M1
+    /// was proved, so once that proof's RTT plus the reorder window (a
+    /// quarter of the RTT, at least 20 ms) has passed since M1's send, M1
+    /// is lost and resent at once, at 1025 ms, not at its timer (100 ms on
+    /// this 10 ms path). The timer wakes for it, too.
+    #[test]
+    fn a_lost_message_is_resent_within_the_reorder_window() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, 1_000, rtt_ms)
+            .unwrap();
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![2] }, MDU, 1_010, rtt_ms)
+            .unwrap();
+        assert!(channel.mark_delivered_attempt(1, 1, 1_010, 1_015, rtt_ms));
+        // The proof is evidence the peer is alive.
+        let actions = channel.poll_with_inbound(1_024, rtt_ms, Some(1_015), bound);
+        assert!(actions.is_empty(), "not yet: {actions:?}");
+        assert_eq!(channel.next_retransmit_due_ms(rtt_ms), Some(1_025));
+        let actions = channel.poll_with_inbound(1_025, rtt_ms, Some(1_015), bound);
+        assert!(
+            matches!(
+                &actions[..],
+                [ChannelAction::Retransmit {
+                    sequence: 0,
+                    tries: 2,
+                    ..
+                }]
+            ),
+            "{actions:?}"
+        );
+        // Resent once: not again until something sent after the resend is
+        // proved.
+        let actions = channel.poll_with_inbound(1_060, rtt_ms, Some(1_015), bound);
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    /// +ciris (RACK while held, head-of-line): a peer that dies mid-queue
+    /// is found once the queue it left behind should have drained, not at
+    /// the stale bound. M0 (sent 900) is proved at 1400, 500 ms: the peer
+    /// was alive then, so M1 (sent 1000, the oldest now) is held to its
+    /// bound. The peer is silent from there. M2 (sent 2000) has nothing
+    /// after its send; behind M1 it is exempt only while M1 is not overdue
+    /// (2 x 500 ms after M1's send: 2000). So M2 is torn down at its own
+    /// cold ladder, exactly when a channel that never queued would tear it,
+    /// not at M1's bound (11 s).
+    #[test]
+    fn a_peer_that_dies_mid_queue_is_found_at_the_cold_ladder_not_the_bound() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let fresh = || {
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+            channel
+        };
+        let mut channel = fresh();
+        for (t, data) in [(900, 0u8), (1_000, 1)] {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![data] }, MDU, t, rtt_ms)
+                .unwrap();
+        }
+        assert!(channel.mark_delivered_attempt(0, 1, 900, 1_400, rtt_ms));
+        let evidence = Some(1_400);
+        let _ = channel.poll_with_inbound(1_400, rtt_ms, evidence, bound);
+        // M1's timer runs (queued, not resent) until M2 is sent at 2000.
+        let mut t;
+        loop {
+            t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            if t >= 2_000 {
+                break;
+            }
+            let _ = channel.poll_with_inbound(t, rtt_ms, evidence, bound);
+        }
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![2] }, MDU, 2_000, rtt_ms)
+            .unwrap();
+        let torn_at = loop {
+            let t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            assert!(t < 1_000 + bound, "held to M1's bound");
+            let actions = channel.poll_with_inbound(t, rtt_ms, evidence, bound);
+            if actions.contains(&ChannelAction::TearDownLink) {
+                break t;
+            }
+        };
+        // M2's own cold ladder: its five waits at today's first-try SRTT
+        // (M0's 500 ms sample), with M2's queue term (queue_len 2).
+        let srtt = channel.srtt_ms() as u64;
+        let cold: u64 = (1..=5u8)
+            .map(|k| calculate_timeout(k, srtt, 2, channel.window()))
+            .sum();
+        assert!(cold < 3_000, "cold ladder {cold} ms");
+        // (Each wait is computed at its own poll from the window then: the
+        // sum agrees to the rounding of five integer waits.)
+        let took = torn_at - 2_000;
+        assert!(
+            took.abs_diff(cold) <= 5,
+            "M2 torn {took} ms after its send; its cold ladder is {cold} ms"
+        );
+    }
+
+    /// +ciris (re-review 8 R4): RACK breaks ties in send time by sequence
+    /// order. M0 and M1 go out in the same millisecond; M0 is lost and M1
+    /// proved: M0 is lost once the reorder window passes (strict `<` on the
+    /// send time alone never showed it).
+    #[test]
+    fn rack_breaks_a_same_millisecond_tie_by_sequence_order() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+        for data in [0u8, 1] {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![data] }, MDU, 1_000, rtt_ms)
+                .unwrap();
+        }
+        assert!(channel.mark_delivered_attempt(1, 1, 1_000, 1_005, rtt_ms));
+        let actions = channel.poll_with_inbound(1_025, rtt_ms, Some(1_005), bound);
+        assert!(
+            matches!(
+                &actions[..],
+                [ChannelAction::Retransmit { sequence: 0, .. }]
+            ),
+            "{actions:?}"
+        );
+    }
+
+    /// +ciris (re-review 8 R1): a lost tail message right after a queue
+    /// drained, so RACK's last RTT is a queued one (15 s). M0's original is
+    /// proved at 15 s (after one resend: the learned estimate takes it, the
+    /// first-try one does not); M1, sent at 15010 and lost, is the oldest
+    /// out: it is resent at its own timer (100 ms on this 10 ms path), not
+    /// at a probe timeout of 2 x 15 s, past the 10 s bound.
+    #[test]
+    fn a_lost_tail_after_a_drained_queue_is_resent_at_its_own_timer() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+        channel
+            .send(&TestMessage { data: vec![0] }, MDU, 0, rtt_ms)
+            .unwrap();
+        let due = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+        let _ = channel.poll(due, rtt_ms);
+        assert!(channel.mark_delivered_attempt(0, 1, 0, 15_000, rtt_ms));
+        assert_eq!(channel.srtt_ms(), 10.0);
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, 15_010, rtt_ms)
+            .unwrap();
+        let due = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+        assert!(due <= 15_010 + 150, "its own timer, due at {due}");
+        let actions = channel.poll_with_inbound(due, rtt_ms, Some(15_000), bound);
+        assert!(
+            matches!(
+                &actions[..],
+                [ChannelAction::Retransmit { sequence: 1, .. }]
+            ),
+            "{actions:?}"
+        );
+    }
+
+    /// +ciris (re-review 8 R1): an expired frame's MSG_EXPIRED marker goes
+    /// out while the peer is shown alive, even queued behind an older
+    /// message, so a receiver waiting on that sequence is released.
+    #[test]
+    fn an_expiry_marker_is_sent_while_the_peer_is_shown_alive() {
+        let rtt_ms = 10;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let _ = channel.poll_with_inbound(0, rtt_ms, None, bound);
+        channel
+            .send(&TestMessage { data: vec![0] }, MDU, 1_000, rtt_ms)
+            .unwrap();
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send_raw_with_deadline(0x0001, &[7], MDU, 1_010, rtt_ms, 1_050)
+            .unwrap();
+        let mut sent_marker = false;
+        let mut t = 1_010;
+        while t < 3_000 && !sent_marker {
+            t = channel
+                .next_retransmit_due_ms(rtt_ms)
+                .unwrap()
+                .min(t + 10)
+                .max(t + 1);
+            for action in channel.poll_with_inbound(t, rtt_ms, Some(t), bound) {
+                if let ChannelAction::Retransmit {
+                    sequence: 1, data, ..
+                } = action
+                {
+                    let envelope = Envelope::unpack(&data).unwrap();
+                    assert_eq!(envelope.msgtype, timed::MSG_EXPIRED);
+                    sent_marker = true;
+                }
+            }
+        }
+        assert!(sent_marker, "the marker never went out");
+    }
+
+    /// Deliver one fresh message proved `sample` ms after its send.
+    fn prove_one(channel: &mut Channel, t: &mut u64, seq: u16, sample: u64, rtt_ms: u64) {
+        channel.set_pacing_for_test(channel.pacing_interval_ms(), 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, *t, rtt_ms)
+            .unwrap();
+        assert!(channel.mark_delivered_attempt(seq, 1, *t, *t + sample, rtt_ms));
+        *t += sample + 1;
+    }
+
+    /// +ciris (post-drain pacing): a queue episode, then the drain. Ten
+    /// first-try proofs 2 s late (the queue's delay, carried into the
+    /// first-try SRTT), then proofs at the path's 10 ms again: pacing is
+    /// at its floor, min_rtt x 1.25 over the window, after the FIRST fast
+    /// proof (it was at the floor all along: the path's floor never held
+    /// the queue). Before, pacing was SRTT over the window, seconds per
+    /// message, and came down 1/8 of the excess per proof.
+    #[test]
+    fn pacing_is_back_at_the_floor_as_soon_as_the_queue_drains() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        let mut seq = 0u16;
+        prove_one(&mut channel, &mut t, seq, 10, rtt_ms);
+        seq += 1;
+        for _ in 0..10 {
+            prove_one(&mut channel, &mut t, seq, 2_000, rtt_ms);
+            seq += 1;
+        }
+        assert!(channel.srtt_ms() > 1_000.0, "the queue reached SRTT");
+        prove_one(&mut channel, &mut t, seq, 10, rtt_ms);
+        let floor = (12 / channel.window() as u64).max(1);
+        assert_eq!(
+            channel.pacing_interval_ms(),
+            floor,
+            "pacing at min_rtt x 1.25 / window"
+        );
+    }
+
+    /// +ciris (post-drain pacing): a link that took ONE queued first-try
+    /// sample (2 s) is not throttled afterwards: pacing stays at the floor.
+    /// Before, SRTT 0.875 x 10 + 0.125 x 2000 = 258 ms paced it at 258 ms
+    /// over the window.
+    #[test]
+    fn one_queued_sample_does_not_throttle_a_link() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 10, rtt_ms);
+        prove_one(&mut channel, &mut t, 1, 2_000, rtt_ms);
+        let floor = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), floor);
+    }
+
+    /// +ciris: a path that slows tenfold with no interface move. Proofs
+    /// every 10 s, first at 10 ms, then at 100 ms: the old floor is kept for
+    /// at least one epoch (120 s), so a shorter queue cannot pass for a
+    /// slower path, and is gone within two: 240 s here, 25 proofs (the rule's
+    /// own bound at any rate is two epochs of at least 8 samples). A lifetime
+    /// minimum paced the link off 10 ms for good.
+    #[test]
+    fn a_path_that_slows_is_followed_within_two_epochs() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let epoch = crate::constants::CHANNEL_RTT_FLOOR_EPOCH_MS;
+        let mut seq = 0u16;
+        let mut prove_at = |channel: &mut Channel, at: u64, sample: u64| {
+            let mut t = at;
+            prove_one(channel, &mut t, seq, sample, rtt_ms);
+            seq += 1;
+        };
+        for i in 0..3u64 {
+            prove_at(&mut channel, 1_000 + i * 10_000, 10);
+        }
+        let slow_from = 31_000;
+        let mut proofs = 0u64;
+        while channel.min_rtt_ms() == Some(10) {
+            prove_at(&mut channel, slow_from + proofs * 10_000, 100);
+            proofs += 1;
+            assert!(proofs <= 25, "still the old floor after {proofs} proofs");
+        }
+        let took = (proofs - 1) * 10_000;
+        assert_eq!(channel.min_rtt_ms(), Some(100));
+        assert!(took >= epoch - 30_000, "dropped after {took} ms");
+        assert!(took <= 2 * epoch, "followed after {took} ms");
+        assert_eq!(
+            channel.pacing_interval_ms(),
+            (125 / channel.window() as u64).max(1)
+        );
+    }
+
+    /// +ciris: a queue does not raise the floor, and one longer than an
+    /// epoch cannot leave it raised. Two-second proofs every second for
+    /// 119 s: the floor stays 10 ms. Kept up for 400 s they do raise it (by
+    /// then nothing distinguishes them from a slow path), and the first
+    /// 10 ms proof after the drain brings the floor, the pacing interval and
+    /// the next send back at once.
+    #[test]
+    fn a_queue_shorter_than_an_epoch_never_raises_the_floor_and_a_drain_restores_it() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut seq = 0u16;
+        let mut prove_at = |channel: &mut Channel, at: u64, sample: u64| {
+            let mut t = at;
+            prove_one(channel, &mut t, seq, sample, rtt_ms);
+            seq += 1;
+        };
+        for i in 0..20u64 {
+            prove_at(&mut channel, 1_000 + i * 7_000, 10);
+        }
+        let queue_from = 141_000;
+        for i in 0..119u64 {
+            prove_at(&mut channel, queue_from + i * 1_000, 2_000);
+            assert_eq!(channel.min_rtt_ms(), Some(10), "{i} s into the queue");
+        }
+        for i in 119..400u64 {
+            prove_at(&mut channel, queue_from + i * 1_000, 2_000);
+        }
+        assert_eq!(channel.min_rtt_ms(), Some(2_000), "a 400 s queue raises it");
+        let now = queue_from + 403_000;
+        prove_at(&mut channel, now, 10);
+        assert_eq!(channel.min_rtt_ms(), Some(10), "one fast proof");
+        let floor = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), floor);
+        assert!(channel.next_send_at_ms() <= now + 10 + floor);
+    }
+
+    /// +ciris (review 9 D1): a link whose FIRST sample comes out of a queue
+    /// (handshake 10 ms, first proof 3 s late) paces off the handshake RTT,
+    /// not off the queue: 12 ms over the window, a 40 ms back-off cap.
+    /// Before, 3750 ms over the window and a 12 s cap.
+    #[test]
+    fn a_first_sample_out_of_a_queue_is_not_the_floor() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 3_000, rtt_ms);
+        let paced = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), paced);
+        assert_eq!(channel.pacing_cap_ms(rtt_ms), 40);
+        assert_eq!(channel.min_rtt_ms(), Some(3_000), "what was measured");
+    }
+
+    /// +ciris (review 9 D1 after a move): a link moves mid-media; every
+    /// sample of its new path comes out of a queue for 100 s. Pacing does
+    /// not take the queue as its floor. A path that IS that slow is followed
+    /// once its first epoch is full (120 s and 8 samples).
+    #[test]
+    fn a_move_mid_media_does_not_take_the_queue_as_its_floor() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        let mut seq = 0u16;
+        prove_one(&mut channel, &mut t, seq, 10, rtt_ms);
+        seq += 1;
+        // The old path's queue is in SRTT, and not in the pacing after the
+        // move, before any sample of the new path.
+        for _ in 0..6 {
+            prove_one(&mut channel, &mut t, seq, 3_000, rtt_ms);
+            seq += 1;
+        }
+        assert!(channel.srtt_ms() > 1_000.0);
+        channel.set_pacing_for_test(40, t + 60_000);
+        channel.path_changed(rtt_ms);
+        let paced = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), paced, "at the move");
+        assert!(channel.next_send_at_ms() <= t + paced, "at the move");
+        let moved = t;
+        while t < moved + 100_000 {
+            prove_one(&mut channel, &mut t, seq, 3_000, rtt_ms);
+            seq += 1;
+            let paced = (12 / channel.window() as u64).max(1);
+            assert_eq!(channel.pacing_interval_ms(), paced, "at {t} ms");
+        }
+        while t < moved + 130_000 {
+            prove_one(&mut channel, &mut t, seq, 3_000, rtt_ms);
+            seq += 1;
+        }
+        let followed = (3_750 / channel.window() as u64).max(1);
+        assert_eq!(
+            channel.pacing_interval_ms(),
+            followed,
+            "a slow path is followed"
+        );
+    }
+
+    /// +ciris (review 9 D1 after a move): a link whose first path only ever
+    /// gave it queue samples moves; what it measured there is not a bound on
+    /// the new path either.
+    #[test]
+    fn a_queue_measured_before_a_move_does_not_bound_the_path_after_it() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 3_000, rtt_ms);
+        channel.path_changed(rtt_ms);
+        prove_one(&mut channel, &mut t, 1, 2_000, rtt_ms);
+        let paced = (12 / channel.window() as u64).max(1);
+        assert_eq!(channel.pacing_interval_ms(), paced);
+        assert_eq!(channel.pacing_cap_ms(rtt_ms), 40);
+    }
+
+    /// +ciris (review 9 D7, upgrade): relay (150 ms) to direct (5 ms). Four
+    /// messages are in flight on the relay when the link moves; one sent on
+    /// the direct path is proved 5 ms later, and the relay delivers the four
+    /// proofs at 150 ms, as a real relay does. They were not lost: nothing is
+    /// resent, through their own timers (RACK by the direct path's 5 ms
+    /// judged them all lost 37 ms after their send). Review 10 D8: before,
+    /// this test never delivered the relay's proofs and asserted no resend
+    /// and "a wake ... for no loss" until their own timers, which is false of
+    /// a network: a relay message unproved after the relay's RTT and the
+    /// reorder window is lost (the boundary is
+    /// `an_upgrade_judges_unproved_relay_messages_by_the_relays_rtt`).
+    #[test]
+    fn an_upgrade_to_a_faster_path_does_not_resend_what_is_in_flight() {
+        let rtt_ms = 150;
+        let relay = 150;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, relay, rtt_ms);
+        channel.set_window_bounds_for_test(8, 2, 48);
+        for _ in 0..4 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+                .unwrap();
+        }
+        channel.path_changed(rtt_ms);
+        let sent = t + 10;
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, sent, rtt_ms)
+            .unwrap();
+        assert!(channel.mark_delivered_attempt(5, 1, sent, sent + 5, rtt_ms));
+        // Their earliest own timer: the cold first wait (the 5 ms proof is a
+        // first-try sample, so SRTT is 131 ms).
+        let own_timer = t + calculate_timeout(1, channel.srtt_ms() as u64, 0, 1);
+        assert!(own_timer > t + 300);
+        let mut evidence = sent + 5;
+        let mut delivered = false;
+        for at in (sent + 5..own_timer).step_by(5) {
+            if !delivered && at >= t + relay {
+                for seq in 1..=4 {
+                    assert!(channel.mark_delivered_attempt(seq, 1, t, t + relay, rtt_ms));
+                }
+                evidence = t + relay;
+                delivered = true;
+            }
+            let actions = channel.poll_with_inbound(at, rtt_ms, Some(evidence), bound);
+            assert!(actions.is_empty(), "at {at}: {actions:?}");
+            if let Some(wake) = channel.next_retransmit_due_ms(rtt_ms) {
+                assert!(wake > t + relay, "a wake at {wake} before the relay's RTT");
+            }
+        }
+        assert!(delivered && channel.tx_ring.is_empty());
+        // The late relay proofs measured neither the floor nor RACK.
+        assert_eq!(channel.min_rtt_ms(), Some(5));
+        assert_eq!(channel.rack.map(|(_, rtt, _)| rtt), Some(5));
+    }
+
+    /// +ciris (review 10 D8, the upgrade's boundary): the same move, but the
+    /// relay's four proofs never come. RACK judges them by the relay's RTT
+    /// kept at the move, not the direct path's: no resend and no loss wake
+    /// before their send + 150 ms + the reorder window (not at about 37 ms,
+    /// the D7 bug), and at that point all four are resent together, once
+    /// (not left to their own timers one by one, the D8 bug).
+    #[test]
+    fn an_upgrade_judges_unproved_relay_messages_by_the_relays_rtt() {
+        let rtt_ms = 150;
+        let relay = 150;
+        let bound = 10_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, relay, rtt_ms);
+        channel.set_window_bounds_for_test(8, 2, 48);
+        for _ in 0..4 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+                .unwrap();
+        }
+        channel.path_changed(rtt_ms);
+        let sent = t + 10;
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, sent, rtt_ms)
+            .unwrap();
+        assert!(channel.mark_delivered_attempt(5, 1, sent, sent + 5, rtt_ms));
+        let own_timer = t + calculate_timeout(1, channel.srtt_ms() as u64, 0, 1);
+        let reo = channel.reorder_window_ms(rtt_ms);
+        let lost_at = t + relay + reo;
+        assert!(
+            lost_at > t + 5 + reo,
+            "judged by the relay's RTT, not the direct one's"
+        );
+        assert!(lost_at < own_timer, "before their own timers");
+        let mut resent: Vec<(u16, u64)> = Vec::new();
+        for at in sent + 5..own_timer {
+            for action in channel.poll_with_inbound(at, rtt_ms, Some(sent + 5), bound) {
+                match action {
+                    ChannelAction::Retransmit { sequence, .. } => resent.push((sequence, at)),
+                    other => panic!("at {at}: {other:?}"),
+                }
+            }
+            if at < lost_at {
+                assert!(resent.is_empty(), "resent at {at}, before {lost_at}");
+                let wake = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+                assert!(wake >= lost_at, "a wake at {wake}, before {lost_at}");
+            }
+        }
+        assert_eq!(
+            resent,
+            (1..=4).map(|seq| (seq, lost_at)).collect::<Vec<_>>(),
+            "all four resent together at {lost_at}, once"
+        );
+    }
+
+    /// +ciris (review 9 D7, fallback): direct (5 ms) to relay (handshake
+    /// 150 ms). The first message sent on the relay is not overdue at 10 ms
+    /// (2 x the direct RTT) but at 300 ms (2 x the handshake's), until a
+    /// relay proof measures the path.
+    #[test]
+    fn a_fallback_to_a_slower_path_does_not_collapse_the_overdue_point() {
+        let rtt_ms = 150;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 5, rtt_ms);
+        // One more on the direct path, proved only after the move: its 5 ms
+        // is the old path's and measures nothing here.
+        let direct = t;
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, direct, rtt_ms)
+            .unwrap();
+        channel.path_changed(rtt_ms);
+        t += 1;
+        channel.set_pacing_for_test(0, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+            .unwrap();
+        assert!(channel.mark_delivered_attempt(1, 1, direct, direct + 5, rtt_ms));
+        assert!(!channel.oldest_overdue(t + 299, rtt_ms));
+        assert!(channel.oldest_overdue(t + 300, rtt_ms));
+        // SRTT (131 ms) is still partly the left path's: the cap is the
+        // handshake's 150 ms.
+        assert!(channel.srtt_ms() < 150.0);
+        assert_eq!(channel.pacing_cap_ms(rtt_ms), 150);
+    }
+
+    /// +ciris (review 10 D8, fallback with loss): a window of five is out on
+    /// a 5 ms direct path when that path dies (nothing sent on it is
+    /// delivered or proved); 1 s later the link falls back to a 150 ms relay
+    /// that works, and the peer answers the fallback's keepalive nudge over
+    /// it. The oldest's resend is proved on the relay, and RACK then
+    /// judges the rest lost by the old path's RTT: they go out together, not
+    /// one per held wait, and the live link is not torn at first + B.
+    #[test]
+    fn a_window_lost_on_a_dead_direct_path_is_recovered_together_on_the_relay() {
+        let rtt_ms = 150; // the handshake: the link was made on the relay
+        let direct = 5;
+        let relay = 150;
+        let bound = 10_000; // the fast tier's stale bound B
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        channel.set_window_bounds_for_test(8, 2, 48);
+        let mut t = 1_000;
+        let mut seq = 0u16;
+        for _ in 0..8 {
+            prove_one(&mut channel, &mut t, seq, direct, rtt_ms);
+            seq += 1;
+        }
+        let mut evidence = t - 1;
+        let first = t;
+        for _ in 0..5 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, first, rtt_ms)
+                .unwrap();
+        }
+        let lost: Vec<u16> = (seq..seq + 5).collect();
+        let moved = first + 1_000;
+        let mut has_moved = false;
+        // Relay transmissions in flight: (sequence, attempt, sent).
+        let mut in_flight: Vec<(u16, u8, u64)> = Vec::new();
+        let mut resent_at: alloc::collections::BTreeMap<u16, u64> = Default::default();
+        let mut first_proof: Option<u64> = None;
+        let mut reo = 0;
+        let mut now = first;
+        while !channel.tx_ring.is_empty() {
+            assert!(now < first + bound, "still undelivered at {now} ms");
+            if !has_moved && now >= moved {
+                channel.path_changed(rtt_ms);
+                has_moved = true;
+            }
+            if has_moved && now >= moved + relay {
+                // The peer's answer to the fallback's keepalive nudge.
+                evidence = evidence.max(moved + relay);
+            }
+            in_flight.retain(|&(s, attempt, sent)| {
+                if sent + relay > now {
+                    return true;
+                }
+                channel.mark_delivered_attempt(s, attempt, sent, sent + relay, rtt_ms);
+                evidence = evidence.max(sent + relay);
+                if first_proof.is_none() {
+                    first_proof = Some(sent + relay);
+                    reo = channel.reorder_window_ms(rtt_ms);
+                }
+                false
+            });
+            for action in channel.poll_with_inbound(now, rtt_ms, Some(evidence), bound) {
+                match action {
+                    ChannelAction::Retransmit {
+                        sequence, tries, ..
+                    } => {
+                        // On the dead direct path nothing arrives.
+                        if has_moved {
+                            in_flight.push((sequence, tries, now));
+                            resent_at.entry(sequence).or_insert(now);
+                        }
+                    }
+                    ChannelAction::TearDownLink => {
+                        panic!("a live link on a working relay torn at {now} ms")
+                    }
+                    ChannelAction::Expired { .. } => {}
+                }
+            }
+            let next = [
+                channel.next_retransmit_due_ms(rtt_ms),
+                in_flight.iter().map(|&(_, _, sent)| sent + relay).min(),
+                Some(moved),
+                Some(moved + relay),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&at| at > now)
+            .min();
+            now = next.unwrap_or(now + 1);
+        }
+        let first_proof = first_proof.expect("a relay proof");
+        // The rule: a message sent before the move is lost at
+        // sent + max(relay RTT, direct RTT) + reorder window once a later
+        // transmission is proved; theirs went out at `first`, long before,
+        // so all are due at the first relay proof. Allow one relay RTT and
+        // the reorder window on top (one held wait each was the defect).
+        let latest = first_proof + relay + reo;
+        for s in &lost {
+            let at = resent_at.get(s).copied();
+            assert!(
+                at.is_some_and(|at| at <= latest),
+                "seq {s} resent at {at:?}, not by {latest} (first relay proof {first_proof})"
+            );
+        }
+        assert!(
+            now <= latest + relay,
+            "all delivered by {now} ms, not {} ms",
+            latest + relay
+        );
+        assert!(now < first + bound / 2, "{now} ms is near first + B");
+    }
+
+    /// +ciris (post-drain pacing): the congestion response still works. On
+    /// a clear 1 s path with real loss (nothing proved, no evidence: the
+    /// cold ladder) the window drops, and the multiplicative decrease
+    /// stretches the pacing interval PAST what the smaller window alone
+    /// gives, to its cap of one SRTT and no further (4 x the floor, 4000 ms,
+    /// is the looser limit here; `a_first_sample_out_of_a_queue_is_not_the_floor`
+    /// has the case where it is the tighter one).
+    #[test]
+    fn under_loss_pacing_still_backs_off_to_its_cap_and_the_window_drops() {
+        let rtt_ms = 1_000;
+        let run = |messages: usize| {
+            let mut channel = Channel::new();
+            channel.seed_srtt(rtt_ms);
+            let mut t = 1_000;
+            let mut seq = 0;
+            // The window opens to the tier's 5.
+            while channel.window() < 5 {
+                prove_one(&mut channel, &mut t, seq, 1_000, rtt_ms);
+                seq += 1;
+            }
+            for _ in 0..messages {
+                channel.set_pacing_for_test(channel.pacing_interval_ms(), 0);
+                channel
+                    .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+                    .unwrap();
+            }
+            let mut peak = 0;
+            let mut window_alone = 0;
+            let mut due = t;
+            while channel.tx_ring.iter().any(|e| e.tries < 4) {
+                // One message: at its own timer. Several: once all are due,
+                // so they are lost together.
+                due = if messages == 1 {
+                    channel.next_retransmit_due_ms(rtt_ms).unwrap()
+                } else {
+                    due + 100_000
+                };
+                let actions = channel.poll(due, rtt_ms);
+                assert!(matches!(&actions[0], ChannelAction::Retransmit { .. }));
+                peak = peak.max(channel.pacing_interval_ms());
+                window_alone = window_alone.max(1_250 / channel.window() as u64);
+            }
+            assert!(channel.window() < 5, "the window dropped");
+            (peak, window_alone)
+        };
+        let (peak, window_alone) = run(1);
+        assert!(
+            peak > window_alone,
+            "{peak} ms is the smaller window alone ({window_alone} ms), no decrease"
+        );
+        let (peak, _) = run(5);
+        assert_eq!(peak, 1_000, "five losses at once: the cap");
+    }
+
+    /// +ciris: at window 1 the base interval (1.25 floors) is over the cap
+    /// (one SRTT on a clear path): a loss never paces the link FASTER than
+    /// the base.
+    #[test]
+    fn at_window_one_a_back_off_never_goes_below_the_base_interval() {
+        let rtt_ms = 2_000;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        let mut t = 1_000;
+        prove_one(&mut channel, &mut t, 0, 2_000, rtt_ms);
+        channel.set_window_bounds_for_test(1, 1, 1);
+        channel.set_pacing_for_test(2_500, 0);
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
+            .unwrap();
+        while channel.tx_ring[0].tries < 4 {
+            let due = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            let _ = channel.poll(due, rtt_ms);
+            assert_eq!(channel.window(), 1, "the very slow tier");
+            assert_eq!(channel.pacing_interval_ms(), 2_500);
+        }
+    }
+
+    /// +ciris (re-review 7 N1): the onset case. 48 messages sent at window
+    /// 48 on the fast tier; the queue builds, every one times out and the
+    /// decrements take the window to its floor of 16 (M1's own first
+    /// timeout applied one of them; its later ones, at the floor, none).
+    /// The first late proof of M1's original gives back only M1's own: the
+    /// window rises by 1, to 17, not to the 48 it had when M1 was sent,
+    /// while the queue still holds every retransmission.
+    #[test]
+    fn one_late_proof_gives_back_only_its_own_messages_decrements() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        channel.update_window_for_rtt(rtt_ms);
+        channel.set_window_bounds_for_test(48, 16, 48);
+        for i in 0..48u64 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, 1_000 + i, rtt_ms)
+                .unwrap();
+        }
+        assert!(channel.tx_ring.iter().all(|e| e.window_at_send == 48));
+        let mut t = 1_000;
+        while channel.tx_ring.iter().any(|e| e.tries < 4) {
+            t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            let _ = channel.poll_with_inbound(t, rtt_ms, None, 60_000);
+        }
+        assert_eq!(channel.window(), 16, "the floor");
+        let own: u8 = channel.tx_ring[0].applied_decrements.iter().sum();
+        assert_eq!(own, 1, "M1 applied one decrement, its later ones none");
+        assert!(channel.mark_delivered_attempt(0, 1, 1_000, t + 1, rtt_ms));
+        assert_eq!(channel.window(), 17, "16 + M1's own one, not 48");
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 2): at the window floor the
+    /// decrements stopped, so there is nothing to give back: after a storm
+    /// of spurious retransmissions and their late proofs the window is no
+    /// wider than it was when the messages were first sent. (Before, each
+    /// proof credited one step per spurious try: 16 -> 48 on the fast tier.)
+    #[test]
+    fn late_proofs_after_a_storm_never_open_the_window_past_its_value_at_send() {
+        let rtt_ms = 10;
+        let mut channel = Channel::new();
+        channel.seed_srtt(rtt_ms);
+        channel.set_window_bounds_for_test(16, 16, 48);
+        let mut sent_at = Vec::new();
+        for i in 0..16u64 {
+            channel.set_pacing_for_test(0, 0);
+            channel
+                .send(&TestMessage { data: vec![1] }, MDU, 1_000 + i, rtt_ms)
+                .unwrap();
+            sent_at.push(1_000 + i);
+        }
+        // Every one is retransmitted five times while it sits in the queue.
+        let mut t = 1_000;
+        // (No evidence: the cold ladder resends at each timeout, as a storm
+        // without RACK's loss detection does.)
+        while channel
+            .tx_ring
+            .iter()
+            .any(|e| e.state == MessageState::Sent && e.tries < 5)
+        {
+            t = channel.next_retransmit_due_ms(rtt_ms).unwrap();
+            let _ = channel.poll_with_inbound(t, rtt_ms, None, 60_000);
+        }
+        assert_eq!(channel.window(), 16, "the floor");
+        // Then the originals drain and are proved, one after another.
+        for (seq, at) in sent_at.iter().enumerate() {
+            t += 1;
+            assert!(channel.mark_delivered_attempt(seq as u16, 1, *at, t, rtt_ms));
+            assert!(
+                channel.window() <= 16,
+                "after {} proofs the window is {}",
+                seq + 1,
+                channel.window()
+            );
+        }
+    }
+
     #[test]
     fn test_first_retransmit_no_pacing_md() {
         // First retransmit (tries=1→2): window decreases but pacing does NOT
@@ -2471,12 +4555,15 @@ mod tests {
             srtt
         );
 
-        // Pacing should be based on SRTT (~200ms), NOT handshake RTT (1200ms)
-        let expected_pacing = srtt / channel.window() as u64;
+        // Pacing should be based on the measured path (+ciris: its floor,
+        // min_rtt 200 ms x 1.25), NOT handshake RTT (1200ms)
+        let floor = channel.min_rtt_ms().unwrap();
+        let expected_pacing = (floor + floor / 4) / channel.window() as u64;
+        let srtt = floor + floor / 4;
         assert_eq!(
             channel.pacing_interval_ms(),
             expected_pacing,
-            "pacing should be SRTT/window = {}/{} = {}, got {}",
+            "pacing should be floor x 1.25 / window = {}/{} = {}, got {}",
             srtt,
             channel.window(),
             expected_pacing,
@@ -2704,6 +4791,7 @@ impl Channel {
                 let sequence = out.envelope.sequence;
                 if let Some(marker) = Envelope::try_new(timed::MSG_EXPIRED, sequence, Vec::new()) {
                     out.envelope = marker;
+                    out.marker_unsent = true;
                     actions.push(ChannelAction::Expired { sequence });
                 }
             }

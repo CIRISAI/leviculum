@@ -389,6 +389,9 @@ pub struct LinkStats {
     pub(crate) srtt_ms: Option<f64>,
     pub(crate) rttvar_ms: Option<f64>,
     pub(crate) min_rtt_ms: Option<u64>,
+    pub(crate) learned_srtt_ms: Option<f64>,
+    pub(crate) retransmits: u64,
+    pub(crate) retransmitted_bytes: u64,
     pub(crate) rtt_ms: Option<u64>,
     pub(crate) busy_rejections: u64,
     pub(crate) pacing_rejections: u64,
@@ -432,13 +435,42 @@ impl LinkStats {
         self.srtt_ms
     }
 
+    /// +ciris (leviculum#113): the LEARNED smoothed RTT, in milliseconds:
+    /// every attempt-tagged delivery proof, the queue delay included, capped
+    /// at the value whose retry span fits the link's stale bound
+    /// (`Channel::learned_srtt_ms`). `None` while the link has learned
+    /// nothing (or the estimate decayed: no sample for one stale bound).
+    /// The queue-aware figure: `learned_srtt_ms - min_rtt_ms` is the queue
+    /// delay a per-leg gauge wants, where [`srtt_ms`](Self::srtt_ms) (first
+    /// tries only) stays at the path's floor while a queue builds.
+    pub fn learned_srtt_ms(&self) -> Option<f64> {
+        self.learned_srtt_ms
+    }
+
+    /// +ciris (leviculum#113): channel retransmissions this link has sent.
+    /// With [`tx_ring_size`](Self::tx_ring_size) (the messages still out)
+    /// and [`retransmitted_bytes`](Self::retransmitted_bytes), what lets a
+    /// host attribute the uplink traffic it did not hand over itself.
+    pub fn retransmits(&self) -> u64 {
+        self.retransmits
+    }
+
+    /// +ciris (leviculum#113): the packed envelope bytes of those
+    /// retransmissions (before link encryption and the packet header).
+    pub fn retransmitted_bytes(&self) -> u64 {
+        self.retransmitted_bytes
+    }
+
     /// RTT variance companion to [`srtt_ms`](Self::srtt_ms), in milliseconds.
     pub fn rttvar_ms(&self) -> Option<f64> {
         self.rttvar_ms
     }
 
-    /// Minimum Karn-valid delivery RTT observed, in milliseconds — the
-    /// conservative propagation-delay floor (leviculum#35).
+    /// Minimum unambiguous delivery RTT of the link's current path, in
+    /// milliseconds — the conservative propagation-delay floor
+    /// (leviculum#35). +ciris: it starts over when the link moves to another
+    /// interface, and otherwise forgets a value after one to two epochs of
+    /// `CHANNEL_RTT_FLOOR_EPOCH_MS`, so it can rise.
     pub fn min_rtt_ms(&self) -> Option<u64> {
         self.min_rtt_ms
     }
@@ -577,6 +609,10 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     links: BTreeMap<LinkId, Box<Link>>,
     /// Tracks channel message receipts awaiting delivery proofs
     receipt_tracker: link_management::ReceiptTracker,
+    /// +ciris (leviculum#113, review 6 finding 6): how many times the
+    /// timeout pass built the per-peer evidence map (test observability).
+    #[cfg(test)]
+    peer_evidence_scans: u64,
     /// Count of rx_ring full drops since last log
     rx_ring_full_count: u64,
     /// Timestamp (ms) when last rx_ring full log was emitted
@@ -796,6 +832,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             transport,
             links: BTreeMap::new(),
             receipt_tracker: link_management::ReceiptTracker::new(),
+            #[cfg(test)]
+            peer_evidence_scans: 0,
             rx_ring_full_count: 0,
             rx_ring_full_last_log_ms: 0,
             channel_delivery_budget: None,
@@ -4190,6 +4228,50 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Get the node's identity
     pub fn identity(&self) -> &Identity {
         self.transport.identity()
+    }
+
+    /// +ciris (leviculum#113, form 2): the host vouches that the party at
+    /// the far end of `link_id` is alive now. It records an authenticated
+    /// inbound time for that link exactly as a packet that decrypted under
+    /// the link key would, and nothing more: no inbound for the stale
+    /// check, no state change, no packet.
+    ///
+    /// Transition: in a link whose channel message is out of tries, the
+    /// #113 hold (`Channel::poll_with_inbound`) applies while some
+    /// authenticated evidence is newer than the message's first send and the
+    /// stale bound since that send has not passed; this call is one more
+    /// source of that evidence. It can never extend a link past its stale
+    /// bound, never revive a closed or unknown link (it returns `false`),
+    /// and a host that never calls it gets exactly the behaviour without it.
+    ///
+    /// The host's contract: call it ONLY on cryptographic evidence that the
+    /// party at the far end of THIS link is alive now, such as a frame
+    /// signed by that party's key, verified just now, that arrived on
+    /// another link (a call's media rides the publisher's own link, while a
+    /// listener's link toward the publisher carries only its proofs, which
+    /// queue behind that media). Never on the clock, never on unverified
+    /// traffic, never for a different party: it would hold a dead link open
+    /// for the stale bound.
+    ///
+    /// Rate-limited: a call within
+    /// [`crate::constants::PEER_EVIDENCE_MIN_INTERVAL_MS`] of the
+    /// last recorded one returns at once, so a 30 Hz media stream costs one
+    /// map lookup a frame.
+    pub fn note_peer_evidence(&mut self, link_id: &LinkId, now_ms: u64) -> bool {
+        let link_id = self.resolve_link_id(link_id);
+        let Some(link) = self.links.get_mut(&link_id) else {
+            return false;
+        };
+        if matches!(link.state(), crate::link::LinkState::Closed) {
+            return false;
+        }
+        let fresh = link.last_authenticated_inbound_ms().is_none_or(|t| {
+            now_ms >= t.saturating_add(crate::constants::PEER_EVIDENCE_MIN_INTERVAL_MS)
+        });
+        if fresh {
+            link.record_authenticated_inbound(now_ms);
+        }
+        true
     }
 
     /// Get the remote identity for a link, if the peer has identified.
@@ -7631,11 +7713,13 @@ mod tests {
             .set(TEST_TIME_MS + 10_000);
         let _output = pair.initiator.handle_timeout();
 
-        // Receipt should still be exactly 1 (old replaced by new, no leak)
+        // +ciris (leviculum#113): one receipt per attempt, the original
+        // kept: its proof may be the one that comes back (bounded, and all
+        // cleared on the confirm: per_attempt_receipts_are_bounded_...).
         assert_eq!(
             pair.initiator.receipt_count(),
-            1,
-            "receipt count should stay at 1 after retransmit (old replaced, not leaked)"
+            2,
+            "the original's receipt and the retransmit's"
         );
     }
 
@@ -8577,8 +8661,8 @@ mod tests {
             "retransmit should produce a packet"
         );
 
-        // Receipt count should still be 1 (old replaced, not leaked)
-        assert_eq!(pair.initiator.receipt_count(), 1);
+        // +ciris (leviculum#113): one receipt per attempt (bounded).
+        assert_eq!(pair.initiator.receipt_count(), 2);
     }
 
     #[test]
@@ -8699,6 +8783,1139 @@ mod tests {
         );
     }
 
+    /// +ciris (leviculum#113): a link whose channel message is out of tries
+    /// is kept while an AUTHENTICATED packet from the peer arrived since the
+    /// message was sent (its acks are only late), and torn down as before
+    /// when the only inbound is a packet that fails the link's
+    /// authentication: anyone can address a link id, so that must not hold
+    /// a dead link open.
+    #[test]
+    fn test_channel_exhaustion_is_held_only_by_authenticated_inbound() {
+        use crate::transport::InterfaceId;
+        for authentic in [true, false] {
+            let mut pair = establish_nodecore_link_pair();
+            let _ = pair
+                .initiator
+                .send_on_link(&pair.initiator_link_id, b"exhaust")
+                .unwrap();
+            pair.initiator
+                .link_mut(&pair.initiator_link_id)
+                .unwrap()
+                .channel_mut()
+                .unwrap()
+                .set_max_tries_for_test(2);
+            pair.initiator.transport().clock().set(TEST_TIME_MS + 4_000);
+            let _ = pair.initiator.handle_timeout();
+            // The peer speaks on the link meanwhile (its proof of our message
+            // is what is stuck in the queue).
+            pair.responder.transport().clock().set(TEST_TIME_MS + 5_000);
+            pair.initiator.transport().clock().set(TEST_TIME_MS + 5_000);
+            let out = pair
+                .responder
+                .send_on_link(&pair.responder_link_id, b"alive")
+                .unwrap();
+            let mut data = extract_broadcast_data(&out);
+            if !authentic {
+                // The same packet with its ciphertext damaged: addressed to
+                // the link, refused by its key.
+                let last = data.len() - 1;
+                data[last] ^= 0x5A;
+                data[last - 20] ^= 0xA5;
+            }
+            let _ = pair.initiator.handle_packet(InterfaceId(0), &data);
+            pair.initiator.transport().clock().set(TEST_TIME_MS + 9_000);
+            let output = pair.initiator.handle_timeout();
+            let closed = output.events.iter().any(|e| {
+                matches!(
+                    e,
+                    NodeEvent::LinkClosed {
+                        reason: LinkCloseReason::ChannelExhausted,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(closed, !authentic, "authentic={authentic}");
+            assert_eq!(
+                pair.initiator.link(&pair.initiator_link_id).is_some(),
+                authentic
+            );
+        }
+    }
+
+    type TestCore = NodeCore<OsRng, MockClock, NoStorage>;
+
+    /// A node with one link-accepting destination; its hash and key.
+    fn listening_node() -> (TestCore, DestinationHash, [u8; 32]) {
+        let identity = Identity::generate(&mut OsRng);
+        let key = identity.ed25519_verifying().to_bytes();
+        let mut node = NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
+        let mut dest = Destination::new(
+            Some(identity),
+            Direction::In,
+            DestinationType::Single,
+            "testapp",
+            &["echo"],
+        )
+        .unwrap();
+        dest.set_accepts_links(true);
+        let hash = *dest.hash();
+        node.register_destination(dest);
+        (node, hash, key)
+    }
+
+    /// The link handshake from `i` to `r`'s destination; (i's id, r's id).
+    fn handshake(
+        i: &mut TestCore,
+        r: &mut TestCore,
+        dest: DestinationHash,
+        key: &[u8; 32],
+    ) -> (LinkId, LinkId) {
+        use crate::transport::InterfaceId;
+        let (lid, _, out) = i.connect(dest, key).expect("connect");
+        let req = extract_broadcast_data(&out);
+        let out = r.handle_packet(InterfaceId(0), &req);
+        let rid = Link::calculate_link_id(&req);
+        let proof = extract_broadcast_data(&out);
+        let out = i.handle_packet(InterfaceId(0), &proof);
+        assert!(out
+            .events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::LinkEstablished { .. })));
+        let rtt = extract_broadcast_data(&out);
+        let _ = r.handle_packet(InterfaceId(0), &rtt);
+        (lid, rid)
+    }
+
+    /// Where the evidence that the peer is alive comes from, if anywhere.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Evidence {
+        None,
+        /// The same peer speaks on a second link (form 1).
+        SamePeerOtherLink,
+        /// A different peer speaks on its link (must not count).
+        OtherPeer,
+        /// The host vouches for the far end of the held link (form 2).
+        HostVouchesThisLink,
+        /// The host vouches, but for a different peer's link.
+        HostVouchesOtherLink,
+        /// The host vouched, but only before the message was first sent.
+        HostVouchedBeforeTheSend,
+        /// A fresh channel frame from the peer on the held link itself.
+        FreshOnThisLink,
+        /// A channel frame the peer sent (and P took) before the message,
+        /// REPLAYED by someone on the path after it.
+        ReplayedOnThisLink,
+        /// The same replay on the peer's other link (form 1).
+        ReplayedOnOtherLink,
+        /// A datagram the peer sent before, replayed, on its other link.
+        ReplayedDatagramOnOtherLink,
+    }
+
+    /// P sends a channel message on its first link to A that is never
+    /// proved (max_tries 2, as test_channel_exhaustion_produces_channel_
+    /// exhausted_close); `evidence` arrives at +5 s; true when the link was
+    /// torn down ChannelExhausted at +9 s (today's time, inside the stale
+    /// bound).
+    fn exhausted_with(evidence: Evidence) -> bool {
+        exhausted_with_ticks(evidence, 4_000)
+    }
+
+    /// [`exhausted_with`], the node ticked every `step` ms from +5 s to +9 s
+    /// (re-review 8 R2: a tick where nothing is due must decide nothing).
+    fn exhausted_with_ticks(evidence: Evidence, step: u64) -> bool {
+        use crate::transport::InterfaceId;
+        let (mut a, a_dest, a_key) = listening_node();
+        let (mut o, o_dest, o_key) = listening_node();
+        let mut p = NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
+        let (p_a1, a_p1) = handshake(&mut p, &mut a, a_dest, &a_key);
+        let (p_a2, a_p2) = handshake(&mut p, &mut a, a_dest, &a_key);
+        let (p_o, o_p) = handshake(&mut p, &mut o, o_dest, &o_key);
+        // What an observer on the path captured before the message: one
+        // channel frame A sent on each link and one datagram, each taken by
+        // P once, as it was sent.
+        let mut captured = |link: LinkId, datagram: bool| {
+            let out = if datagram {
+                a.send_unordered(&link, b"media").unwrap().1
+            } else {
+                a.send_on_link(&link, b"earlier").unwrap()
+            };
+            let frame = extract_broadcast_data(&out);
+            let _ = p.handle_packet(InterfaceId(0), &frame);
+            frame
+        };
+        let captured_this = captured(a_p1, false);
+        let captured_other = captured(a_p2, false);
+        let captured_datagram = captured(a_p2, true);
+        assert_eq!(
+            p.link(&p_a1).unwrap().proven_peer_key(),
+            p.link(&p_a2).unwrap().proven_peer_key()
+        );
+        assert_ne!(
+            p.link(&p_a1).unwrap().proven_peer_key(),
+            p.link(&p_o).unwrap().proven_peer_key()
+        );
+        if evidence == Evidence::HostVouchedBeforeTheSend {
+            assert!(p.note_peer_evidence(&p_a1, TEST_TIME_MS));
+        }
+        let _ = p.send_on_link(&p_a1, b"exhaust").unwrap();
+        p.link_mut(&p_a1)
+            .unwrap()
+            .channel_mut()
+            .unwrap()
+            .set_max_tries_for_test(2);
+        // A learned estimate (a queue this link measured earlier), so the
+        // learned waits are longer than the cold ones: the window between a
+        // message's cold due and its learned due is where re-review 8 R2 bit.
+        p.link_mut(&p_a1)
+            .unwrap()
+            .channel_mut()
+            .unwrap()
+            .set_learned_srtt_for_test(2_000.0, TEST_TIME_MS + 4_000);
+        p.transport().clock().set(TEST_TIME_MS + 4_000);
+        let _ = p.handle_timeout();
+        for node in [&mut p, &mut a, &mut o] {
+            node.transport().clock().set(TEST_TIME_MS + 5_000);
+        }
+        let now = TEST_TIME_MS + 5_000;
+        match evidence {
+            Evidence::None | Evidence::HostVouchedBeforeTheSend => {}
+            Evidence::SamePeerOtherLink => {
+                let out = a.send_on_link(&a_p2, b"alive").unwrap();
+                let _ = p.handle_packet(InterfaceId(0), &extract_broadcast_data(&out));
+            }
+            Evidence::OtherPeer => {
+                let out = o.send_on_link(&o_p, b"alive").unwrap();
+                let _ = p.handle_packet(InterfaceId(0), &extract_broadcast_data(&out));
+            }
+            Evidence::HostVouchesThisLink => assert!(p.note_peer_evidence(&p_a1, now)),
+            Evidence::HostVouchesOtherLink => assert!(p.note_peer_evidence(&p_o, now)),
+            Evidence::FreshOnThisLink => {
+                let out = a.send_on_link(&a_p1, b"alive").unwrap();
+                let _ = p.handle_packet(InterfaceId(0), &extract_broadcast_data(&out));
+            }
+            Evidence::ReplayedOnThisLink => {
+                let _ = p.handle_packet(InterfaceId(0), &captured_this);
+            }
+            Evidence::ReplayedOnOtherLink => {
+                let _ = p.handle_packet(InterfaceId(0), &captured_other);
+            }
+            Evidence::ReplayedDatagramOnOtherLink => {
+                let _ = p.handle_packet(InterfaceId(0), &captured_datagram);
+            }
+        }
+        let mut exhausted = false;
+        let mut t = 5_000;
+        while t < 9_000 {
+            t = (t + step).min(9_000);
+            p.transport().clock().set(TEST_TIME_MS + t);
+            let out = p.handle_timeout();
+            exhausted |= out.events.iter().any(|e| {
+                matches!(
+                    e,
+                    NodeEvent::LinkClosed {
+                        link_id,
+                        reason: LinkCloseReason::ChannelExhausted,
+                        ..
+                    } if *link_id == p_a1
+                )
+            });
+        }
+        assert_eq!(exhausted, p.link(&p_a1).is_none());
+        exhausted
+    }
+
+    /// +ciris (re-review 8 R2): a link held only by the same peer's evidence
+    /// on another link (form 1) survives node ticks that land between its
+    /// cold due and its learned due. On such a tick nothing is due, the
+    /// node builds no per-peer map and polls the channel with its own-link
+    /// evidence only: before the fix that OVERWROTE the newer evidence, the
+    /// cold timer and `alive` were judged from it, and the link was torn
+    /// ChannelExhausted while the peer was proving itself alive. Evidence
+    /// now only grows. Ticked every 10 ms, and with the host's vouching
+    /// too; a link with no evidence is still torn (the control).
+    #[test]
+    fn a_tick_with_nothing_due_does_not_tear_a_link_held_by_peer_evidence() {
+        assert!(!exhausted_with_ticks(Evidence::SamePeerOtherLink, 10));
+        assert!(!exhausted_with_ticks(Evidence::HostVouchesThisLink, 10));
+        assert!(exhausted_with_ticks(Evidence::None, 10), "silent: torn");
+        assert!(exhausted_with_ticks(Evidence::OtherPeer, 10));
+    }
+
+    /// +ciris (leviculum#113, form 1): an authenticated packet from the
+    /// same PROVEN peer on another link holds a link out of tries, as one
+    /// on the link itself would; one from a different peer does not, and a
+    /// peer silent on every link is torn down at today's time.
+    #[test]
+    fn evidence_from_the_same_proven_peer_on_another_link_holds_the_link() {
+        assert!(exhausted_with(Evidence::None), "silent: torn down as today");
+        assert!(!exhausted_with(Evidence::SamePeerOtherLink));
+        assert!(
+            exhausted_with(Evidence::OtherPeer),
+            "another peer's traffic"
+        );
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 6): the per-peer evidence map
+    /// is built only on a tick where some channel message on a proven link
+    /// is due, not on every tick: idle links with channels and a message in
+    /// flight that is not yet due cost no scan.
+    #[test]
+    fn the_peer_evidence_map_is_built_only_when_a_message_is_due() {
+        let (mut a, a_dest, a_key) = listening_node();
+        let mut p = NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
+        let (p_a1, _) = handshake(&mut p, &mut a, a_dest, &a_key);
+        let _ = p.send_on_link(&p_a1, b"x").unwrap();
+        let due = p
+            .link(&p_a1)
+            .unwrap()
+            .channel()
+            .unwrap()
+            .next_retransmit_due_ms(p.link(&p_a1).unwrap().rtt_ms())
+            .unwrap();
+        let before = p.peer_evidence_scans;
+        for step in 1..=20 {
+            let t = TEST_TIME_MS + step * 10;
+            if t >= due {
+                break;
+            }
+            p.transport().clock().set(t);
+            let _ = p.handle_timeout();
+        }
+        assert_eq!(p.peer_evidence_scans, before, "no scan before the due");
+        p.transport().clock().set(due);
+        let _ = p.handle_timeout();
+        assert_eq!(p.peer_evidence_scans, before + 1, "one scan at the due");
+    }
+
+    /// +ciris (leviculum#113, review 6 finding 1): a REPLAYED packet is
+    /// authentic ciphertext (link tokens carry no replay protection, and
+    /// channel packets are exempt from the packet-hash dedup), so it must
+    /// not count as evidence: a captured channel frame or datagram replayed
+    /// after the peer died holds neither its own link nor, through the
+    /// proven peer key, any other. A fresh frame does.
+    #[test]
+    fn a_replayed_frame_is_not_evidence_that_the_peer_is_alive() {
+        assert!(!exhausted_with(Evidence::FreshOnThisLink), "fresh holds");
+        assert!(exhausted_with(Evidence::ReplayedOnThisLink));
+        assert!(exhausted_with(Evidence::ReplayedOnOtherLink));
+        assert!(exhausted_with(Evidence::ReplayedDatagramOnOtherLink));
+    }
+
+    /// +ciris (leviculum#113, form 2): the host vouching for the far end
+    /// of the held link holds it; vouching for a different peer's link, or
+    /// only before the message was sent, does not; an unknown link is
+    /// refused.
+    #[test]
+    fn the_host_vouching_for_the_peer_holds_only_that_link() {
+        assert!(!exhausted_with(Evidence::HostVouchesThisLink));
+        assert!(exhausted_with(Evidence::HostVouchesOtherLink));
+        assert!(exhausted_with(Evidence::HostVouchedBeforeTheSend));
+        let (mut p, _, _) = listening_node();
+        assert!(!p.note_peer_evidence(&LinkId::new([9; 16]), TEST_TIME_MS));
+    }
+
+    /// +ciris (leviculum#113, form 1 on the responder side): a responder
+    /// knows its peer's identity only once the peer identified; two links
+    /// are the same peer's only when BOTH carry that proven identity.
+    #[test]
+    fn a_responder_takes_peer_evidence_only_from_links_identified_by_the_same_identity() {
+        use crate::transport::InterfaceId;
+        for identify_both in [true, false] {
+            let (mut a, a_dest, a_key) = listening_node();
+            let mut p =
+                NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
+            let (p_a1, a_p1) = handshake(&mut p, &mut a, a_dest, &a_key);
+            let (p_a2, _a_p2) = handshake(&mut p, &mut a, a_dest, &a_key);
+            let p_identity = Identity::generate(&mut OsRng);
+            let links: &[LinkId] = if identify_both {
+                &[p_a1, p_a2]
+            } else {
+                &[p_a2]
+            };
+            for link in links {
+                let out = p.identify_link(link, &p_identity).unwrap();
+                let _ = a.handle_packet(InterfaceId(0), &extract_broadcast_data(&out));
+            }
+            assert_eq!(
+                a.link(&a_p1).unwrap().proven_peer_key().is_some(),
+                identify_both
+            );
+            // A is the control sender now, on its link a_p1.
+            let _ = a.send_on_link(&a_p1, b"exhaust").unwrap();
+            a.link_mut(&a_p1)
+                .unwrap()
+                .channel_mut()
+                .unwrap()
+                .set_max_tries_for_test(2);
+            a.transport().clock().set(TEST_TIME_MS + 4_000);
+            let _ = a.handle_timeout();
+            a.transport().clock().set(TEST_TIME_MS + 5_000);
+            p.transport().clock().set(TEST_TIME_MS + 5_000);
+            let out = p.send_on_link(&p_a2, b"alive").unwrap();
+            let _ = a.handle_packet(InterfaceId(0), &extract_broadcast_data(&out));
+            a.transport().clock().set(TEST_TIME_MS + 9_000);
+            let out = a.handle_timeout();
+            let exhausted = out.events.iter().any(|e| {
+                matches!(
+                    e,
+                    NodeEvent::LinkClosed {
+                        reason: LinkCloseReason::ChannelExhausted,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(exhausted, !identify_both, "identify_both={identify_both}");
+        }
+    }
+
+    /// +ciris (leviculum#113, the root cause): on a queueing uplink it is
+    /// the ORIGINAL send of a channel message that gets through late, after
+    /// it was retransmitted. Its proof must confirm the message: every
+    /// attempt's receipt is kept. Before, the retransmit replaced the
+    /// original's receipt, the late proof was dropped as unknown, the
+    /// delivered message was resent until the link died ChannelExhausted.
+    #[test]
+    fn a_late_proof_of_the_original_send_confirms_a_retransmitted_message() {
+        use crate::transport::InterfaceId;
+        let mut pair = establish_nodecore_link_pair();
+        let out = pair
+            .initiator
+            .send_on_link(&pair.initiator_link_id, b"queued")
+            .unwrap();
+        let original = extract_broadcast_data(&out);
+        pair.initiator
+            .link_mut(&pair.initiator_link_id)
+            .unwrap()
+            .channel_mut()
+            .unwrap()
+            .set_max_tries_for_test(2);
+        // The original is stuck in the uplink queue: the channel resends.
+        pair.initiator.transport().clock().set(TEST_TIME_MS + 4_000);
+        let output = pair.initiator.handle_timeout();
+        assert!(output
+            .events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::ChannelRetransmit { .. })));
+        // The ORIGINAL arrives at last, and its proof comes back.
+        pair.responder.transport().clock().set(TEST_TIME_MS + 5_000);
+        pair.initiator.transport().clock().set(TEST_TIME_MS + 5_000);
+        let out = pair.responder.handle_packet(InterfaceId(0), &original);
+        let mut confirmed = false;
+        for packet in extract_all_action_data(&out) {
+            let out = pair.initiator.handle_packet(InterfaceId(0), &packet);
+            confirmed |= out
+                .events
+                .iter()
+                .any(|e| matches!(e, NodeEvent::LinkDeliveryConfirmed { .. }));
+        }
+        assert!(confirmed, "the original's proof confirms the message");
+        assert_eq!(
+            pair.initiator
+                .receipt_count_for_link(&pair.initiator_link_id),
+            0,
+            "every attempt's receipt is cleared on the confirm"
+        );
+        // Past the time the retries would have run out: the link lives.
+        pair.initiator.transport().clock().set(TEST_TIME_MS + 9_000);
+        let output = pair.initiator.handle_timeout();
+        assert!(!output.events.iter().any(|e| matches!(
+            e,
+            NodeEvent::LinkClosed {
+                reason: LinkCloseReason::ChannelExhausted,
+                ..
+            }
+        )));
+        assert!(pair.initiator.link(&pair.initiator_link_id).is_some());
+    }
+
+    /// +ciris (leviculum#113): the per-attempt receipts are bounded: at most
+    /// RECEIPT_ATTEMPTS_MAX per (link, sequence), the original always kept.
+    #[test]
+    fn per_attempt_receipts_are_bounded_and_keep_the_original() {
+        use super::link_management::{ReceiptTracker, RECEIPT_ATTEMPTS_MAX};
+        let mut t = ReceiptTracker::new();
+        let link = LinkId::new([3; 16]);
+        let attempt = |i: u8| alloc::vec![i; 40];
+        for i in 0..(RECEIPT_ATTEMPTS_MAX as u8 + 5) {
+            t.register(&attempt(i), link, 7, 1_000 + u64::from(i));
+        }
+        assert_eq!(t.count_for_link(&link), RECEIPT_ATTEMPTS_MAX);
+        let hash = |p: &[u8]| {
+            let full = crate::packet::packet_hash(p);
+            let mut tr = [0u8; crate::constants::TRUNCATED_HASHBYTES];
+            tr.copy_from_slice(&full[..crate::constants::TRUNCATED_HASHBYTES]);
+            tr
+        };
+        assert!(
+            t.contains_truncated(&hash(&attempt(0))),
+            "the original stays"
+        );
+        assert_eq!(t.confirm_delivery(&hash(&attempt(0))), Some(Some(7)));
+        assert_eq!(t.count_for_link(&link), 0, "one confirm clears them all");
+    }
+
+    /// +ciris (leviculum#113): edge's call shape. The sender's uplink is a
+    /// FIFO carrying datagram media at 2.3x its drain rate plus a Channel
+    /// control message a second; the media is shed after 3 s (the host's
+    /// congestion control), the queue drains. The receiver's side is not
+    /// capped. The control messages' acks come back only as their ORIGINAL
+    /// sends drain, seconds late. The link must live, and every control
+    /// message must be confirmed. (A silent link still dies as before:
+    /// test_channel_exhaustion_produces_channel_exhausted_close.)
+    ///
+    /// Red with the per-attempt receipts alone (torn down at 4.37 s, the
+    /// queue at 3.9 s: five tries are 1.3 s on this path). Green once a proof
+    /// that names its attempt is an RTT sample (Channel::
+    /// mark_delivered_attempt), so the timeout learns the queue's delay.
+    #[test]
+    fn a_queueing_uplink_at_2_3x_overload_does_not_kill_the_link() {
+        let outcome = queueing_uplink_case(false, false);
+        outcome.assert_lived();
+        // LinkStats carries the queue-aware estimate (learned_srtt_ms) while
+        // srtt_ms keeps the path's first-try floor.
+        let (learned, srtt) = outcome.learned_peak;
+        assert!(learned > 150.0, "learned SRTT peaked at {learned} ms");
+        assert!(srtt < 50.0, "first-try SRTT {srtt} ms");
+        // LinkStats counts the retransmissions the events reported.
+        let sent = outcome
+            .log
+            .iter()
+            .filter(|l| l.contains("P retransmit"))
+            .count() as u64;
+        assert!(sent > 0);
+        assert_eq!(outcome.stats_retransmits, sent);
+    }
+
+    /// +ciris (leviculum#113, RACK while held): the same queued link once
+    /// the media is shed (3 s) and the queue drains. Every control message
+    /// still waits seconds behind the queue. A message behind the oldest
+    /// one out cannot be proved before it, and nothing sent after it has
+    /// been proved: it is queued, not lost, and is NOT resent. Only the
+    /// oldest is resent, at its own held-capped timer (re-review 8 R1's
+    /// backstop): one resend per held wait per link. Before RACK, 10
+    /// resends after the shed, from every message at every timeout; now 2,
+    /// each of the oldest message out at that moment.
+    #[test]
+    fn a_queued_link_resends_only_its_oldest_message_while_it_drains() {
+        let outcome = queueing_uplink_case(false, false);
+        outcome.assert_lived();
+        let resent: Vec<(u64, u16)> = outcome
+            .log
+            .iter()
+            .filter_map(|l| {
+                let rest = l.strip_prefix("DBG t=")?;
+                let (t, what) = rest.split_once(' ')?;
+                let t: u64 = t.parse().ok()?;
+                let seq = what.strip_prefix("P retransmit seq=")?;
+                let seq: u16 = seq.split_once(' ')?.0.parse().ok()?;
+                (t >= 3_000).then_some((t, seq))
+            })
+            .collect();
+        for (t, seq) in &resent {
+            let oldest = outcome
+                .oldest_at
+                .iter()
+                .find(|(at, _)| at == t)
+                .and_then(|(_, o)| *o);
+            assert_eq!(
+                oldest,
+                Some(*seq),
+                "at {t} ms seq {seq} was resent, not the oldest"
+            );
+        }
+        assert!(
+            resent.len() <= 3,
+            "{} resends while the queue drained: {resent:?}",
+            resent.len()
+        );
+    }
+
+    /// +ciris (leviculum#113): the other direction of edge's call shape,
+    /// the links that died FIRST in its capped-uplink run (a listener's
+    /// link toward the capped publisher, 2.17 to 2.22 s after the cap). The
+    /// sender A's own uplink is clear: its control messages reach P at
+    /// once. What is late is P's PROOF of each one, which leaves P through
+    /// the same capped FIFO, behind P's media. That media rides ANOTHER link
+    /// (edge's legs are one-directional per link: P's media to A is on P's
+    /// link to A, not on A's link to P), so A's link sees nothing
+    /// authenticated from P but those late proofs, and the #113 hold does
+    /// not apply. The proof of the original still arrives after A's
+    /// retransmits; the timeout must learn that delay, and the link must
+    /// live.
+    ///
+    /// From A's link alone P is indistinguishable from a dead peer: seq 1
+    /// meets a 1.3 s queue, its five waits end at 1.34 s, its proof lands
+    /// at about 2.43 s, and no earlier proof carried the delay (red on
+    /// c75fdeb01 AND with the learned timeout alone: torn down at 2.34 s,
+    /// edge measured 2.17 to 2.22 s). The evidence that P is alive is
+    /// elsewhere: its media, verified by the host on P's own link. Here
+    /// A's host vouches for it (NodeCore::note_peer_evidence) as each media
+    /// frame arrives; the hold keeps seq 1 until its proof, which teaches
+    /// the timeout the delay.
+    #[test]
+    fn proofs_returning_through_the_peers_queue_do_not_kill_the_link() {
+        queueing_uplink_case(true, true).assert_lived();
+    }
+
+    /// +ciris (leviculum#113): the same proof-delayed shape with NO evidence
+    /// from elsewhere (the host does not vouch): torn down ChannelExhausted
+    /// exactly when it always was, at the first message's five waits
+    /// (1.0 s + 1.34 s). Nothing holds a link on the clock alone.
+    #[test]
+    fn without_evidence_the_proof_delayed_link_dies_when_it_always_did() {
+        let outcome = queueing_uplink_case(true, false);
+        assert_eq!(
+            outcome.exhausted_at,
+            Some(2_340),
+            "{}",
+            outcome.log.join("\n")
+        );
+    }
+
+    /// +ciris (leviculum#113, the receipts coupling): a link whose ONLY
+    /// evidence is the late proofs of its own messages (nothing else comes
+    /// back: no channel frames, no datagrams, no other link, no host) stays
+    /// up while those proofs keep arriving, and once they stop it is given
+    /// up at the cold ladder's time. P sends a control message every 500 ms;
+    /// A answers at once, but its proofs reach P through a delay line that
+    /// ramps from 50 ms to 2 s, past the cold ladder's 1.34 s, so every
+    /// proof answers an attempt P has since retransmitted. Only the per-
+    /// attempt receipts make those proofs count (as delivery, and as
+    /// evidence for the messages behind them); with the receipt of the
+    /// original replaced, the link dies in the ramp. A dies at 10 s; P's
+    /// next message, at 12.5 s, has no evidence after its send and is torn
+    /// down 1.32 s later, the cold ladder.
+    #[test]
+    fn a_link_held_only_by_late_proofs_of_its_own_messages_lives_and_then_dies_cold() {
+        use crate::transport::InterfaceId;
+        let mut pair = establish_nodecore_link_pair();
+        let p_link = pair.initiator_link_id;
+        let a_link = pair.responder_link_id;
+        for (node, link) in [(&mut pair.initiator, p_link), (&mut pair.responder, a_link)] {
+            let l = node.link_mut(&link).unwrap();
+            l.set_rtt_ms(10);
+            if let Some(ch) = l.channel_mut() {
+                ch.set_srtt_for_test(10.0);
+            }
+        }
+        // (arrival time at P, packet)
+        let mut delay_line: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut sent = 0usize;
+        let mut confirmed = 0usize;
+        let mut closed: Option<(u64, LinkCloseReason)> = None;
+        let mut t = 0u64;
+        while t <= 16_000 && closed.is_none() {
+            pair.initiator.transport().clock().set(TEST_TIME_MS + t);
+            pair.responder.transport().clock().set(TEST_TIME_MS + t);
+            let mut outs = Vec::new();
+            let send_now = (t.is_multiple_of(500) && t < 10_000) || t == 12_500;
+            if send_now {
+                if let Ok(out) = pair.initiator.send_on_link(&p_link, b"control") {
+                    sent += 1;
+                    outs.push(out);
+                }
+                if t == 0 {
+                    if let Some(ch) = pair
+                        .initiator
+                        .link_mut(&p_link)
+                        .and_then(|l| l.channel_mut())
+                    {
+                        ch.set_srtt_for_test(10.0);
+                    }
+                }
+            }
+            outs.push(pair.initiator.handle_timeout());
+            // Proofs due now reach P.
+            let (due, later): (Vec<_>, Vec<_>) = delay_line.drain(..).partition(|(at, _)| *at <= t);
+            delay_line = later;
+            for (_, packet) in due {
+                outs.push(pair.initiator.handle_packet(InterfaceId(0), &packet));
+            }
+            let delay = (50 + t * 35 / 100).min(2_000);
+            for out in &outs {
+                for e in &out.events {
+                    match e {
+                        NodeEvent::LinkDeliveryConfirmed { .. } => confirmed += 1,
+                        NodeEvent::LinkClosed { reason, .. } if closed.is_none() => {
+                            closed = Some((t, *reason));
+                        }
+                        _ => {}
+                    }
+                }
+                // P's packets reach A at once while A lives; A's answers go
+                // into the delay line.
+                if t < 10_000 {
+                    for packet in extract_all_action_data(out) {
+                        let back = pair.responder.handle_packet(InterfaceId(0), &packet);
+                        for answer in extract_all_action_data(&back) {
+                            delay_line.push((t + delay, answer));
+                        }
+                    }
+                }
+            }
+            t += 10;
+        }
+        let (at, reason) = closed.expect("the link is given up once A is gone");
+        assert_eq!(reason, LinkCloseReason::ChannelExhausted, "at {at} ms");
+        assert!(
+            at >= 12_500,
+            "torn down at {at} ms, while the late proofs still arrived ({confirmed} of {sent} confirmed)"
+        );
+        assert_eq!(confirmed, sent - 1, "every message A got was confirmed");
+        let after = at - 12_500;
+        assert!(
+            (1_300..1_400).contains(&after),
+            "given up {after} ms after the last send: not the cold ladder"
+        );
+    }
+
+    /// +ciris (re-review 8 R1): RACK while held must not cost a lossy but
+    /// live link its retries. A clear 10 ms path that drops 10% of packets
+    /// in each direction (a fixed pseudo-random sequence). P sends a control
+    /// message every 2 s for 120 s, each the tail when it goes out; A sends
+    /// nothing but its proofs, so the evidence P holds is the proof of its
+    /// previous message: fresh, but not newer than the current one's first
+    /// send (re-review 8's case (a), the common steady state). Every P
+    /// message is delivered and the link lives. Before, such a tail message
+    /// got one probe and was then only queued: two lost round trips tore
+    /// the link down at the cold ladder, two transmissions where today's
+    /// code sends five.
+    #[test]
+    fn a_lossy_live_link_delivers_every_tail_message() {
+        use crate::transport::InterfaceId;
+        let mut pair = establish_nodecore_link_pair();
+        let p_link = pair.initiator_link_id;
+        let a_link = pair.responder_link_id;
+        for (node, link) in [(&mut pair.initiator, p_link), (&mut pair.responder, a_link)] {
+            let l = node.link_mut(&link).unwrap();
+            l.set_rtt_ms(10);
+            if let Some(ch) = l.channel_mut() {
+                ch.set_srtt_for_test(10.0);
+            }
+        }
+        // A fixed LCG: drop one packet in ten.
+        let mut state = 0x2545_f491_u64;
+        let mut keep = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            !(state >> 33).is_multiple_of(10)
+        };
+        let mut sent = 0usize;
+        let mut confirmed = 0usize;
+        let mut closed: Option<(u64, LinkCloseReason)> = None;
+        let mut dropped = 0usize;
+        let mut t = 0u64;
+        while t <= 135_000 && closed.is_none() {
+            pair.initiator.transport().clock().set(TEST_TIME_MS + t);
+            pair.responder.transport().clock().set(TEST_TIME_MS + t);
+            let mut p_outs = Vec::new();
+            let mut a_outs = Vec::new();
+            if t.is_multiple_of(2_000) && t < 120_000 {
+                if let Ok(out) = pair.initiator.send_on_link(&p_link, b"control") {
+                    sent += 1;
+                    p_outs.push(out);
+                }
+            }
+            p_outs.push(pair.initiator.handle_timeout());
+            a_outs.push(pair.responder.handle_timeout());
+            // Deliver what each side sent, through the lossy path, until
+            // nothing more is produced this tick.
+            for _ in 0..4 {
+                let mut to_a = Vec::new();
+                let mut to_p = Vec::new();
+                for out in p_outs.drain(..) {
+                    for e in &out.events {
+                        match e {
+                            NodeEvent::LinkDeliveryConfirmed { .. } => confirmed += 1,
+                            NodeEvent::LinkClosed { reason, .. } if closed.is_none() => {
+                                closed = Some((t, *reason))
+                            }
+                            _ => {}
+                        }
+                    }
+                    to_a.extend(extract_all_action_data(&out));
+                }
+                for out in a_outs.drain(..) {
+                    for e in &out.events {
+                        if let NodeEvent::LinkClosed { reason, .. } = e {
+                            if closed.is_none() {
+                                closed = Some((t, *reason));
+                            }
+                        }
+                    }
+                    to_p.extend(extract_all_action_data(&out));
+                }
+                if to_a.is_empty() && to_p.is_empty() {
+                    break;
+                }
+                for packet in to_a {
+                    if keep() {
+                        a_outs.push(pair.responder.handle_packet(InterfaceId(0), &packet));
+                    } else {
+                        dropped += 1;
+                    }
+                }
+                for packet in to_p {
+                    if keep() {
+                        p_outs.push(pair.initiator.handle_packet(InterfaceId(0), &packet));
+                    } else {
+                        dropped += 1;
+                    }
+                }
+            }
+            t += 10;
+        }
+        assert_eq!(
+            closed, None,
+            "torn down ({confirmed} of {sent} confirmed, {dropped} packets dropped)"
+        );
+        assert_eq!(confirmed, sent, "every P message delivered");
+        assert!(dropped >= 20, "the path dropped only {dropped}");
+    }
+
+    /// +ciris: the RTT floor (and so pacing) is the path's, not the link's
+    /// life's. A link made over a 150 ms relay and measured at 10 ms on a
+    /// direct path falls back to the relay: the first proof of a message sent after the move
+    /// sets the floor, and pacing follows on that ONE proof; a proof of a
+    /// message that was already out when it moved (sent on the old path) is
+    /// not a sample. Setting the same interface again is no move.
+    #[test]
+    fn the_rtt_floor_starts_over_when_the_link_moves_interface() {
+        let mut pair = establish_nodecore_link_pair();
+        let id = pair.initiator_link_id;
+        let _ = pair.initiator.send_on_link(&id, b"create").unwrap();
+        let link = pair.initiator.link_mut(&id).unwrap();
+        let home = link.attached_interface().expect("attached");
+        let ch = link.channel_mut().unwrap();
+        ch.clear_tx();
+        let msg = |ch: &mut crate::link::channel::Channel, now: u64| {
+            ch.set_pacing_for_test(ch.pacing_interval_ms(), 0);
+            ch.send_system_raw(0x0001, &[1], 400, now, 150).unwrap();
+            ch.last_sent_sequence()
+        };
+        let t0 = TEST_TIME_MS + 1_000;
+        let s = msg(ch, t0);
+        assert!(ch.mark_delivered_attempt(s, 1, t0, t0 + 10, 150));
+        assert_eq!(ch.min_rtt_ms(), Some(10));
+        let old_path = msg(ch, t0 + 50);
+        link.set_attached_interface(home);
+        assert_eq!(
+            link.channel().unwrap().min_rtt_ms(),
+            Some(10),
+            "the same interface is no move"
+        );
+        link.set_attached_interface(home + 7);
+        let ch = link.channel_mut().unwrap();
+        assert_eq!(ch.min_rtt_ms(), None, "the old path's floor is gone");
+        assert!(ch.mark_delivered_attempt(old_path, 1, t0 + 50, t0 + 62, 150));
+        assert_eq!(ch.min_rtt_ms(), None, "sent on the old path: no sample");
+        let s = msg(ch, t0 + 70);
+        assert!(ch.mark_delivered_attempt(s, 1, t0 + 70, t0 + 220, 150));
+        assert_eq!(ch.min_rtt_ms(), Some(150), "one proof on the new path");
+        assert_eq!(
+            ch.pacing_interval_ms(),
+            (187 / ch.window() as u64).max(1),
+            "pacing follows on that proof"
+        );
+    }
+
+    /// What one run of [`queueing_uplink_case`] saw.
+    struct UplinkOutcome {
+        proof_delayed: bool,
+        closed: bool,
+        /// When the control sender's link was torn down ChannelExhausted.
+        exhausted_at: Option<u64>,
+        sent_control: usize,
+        confirmed: usize,
+        peak_delay_ms: f64,
+        retransmitted: bool,
+        /// The sender's LinkStats at the learned estimate's peak:
+        /// (learned_srtt_ms, srtt_ms).
+        learned_peak: (f64, f64),
+        /// The sender's LinkStats::retransmits at the end.
+        stats_retransmits: u64,
+        /// P's oldest unproved sequence just before each tick's timeout pass.
+        oldest_at: Vec<(u64, Option<u16>)>,
+        log: Vec<alloc::string::String>,
+    }
+
+    impl UplinkOutcome {
+        fn assert_lived(&self) {
+            // The queue really did build: seconds of delay at its peak.
+            assert!(
+                self.peak_delay_ms > 2_000.0,
+                "peak queue delay {:.0} ms",
+                self.peak_delay_ms
+            );
+            assert!(
+                !self.closed,
+                "the link was torn down (proof_delayed={}, peak delay {:.0} ms):\n{}",
+                self.proof_delayed,
+                self.peak_delay_ms,
+                self.log.join("\n")
+            );
+            assert_eq!(
+                self.confirmed, self.sent_control,
+                "every control message confirmed"
+            );
+            // The late proofs were really late: the sender retransmitted.
+            assert!(
+                self.retransmitted,
+                "the control sender never retransmitted: the case did not delay it"
+            );
+        }
+    }
+
+    /// The two-node FIFO shape behind both tests. P's uplink is a FIFO
+    /// carrying datagram media at 2.3x its drain rate (shed after 3 s);
+    /// everything P sends goes through it, A's packets reach P at once.
+    /// `proof_delayed = false`: P sends a control message a second on the
+    /// link that also carries its media, its DATA is queued. `true`: A
+    /// sends them, P's PROOFS are queued, and P's media is traffic of
+    /// another link sharing the FIFO (filler of the same size, not
+    /// delivered on this link). `vouch`: as each such media frame reaches
+    /// A, A's host vouches for P on A's link (note_peer_evidence), as edge
+    /// does on verifying a chunk P signed.
+    fn queueing_uplink_case(proof_delayed: bool, vouch: bool) -> UplinkOutcome {
+        use crate::transport::InterfaceId;
+        let mut pair = establish_nodecore_link_pair();
+        let p_link = pair.initiator_link_id;
+        let a_link = pair.responder_link_id;
+        // A short path, as edge's: a 10 ms round trip, so the retry budget
+        // is the 1.3 s of the issue (100 ms floor, 1.5x a try, 5 tries).
+        for (node, link) in [(&mut pair.initiator, p_link), (&mut pair.responder, a_link)] {
+            let l = node.link_mut(&link).unwrap();
+            l.set_rtt_ms(10);
+            if let Some(ch) = l.channel_mut() {
+                ch.set_srtt_for_test(10.0);
+            }
+        }
+        let step = 10u64;
+        let media = alloc::vec![0x4Du8; 200];
+        // (packet, delivered on this link): filler is another link's media.
+        let mut fifo: alloc::collections::VecDeque<(Vec<u8>, bool)> =
+            alloc::collections::VecDeque::new();
+        let mut budget = 0f64;
+        let mut queued_bytes_peak = 0usize;
+        let mut learned_peak = (0.0f64, 0.0f64);
+        let mut oldest_at: Vec<(u64, Option<u16>)> = Vec::new();
+        let mut closed = false;
+        let mut sent_control = 0;
+        let mut confirmed = 0;
+        let mut t = 0u64;
+        let mut dbg_log: Vec<alloc::string::String> = Vec::new();
+        // Drain at the media rate / 2.3 (bytes per ms).
+        let media_rate = (media.len() + 80) as f64 / step as f64;
+        let drain = media_rate / 2.3;
+        let note = |dbg_log: &mut Vec<alloc::string::String>,
+                    out: &crate::transport::TickOutput,
+                    t: u64,
+                    who: &str| {
+            for e in &out.events {
+                match e {
+                    NodeEvent::ChannelRetransmit {
+                        sequence, tries, ..
+                    } => dbg_log.push(alloc::format!(
+                        "DBG t={t} {who} retransmit seq={sequence} tries={tries}"
+                    )),
+                    NodeEvent::LinkClosed { reason, .. } => {
+                        dbg_log.push(alloc::format!("DBG t={t} {who} closed {reason:?}"))
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let count =
+            |out: &crate::transport::TickOutput, closed: &mut bool, confirmed: &mut usize| {
+                *closed |= out
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, NodeEvent::LinkClosed { .. }));
+                *confirmed += out
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e, NodeEvent::LinkDeliveryConfirmed { .. }))
+                    .count();
+            };
+        while t <= 20_000 {
+            pair.initiator.transport().clock().set(TEST_TIME_MS + t);
+            pair.responder.transport().clock().set(TEST_TIME_MS + t);
+            // P's output: into the FIFO. A's output: straight to P.
+            let mut p_outs = Vec::new();
+            let mut a_outs = Vec::new();
+            if t < 3_000 {
+                if proof_delayed {
+                    fifo.push_back((alloc::vec![0u8; media.len() + 80], false));
+                } else if let Ok((_, out)) = pair.initiator.send_unordered(&p_link, &media) {
+                    p_outs.push(out);
+                }
+            }
+            if t.is_multiple_of(1_000) && t < 6_000 {
+                let (node, link) = if proof_delayed {
+                    (&mut pair.responder, a_link)
+                } else {
+                    (&mut pair.initiator, p_link)
+                };
+                if let Ok(out) = node.send_on_link(&link, b"control") {
+                    sent_control += 1;
+                    if proof_delayed {
+                        a_outs.push(out);
+                    } else {
+                        p_outs.push(out);
+                    }
+                }
+                if t == 0 {
+                    // The channel exists now: a 10 ms path's SRTT.
+                    if let Some(ch) = node.link_mut(&link).and_then(|l| l.channel_mut()) {
+                        ch.set_srtt_for_test(10.0);
+                    }
+                }
+            }
+            oldest_at.push((
+                t,
+                pair.initiator
+                    .link(&p_link)
+                    .and_then(|l| l.channel())
+                    .and_then(|c| c.oldest_unacked_sequence()),
+            ));
+            p_outs.push(pair.initiator.handle_timeout());
+            a_outs.push(pair.responder.handle_timeout());
+            // The control sender's events say what is confirmed.
+            for out in &p_outs {
+                note(&mut dbg_log, out, t, "P");
+                if proof_delayed {
+                    closed |= out
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, NodeEvent::LinkClosed { .. }));
+                } else {
+                    count(out, &mut closed, &mut confirmed);
+                }
+                fifo.extend(extract_all_action_data(out).into_iter().map(|p| (p, true)));
+            }
+            for out in &a_outs {
+                note(&mut dbg_log, out, t, "A");
+                if proof_delayed {
+                    count(out, &mut closed, &mut confirmed);
+                } else {
+                    closed |= out
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, NodeEvent::LinkClosed { .. }));
+                }
+            }
+            // A's packets reach P at once; P's answers join the FIFO.
+            let mut to_p: Vec<Vec<u8>> = Vec::new();
+            for out in &a_outs {
+                to_p.extend(extract_all_action_data(out));
+            }
+            for packet in to_p {
+                let out = pair.initiator.handle_packet(InterfaceId(0), &packet);
+                note(&mut dbg_log, &out, t, "P");
+                if proof_delayed {
+                    closed |= out
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, NodeEvent::LinkClosed { .. }));
+                } else {
+                    count(&out, &mut closed, &mut confirmed);
+                }
+                fifo.extend(extract_all_action_data(&out).into_iter().map(|p| (p, true)));
+            }
+            queued_bytes_peak = queued_bytes_peak.max(fifo.iter().map(|(p, _)| p.len()).sum());
+            let (node, link) = if proof_delayed {
+                (&pair.responder, a_link)
+            } else {
+                (&pair.initiator, p_link)
+            };
+            if let Some(stats) = node.link_stats(&link) {
+                let learned = stats.learned_srtt_ms().unwrap_or(0.0);
+                if learned > learned_peak.0 {
+                    learned_peak = (learned, stats.srtt_ms().unwrap_or(0.0));
+                }
+            }
+            // P's uplink drains at its capped rate.
+            budget += drain * step as f64;
+            let mut to_a = Vec::new();
+            while let Some((front, _)) = fifo.front() {
+                if (front.len() as f64) > budget {
+                    break;
+                }
+                budget -= front.len() as f64;
+                let (packet, ours) = fifo.pop_front().unwrap();
+                if ours {
+                    to_a.push(packet);
+                } else if vouch {
+                    assert!(pair.responder.note_peer_evidence(&a_link, TEST_TIME_MS + t));
+                }
+            }
+            if fifo.is_empty() {
+                budget = budget.min(drain * step as f64);
+            }
+            // A answers at once; its uplink is not capped, so its answers
+            // reach P now (and P's answers to those join the FIFO).
+            let mut back_to_p = Vec::new();
+            for packet in to_a {
+                let out = pair.responder.handle_packet(InterfaceId(0), &packet);
+                note(&mut dbg_log, &out, t, "A");
+                if proof_delayed {
+                    count(&out, &mut closed, &mut confirmed);
+                } else {
+                    closed |= out
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, NodeEvent::LinkClosed { .. }));
+                }
+                back_to_p.extend(extract_all_action_data(&out));
+            }
+            for packet in back_to_p {
+                let out = pair.initiator.handle_packet(InterfaceId(0), &packet);
+                note(&mut dbg_log, &out, t, "P");
+                if proof_delayed {
+                    closed |= out
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, NodeEvent::LinkClosed { .. }));
+                } else {
+                    count(&out, &mut closed, &mut confirmed);
+                }
+                fifo.extend(extract_all_action_data(&out).into_iter().map(|p| (p, true)));
+            }
+            t += step;
+        }
+        let sender = if proof_delayed { "A" } else { "P" };
+        let stats_retransmits = if proof_delayed {
+            pair.responder.link_stats(&a_link)
+        } else {
+            pair.initiator.link_stats(&p_link)
+        }
+        .map(|s| s.retransmits())
+        .unwrap_or(0);
+        let exhausted_at = dbg_log.iter().find_map(|l| {
+            let rest = l.strip_prefix("DBG t=")?;
+            let (time, what) = rest.split_once(' ')?;
+            (what == alloc::format!("{sender} closed ChannelExhausted"))
+                .then(|| time.parse().ok())
+                .flatten()
+        });
+        UplinkOutcome {
+            proof_delayed,
+            closed,
+            exhausted_at,
+            sent_control,
+            confirmed,
+            peak_delay_ms: queued_bytes_peak as f64 / drain,
+            retransmitted: dbg_log
+                .iter()
+                .any(|l| l.contains(&alloc::format!("{sender} retransmit"))),
+            learned_peak,
+            stats_retransmits,
+            oldest_at,
+            log: dbg_log,
+        }
+    }
+
     #[test]
     fn test_receipts_expire_after_timeout() {
         use crate::constants::DATA_RECEIPT_TIMEOUT_MS;
@@ -8795,8 +10012,8 @@ mod tests {
         assert_eq!(sequence, 0, "first message should be sequence 0");
         assert_eq!(tries, 2, "first retransmit should be tries=2");
 
-        // Receipt should still exist (retransmit replaced, not leaked)
-        assert_eq!(pair.initiator.receipt_count(), 1);
+        // +ciris (leviculum#113): the original's receipt and the retransmit's.
+        assert_eq!(pair.initiator.receipt_count(), 2);
     }
 
     #[test]
@@ -8875,8 +10092,8 @@ mod tests {
         let _ = pair.initiator.handle_timeout();
         assert_eq!(
             pair.initiator.receipt_count(),
-            1,
-            "should still have 1 receipt after first retransmit"
+            2,
+            "one receipt per attempt after the first retransmit (leviculum#113)"
         );
 
         // Retransmit 2
@@ -8887,8 +10104,8 @@ mod tests {
         let _ = pair.initiator.handle_timeout();
         assert_eq!(
             pair.initiator.receipt_count(),
-            1,
-            "should still have 1 receipt after second retransmit (no leak)"
+            3,
+            "one receipt per attempt after the second (bounded, leviculum#113)"
         );
     }
 
@@ -13867,8 +15084,8 @@ pub use telemetry::{
 mod direct_link;
 pub use direct_link::{
     DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, ASK_HOST_TIMEOUT_MS,
-    DEFERRED_MOVE_TIMEOUT_MS, FALLBACK_GRACE_MS, PROPOSAL_COOLDOWN_MS,
-    RESPONDER_START_DELAY_MAX_MS, RETRY_BACKOFF_MS,
+    DEFERRED_MOVE_TIMEOUT_MS, DIRECT_LINK_DIAG_TARGET, FALLBACK_GRACE_MS, MAX_DEFAULT_ESCALATIONS,
+    PROPOSAL_COOLDOWN_MS, RESPONDER_START_DELAY_MAX_MS, RETRY_BACKOFF_MS, UNSUPPORTED_RETRY_MS,
 };
 #[cfg(test)]
 mod mvr_direct_link;

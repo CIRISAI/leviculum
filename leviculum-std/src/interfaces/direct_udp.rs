@@ -45,11 +45,16 @@ use tokio::time::Instant;
 
 use super::{IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket};
 
-/// How often the pinhole is refreshed. Common NAT UDP mapping lifetimes run
-/// 30 to 120 s; matches rns-rs.
-pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// Silence after which the direct path is declared dead (four missed
-/// keepalives).
+/// How often the pinhole is refreshed, with a peer that does not run the
+/// two-sided commit (rns-rs). +ciris (fourth review J): 15 s, not rns-rs's
+/// 30: common NAT UDP mapping lifetimes run 30 to 120 s, and many carrier
+/// NATs sit at the bottom of that range, so a 30 s refresh can arrive just
+/// after the mapping went.
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Silence after which the direct path is declared dead, with a peer whose
+/// keepalives are unsequenced (rns-rs): four of ITS 30 s keepalives, so one
+/// lost does not drop the path (review pass 5, item 4: 60 s took one). Fast
+/// liveness (FAST_*) is for a peer that acks sequenced probes.
 pub(crate) const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
 /// +ciris: the acked probe interval, and the silence after which the path
 /// is dead (three missed probes, each answered by an ack and matched by the
@@ -187,6 +192,7 @@ pub(crate) fn spawn_direct_udp_interface(
         ready: super::ReadySignal::ready_immediate(),
         teardown: None,
         next_tag: None,
+        egress: Default::default(),
     };
     (handle, task.abort_handle())
 }
@@ -259,6 +265,10 @@ async fn direct_io_task(
                     continue;
                 }
                 let frame = &buf[..len];
+                // +ciris (re-review D/E): a knock is never data; drop it.
+                if wire::is_knock(frame) {
+                    continue;
+                }
                 // +ciris (leviculum#104): the peer probing the path's MTU.
                 if wire::is_mtu_probe(frame) {
                     if let Some(seq) = wire::parse_mtu_probe(frame, &session, &token) {
@@ -312,8 +322,11 @@ async fn direct_io_task(
             }
             _ = keepalive_tick.tick() => {
                 if last_heard.elapsed() >= timing.inactivity {
-                    tracing::info!("{name}: nothing from the peer for {:?}, direct path down", timing.inactivity);
-                    tracing::debug!("{name}: the silent peer was {peer}");
+                    // No address in the line (review item 9).
+                    tracing::info!(
+                        "{name}: nothing from the peer for {:?}, direct path down",
+                        timing.inactivity
+                    );
                     return;
                 }
                 // Sequenced, the peer acks it, so silence means the path is

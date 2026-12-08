@@ -6,7 +6,10 @@
 //!        └──────────────── punched UDP, after the upgrade ─────────┘
 //! ```
 //!
-//! Real nodes, real sockets, loopback. There is no NAT on loopback, so the
+//! Real nodes, real sockets, loopback. Sends use `LinkHandle::send`, which
+//! waits out the channel's pacing: right after the upgrade's signals a bare
+//! `try_send` can meet `PacingDelay` on a busy or single-CPU host (3 in 10
+//! suite runs pinned to one CPU, on the old code too). There is no NAT on loopback, so the
 //! facilitator reports each socket's own address; everything else (probe,
 //! signals over the relayed link, punch, the link moving onto the new
 //! interface) runs exactly as it would across two NATs that allow a punch.
@@ -72,9 +75,10 @@ async fn transport_node(tcp_port: u16, facilitator_port: u16) -> TestNode {
         ReticulumNodeBuilder::new()
             .enable_transport(true)
             .add_interface_config(cfg)
-            .direct_link(DirectLinkSettings {
-                facilitator_port: Some(facilitator_port),
-                ..Default::default()
+            .direct_link({
+                let mut s = DirectLinkSettings::default();
+                s.facilitator_port = Some(facilitator_port);
+                s
             }),
     )
     .await
@@ -120,18 +124,16 @@ async fn leaf_probing(
 }
 
 fn proposer(facilitator_port: u16) -> DirectLinkSettings {
-    DirectLinkSettings {
-        facilitator: Some(format!("127.0.0.1:{facilitator_port}")),
-        protocol: ProbeProtocol::Rnsp,
-        ..Default::default()
-    }
+    let mut s = DirectLinkSettings::default();
+    s.facilitator = Some(format!("127.0.0.1:{facilitator_port}"));
+    s.protocol = ProbeProtocol::Rnsp;
+    s
 }
 
 fn accepter() -> DirectLinkSettings {
-    DirectLinkSettings {
-        policy: DirectLinkPolicy::AcceptAll,
-        ..Default::default()
-    }
+    let mut s = DirectLinkSettings::default();
+    s.policy = DirectLinkPolicy::AcceptAll;
+    s
 }
 
 async fn next_event(
@@ -199,6 +201,12 @@ async fn linked_through_relay_with(
             )
         }
     };
+    // +ciris (CC 5.4.6): a responder probes its OWN facilitator; here, the
+    // relay's, unless the test names one.
+    let mut a_settings = a_settings;
+    if a_settings.facilitator.is_none() {
+        a_settings.facilitator = Some(format!("127.0.0.1:{facilitator_port}"));
+    }
     let mut a = leaf(tcp_port, a_settings).await;
     let mut b = leaf_probing(tcp_port, proposer(facilitator_port), b_udp, b_nat_servers).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -242,7 +250,7 @@ async fn linked_through_relay_with(
         .await_link_established(&link_id)
         .await
         .expect("link through the relay");
-    handle.try_send(b"relayed").await.expect("send");
+    handle.send(b"relayed").await.expect("send");
     assert!(
         next_event(&mut a.rx, Duration::from_secs(8), received(b"relayed"))
             .await
@@ -321,7 +329,7 @@ async fn a_link_born_on_the_punched_path_runs_at_its_mtu() {
 
     // And a payload past the base MDU crosses it.
     let big = vec![0xA5u8; 1200];
-    born.try_send(&big).await.expect("send a 1200-byte message");
+    born.send(&big).await.expect("send a 1200-byte message");
     assert!(
         next_event(&mut a.rx, Duration::from_secs(8), |ev| matches!(
             ev,
@@ -496,10 +504,7 @@ async fn upgrade_and_drop_relay(
         t.node.stop().await.expect("stop relay");
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    handle
-        .try_send(b"direct")
-        .await
-        .expect("send after relay gone");
+    handle.send(b"direct").await.expect("send after relay gone");
     assert!(
         next_event(&mut a.rx, Duration::from_secs(8), received(b"direct"))
             .await
@@ -509,10 +514,9 @@ async fn upgrade_and_drop_relay(
 }
 
 fn asker() -> DirectLinkSettings {
-    DirectLinkSettings {
-        policy: DirectLinkPolicy::AskHost,
-        ..Default::default()
-    }
+    let mut s = DirectLinkSettings::default();
+    s.policy = DirectLinkPolicy::AskHost;
+    s
 }
 
 async fn outcome(rx: &mut EventReceiver) -> Option<NodeEvent> {
@@ -569,7 +573,7 @@ async fn an_asking_host_accepts_and_a_retired_link_returns_to_the_relay() {
     );
     assert_eq!(b.node.direct_link_interface(&link_id), None);
     assert_eq!(a.node.direct_link_interface(&link_id), None);
-    handle.try_send(b"after retire").await.expect("send");
+    handle.send(b"after retire").await.expect("send");
     assert!(
         next_event(&mut a.rx, Duration::from_secs(8), received(b"after retire"))
             .await
@@ -610,6 +614,55 @@ async fn an_asking_host_refuses_and_the_proposer_hears_rejected() {
     assert_eq!(a.node.direct_link_interface(&link_id), None);
 }
 
+/// +ciris (third review N5): why a send right after the upgrade's signals
+/// can meet `PacingDelay`, and that this is the Channel working, not a fault.
+/// The upgrade signals (REQUEST, ACCEPT, READY, COMPLETE, REJECT) are Channel
+/// messages on the link, paced like any other: after each send the Channel
+/// holds the next for `pacing_interval_ms` = the path's RTT floor / window
+/// (under loss up to 4 floors). On a starved host the measured RTT is long and
+/// the window small, so the interval can reach
+/// hundreds of milliseconds; a `try_send` (which never waits, by contract)
+/// inside it reports `PacingDelay`. This witness: the first send after an
+/// upgrade either goes, or meets pacing only while the link reports a
+/// non-zero pacing interval, and goes once that interval has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_send_after_an_upgrade_waits_at_most_one_pacing_interval() {
+    let (_t, _a, mut b, link_id, handle, _hash) =
+        linked_through_relay(DirectLinkSettings::default(), None).await;
+    b.node.propose_direct_link(&link_id).await.expect("propose");
+    let _ = next_event(&mut b.rx, Duration::from_secs(20), |ev| {
+        matches!(
+            ev,
+            NodeEvent::DirectLinkFailed { .. } | NodeEvent::DirectLinkEstablished { .. }
+        )
+    })
+    .await
+    .expect("the upgrade ends");
+    // The Channel clamps the base pacing interval to at most 1.25 x the RTT
+    // floor (Channel::recalculate_pacing) and a loss may stretch it to 4
+    // (pacing_cap_ms); the interval in force is the one set at the last send.
+    // So the bound is the larger of the RTT and the interval, from now, and
+    // nothing but pacing may hold it back.
+    let stats = b.node.link_stats(&link_id).expect("the link");
+    let rtt_ms = stats.rtt_ms().unwrap_or(0).max(stats.pacing_interval_ms());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2 * rtt_ms + 200);
+    loop {
+        match handle.try_send(b"first after the upgrade").await {
+            Ok(()) => break,
+            Err(leviculum_std::Error::Send(leviculum_core::node::SendError::PacingDelay {
+                ..
+            })) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "paced past one RTT ({rtt_ms} ms) after the upgrade"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("the first send after an upgrade: {e:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_upgrade_leaves_the_relayed_link_working() {
     // A runs the default policy: refuse.
@@ -637,7 +690,7 @@ async fn a_refused_upgrade_leaves_the_relayed_link_working() {
     );
     assert_eq!(b.node.direct_link_interface(&link_id), None);
 
-    handle.try_send(b"still relayed").await.expect("send");
+    handle.send(b"still relayed").await.expect("send");
     assert!(
         next_event(
             &mut a.rx,
@@ -723,10 +776,7 @@ async fn interop_rns_rs_peer_accepts_our_proposal() {
         ),
         "upgrade with rns-rs: {outcome:?}"
     );
-    handle
-        .try_send(b"hello-from-leviculum")
-        .await
-        .expect("send");
+    handle.send(b"hello-from-leviculum").await.expect("send");
     if let Ok(pid) = std::env::var("LEVICULUM_INTEROP_RELAY_PID") {
         std::process::Command::new("kill")
             .arg(pid)
@@ -734,7 +784,7 @@ async fn interop_rns_rs_peer_accepts_our_proposal() {
             .unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
         handle
-            .try_send(b"relay-gone")
+            .send(b"relay-gone")
             .await
             .expect("send after relay gone");
     }
@@ -992,7 +1042,7 @@ async fn rnsp_server(ip: &str) -> Option<(String, tokio::task::JoinHandle<()>)> 
 /// its NAT: on loopback both see the socket's own address, which is no host
 /// candidate there (loopback is left out), so the verdict is
 /// endpoint-independent. A, with no server of its own, probes only the
-/// facilitator B named and stays unknown. Each side records the upgrade
+/// facilitator (its own, the relay's here) and stays unknown. Each side records the upgrade
 /// beside its verdict, and B raised the change event before the upgrade's
 /// own. Once the path is up, each side re-probes with its new direct-link
 /// peer among the servers, and the peer answers from its direct socket.
@@ -1072,11 +1122,12 @@ async fn an_upgrade_reports_the_nat_type_and_reprobes_its_new_peer() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     .expect("A re-probed with its new peer");
-    // A has no server of its own: the peer is all it asked.
-    assert_eq!(reprobed.probes.len(), 1, "{:?}", reprobed.probes);
+    // A's server is its own facilitator (a responder probes its own, CC
+    // 5.4.6; here the relay's, which the test hands it), and then the peer.
+    assert_eq!(reprobed.probes.len(), 2, "{:?}", reprobed.probes);
     assert!(
-        reprobed.probes[0].mapped.is_some(),
-        "the peer answered: {:?}",
+        reprobed.probes.iter().all(|p| p.mapped.is_some()),
+        "the facilitator and the peer answered: {:?}",
         reprobed.probes
     );
 }
@@ -1091,9 +1142,10 @@ async fn a_host_probes_its_nat_type_on_demand() {
         return;
     };
     let one = next_port();
-    let _server = start(ReticulumNodeBuilder::new().direct_link(DirectLinkSettings {
-        facilitator_port: Some(one),
-        ..Default::default()
+    let _server = start(ReticulumNodeBuilder::new().direct_link({
+        let mut s = DirectLinkSettings::default();
+        s.facilitator_port = Some(one);
+        s
     }))
     .await;
     let silent = StdUdpSocket::bind("127.0.0.3:0").unwrap();

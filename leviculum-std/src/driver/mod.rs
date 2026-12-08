@@ -1759,6 +1759,9 @@ pub struct ReticulumNode {
     /// Cumulative plane drop counters, shared with the runner's `EventSink`
     /// so [`plane_stats`](Self::plane_stats) can report them (leviculum#60).
     plane_counters: Arc<PlaneCounters>,
+    /// The node's egress scheduler (+ciris, `crate::egress`), shared by every
+    /// interface handle the run registers.
+    pub(crate) egress: Arc<crate::egress::EgressScheduler>,
     /// Per-transfer ceiling for multi-segment resource assembly
     /// (leviculum#62).
     pub(crate) max_assembled_resource_size: usize,
@@ -1970,6 +1973,7 @@ impl ReticulumNode {
             control_channel_capacity,
             control_dropped,
             plane_counters: Arc::new(PlaneCounters::default()),
+            egress: crate::egress::EgressScheduler::new(),
             max_assembled_resource_size: segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             metrics_baseline: Mutex::default(),
             direct_link: crate::direct_link::DirectLinkSettings::default(),
@@ -2626,7 +2630,7 @@ impl ReticulumNode {
             ));
         }
 
-        let mut registry = InterfaceRegistry::new();
+        let mut registry = InterfaceRegistry::with_egress(Arc::clone(&self.egress));
         let is_client_mode = self.connect_instance_name.is_some();
 
         // Only load config interfaces if NOT in shared-instance client mode.
@@ -2839,7 +2843,9 @@ impl ReticulumNode {
                 Some(self.discovery_storage_root()),
                 Arc::clone(&self.radio_cache),
             ) {
-                tracing::warn!("Failed to start RPC server: {}", e);
+                // leviculum#117: an ERROR, not a WARN: the daemon then runs
+                // without its RPC server and every client falls back.
+                tracing::error!("Failed to start RPC server: {}", e);
             }
         }
 
@@ -3503,11 +3509,10 @@ impl ReticulumNode {
         })
         .await?;
 
-        Ok(LinkHandle::new(
-            link_id,
-            Arc::clone(&self.inner),
-            self.action_dispatch_tx(),
-        ))
+        Ok(
+            LinkHandle::new(link_id, Arc::clone(&self.inner), self.action_dispatch_tx())
+                .with_egress(Arc::clone(&self.egress)),
+        )
     }
 
     /// The first hop's timeout toward `dest_hash` as this node's shared
@@ -3588,6 +3593,7 @@ impl ReticulumNode {
     /// * `link_id` - The link ID from the responder-side `LinkEstablished` event
     pub fn link_handle(&self, link_id: &LinkId) -> LinkHandle {
         LinkHandle::new(*link_id, Arc::clone(&self.inner), self.action_dispatch_tx())
+            .with_egress(Arc::clone(&self.egress))
     }
 
     /// Take the event receiver
@@ -4472,6 +4478,16 @@ impl ReticulumNode {
         .await
     }
 
+    /// +ciris (third review, the gate): the host's trust decision for one
+    /// link: may a punch on it escalate (knocks, spray, birthday sockets)?
+    /// `None` returns the link to the default rule (see
+    /// `NodeCore::direct_link_escalation_allowed`). Takes the core lock.
+    pub fn set_direct_link_escalation(&self, link_id: &LinkId, allowed: Option<bool>) {
+        self.inner
+            .lock_recover()
+            .set_direct_link_escalation(link_id, allowed);
+    }
+
     /// Turn the background retry of this node's failed direct-link
     /// proposals off or back on (+ciris; on by default). A proposal that
     /// failed on the punch, a timeout, the probe, a busy peer or a crossing,
@@ -4482,6 +4498,21 @@ impl ReticulumNode {
     /// core lock.
     pub fn set_direct_link_retry(&self, enabled: bool) {
         self.inner.lock_recover().set_direct_link_retry(enabled);
+    }
+
+    /// +ciris (leviculum#113): the host vouches that the party at the far
+    /// end of `link_id` is alive now, on cryptographic evidence it verified
+    /// itself (a frame signed by that party's key that arrived on another
+    /// link). Feeds the channel's hold for late acks exactly as an
+    /// authenticated packet on the link would; never past the link's stale
+    /// bound, never for a closed link (`false`). The contract and the
+    /// transition are on `NodeCore::note_peer_evidence`. Takes the core
+    /// lock, once per call, as a received packet does; calls within 100 ms
+    /// of the last recorded one return at once.
+    pub fn note_peer_evidence(&self, link_id: &LinkId) -> bool {
+        let mut inner = self.inner.lock_recover();
+        let now_ms = inner.now_ms();
+        inner.note_peer_evidence(link_id, now_ms)
     }
 
     /// Get the remote identity for a link, if the peer has identified.
@@ -4903,7 +4934,8 @@ impl ReticulumNode {
         })
         .await?;
         Ok((
-            LinkHandle::new(link_id, Arc::clone(&self.inner), self.action_dispatch_tx()),
+            LinkHandle::new(link_id, Arc::clone(&self.inner), self.action_dispatch_tx())
+                .with_egress(Arc::clone(&self.egress)),
             established,
         ))
     }
@@ -5488,16 +5520,69 @@ async fn run_event_loop(
     // +ciris (leviculum#99, #100): the host's keepalive, and the servers each
     // session probes beside its facilitator for the NAT type.
     direct_links.configure(&direct_link, direct_link_extras);
+    direct_links.set_second_observer(
+        direct_link
+            .facilitator2
+            .clone()
+            .map(|addr| (addr, direct_link.protocol2)),
+    );
     let _facilitator = match direct_link.facilitator_port {
         Some(port) => match crate::direct_link::spawn_facilitator(port).await {
             Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
             Err(e) => {
-                tracing::warn!("direct link: cannot run a facilitator on UDP {port}: {e}");
+                // No port number in the line (the no-addresses rule).
+                tracing::warn!("direct link: cannot run a facilitator: {e}");
                 None
             }
         },
         None => None,
     };
+    // +ciris: the facilitator's second probe port (udp), the second
+    // observer of a prober's NAT (review item 6, Eric's ruling: dial + 1).
+    // UDP only, RNSP/STUN probes only: on the canonical the same TCP number
+    // is another service.
+    let _facilitator2 = match direct_link.facilitator_port.and_then(|p| p.checked_add(1)) {
+        Some(port2) if direct_link.facilitator_second_port => {
+            match crate::direct_link::spawn_facilitator(port2).await {
+                Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
+                Err(e) => {
+                    tracing::warn!(
+                        "direct link: cannot run the facilitator second probe port (udp): {e}"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    // +ciris (CC 5.4.6, re-review A): this node's own facilitator, resolved
+    // in the background (bounded), so a node that only ever answers has one
+    // to probe: at start, every RESOLVE_REFRESH, every RESOLVE_RETRY while
+    // it does not resolve.
+    let _facilitator_resolver = direct_link.facilitator.clone().map(|addr| {
+        let inner = Arc::clone(&inner);
+        crate::direct_link::AbortOnDrop(
+            tokio::spawn(async move {
+                loop {
+                    let wait = match crate::direct_link::resolve_facilitator(&addr).await {
+                        Ok(facilitator) => {
+                            let mut core = inner.lock_recover();
+                            let mut config = core.direct_link_config();
+                            config.facilitator = Some(facilitator);
+                            core.set_direct_link_config(config);
+                            crate::direct_link::RESOLVE_REFRESH
+                        }
+                        Err(e) => {
+                            tracing::info!("direct link: {e}; trying again");
+                            crate::direct_link::RESOLVE_RETRY
+                        }
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+            })
+            .abort_handle(),
+        )
+    });
     let mut shutdown = channels.shutdown;
     let mut next_poll = tokio::time::Instant::now();
     let mut next_flush = tokio::time::Instant::now() + Duration::from_secs(flush_interval_secs);
@@ -5879,16 +5964,45 @@ async fn run_event_loop(
             Some(outcome) = direct_outcome_rx.recv() => {
                 use crate::direct_link::Outcome;
                 let output = match outcome {
-                    // +ciris (leviculum#100): the probe found this node's
-                    // reflexive address and, from the servers probed beside
-                    // the facilitator, its NAT type. The node records the
-                    // type, then takes the address; one output carries both,
-                    // the type's event first.
-                    probed @ (Outcome::Probed { .. } | Outcome::NatProbed { .. }) => {
-                        Some(crate::direct_link::probed(&mut inner.lock_recover(), probed))
+                    Outcome::Probed {
+                        session,
+                        public,
+                        local,
+                        predicted,
+                        birthday,
+                        evidence,
+                        class,
+                        second_answered,
+                        nat,
+                    } => {
+                        direct_links.note_birthday(session, evidence);
+                        let findings = leviculum_core::direct_link::ProbeFindings {
+                            mapping: class,
+                            evidence,
+                            second_observer_answered: second_answered,
+                        };
+                        // +ciris (leviculum#100): the NAT type found beside the
+                        // probe is recorded first, then the findings; one
+                        // output carries both, the type's event first.
+                        let mut core = inner.lock_recover();
+                        let first = nat.map(|report| core.record_nat_report(Some(&session), *report));
+                        let mut output = core.direct_link_probed_found(
+                            &session, public, local, predicted, birthday, findings,
+                        );
+                        if let Some(mut first) = first {
+                            first.actions.append(&mut output.actions);
+                            first.events.append(&mut output.events);
+                            first.next_deadline_ms = output.next_deadline_ms;
+                            output = first;
+                        }
+                        Some(output)
+                    }
+                    // +ciris (leviculum#100): a NAT re-probe outside any session.
+                    Outcome::NatProbed { report } => {
+                        Some(crate::direct_link::nat_probed(&mut inner.lock_recover(), *report))
                     }
                     // A punch that got through, or one that did not.
-                    Outcome::Punched { session, peer: Some(peer), early, mtu } => {
+                    Outcome::Punched { session, peer: Some(peer), early, mtu, socket, counts } => {
                         let id = InterfaceId(
                             autoconnect_wiring
                                 .next_id
@@ -5896,22 +6010,27 @@ async fn run_event_loop(
                         );
                         // try_send: this loop is the channel's only reader,
                         // so waiting on a full channel would never end.
-                        match direct_links.interface_for(session, peer, early, mtu, id) {
+                        match direct_links.interface_for(session, peer, early, mtu, id, socket) {
                             Some(handle) => match autoconnect_wiring.new_iface_tx.try_send(handle) {
-                                Ok(()) => None,
+                                Ok(()) => {
+                                    // +ciris: the attempt's closing event
+                                    // carries what the punch sent.
+                                    inner.lock_recover().note_direct_link_punch(&session, counts);
+                                    None
+                                }
                                 Err(_) => {
                                     direct_links.run(leviculum_core::node::DirectLinkJob::CloseInterface {
                                         interface_index: id.0,
                                     });
                                     direct_links.registered(id);
-                                    Some(inner.lock_recover().direct_link_punched(&session, None))
+                                    Some(inner.lock_recover().direct_link_punched_counted(&session, None, counts))
                                 }
                             },
-                            None => Some(inner.lock_recover().direct_link_punched(&session, None)),
+                            None => Some(inner.lock_recover().direct_link_punched_counted(&session, None, counts)),
                         }
                     }
-                    Outcome::Punched { session, peer: None, .. } => {
-                        Some(inner.lock_recover().direct_link_punched(&session, None))
+                    Outcome::Punched { session, peer: None, counts, .. } => {
+                        Some(inner.lock_recover().direct_link_punched_counted(&session, None, counts))
                     }
                 };
                 if let Some(output) = output {
@@ -7504,6 +7623,14 @@ fn dispatch_output(
     // emission, so the registry, the tap and the consumer all see the same
     // whole-transfer event rather than slices.
     output.events = assembler.process(std::mem::take(&mut output.events));
+    if let Some(egress) = registry.egress() {
+        // +ciris: a closed link's egress hint goes with it.
+        for ev in &output.events {
+            if let NodeEvent::LinkClosed { link_id, .. } = ev {
+                egress.forget_link(link_id.as_bytes());
+            }
+        }
+    }
 
     for ev in drop_events.iter().chain(output.events.iter()) {
         completions.observe(ev);
@@ -8423,6 +8550,7 @@ impl ReticulumNode {
     }
 }
 
+mod egress; // +ciris egress scheduler API, own file so no cited line moves
 mod lifecycle;
 mod relay_route; // +ciris leviculum#91, own file so no cited line moves
 mod wire_id; // CIRISVerify#309, kept in its own file so no cited line moves // leviculum#90: what a run owns, restartable through &self
@@ -8598,6 +8726,7 @@ mod tests {
         let (out_tx, _out_rx) = mpsc::channel(4);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(7),
@@ -8922,6 +9051,7 @@ mod tests {
             let (out_tx, _out_rx) = mpsc::channel(1);
             InterfaceHandle {
                 next_tag: None,
+                egress: Default::default(),
                 info: InterfaceInfo {
                     transit: true,
                     id: InterfaceId(7),
@@ -9746,6 +9876,7 @@ mod tests {
         drop(out_rx);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(12),
@@ -10596,6 +10727,7 @@ mod tests {
         let (out_tx, _out_rx) = tokio::sync::mpsc::channel(4);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(0),
@@ -10655,6 +10787,7 @@ mod tests {
             let (out_tx, _out_rx) = tokio::sync::mpsc::channel(4);
             registry.register(InterfaceHandle {
                 next_tag: None,
+                egress: Default::default(),
                 info: InterfaceInfo {
                     transit: true,
                     id: InterfaceId(idx),
@@ -10731,6 +10864,7 @@ mod tests {
         let (l_out_tx, mut l_out_rx) = tokio::sync::mpsc::channel(4);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(1),
@@ -10762,6 +10896,7 @@ mod tests {
         let (p_out_tx, mut p_out_rx) = tokio::sync::mpsc::channel(4);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(2),
@@ -10822,6 +10957,7 @@ mod tests {
         let (p_out_tx, mut p_out_rx) = tokio::sync::mpsc::channel(4);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(0),
@@ -10903,6 +11039,7 @@ mod tests {
         lora_credit.try_charge(500, 0).unwrap();
         let lora_handle = InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(1),
@@ -10933,6 +11070,7 @@ mod tests {
         let (plain_out_tx, _plain_out_rx) = tokio::sync::mpsc::channel(4);
         let plain_handle = InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(2),
@@ -11017,6 +11155,7 @@ mod tests {
         let expected_airtime = credit.max_airtime_ms();
         let handle = InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(1),
@@ -11081,6 +11220,7 @@ mod tests {
         let (out_tx, _out_rx) = tokio::sync::mpsc::channel(4);
         let handle = InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(2),
@@ -11145,6 +11285,7 @@ mod tests {
         let credit = Arc::new(Mutex::new(AirtimeCredit::new(125_000, 7, 5, 24, 500)));
         let handle = InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(1),
@@ -11437,6 +11578,7 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel(8);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(id),
@@ -12173,6 +12315,7 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel(8);
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: true,
                 id: InterfaceId(0),
@@ -12896,6 +13039,7 @@ mod tests {
             .expect("one slot");
         registry.register(InterfaceHandle {
             next_tag: None,
+            egress: Default::default(),
             info: InterfaceInfo {
                 transit: false,
                 path_choice: leviculum_core::transport::PathChoice::Hops,
@@ -13680,6 +13824,7 @@ mod tests {
             let (out_tx, mut out_rx) = mpsc::channel(8);
             let new_iface = InterfaceHandle {
                 next_tag: None,
+                egress: Default::default(),
                 info: InterfaceInfo {
                     transit: true,
                     id: InterfaceId(1),

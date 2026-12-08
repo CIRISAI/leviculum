@@ -18,7 +18,7 @@
 //! 4. `Release`: drop whatever the driver holds for the session.
 //!    `CloseInterface`: tear the direct interface down (its link is gone).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::net::SocketAddr;
 
@@ -50,6 +50,24 @@ pub const PROPOSAL_COOLDOWN_MS: u64 = 60_000;
 /// up to a quarter of it is added at random ([`jittered`]), so two nodes that
 /// failed together do not try again together (leviculum#96).
 pub const RETRY_BACKOFF_MS: [u64; 6] = [60_000, 120_000, 300_000, 600_000, 900_000, 900_000];
+
+/// +ciris (fourth review item 1): how long before proposing again to a peer
+/// that refused UNSUPPORTED (no facilitator of its own): it may gain one.
+pub const UNSUPPORTED_RETRY_MS: u64 = 600_000;
+
+/// +ciris: the tracing target of the direct-link diagnostic lines, in
+/// counts, classes and milliseconds only (leviculum-std's `DIAG_TARGET`).
+pub const DIRECT_LINK_DIAG_TARGET: &str = "direct_link_diag";
+
+/// +ciris (fourth review): punches escalating at once on the DEFAULT rule
+/// alone (a link this node initiated, an ask_host request the host
+/// accepted), without a host decision for the link. Two, to match the
+/// driver's process-wide birthday sockets (two sessions' full sets of 256,
+/// leviculum-std `PROCESS_BIRTHDAY_SOCKETS`). A third such punch runs
+/// plain (no knocks, spray or birthday sockets), logged on
+/// `direct_link_diag` as `event=escalation_capped`; a host's yes is not
+/// counted against it.
+pub const MAX_DEFAULT_ESCALATIONS: usize = 2;
 
 /// +ciris: the responder starts punching this long after it sends READY, at
 /// most: half the link's round trip, so both ends start together instead of
@@ -103,15 +121,48 @@ pub enum DirectLinkPolicy {
 }
 
 /// Direct-link settings. The default refuses requests and cannot propose.
+///
+/// `#[non_exhaustive]` (fourth review item 9): build it with
+/// [`DirectLinkConfig::new`] and the `with_*` setters, so a later field is
+/// not a break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct DirectLinkConfig {
     /// How to answer a peer's REQUEST.
     pub policy: DirectLinkPolicy,
-    /// Where this node probes when it proposes. `None` means this node cannot
-    /// propose; it can still accept, probing the facilitator the peer names.
+    /// This node's own facilitator, once resolved. `None` means it cannot
+    /// propose, and (CC 5.4.6) refuses to answer: it probes only its own.
     pub facilitator: Option<SocketAddr>,
     /// How to probe `facilitator`.
     pub protocol: ProbeProtocol,
+    /// +ciris (fourth review item 1): a facilitator is CONFIGURED, whether
+    /// or not it has resolved yet. Configured but unresolved (startup, a DNS
+    /// outage), a peer's proposal is refused BUSY, which the peer retries;
+    /// only a node with none configured refuses UNSUPPORTED.
+    pub facilitator_configured: bool,
+}
+
+impl DirectLinkConfig {
+    /// Settings with `policy`, `facilitator` and `protocol`; the facilitator
+    /// counts as configured when one is given.
+    pub fn new(
+        policy: DirectLinkPolicy,
+        facilitator: Option<SocketAddr>,
+        protocol: ProbeProtocol,
+    ) -> Self {
+        DirectLinkConfig {
+            policy,
+            facilitator,
+            protocol,
+            facilitator_configured: facilitator.is_some(),
+        }
+    }
+
+    /// Whether a facilitator is configured (it may resolve later).
+    pub fn with_facilitator_configured(mut self, configured: bool) -> Self {
+        self.facilitator_configured = configured;
+        self
+    }
 }
 
 /// Why [`NodeCore::propose_direct_link`] did not start an upgrade.
@@ -171,13 +222,47 @@ pub enum DirectLinkJob {
     /// commit, so the peer is a CIRIS node that acks the interface's
     /// sequenced keepalives: the interface may then probe often and give the
     /// path up within seconds instead of minutes.
+    ///
+    /// `#[non_exhaustive]` (+ciris): the fork keeps adding fields; match it
+    /// with `..`.
+    #[non_exhaustive]
     Punch {
         session: SessionId,
         peer: SocketAddr,
         alternates: Vec<SocketAddr>,
+        /// +ciris: the peer's predicted ports, knocked only (see
+        /// [`crate::direct_link::Step::Punch`]).
+        predicted: Vec<SocketAddr>,
+        /// +ciris (review item 2): whether this punch may escalate at all
+        /// (knock predicted ports, spray, open birthday sockets): only a node
+        /// answering identified peers (identified_only, ask_host), never
+        /// accept_all. False clears `predicted` and `spray`.
+        escalate: bool,
+        /// +ciris (review item 2): the link, as the escalation budget's pair
+        /// key (one peer per link).
+        link: [u8; 16],
+        /// +ciris (fourth review B): the peer's identity, when it identified
+        /// itself: the budget's pair allowance is kept per identity as well
+        /// as per link, so one identity cannot buy fresh allowances by
+        /// opening fresh links.
+        peer_identity: Option<[u8; crate::constants::IDENTITY_HASHBYTES]>,
         token: [u8; 32],
         start_delay_ms: u64,
         fast_liveness: bool,
+        /// +ciris: spray the peer's public IP (its NAT is random); see
+        /// [`crate::direct_link::Step::Punch`].
+        spray: bool,
+        /// +ciris: punch for [`crate::direct_link::session::ESCALATED_PUNCH_WINDOW_MS`]
+        /// rather than the plain window: both ends derived it from what they
+        /// advertised.
+        escalated_window: bool,
+        /// +ciris (pair agreement): nomination is in force; `Initiator`
+        /// nominates the pair it settles on, `Responder` settles only on the
+        /// pair nominated to it. `None`: each end settles on its own.
+        nomination: Option<Role>,
+        /// +ciris (pair agreement): the secret a nomination proves, with
+        /// `nomination`.
+        nomination_secret: Option<wire::NominationSecret>,
     },
     /// The session is over: drop its socket and any task still running.
     Release { session: SessionId },
@@ -203,22 +288,31 @@ enum SignalSend {
 
 /// A peer's REQUEST held for the host's answer ([`DirectLinkPolicy::AskHost`]).
 #[derive(Debug, Clone)]
+///
+/// +ciris (CC 5.4.6): the facilitator and probe protocol the REQUEST names
+/// are not kept: the responder probes its own (see `accept_direct_request`).
 struct PendingRequest {
     session: SessionId,
-    facilitator: SocketAddr,
     initiator_public: SocketAddr,
     initiator_local: Vec<SocketAddr>,
-    protocol: ProbeProtocol,
     asked_at_ms: u64,
     /// +ciris (leviculum#89): the REQUEST offered the two-sided commit.
     commit: bool,
+    /// +ciris: the initiator's predicted ports.
+    predicted: Vec<u16>,
+    /// +ciris: the initiator asked to be sprayed.
+    birthday: bool,
+    /// +ciris (pair agreement): the REQUEST offered nomination.
+    nominate: bool,
+    /// +ciris (pair agreement): and its secret.
+    nomination_secret: Option<wire::NominationSecret>,
 }
 
 /// +ciris: a link this node proposed on, for proposing again.
 #[derive(Debug, Clone)]
 pub(super) struct Retry {
     /// Attempts scheduled so far, an index into [`RETRY_BACKOFF_MS`].
-    attempt: usize,
+    pub(super) attempt: usize,
     /// When to propose again; `None` while nothing is due.
     pub(super) due_ms: Option<u64>,
     /// The host payload of the proposal, sent again with each retry.
@@ -287,6 +381,22 @@ pub(crate) struct DirectLinks {
     committing: BTreeMap<LinkId, (SessionId, usize, bool)>,
     /// +ciris: links this node proposed on, and their retry schedule.
     pub(super) retries: BTreeMap<LinkId, Retry>,
+    /// +ciris (third review, the gate): the host's decision, per link,
+    /// whether this node may escalate a punch toward that peer (knocks,
+    /// spray, birthday sockets). Absent: the default rule
+    /// ([`NodeCore::direct_link_escalation_allowed`]).
+    pub(super) escalation_trust: BTreeMap<LinkId, bool>,
+    /// +ciris (review pass 5, item 1): the session whose commit wait ran out
+    /// on this link after this side sent its COMPLETE. The peer may have
+    /// moved on that COMPLETE (and lowered its MTU); its own COMPLETE, if it
+    /// comes, says so, and then this side lowers too. A side lowers exactly
+    /// when it holds both COMPLETEs. +ciris (leviculum#107): with the path
+    /// MTU this side's COMPLETE carried, which the peer's late one is
+    /// agreed with.
+    pub(super) committing_aborted: BTreeMap<LinkId, (SessionId, Option<u32>)>,
+    /// +ciris (fourth review): links whose running punch escalates on the
+    /// DEFAULT rule (no host decision), at most [`MAX_DEFAULT_ESCALATIONS`].
+    default_escalating: BTreeSet<LinkId>,
     /// +ciris: proposals are not retried ([`NodeCore::set_direct_link_retry`]).
     retry_off: bool,
     pub(super) jobs: VecDeque<DirectLinkJob>,
@@ -296,6 +406,9 @@ pub(crate) struct DirectLinks {
     /// MTU, as a peer from before the field does.
     #[cfg(test)]
     pub(super) legacy_complete: bool,
+    /// +ciris: what each link's last punch on this side sent, until the
+    /// event that ends the attempt carries it.
+    punch_counts: BTreeMap<LinkId, crate::direct_link::PunchCounts>,
 }
 
 impl DirectLinks {
@@ -427,6 +540,81 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         crate::resource::ResourceError::TransferInProgress
     }
 
+    /// +ciris (third review, the gate): the host's trust decision for one
+    /// link: may a punch on it escalate (knock the peer's predicted ports,
+    /// spray its IP, hold birthday sockets open toward it)? `None` returns
+    /// the link to the default rule. CIRIS answers it from consent (own
+    /// nodes, mutual contacts, serve seats: the only peers that may hold a
+    /// link at all, CC 5.4.6).
+    ///
+    /// Only for a link this node holds (fourth review item 5): a decision
+    /// for an unknown or closed link is dropped, not kept.
+    pub fn set_direct_link_escalation(&mut self, link_id: &LinkId, allowed: Option<bool>) {
+        let link_id = self.resolve_link_id(link_id);
+        match allowed {
+            Some(a) => {
+                if self.links.contains_key(&link_id) {
+                    self.direct_links.escalation_trust.insert(link_id, a);
+                }
+            }
+            None => {
+                self.direct_links.escalation_trust.remove(&link_id);
+            }
+        }
+    }
+
+    /// +ciris (third review, the gate): whether a punch on `link_id`, in
+    /// `role`, may escalate. Decided by trust in the PEER, not by the answer
+    /// policy: the host's decision when it gave one; otherwise never under
+    /// accept_all; yes when this node initiated the link to a peer it chose;
+    /// under ask_host, yes for a request the host accepted (the session
+    /// exists only then). Under identified_only, NO by default (fourth
+    /// review item 2): an identity costs nothing to make, so being
+    /// identified is not trust; the host decides.
+    pub fn direct_link_escalation_allowed(&self, link_id: &LinkId, role: Role) -> bool {
+        self.direct_link_escalation(link_id, role).0
+    }
+
+    /// +ciris: take (or keep) one of the MAX_DEFAULT_ESCALATIONS places for
+    /// `link_id`; false when they are all taken by other links.
+    fn reserve_default_escalation(&mut self, link_id: LinkId) -> bool {
+        let d = &mut self.direct_links.default_escalating;
+        if d.contains(&link_id) || d.len() < MAX_DEFAULT_ESCALATIONS {
+            d.insert(link_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The gate's answer, and whether the host gave it (true) or the
+    /// default rule did (false).
+    fn direct_link_escalation(&self, link_id: &LinkId, role: Role) -> (bool, bool) {
+        let link_id = self.resolve_link_id(link_id);
+        if let Some(a) = self.direct_links.escalation_trust.get(&link_id) {
+            return (*a, true);
+        }
+        let Some(link) = self.links.get(&link_id) else {
+            return (false, false);
+        };
+        let allowed = match self.direct_links.config.policy {
+            DirectLinkPolicy::AcceptAll => false,
+            _ if link.is_initiator() => true,
+            DirectLinkPolicy::IdentifiedOnly => false,
+            DirectLinkPolicy::AskHost => role == Role::Responder,
+            DirectLinkPolicy::Reject => false,
+        };
+        (allowed, false)
+    }
+
+    /// +ciris (fourth review item 4): the link's establishment retried
+    /// under a fresh id (#66): the host's decision moves with it.
+    pub(super) fn direct_link_rekeyed(&mut self, old: &LinkId, new: &LinkId) {
+        if let Some(a) = self.direct_links.escalation_trust.remove(old) {
+            self.direct_links.escalation_trust.insert(*new, a);
+        }
+    }
+
     /// +ciris: stop or resume retrying failed proposals (on by default).
     /// Off, a failed upgrade stays failed until the host proposes again.
     pub fn set_direct_link_retry(&mut self, enabled: bool) {
@@ -488,9 +676,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             now_ms,
         );
         session.set_host_payload(host_payload);
+        // +ciris (pair agreement): the nomination secret, carried only in
+        // the REQUEST on the encrypted link.
+        let mut secret = [0u8; wire::NOMINATION_SECRET_LEN];
+        self.rng.fill_bytes(&mut secret);
+        session.set_nomination_secret(Some(wire::NominationSecret(secret)));
         crate::tracing::info!(
             link = %HexShort(link_id.as_bytes()),
             session = %HexShort(&session_id),
+            facilitator = "own",
             "direct link: proposing"
         );
         // +ciris (leviculum#100): addresses at debug only.
@@ -523,6 +717,27 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             attempt = retry.attempt,
             wait_ms = wait,
             "direct link: proposing again later"
+        );
+    }
+
+    /// +ciris (fourth review item 1): propose again after `wait_ms`
+    /// (jittered), without spending a step of [`RETRY_BACKOFF_MS`]: a peer
+    /// that refused UNSUPPORTED is asked this rarely for as long as the
+    /// link lives.
+    fn schedule_direct_link_retry_after(&mut self, link_id: LinkId, now_ms: u64, wait_ms: u64) {
+        if self.direct_links.retry_off {
+            return;
+        }
+        let random = self.rng.next_u32();
+        let Some(retry) = self.direct_links.retries.get_mut(&link_id) else {
+            return;
+        };
+        let wait = jittered(wait_ms, random);
+        retry.due_ms = Some(now_ms.saturating_add(wait));
+        crate::tracing::info!(
+            link = %HexShort(link_id.as_bytes()),
+            wait_ms = wait,
+            "direct link: the peer has no facilitator; proposing again much later"
         );
     }
 
@@ -586,11 +801,45 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         public: Option<SocketAddr>,
         local: Vec<SocketAddr>,
     ) -> crate::transport::TickOutput {
+        self.direct_link_probed_with_candidates(session, public, local, Vec::new(), false)
+    }
+
+    /// +ciris — [`Self::direct_link_probed_with_local`], with the ports this
+    /// node predicts its NAT will map toward the peer, sent to the peer to
+    /// punch (see [`wire::MAX_PREDICTED_PORTS`]), and whether its NAT is
+    /// random (`birthday`: the peer is asked to spray, see
+    /// [`wire::MAX_SPRAY_PORTS`]).
+    pub fn direct_link_probed_with_candidates(
+        &mut self,
+        session: &SessionId,
+        public: Option<SocketAddr>,
+        local: Vec<SocketAddr>,
+        predicted: Vec<u16>,
+        birthday: bool,
+    ) -> crate::transport::TickOutput {
         let now_ms = self.transport.clock().now_ms();
         if let Some(link_id) = self.direct_links.link_of_session(session) {
+            // +ciris (fourth review item 6): "b" asks the PEER to spray
+            // toward us, which helps only if this end may hold its birthday
+            // sockets open: our own gate decides whether we say it.
+            // +ciris (review pass 5, item 5): and the cap on concurrent
+            // default-rule escalations: a slot is reserved here, the moment
+            // "b" is promised, and released with the session.
+            let role = self.direct_links.sessions.get(&link_id).map(|s| s.role());
+            let own_gate = match role {
+                Some(role) if birthday => {
+                    let (allowed, by_host) = self.direct_link_escalation(&link_id, role);
+                    allowed && (by_host || self.reserve_default_escalation(link_id))
+                }
+                _ => false,
+            };
+            let birthday = birthday && own_gate;
             let steps = match self.direct_links.sessions.get_mut(&link_id) {
                 Some(s) => match public {
-                    Some(addr) => s.probed_with_local(addr, local, now_ms),
+                    Some(addr) => {
+                        s.set_own_birthday(birthday);
+                        s.probed_with_candidates(addr, local, predicted, now_ms)
+                    }
                     None => s.probe_failed(),
                 },
                 None => Vec::new(),
@@ -603,6 +852,68 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .push_back(DirectLinkJob::Release { session: *session });
         }
         self.process_events_and_actions()
+    }
+
+    /// +ciris — [`Self::direct_link_probed_with_candidates`], with what the
+    /// probe found: emits [`NodeEvent::DirectLinkProbed`] (classes and
+    /// counts, no address) for a session still running, then proceeds as
+    /// that method does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_link_probed_found(
+        &mut self,
+        session: &SessionId,
+        public: Option<SocketAddr>,
+        local: Vec<SocketAddr>,
+        predicted: Vec<u16>,
+        birthday: bool,
+        findings: crate::direct_link::ProbeFindings,
+    ) -> crate::transport::TickOutput {
+        if let Some(link_id) = self.direct_links.link_of_session(session) {
+            self.events.push(NodeEvent::DirectLinkProbed {
+                link_id,
+                mapping: findings.mapping,
+                evidence: findings.evidence,
+                predicted: u8::try_from(predicted.len()).unwrap_or(u8::MAX),
+                birthday,
+                second_observer_answered: findings.second_observer_answered,
+            });
+        }
+        self.direct_link_probed_with_candidates(session, public, local, predicted, birthday)
+    }
+
+    /// +ciris — [`Self::direct_link_punched`], with what this side's punch
+    /// sent, which the attempt's `DirectLinkEstablished` or
+    /// `DirectLinkFailed` then carries.
+    pub fn direct_link_punched_counted(
+        &mut self,
+        session: &SessionId,
+        interface_index: Option<usize>,
+        counts: crate::direct_link::PunchCounts,
+    ) -> crate::transport::TickOutput {
+        self.note_direct_link_punch(session, counts);
+        self.direct_link_punched(session, interface_index)
+    }
+
+    /// +ciris: record what this side's punch for `session` sent, for a punch
+    /// whose interface is still being brought up (the driver calls
+    /// [`Self::direct_link_punched`] once it is live).
+    pub fn note_direct_link_punch(
+        &mut self,
+        session: &SessionId,
+        counts: crate::direct_link::PunchCounts,
+    ) {
+        if let Some(link_id) = self.direct_links.link_of_session(session) {
+            self.direct_links.punch_counts.insert(link_id, counts);
+        }
+    }
+
+    /// The counts the attempt's closing event carries; zero when this side
+    /// did not punch.
+    fn take_punch_counts(&mut self, link_id: &LinkId) -> crate::direct_link::PunchCounts {
+        self.direct_links
+            .punch_counts
+            .remove(link_id)
+            .unwrap_or_default()
     }
 
     /// The driver's punch for `session` finished. `Some(index)` is the direct
@@ -766,10 +1077,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             held.proposed,
             crate::direct_link::DirectLinkOutcome::of_failure(failure),
         );
+        let punch = self.take_punch_counts(&link_id);
         self.events.push(NodeEvent::DirectLinkFailed {
             link_id,
             failure,
             proposed: held.proposed,
+            punch,
         });
         self.schedule_direct_link_retry(link_id, now_ms);
     }
@@ -850,10 +1163,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if recovered {
             self.events.push(NodeEvent::LinkRecovered { link_id });
         }
+        let punch = self.take_punch_counts(&link_id);
         self.events.push(NodeEvent::DirectLinkEstablished {
             link_id,
             interface_index: index,
             proposed,
+            punch,
         });
         // The initiator linked to a destination it can name: ask for it over
         // the new interface, so the owner's announce answer installs a
@@ -896,12 +1211,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         let Signal::Request {
             session,
-            facilitator,
+            // Named by the peer; never probed here (CC 5.4.6).
+            facilitator: _,
             initiator_public,
-            protocol,
+            protocol: _,
             initiator_local,
             commit,
             host_payload,
+            initiator_predicted,
+            initiator_birthday,
+            initiator_nominates,
+            nomination_secret,
         } = signal
         else {
             if self
@@ -912,7 +1232,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             {
                 self.log_direct_link_signal(&link_id, &signal, false);
             }
-            if let Signal::Complete { session, .. } = &signal {
+            if let Signal::Complete { session, mtu } = &signal {
+                self.direct_link_late_complete(link_id, session, *mtu);
                 self.direct_link_nudged(&link_id, session);
             }
             if matches!(
@@ -927,6 +1248,39 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     .saturating_add(FALLBACK_GRACE_MS);
                 self.direct_links.peer_holding.insert(link_id, until);
                 return;
+            }
+            // +ciris (strategy review, the commit race): a REJECT for the
+            // session that already put this link on a direct interface (or
+            // holds its move) means the peer gave the upgrade up after our
+            // COMPLETE reached it, its own wait having run out first. A
+            // direct side honours it: back to the relay, as on a fallback.
+            if let Signal::Reject { session, .. } = &signal {
+                let running = self
+                    .direct_links
+                    .sessions
+                    .get(&link_id)
+                    .is_some_and(|s| s.id() == session);
+                if !running && self.direct_link_peer_aborted(link_id, session, now_ms) {
+                    return;
+                }
+            }
+            // +ciris (diagnostics for the planner): a REJECT's reason and when
+            // it arrived, in ms since the session began; no address.
+            if let (Signal::Reject { reason, .. }, Some(s)) =
+                (&signal, self.direct_links.sessions.get(&link_id))
+            {
+                if signal.session() == s.id() {
+                    crate::tracing::info!(
+                        target: DIRECT_LINK_DIAG_TARGET,
+                        event = "reject",
+                        session = %HexShort(&s.id()[..4]),
+                        reason = *reason,
+                        role = ?s.role(),
+                        phase = ?s.phase(),
+                        since_start_ms = now_ms.saturating_sub(s.started_ms()),
+                        // A REJECT received; no free-text message.
+                    );
+                }
             }
             let steps = match self.direct_links.sessions.get_mut(&link_id) {
                 Some(s) => s.signal(&signal, now_ms),
@@ -1025,12 +1379,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         let request = PendingRequest {
             session,
-            facilitator,
             initiator_public,
             initiator_local,
-            protocol,
             asked_at_ms: now_ms,
             commit,
+            predicted: initiator_predicted,
+            birthday: initiator_birthday,
+            nominate: initiator_nominates,
+            nomination_secret,
         };
         if ask_host {
             // Held: nothing probed, nothing sent, until the host answers.
@@ -1050,8 +1406,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.accept_direct_request(link_id, link_key, request, now_ms);
     }
 
-    /// Answer a peer's REQUEST with the establishment flow: probe the
-    /// facilitator it named, then punch.
+    /// Answer a peer's REQUEST with the establishment flow: probe this
+    /// node's OWN facilitator, then punch.
+    ///
+    /// +ciris (CC 5.4.6): never the facilitator the REQUEST names (`"f"`,
+    /// still written and read for rns-rs): probing a party only the peer
+    /// chose would tell that party this node is reaching the peer. With no
+    /// facilitator of its own the node refuses (REJECT UNSUPPORTED) and the
+    /// link stays relayed.
     fn accept_direct_request(
         &mut self,
         link_id: LinkId,
@@ -1059,30 +1421,59 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         request: PendingRequest,
         now_ms: u64,
     ) {
+        let Some(own) = self.direct_links.config.facilitator else {
+            // +ciris (fourth review item 1): configured but not resolved yet
+            // (startup, a DNS outage) is "not now", which the peer retries;
+            // only none configured is "never".
+            let configured = self.direct_links.config.facilitator_configured;
+            crate::tracing::info!(
+                link = %HexShort(link_id.as_bytes()),
+                session = %HexShort(&request.session),
+                facilitator = if configured { "unresolved" } else { "none" },
+                "direct link: refusing a peer's proposal: no facilitator of our own"
+            );
+            self.send_direct_link_signal(
+                &link_id,
+                &Signal::Reject {
+                    session: request.session,
+                    reason: if configured {
+                        REJECT_BUSY
+                    } else {
+                        wire::REJECT_UNSUPPORTED
+                    },
+                },
+                now_ms,
+            );
+            return;
+        };
         crate::tracing::info!(
             link = %HexShort(link_id.as_bytes()),
             session = %HexShort(&request.session),
+            facilitator = "own",
             "direct link: accepting a peer's proposal"
         );
         // +ciris (leviculum#100): addresses at debug only.
         crate::tracing::debug!(
             session = %HexShort(&request.session),
-            facilitator = %request.facilitator,
             peer = %request.initiator_public,
-            "direct link: the proposal's addresses"
+            "direct link: the proposal's address"
         );
         self.direct_links.last_proposal_ms.insert(link_id, now_ms);
         let token = wire::punch_token(&link_key, &request.session);
         let (mut session, steps) = Session::respond(
             request.session,
             token,
-            request.facilitator,
+            own,
             request.initiator_public,
             request.initiator_local,
-            request.protocol,
+            self.direct_links.config.protocol,
             now_ms,
         );
         session.set_commit(request.commit);
+        session.set_nominate(request.nominate);
+        session.set_nomination_secret(request.nomination_secret);
+        session.set_peer_predicted(request.predicted);
+        session.set_peer_birthday(request.birthday);
         self.direct_links.sessions.insert(link_id, session);
         self.apply_direct_link_steps(link_id, steps, now_ms);
     }
@@ -1218,9 +1609,52 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         protocol,
                     });
                 }
-                Step::Punch { peer, alternates } => {
+                Step::Punch {
+                    peer,
+                    alternates,
+                    predicted,
+                    spray,
+                    escalated_window,
+                    nomination,
+                } => {
+                    // +ciris (third review, the gate): every escalated send
+                    // (knocks to predicted ports, the spray, birthday sockets)
+                    // goes to an IP the peer reported, so it is decided by
+                    // trust in the peer, not by how this node answers.
+                    let (allowed, by_host) = self.direct_link_escalation(&link_id, session.role());
+                    // +ciris (fourth review): escalations on the default rule
+                    // alone are capped at once; a host's yes is not. A
+                    // capped punch runs plain.
+                    let escalate = if allowed && !by_host {
+                        if self.reserve_default_escalation(link_id) {
+                            true
+                        } else {
+                            let d = &self.direct_links.default_escalating;
+                            crate::tracing::info!(
+                                target: DIRECT_LINK_DIAG_TARGET,
+                                event = "escalation_capped",
+                                session = %HexShort(&session_id[..4]),
+                                running = d.len(),
+                                // The punch runs plain; no free-text message.
+                            );
+                            false
+                        }
+                    } else {
+                        allowed
+                    };
+                    let Some(session) = self.direct_links.sessions.get(&link_id) else {
+                        return;
+                    };
+                    let spray = spray && escalate;
+                    let predicted = if escalate { predicted } else { Vec::new() };
                     let token = *session.token();
                     let fast_liveness = session.commit();
+                    let nomination_secret = session.nomination_secret();
+                    let peer_identity = self
+                        .links
+                        .get(&link_id)
+                        .and_then(|l| l.remote_identity())
+                        .map(|id| *id.hash());
                     // READY reaches the initiator one relay trip after the
                     // responder sent it; the responder waits that long.
                     let start_delay_ms = if session.role() == Role::Responder {
@@ -1235,9 +1669,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         session: session_id,
                         peer,
                         alternates,
+                        predicted,
+                        escalate,
+                        link: *link_id.as_bytes(),
+                        peer_identity,
                         token,
                         start_delay_ms,
                         fast_liveness,
+                        spray,
+                        escalated_window,
+                        nomination,
+                        nomination_secret,
                     });
                 }
                 // The attach already happened in `direct_link_punched`,
@@ -1282,6 +1724,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let Some(session) = self.direct_links.sessions.remove(&link_id) else {
             return;
         };
+        self.direct_links.default_escalating.remove(&link_id);
+        // +ciris (review pass 5, item 1): a commit wait that ran out after
+        // this side's COMPLETE: the peer's may still come (see
+        // direct_link_late_complete).
+        if failure == Some(Failure::Timeout) && session.phase() == Phase::Committing {
+            self.direct_links
+                .committing_aborted
+                .insert(link_id, (*session.id(), session.own_complete_mtu()));
+        } else {
+            self.direct_links.committing_aborted.remove(&link_id);
+        }
         // Its signals still waiting on the channel would outlive it: a
         // REQUEST sent after the initiator gave up starts the peer on a
         // session nobody holds (Codex review on #74).
@@ -1327,10 +1780,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 session.role() == Role::Initiator,
                 crate::direct_link::DirectLinkOutcome::of_failure(failure),
             );
+            let punch = self.take_punch_counts(&link_id);
             self.events.push(NodeEvent::DirectLinkFailed {
                 link_id,
                 failure,
                 proposed: session.role() == Role::Initiator,
+                punch,
             });
             // Beaten in a crossing, the REQUEST that won is on its way or
             // here, and the cooldown of the proposal that lost must not
@@ -1339,9 +1794,21 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 self.direct_links.last_proposal_ms.remove(&link_id);
             }
             if session.role() == Role::Initiator {
-                if matches!(failure, Failure::Rejected(r) if r != REJECT_BUSY) {
+                if failure == Failure::Rejected(wire::REJECT_UNSUPPORTED) {
+                    // +ciris (fourth review item 1): the peer has no
+                    // facilitator today; it may gain one, so ask again
+                    // rarely rather than never.
+                    let now_ms = self.transport.clock().now_ms();
+                    self.schedule_direct_link_retry_after(link_id, now_ms, UNSUPPORTED_RETRY_MS);
+                } else if matches!(
+                    failure,
+                    Failure::Rejected(r) if r != REJECT_BUSY && r != wire::REJECT_PUNCH_FAILED
+                ) {
                     // The peer said no; asking again changes nothing. BUSY
-                    // is not a no: it says "not now".
+                    // is not a no: it says "not now". +ciris (strategy model):
+                    // nor is PUNCH_FAILED, the peer's verdict on a miss: it
+                    // and this side's own PunchFailed are one miss, whichever
+                    // lands first, and a miss is retried.
                     self.direct_links.retries.remove(&link_id);
                 } else {
                     let now_ms = self.transport.clock().now_ms();
@@ -1598,6 +2065,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .map(alloc::vec::Vec::capacity)
                 .sum::<usize>()
             + hc::btree_map_bytes(&d.pending)
+            + hc::btree_map_bytes(&d.escalation_trust)
+            + hc::btree_set_bytes(&d.default_escalating)
+            + hc::btree_map_bytes(&d.committing_aborted)
             + hc::btree_map_bytes(&d.outbox)
             + outbox
             + hc::vec_deque_bytes(&d.jobs)
@@ -1621,6 +2091,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             });
         }
         self.direct_links.last_proposal_ms.remove(link_id);
+        self.direct_links.escalation_trust.remove(link_id);
+        self.direct_links.default_escalating.remove(link_id);
+        self.direct_links.punch_counts.remove(link_id);
+        self.direct_links.committing_aborted.remove(link_id);
         self.direct_links.peer_holding.remove(link_id);
         self.direct_links.mtu_before_move.remove(link_id);
         self.direct_links.retries.remove(link_id);
@@ -1920,6 +2394,70 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.release_direct_attachment(index, attachment, "peer nudged over the relay", true);
     }
 
+    /// +ciris (review pass 5, item 1): the peer's COMPLETE for a session whose
+    /// commit wait already ran out here. This side sent its own COMPLETE
+    /// before giving up, so now both are held: the peer moved (or holds its
+    /// move) and lowered its MTU, and this side lowers to match, keeping what
+    /// it had for resources the peer cut before (`mtu_before_move`). The
+    /// signals ride the link's ordered, reliable channel, so the COMPLETE
+    /// arrives while the link lives; if the link dies first there is nothing
+    /// to reconcile.
+    fn direct_link_late_complete(
+        &mut self,
+        link_id: LinkId,
+        session: &SessionId,
+        peer_mtu: Option<u32>,
+    ) {
+        let Some(&(aborted, own_mtu)) = self.direct_links.committing_aborted.get(&link_id) else {
+            return;
+        };
+        if &aborted != session {
+            return;
+        }
+        self.direct_links.committing_aborted.remove(&link_id);
+        // +ciris (leviculum#107): the MTU both COMPLETEs agree, as the
+        // session would have moved at.
+        let mtu = crate::direct_link::session::agreed_move_mtu(own_mtu, peer_mtu);
+        if let Some(link) = self.links.get_mut(&link_id) {
+            self.direct_links.lower_for_move(link_id, link, mtu);
+            crate::tracing::info!(
+                link = %HexShort(link_id.as_bytes()),
+                session = %HexShort(session),
+                "direct link: the peer's late COMPLETE; lowering the MTU to match its move"
+            );
+        }
+    }
+
+    /// +ciris (strategy review): the peer's REJECT for `session`, which this
+    /// side already completed: leave its direct interface, or give its held
+    /// move up. Whether anything was left.
+    fn direct_link_peer_aborted(
+        &mut self,
+        link_id: LinkId,
+        session: &SessionId,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(held) = self.direct_links.deferred.get(&link_id).copied() {
+            if &held.session == session {
+                self.direct_links.deferred.remove(&link_id);
+                self.give_up_held_move(link_id, held, Failure::PeerFellBack, true, now_ms);
+                return true;
+            }
+        }
+        let Some(index) = self.direct_links.interface_of_link(&link_id) else {
+            return false;
+        };
+        match self.direct_links.attached.get(&index) {
+            Some(a) if &a.session == session => {}
+            _ => return false,
+        }
+        let Some(attachment) = self.direct_links.attached.remove(&index) else {
+            return false;
+        };
+        self.release_direct_attachment(index, attachment, "the peer gave the upgrade up", true);
+        true
+    }
+
     /// The link went stale while on a direct interface: the direct path has
     /// stopped carrying the peer's traffic, at least toward this node. Fall
     /// back now rather than when the interface's own silence timer expires;
@@ -1949,10 +2487,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.pending.clear();
         let sessions = core::mem::take(&mut self.direct_links.sessions);
         for (link_id, session) in sessions {
+            let punch = self.take_punch_counts(&link_id);
             self.events.push(NodeEvent::DirectLinkFailed {
                 link_id,
                 failure: Failure::Timeout,
                 proposed: session.role() == Role::Initiator,
+                punch,
             });
         }
         // Each direct interface of the previous run is gone: take it down the
