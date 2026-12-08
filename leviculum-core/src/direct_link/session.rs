@@ -69,6 +69,70 @@ pub const PUNCH_WINDOW_MS: u64 = 10_000;
 /// keys, so neither gives up while the other still sprays.
 pub const ESCALATED_PUNCH_WINDOW_MS: u64 = 13_000;
 
+/// +ciris (gap 1): the longest a reversal listener holds its own punch
+/// back. `Strategy.tla`'s `Stop` for `rev` is `max(600 ms, 2 x relay RTT)`;
+/// the node computes it from the link's RTT and caps it here, so a slow
+/// relay never eats the plain punch's window (10 s) that follows.
+pub const REVERSAL_HOLD_MAX_MS: u64 = 3_000;
+/// +ciris (gap 1): `Stop`'s floor (`Strategy.tla`, STRATEGY.md section 5).
+pub const REVERSAL_HOLD_MIN_MS: u64 = 600;
+
+/// +ciris (gap 1): connection reversal (RFC 5128 section 3.2; STRATEGY.md
+/// row R3b). When one end is reachable (its router mapped the session
+/// socket, or it sits on no NAT) the other dials it, and the reachable end
+/// answers rather than punching blind. Both ends derive the same answer from
+/// REQUEST and READY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reversal {
+    /// Both punch, as before: neither end is reachable, or one end does
+    /// not understand reversal (`"w"`).
+    #[default]
+    None,
+    /// The peer is reachable: punch it (its reachable address first) as
+    /// usual. This side's own NAT opens on the way out.
+    Dial,
+    /// This side is reachable: answer every punch heard, and punch only the
+    /// sources heard from, until the hold runs out. Then punch as usual
+    /// (row R4, plain), so a mapping the router accepted but never honoured
+    /// costs at most the hold.
+    Listen,
+}
+
+impl Reversal {
+    /// The rule both ends apply. Reachable on one side only: that side
+    /// listens. Reachable on both: the initiator dials (RFC 8445's
+    /// controlling agent), the responder listens. Either end without `"w"`,
+    /// or neither reachable: no reversal.
+    #[must_use]
+    pub fn decide(
+        role: Role,
+        own_reachable: bool,
+        peer_reachable: bool,
+        both_reverse: bool,
+    ) -> Self {
+        if !both_reverse {
+            return Reversal::None;
+        }
+        match (own_reachable, peer_reachable) {
+            (true, false) => Reversal::Listen,
+            (false, true) => Reversal::Dial,
+            (true, true) if role == Role::Initiator => Reversal::Dial,
+            (true, true) => Reversal::Listen,
+            (false, false) => Reversal::None,
+        }
+    }
+
+    /// Stable lowercase name, for counters and log fields.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Reversal::None => "none",
+            Reversal::Dial => "dial",
+            Reversal::Listen => "listen",
+        }
+    }
+}
+
 /// Which end of the upgrade this node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -210,6 +274,12 @@ pub enum Step {
         /// on the nomination (the responder). `None`: each side settles on
         /// its own first proven pair, as rns-rs does.
         nomination: Option<Role>,
+        /// +ciris (gap 1): the peer's reachable address (`"e"`), when it
+        /// sent one; also in `alternates` (first), and named here so the
+        /// driver can tell a path that settled on it.
+        peer_reachable: Option<SocketAddr>,
+        /// +ciris (gap 1): connection reversal, as both ends derived it.
+        reversal: Reversal,
     },
     /// The direct path is up.
     Established,
@@ -267,6 +337,13 @@ pub struct Session {
     /// +ciris (pair agreement): the nomination secret, the initiator's own
     /// or the one its REQUEST carried; nomination needs it.
     nomination_secret: Option<super::wire::NominationSecret>,
+    /// +ciris (gap 1): where this node's session socket is reachable (a
+    /// router mapping, or no NAT), told to the peer as `"e"`.
+    own_reachable: Option<SocketAddr>,
+    /// +ciris (gap 1): the peer's `"e"`.
+    peer_reachable: Option<SocketAddr>,
+    /// +ciris (gap 1): the peer sent `"w"`.
+    peer_reverses: bool,
 }
 
 impl Session {
@@ -301,6 +378,9 @@ impl Session {
             own_predicted: false,
             nominate: true,
             nomination_secret: None,
+            own_reachable: None,
+            peer_reachable: None,
+            peer_reverses: false,
         };
         let steps = alloc::vec![Step::Probe {
             server: facilitator,
@@ -348,6 +428,9 @@ impl Session {
             // Agreed only if the REQUEST offered it: see `set_nominate`.
             nominate: false,
             nomination_secret: None,
+            own_reachable: None,
+            peer_reachable: None,
+            peer_reverses: false,
         };
         let steps = alloc::vec![
             Step::Send(Signal::Accept { session: id }),
@@ -462,6 +545,45 @@ impl Session {
             .truncate(super::wire::MAX_PREDICTED_PORTS);
     }
 
+    /// +ciris (gap 1): where this node's session socket is reachable from
+    /// anywhere (its router's mapping of it, or its own address on no NAT),
+    /// as the driver found it while probing. Sent as `"e"` in REQUEST or
+    /// READY. Set before the probe answers; `None` (the default, and always
+    /// while the host has punch port mapping off) sends nothing.
+    pub fn set_own_reachable(&mut self, reachable: Option<SocketAddr>) {
+        self.own_reachable = reachable;
+    }
+
+    /// +ciris (gap 1): the initiator's `"e"` and `"w"`, from its REQUEST (a
+    /// responder only; READY carries the responder's to the initiator).
+    pub fn set_peer_reachable(&mut self, reachable: Option<SocketAddr>, reverses: bool) {
+        self.peer_reachable = reachable;
+        self.peer_reverses = reverses;
+    }
+
+    /// +ciris (gap 1): this session's reversal, as both ends derive it
+    /// (meaningful once both REQUEST and READY are known).
+    pub fn reversal(&self) -> Reversal {
+        Reversal::decide(
+            self.role,
+            self.own_reachable.is_some(),
+            self.peer_reachable.is_some(),
+            self.peer_reverses,
+        )
+    }
+
+    /// +ciris (gap 1): the alternates, with the peer's reachable address in
+    /// front (deduplicated against the public address and the rest).
+    fn with_reachable(&self, peer: SocketAddr, mut alternates: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        if let Some(m) = self.peer_reachable {
+            alternates.retain(|a| *a != m);
+            if m != peer {
+                alternates.insert(0, m);
+            }
+        }
+        alternates
+    }
+
     /// +ciris (leviculum#96): this node's own proposal has not reached the
     /// punch, so a REQUEST arriving now crossed it.
     pub fn is_crossable(&self) -> bool {
@@ -555,6 +677,8 @@ impl Session {
                     initiator_birthday: self.own_birthday,
                     initiator_nominates: self.nominate(),
                     nomination_secret: self.nomination_secret(),
+                    initiator_reachable: self.own_reachable,
+                    initiator_reverses: true,
                 })]
             }
             Role::Responder => {
@@ -565,6 +689,7 @@ impl Session {
                 self.enter(Phase::Punching, now_ms);
                 let alternates = same_nat_alternates(public, peer, &self.peer_local);
                 let knock = predicted_targets(&alternates, peer, &self.peer_predicted);
+                let alternates = self.with_reachable(peer, alternates);
                 alloc::vec![
                     Step::Send(Signal::Ready {
                         session: self.id,
@@ -575,6 +700,8 @@ impl Session {
                         responder_birthday: self.own_birthday,
                         responder_nominated: self.nominate(),
                         responder_holds_secret: self.nominate(),
+                        responder_reachable: self.own_reachable,
+                        responder_reverses: true,
                     }),
                     Step::Punch {
                         peer,
@@ -583,6 +710,8 @@ impl Session {
                         spray: self.peer_birthday,
                         escalated_window: self.escalated_window(),
                         nomination: self.nomination(),
+                        peer_reachable: self.peer_reachable,
+                        reversal: self.reversal(),
                     },
                 ]
             }
@@ -643,6 +772,8 @@ impl Session {
                     responder_birthday,
                     responder_nominated,
                     responder_holds_secret,
+                    responder_reachable,
+                    responder_reverses,
                     ..
                 },
             ) => {
@@ -665,6 +796,9 @@ impl Session {
                 let predicted =
                     predicted_targets(&alternates, *responder_public, &self.peer_predicted);
                 self.peer_birthday = *responder_birthday;
+                self.peer_reachable = *responder_reachable;
+                self.peer_reverses = *responder_reverses;
+                let alternates = self.with_reachable(*responder_public, alternates);
                 alloc::vec![Step::Punch {
                     peer: *responder_public,
                     alternates,
@@ -672,6 +806,8 @@ impl Session {
                     spray: self.peer_birthday,
                     escalated_window: self.escalated_window(),
                     nomination: self.nomination(),
+                    peer_reachable: self.peer_reachable,
+                    reversal: self.reversal(),
                 }]
             }
             // +ciris (leviculum#89): the peer's half of the two-sided commit.
@@ -883,6 +1019,8 @@ mod tests {
             initiator_birthday: _,
             initiator_nominates: _,
             nomination_secret: _,
+            initiator_reachable: _,
+            initiator_reverses: _,
         } = request_from(&steps).clone()
         else {
             unreachable!()
@@ -919,6 +1057,8 @@ mod tests {
                 predicted: Vec::new(),
                 escalated_window: false,
                 nomination: None,
+                peer_reachable: None,
+                reversal: Reversal::None,
             }
         );
 
@@ -932,6 +1072,8 @@ mod tests {
                 predicted: Vec::new(),
                 escalated_window: false,
                 nomination: None,
+                peer_reachable: None,
+                reversal: Reversal::None,
             }]
         );
         assert_eq!(a.peer_public(), Some(b_pub()));
@@ -1039,6 +1181,8 @@ mod tests {
             initiator_birthday: _,
             initiator_nominates: _,
             nomination_secret: _,
+            initiator_reachable: _,
+            initiator_reverses: _,
         } = request_from(&steps).clone()
         else {
             unreachable!()
@@ -1068,6 +1212,8 @@ mod tests {
                 predicted: Vec::new(),
                 escalated_window: false,
                 nomination: None,
+                peer_reachable: None,
+                reversal: Reversal::None,
             },
             "B punches A's public address and A's host candidate"
         );
@@ -1081,6 +1227,8 @@ mod tests {
                 predicted: Vec::new(),
                 escalated_window: false,
                 nomination: None,
+                peer_reachable: None,
+                reversal: Reversal::None,
             }],
             "A punches B's public address and B's host candidate"
         );
@@ -1422,6 +1570,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         a.signal(&ready, 3);
         assert_eq!(a.phase(), Phase::Punching);
@@ -1463,6 +1613,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         assert!(a.signal(&ready, 2).is_empty());
         assert_eq!(a.phase(), Phase::Proposing);
@@ -1508,5 +1660,160 @@ mod tests {
             Session::respond(ID, TOKEN, t(), a_pub(), Vec::new(), ProbeProtocol::Rnsp, 0);
         b.probed(b_pub(), 1);
         assert_eq!(b.punched(false, 2), [Step::Failed(Failure::PunchFailed)]);
+    }
+
+    // +ciris (gap 1): punch port mapping and connection reversal.
+
+    fn mapped_a() -> SocketAddr {
+        "198.51.100.1:41000".parse().unwrap()
+    }
+
+    fn punch_of(steps: &[Step]) -> (Vec<SocketAddr>, Option<SocketAddr>, Reversal) {
+        steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Punch {
+                    alternates,
+                    peer_reachable,
+                    reversal,
+                    ..
+                } => Some((alternates.clone(), *peer_reachable, *reversal)),
+                _ => None,
+            })
+            .expect("a Punch")
+    }
+
+    /// One end's punch: alternates, the peer's reachable address, reversal.
+    type PunchOf = (Vec<SocketAddr>, Option<SocketAddr>, Reversal);
+
+    /// Both ends run a full exchange; `a_reach` / `b_reach` are what each
+    /// one's driver found. Returns (A's punch, B's punch).
+    fn exchange(a_reach: Option<SocketAddr>, b_reach: Option<SocketAddr>) -> (PunchOf, PunchOf) {
+        let (mut a, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        a.set_own_reachable(a_reach);
+        let req = a.probed(a_pub(), 10);
+        let Signal::Request {
+            initiator_reachable,
+            initiator_reverses,
+            initiator_public,
+            initiator_local,
+            ..
+        } = request_from(&req).clone()
+        else {
+            unreachable!()
+        };
+        assert_eq!(initiator_reachable, a_reach);
+        assert!(
+            initiator_reverses,
+            "this build always says it understands reversal"
+        );
+        let (mut b, accept) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            initiator_public,
+            initiator_local,
+            ProbeProtocol::Rnsp,
+            20,
+        );
+        b.set_peer_reachable(initiator_reachable, initiator_reverses);
+        b.set_own_reachable(b_reach);
+        deliver(&accept, &mut a, 30);
+        let b_steps = b.probed(b_pub(), 40);
+        let a_steps = deliver(&b_steps, &mut a, 50);
+        (punch_of(&a_steps), punch_of(&b_steps))
+    }
+
+    #[test]
+    fn reversal_follows_who_is_reachable() {
+        use Reversal::*;
+        // (own reachable, peer reachable) -> (initiator, responder)
+        assert_eq!(Reversal::decide(Role::Initiator, true, false, true), Listen);
+        assert_eq!(Reversal::decide(Role::Responder, false, true, true), Dial);
+        assert_eq!(Reversal::decide(Role::Initiator, false, true, true), Dial);
+        assert_eq!(Reversal::decide(Role::Responder, true, false, true), Listen);
+        // Both reachable: the initiator (controlling) dials.
+        assert_eq!(Reversal::decide(Role::Initiator, true, true, true), Dial);
+        assert_eq!(Reversal::decide(Role::Responder, true, true, true), Listen);
+        // Neither, or a peer without "w": plain.
+        assert_eq!(Reversal::decide(Role::Initiator, false, false, true), None);
+        assert_eq!(Reversal::decide(Role::Initiator, true, false, false), None);
+        assert_eq!(Reversal::decide(Role::Responder, false, true, false), None);
+    }
+
+    #[test]
+    fn a_mapped_initiator_listens_and_the_responder_dials_its_mapping_first() {
+        let ((_, a_peer_reach, a_rev), (b_alts, b_peer_reach, b_rev)) =
+            exchange(Some(mapped_a()), None);
+        assert_eq!((a_rev, b_rev), (Reversal::Listen, Reversal::Dial));
+        assert_eq!(a_peer_reach, None);
+        assert_eq!(b_peer_reach, Some(mapped_a()));
+        assert_eq!(
+            b_alts.first(),
+            Some(&mapped_a()),
+            "the mapping is punched first"
+        );
+    }
+
+    #[test]
+    fn a_mapped_responder_listens_and_the_initiator_dials() {
+        let mapped_b: SocketAddr = "192.0.2.9:42000".parse().unwrap();
+        let ((a_alts, a_peer_reach, a_rev), (_, _, b_rev)) = exchange(None, Some(mapped_b));
+        assert_eq!((a_rev, b_rev), (Reversal::Dial, Reversal::Listen));
+        assert_eq!(a_peer_reach, Some(mapped_b));
+        assert_eq!(a_alts.first(), Some(&mapped_b));
+    }
+
+    #[test]
+    fn both_mapped_the_initiator_dials_and_both_punch_the_mappings() {
+        let mapped_b: SocketAddr = "192.0.2.9:42000".parse().unwrap();
+        let ((a_alts, _, a_rev), (b_alts, _, b_rev)) = exchange(Some(mapped_a()), Some(mapped_b));
+        assert_eq!((a_rev, b_rev), (Reversal::Dial, Reversal::Listen));
+        assert_eq!(a_alts.first(), Some(&mapped_b));
+        assert_eq!(b_alts.first(), Some(&mapped_a()));
+    }
+
+    #[test]
+    fn nobody_mapped_is_the_old_punch() {
+        let ((a_alts, a_reach, a_rev), (b_alts, b_reach, b_rev)) = exchange(None, None);
+        assert_eq!((a_rev, b_rev), (Reversal::None, Reversal::None));
+        assert_eq!((a_reach, b_reach), (None, None));
+        assert!(a_alts.is_empty() && b_alts.is_empty());
+    }
+
+    #[test]
+    fn a_reachable_address_equal_to_the_public_one_is_not_punched_twice() {
+        // No NAT, or an EIM router that kept the port: "e" is the public
+        // address itself.
+        let ((_, _, _), (b_alts, b_reach, b_rev)) = exchange(Some(a_pub()), None);
+        assert_eq!(b_reach, Some(a_pub()));
+        assert_eq!(b_rev, Reversal::Dial);
+        assert!(!b_alts.contains(&a_pub()));
+    }
+
+    #[test]
+    fn a_peer_without_w_gets_no_reversal_but_its_mapping_is_still_punched() {
+        // An initiator from an older build: no "e", no "w". The responder,
+        // mapped, must not hold back: the old peer punches only its public
+        // address.
+        let (mut b, _) =
+            Session::respond(ID, TOKEN, t(), a_pub(), Vec::new(), ProbeProtocol::Rnsp, 0);
+        b.set_peer_reachable(None, false);
+        b.set_own_reachable(Some("192.0.2.9:42000".parse().unwrap()));
+        let steps = b.probed(b_pub(), 5);
+        let (_, _, rev) = punch_of(&steps);
+        assert_eq!(rev, Reversal::None);
+        // Its READY still carries "m" (an old peer skips it).
+        let ready = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Send(Signal::Ready {
+                    responder_reachable,
+                    ..
+                }) => Some(*responder_reachable),
+                _ => None,
+            })
+            .unwrap();
+        assert!(ready.is_some());
     }
 }

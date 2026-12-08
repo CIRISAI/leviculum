@@ -263,11 +263,34 @@ pub enum DirectLinkJob {
         /// +ciris (pair agreement): the secret a nomination proves, with
         /// `nomination`.
         nomination_secret: Option<wire::NominationSecret>,
+        /// +ciris (gap 1): the peer's reachable address (`"e"`), also the
+        /// first of `alternates`; see [`crate::direct_link::Step::Punch`].
+        peer_reachable: Option<SocketAddr>,
+        /// +ciris (gap 1): connection reversal, as both ends derived it.
+        reversal: crate::direct_link::Reversal,
+        /// +ciris (gap 1): with [`crate::direct_link::Reversal::Listen`],
+        /// how long this side punches only the sources it heard from before
+        /// it punches as usual: `Strategy.tla`'s `Stop` for `rev`,
+        /// `max(600 ms, 2 x relay RTT)`, capped at
+        /// [`crate::direct_link::session::REVERSAL_HOLD_MAX_MS`]. Zero
+        /// otherwise.
+        reversal_hold_ms: u64,
     },
     /// The session is over: drop its socket and any task still running.
     Release { session: SessionId },
     /// The link a direct interface served is gone: tear the interface down.
     CloseInterface { interface_index: usize },
+}
+
+/// +ciris (gap 1): a reversal listener's hold, `Strategy.tla`'s `Stop` for
+/// `rev`: `max(600 ms, 2 x relay RTT)`, capped so the plain punch that
+/// follows keeps most of its window. No RTT measured yet: the floor.
+#[must_use]
+pub(crate) fn reversal_hold_ms(rtt_us: Option<u64>) -> u64 {
+    use crate::direct_link::session::{REVERSAL_HOLD_MAX_MS, REVERSAL_HOLD_MIN_MS};
+    rtt_us
+        .map_or(0, |us| us.saturating_mul(2) / 1_000)
+        .clamp(REVERSAL_HOLD_MIN_MS, REVERSAL_HOLD_MAX_MS)
 }
 
 /// +ciris (leviculum#96): `wait_ms` plus up to a quarter of it, taken from
@@ -306,6 +329,10 @@ struct PendingRequest {
     nominate: bool,
     /// +ciris (pair agreement): and its secret.
     nomination_secret: Option<wire::NominationSecret>,
+    /// +ciris (gap 1): the initiator's reachable address (`"e"`).
+    reachable: Option<SocketAddr>,
+    /// +ciris (gap 1): the initiator understands reversal (`"w"`).
+    reverses: bool,
 }
 
 /// +ciris: a link this node proposed on, for proposing again.
@@ -854,6 +881,26 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.process_events_and_actions()
     }
 
+    /// +ciris (gap 1): where `session`'s socket is reachable from anywhere
+    /// (its router's mapping, or its own address on no NAT), as the driver
+    /// found it while probing. Call it before
+    /// [`Self::direct_link_probed_found`] (or its siblings): the REQUEST or
+    /// READY they send carries it as `"e"`. A session that ended meanwhile
+    /// is ignored.
+    pub fn note_direct_link_reachable(
+        &mut self,
+        session: &SessionId,
+        reachable: Option<SocketAddr>,
+    ) {
+        if let Some(link_id) = self.direct_links.link_of_session(session) {
+            if let Some(s) = self.direct_links.sessions.get_mut(&link_id) {
+                if s.id() == session {
+                    s.set_own_reachable(reachable);
+                }
+            }
+        }
+    }
+
     /// +ciris — [`Self::direct_link_probed_with_candidates`], with what the
     /// probe found: emits [`NodeEvent::DirectLinkProbed`] (classes and
     /// counts, no address) for a session still running, then proceeds as
@@ -1225,6 +1272,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             initiator_birthday,
             initiator_nominates,
             nomination_secret,
+            initiator_reachable,
+            initiator_reverses,
         } = signal
         else {
             if self
@@ -1390,6 +1439,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             birthday: initiator_birthday,
             nominate: initiator_nominates,
             nomination_secret,
+            reachable: initiator_reachable,
+            reverses: initiator_reverses,
         };
         if ask_host {
             // Held: nothing probed, nothing sent, until the host answers.
@@ -1477,6 +1528,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         session.set_nomination_secret(request.nomination_secret);
         session.set_peer_predicted(request.predicted);
         session.set_peer_birthday(request.birthday);
+        session.set_peer_reachable(request.reachable, request.reverses);
         self.direct_links.sessions.insert(link_id, session);
         self.apply_direct_link_steps(link_id, steps, now_ms);
     }
@@ -1619,6 +1671,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     spray,
                     escalated_window,
                     nomination,
+                    peer_reachable,
+                    reversal,
                 } => {
                     // +ciris (third review, the gate): every escalated send
                     // (knocks to predicted ports, the spray, birthday sockets)
@@ -1660,11 +1714,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         .map(|id| *id.hash());
                     // READY reaches the initiator one relay trip after the
                     // responder sent it; the responder waits that long.
-                    let start_delay_ms = if session.role() == Role::Responder {
-                        self.links
-                            .get(&link_id)
-                            .and_then(|l| l.rtt_us())
-                            .map_or(0, |us| (us / 2_000).min(RESPONDER_START_DELAY_MAX_MS))
+                    let rtt_us = self.links.get(&link_id).and_then(|l| l.rtt_us());
+                    // +ciris (gap 1): a listener answers at once, so it never
+                    // waits out the READY's trip; it holds its own punches.
+                    let start_delay_ms = if session.role() == Role::Responder
+                        && reversal != crate::direct_link::Reversal::Listen
+                    {
+                        rtt_us.map_or(0, |us| (us / 2_000).min(RESPONDER_START_DELAY_MAX_MS))
+                    } else {
+                        0
+                    };
+                    let reversal_hold_ms = if reversal == crate::direct_link::Reversal::Listen {
+                        reversal_hold_ms(rtt_us)
                     } else {
                         0
                     };
@@ -1683,6 +1744,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         escalated_window,
                         nomination,
                         nomination_secret,
+                        peer_reachable,
+                        reversal,
+                        reversal_hold_ms,
                     });
                 }
                 // The attach already happened in `direct_link_punched`,

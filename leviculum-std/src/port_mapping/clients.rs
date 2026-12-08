@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crab_nat::{natpmp, pcp, GatewayAddress, InternetProtocol, PortMappingOptions, TimeoutConfig};
@@ -307,6 +307,29 @@ pub(crate) struct UpnpClient {
     /// External ports of our own stale mappings found at start, to ask for
     /// again so a crash-restart keeps its external port.
     reclaimed: Mutex<HashMap<(MappingProtocol, u16), u16>>,
+    /// +ciris (gap 1): set on a client that maps direct-link session
+    /// sockets rather than listeners. Its descriptions carry `dl:`, and its
+    /// reclaim deletes every `dl:` mapping of this host once per process and
+    /// gateway (a session mapping never outlives its run).
+    session: Option<Arc<ReclaimOnce>>,
+}
+
+/// +ciris (gap 1): whether the session-mapping reclaim already ran, shared
+/// by every session client a runtime builds, and what it removed.
+#[derive(Debug, Default)]
+pub(crate) struct ReclaimOnce {
+    done: Mutex<Vec<IpAddr>>,
+    removed: Arc<super::session::ReclaimCount>,
+}
+
+impl ReclaimOnce {
+    /// Counting into `removed` (the runtime's counters).
+    pub(crate) fn new(removed: Arc<super::session::ReclaimCount>) -> Self {
+        ReclaimOnce {
+            done: Mutex::default(),
+            removed,
+        }
+    }
 }
 
 fn igd_proto(p: MappingProtocol) -> PortMappingProtocol {
@@ -333,16 +356,34 @@ impl UpnpClient {
             tag,
             ours,
             reclaimed: Mutex::new(HashMap::new()),
+            session: None,
+        }
+    }
+
+    /// +ciris (gap 1): a client for direct-link session sockets, whose
+    /// mappings are tagged `dl:` and reclaimed through `reclaim`.
+    pub(crate) fn for_sessions(
+        local_ip: Ipv4Addr,
+        ssdp: SocketAddr,
+        tag: String,
+        reclaim: Arc<ReclaimOnce>,
+    ) -> Self {
+        UpnpClient {
+            session: Some(reclaim),
+            ..UpnpClient::new(local_ip, ssdp, tag, Vec::new())
         }
     }
 
     /// `leviculum:<tag>:<proto>/<internal port>`: stable across runs, and
     /// free of any RNS identity or destination hash (the table is readable
-    /// from the whole LAN).
+    /// from the whole LAN). +ciris (gap 1): a session socket's mapping is
+    /// `leviculum:<tag>:dl:<proto>/<internal port>`, so neither reclaim
+    /// touches the other's.
     fn description(&self, protocol: MappingProtocol, internal_port: u16) -> String {
         format!(
-            "leviculum:{}:{}/{internal_port}",
+            "leviculum:{}:{}{}/{internal_port}",
             self.tag,
+            if self.session.is_some() { "dl:" } else { "" },
             protocol.as_str()
         )
     }
@@ -358,7 +399,11 @@ impl UpnpClient {
     /// re-adds the same external port for the same client and so replaces
     /// the stale entry on most IGDs.
     async fn reclaim(&self, gw: &Gateway<Tokio>) {
+        if let Some(once) = &self.session {
+            return self.reclaim_sessions(gw, once).await;
+        }
         let prefix = format!("leviculum:{}:", self.tag);
+        let session_prefix = format!("leviculum:{}:dl:", self.tag);
         let mut found: Vec<(MappingProtocol, u16, u16)> = Vec::new();
         let listing = async {
             for index in 0..RECLAIM_MAX_ENTRIES {
@@ -384,6 +429,7 @@ impl UpnpClient {
                     .parse::<IpAddr>()
                     .is_ok_and(|ip| ip == IpAddr::V4(self.local_ip));
                 if entry.port_mapping_description.starts_with(&prefix)
+                    && !entry.port_mapping_description.starts_with(&session_prefix)
                     && client_is_us
                     && self.ours.contains(&(protocol, entry.internal_port))
                 {
@@ -424,6 +470,70 @@ impl UpnpClient {
              {reused} reused, {removed} removed"
         );
         *self.reclaimed.lock_recover() = reclaimed;
+    }
+
+    /// +ciris (gap 1): delete this node's session mappings left in the
+    /// router's table by a run that did not stop cleanly. Runs once per
+    /// process and gateway, before the first session mapping is made, so
+    /// everything it finds is stale. A mapping is ours only when its
+    /// description carries our session prefix and its internal client is
+    /// this host's LAN address; nothing else, the listener mappings and
+    /// another leviculum node's included, is touched.
+    async fn reclaim_sessions(&self, gw: &Gateway<Tokio>, once: &ReclaimOnce) {
+        {
+            let mut done = once.done.lock_recover();
+            if done.contains(&gw.addr.ip()) {
+                return;
+            }
+            done.push(gw.addr.ip());
+        }
+        let prefix = format!("leviculum:{}:dl:", self.tag);
+        let mut found: Vec<(MappingProtocol, u16)> = Vec::new();
+        let listing = async {
+            for index in 0..RECLAIM_MAX_ENTRIES {
+                let entry = match gw.get_generic_port_mapping_entry(index).await {
+                    Ok(e) => e,
+                    Err(e) => {
+                        if index == 0 && !matches!(e, GenericError::SpecifiedArrayIndexInvalid) {
+                            tracing::debug!(
+                                "port mapping: the UPnP gateway does not list its table ({e})"
+                            );
+                        }
+                        break;
+                    }
+                };
+                let protocol = match entry.protocol {
+                    PortMappingProtocol::TCP => MappingProtocol::Tcp,
+                    PortMappingProtocol::UDP => MappingProtocol::Udp,
+                };
+                let client_is_us = entry
+                    .internal_client
+                    .trim()
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip == IpAddr::V4(self.local_ip));
+                if entry.port_mapping_description.starts_with(&prefix) && client_is_us {
+                    found.push((protocol, entry.external_port));
+                }
+            }
+        };
+        if tokio::time::timeout(RECLAIM_BOUND, listing).await.is_err() {
+            tracing::debug!("port mapping: reading the UPnP table took too long; stopped");
+        }
+        let mut removed = 0u64;
+        for (protocol, external) in found {
+            if gw.remove_port(igd_proto(protocol), external).await.is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            once.removed
+                .0
+                .fetch_add(removed, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                removed,
+                "port mapping: removed this node's stale direct-link mappings from an earlier run"
+            );
+        }
     }
 
     /// Also trust a device location at `ip` (tests: a loopback IGD).
@@ -626,7 +736,19 @@ pub(crate) struct SystemDiscover {
     want_v6: bool,
     tag: String,
     ours: Vec<(MappingProtocol, u16)>,
+    /// +ciris (gap 1): set when the clients map direct-link session sockets.
+    session: Option<Arc<ReclaimOnce>>,
     cache: Mutex<Option<CachedClients>>,
+}
+
+/// +ciris (gap 1): a stable name for a (gateway, local address) pair, so a
+/// held session mapping sees the network change under it.
+pub(crate) fn network_id(gw: Option<IpAddr>, local: Option<IpAddr>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    gw.hash(&mut h);
+    local.hash(&mut h);
+    h.finish()
 }
 
 impl SystemDiscover {
@@ -641,7 +763,30 @@ impl SystemDiscover {
             want_v6,
             tag,
             ours,
+            session: None,
             cache: Mutex::new(None),
+        }
+    }
+
+    /// +ciris (gap 1): the discovery behind punch port mapping: IPv4 only
+    /// (the session socket's IPv6 candidates need no mapping, STRATEGY.md
+    /// T3), the methods in `methods`' order, and session-tagged UPnP
+    /// mappings reclaimed through `reclaim`.
+    pub(crate) fn for_sessions(
+        gateway: Option<Ipv4Addr>,
+        methods: Vec<MappingMethod>,
+        tag: String,
+        reclaim: Arc<ReclaimOnce>,
+    ) -> Self {
+        let config = PortMappingConfig {
+            gateway: gateway.map(IpAddr::V4),
+            methods,
+            ipv6_pinholes: false,
+            ..PortMappingConfig::default()
+        };
+        SystemDiscover {
+            session: Some(reclaim),
+            ..SystemDiscover::new(config, false, tag, Vec::new())
         }
     }
 }
@@ -691,6 +836,7 @@ impl Discover for SystemDiscover {
                         return Discovered {
                             clients: d.clients.clone(),
                             global_v6,
+                            network: d.network,
                         };
                     }
                 }
@@ -719,12 +865,20 @@ impl Discover for SystemDiscover {
                     }
                     MappingMethod::UpnpIgd => {
                         if let Some(IpAddr::V4(local)) = local4 {
-                            clients.push(std::sync::Arc::new(UpnpClient::new(
-                                local,
-                                SSDP_V4,
-                                self.tag.clone(),
-                                self.ours.clone(),
-                            )));
+                            clients.push(match &self.session {
+                                Some(once) => std::sync::Arc::new(UpnpClient::for_sessions(
+                                    local,
+                                    SSDP_V4,
+                                    self.tag.clone(),
+                                    Arc::clone(once),
+                                )),
+                                None => std::sync::Arc::new(UpnpClient::new(
+                                    local,
+                                    SSDP_V4,
+                                    self.tag.clone(),
+                                    self.ours.clone(),
+                                )),
+                            });
                         }
                     }
                 }
@@ -736,9 +890,11 @@ impl Discover for SystemDiscover {
                 gw6,
                 clients.len()
             );
+            let network = network_id(key.0, key.1);
             let d = Discovered {
                 clients: clients.clone(),
                 global_v6: global_v6.clone(),
+                network,
             };
             *self.cache.lock_recover() = Some((
                 key.0,
@@ -746,6 +902,7 @@ impl Discover for SystemDiscover {
                 Discovered {
                     clients,
                     global_v6: Vec::new(),
+                    network,
                 },
             ));
             d

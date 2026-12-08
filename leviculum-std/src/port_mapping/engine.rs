@@ -104,6 +104,10 @@ pub(crate) trait MappingClient: Send + Sync {
 pub(crate) struct Discovered {
     pub clients: Vec<Arc<dyn MappingClient>>,
     pub global_v6: Vec<Ipv6Addr>,
+    /// +ciris (gap 1): an opaque name of the network the clients serve
+    /// (gateway and local address): a held session mapping whose network
+    /// changed is gone.
+    pub network: u64,
 }
 
 /// Finds the gateways. Asked again whenever an unmapped entry is due, so a
@@ -161,8 +165,9 @@ fn backoff(failures: u32) -> Duration {
     FIRST_BACKOFF.saturating_mul(1u32 << shift).min(MAX_BACKOFF)
 }
 
-/// When to renew a lease of `secs`: at half-life, as RFC 6886 asks.
-fn renew_after(secs: u32) -> Duration {
+/// When to renew a lease of `secs`: at half-life, as RFC 6886 asks. The
+/// listener entries and (gap 1) the session mappings both renew by it.
+pub(crate) fn renew_after(secs: u32) -> Duration {
     if secs == 0 {
         PERMANENT_RECHECK
     } else {
@@ -618,11 +623,20 @@ fn lease_text(secs: u32) -> String {
 
 /// Bound one client call by [`OP_TIMEOUT`].
 async fn timed<T>(fut: BoxFut<'_, Result<T, MapError>>) -> Result<T, MapError> {
-    match tokio::time::timeout(OP_TIMEOUT, fut).await {
+    timed_within(OP_TIMEOUT, fut).await
+}
+
+/// Bound one client call by `bound` (+ciris, gap 1: a session's delete has
+/// a shorter bound than [`OP_TIMEOUT`]).
+pub(crate) async fn timed_within<T>(
+    bound: Duration,
+    fut: BoxFut<'_, Result<T, MapError>>,
+) -> Result<T, MapError> {
+    match tokio::time::timeout(bound, fut).await {
         Ok(r) => r,
         Err(_) => Err(MapError::Unsupported(
             FailReason::Timeout,
-            format!("no answer within {}s", OP_TIMEOUT.as_secs()),
+            format!("no answer within {} ms", bound.as_millis()),
         )),
     }
 }

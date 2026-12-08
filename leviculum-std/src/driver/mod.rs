@@ -1771,6 +1771,9 @@ pub struct ReticulumNode {
     /// +ciris (leviculum#99, #100): the host's direct-link keepalive, and the
     /// servers probed beside the facilitator for the NAT type.
     pub(crate) direct_link_extras: crate::direct_link::DirectLinkExtras,
+    /// +ciris (gap 1): punch port mapping's counters, shared with each
+    /// run's direct-link runtime; kept across runs.
+    pub(crate) punch_port_map: Arc<crate::port_mapping::session::Counters>,
     /// Merged event receiver for consuming events. `None` either because the
     /// node was built with `without_events()`, or because
     /// `take_event_receiver()` already handed it out.
@@ -1978,6 +1981,7 @@ impl ReticulumNode {
             metrics_baseline: Mutex::default(),
             direct_link: crate::direct_link::DirectLinkSettings::default(),
             direct_link_extras: Default::default(),
+            punch_port_map: Arc::default(),
             event_rx,
             run: Mutex::new(lifecycle::RunState::new(action_dispatch_tx)),
             corrupt_every,
@@ -2548,6 +2552,15 @@ impl ReticulumNode {
         let plane_counters = Arc::clone(&self.plane_counters);
         let direct_link = self.direct_link.clone();
         let direct_link_extras = self.direct_link_extras.clone();
+        let punch_port_map = Arc::clone(&self.punch_port_map);
+        // +ciris (gap 1): the gauge reads true from start(), not from when
+        // the spawned loop gets to it (the loop builds the mapper).
+        punch_port_map.enabled.store(
+            direct_link.active()
+                && direct_link.punch_port_mapping
+                && cfg!(feature = "port-mapping"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         // Spawn the runner
         let runner_handle = tokio::spawn(async move {
@@ -2591,6 +2604,7 @@ impl ReticulumNode {
                 plane_counters,
                 direct_link,
                 direct_link_extras,
+                punch_port_map,
             )
             .await;
         });
@@ -3737,6 +3751,13 @@ impl ReticulumNode {
     }
 
     /// Get the node's identity hash (16 bytes)
+    /// +ciris (gap 1): punch port mapping's counters (see
+    /// [`crate::port_mapping::PunchPortMapStats`]). `enabled` says whether
+    /// the running run maps; the rest count since the node was built.
+    pub fn punch_port_mapping_stats(&self) -> crate::port_mapping::PunchPortMapStats {
+        self.punch_port_map.snapshot()
+    }
+
     pub fn identity_hash(&self) -> [u8; 16] {
         *self.inner.lock_recover().identity().hash()
     }
@@ -5469,6 +5490,7 @@ async fn run_event_loop(
     plane_counters: Arc<PlaneCounters>,
     direct_link: crate::direct_link::DirectLinkSettings,
     direct_link_extras: crate::direct_link::DirectLinkExtras,
+    punch_port_map: Arc<crate::port_mapping::session::Counters>,
 ) {
     // A slot rather than the bare box: a panicking hook is detached from
     // inside its own call frame, several `dispatch_output` frames down from
@@ -5520,6 +5542,12 @@ async fn run_event_loop(
     // +ciris (leviculum#99, #100): the host's keepalive, and the servers each
     // session probes beside its facilitator for the NAT type.
     direct_links.configure(&direct_link, direct_link_extras);
+    // +ciris (gap 1): punch port mapping, when the host turned it on.
+    direct_links.set_port_map_counters(punch_port_map);
+    if direct_link_active {
+        let identity_hash = *inner.lock_recover().identity().hash();
+        direct_links.set_port_mapping(direct_link.punch_port_mapping, &identity_hash);
+    }
     direct_links.set_second_observer(
         direct_link
             .facilitator2
@@ -5988,8 +6016,11 @@ async fn run_event_loop(
                         distinct_ip,
                         pooled,
                         filtering,
+                        reachable,
                     } => {
                         direct_links.note_birthday(session, evidence);
+                        // +ciris (gap 1): before the REQUEST or READY goes.
+                        inner.lock_recover().note_direct_link_reachable(&session, reachable);
                         let findings = leviculum_core::direct_link::ProbeFindings {
                             mapping: class,
                             evidence,
@@ -6571,6 +6602,9 @@ async fn run_event_loop(
                     // carrier holds peer-visible connection state (BLE links)
                     // closes it now, while the runtime still polls its task.
                     teardown_carriers_on_shutdown(&mut registry).await;
+                    // +ciris (gap 1): delete every router mapping this run
+                    // holds, bounded, while the runtime still runs.
+                    direct_links.release_port_mappings().await;
                     // Join any in-flight storage flush before breaking: stop()
                     // begins the shutdown flush the moment the runner joins,
                     // and an unjoined background write could rename an older
@@ -12408,6 +12442,7 @@ mod tests {
             Arc::new(PlaneCounters::default()),
             crate::direct_link::DirectLinkSettings::default(),
             Default::default(),
+            Arc::default(),
         ));
 
         FlushLoopHarness {

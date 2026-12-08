@@ -30,6 +30,20 @@
 //! default); these types are always compiled, so a build without the
 //! feature still reads the config key and refuses `port_mapping = yes`.
 //!
+//! +ciris (gap 1): the punch's session sockets are mapped on the same
+//! clients and timing rules ([`session`]), one short-lived mapping per
+//! direct-link session, opt-in and off by default (`[reticulum]
+//! punch_port_mapping = yes`, or
+//! [`crate::direct_link::DirectLinkSettings::punch_port_mapping`]). A
+//! mapping that lands in time is told to the peer as the session's
+//! reachable address (`"e"` in REQUEST and READY), and the two ends use
+//! connection reversal (RFC 5128 section 3.2,
+//! [`leviculum_core::direct_link::Reversal`]): STRATEGY.md rows R5 and R3b.
+//! The external address goes only to the peer the punch is for, inside the
+//! encrypted link (CC 5.4.6); [`PunchPortMapStats`] carries classes and
+//! counts only. Its UPnP entries are tagged `dl:` apart from the listener
+//! mappings, so neither reclaim touches the other's.
+//!
 //! [`ReticulumNodeBuilder::enable_port_mapping`]: crate::driver::ReticulumNodeBuilder::enable_port_mapping
 //! [`ReticulumNode::record_reachability_check`]: crate::driver::ReticulumNode::record_reachability_check
 
@@ -40,6 +54,8 @@ pub(crate) mod clients;
 pub(crate) mod engine;
 #[cfg_attr(not(feature = "port-mapping"), allow(dead_code))]
 pub mod netinfo;
+#[cfg_attr(not(feature = "port-mapping"), allow(dead_code))]
+pub(crate) mod session;
 #[cfg(test)]
 mod tests;
 
@@ -434,6 +450,66 @@ fn default_on_given(var: Option<&str>) -> bool {
             var.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
             Some("off" | "no" | "0" | "false")
         )
+}
+
+/// The counters of punch port mapping, as
+/// [`crate::driver::ReticulumNode::punch_port_mapping_stats`] reports them.
+/// Monotonic since the node was built, except `enabled` and `held`. Counts
+/// and classes only: no address.
+///
+/// `#[non_exhaustive]`: later counters are not a break.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PunchPortMapStats {
+    /// The switch is on for this run.
+    pub enabled: bool,
+    /// Session sockets this node asked its router to map.
+    pub attempts: u64,
+    /// Mappings granted over PCP.
+    pub mapped_pcp: u64,
+    /// Mappings granted over NAT-PMP.
+    pub mapped_nat_pmp: u64,
+    /// Mappings granted over UPnP-IGD.
+    pub mapped_upnp: u64,
+    /// No gateway answered any method (none found, or every one silent).
+    pub no_gateway: u64,
+    /// A gateway answered and refused (every method that answered).
+    pub refused: u64,
+    /// The router's own external address is private or carrier-grade:
+    /// another NAT upstream, so the mapping was deleted again unused.
+    pub cgnat: u64,
+    /// The answer came after the session had to send its REQUEST or READY;
+    /// the session went on without it.
+    pub late: u64,
+    /// Leases renewed.
+    pub renewed: u64,
+    /// Held mappings lost: a renewal failed past the lease, or the network
+    /// changed under it.
+    pub lost: u64,
+    /// Mappings deleted from the router (session end, interface close,
+    /// stop).
+    pub removed: u64,
+    /// Deletes that failed (the lease lapses on its own; a permanent UPnP
+    /// one is reclaimed at the next start).
+    pub remove_failed: u64,
+    /// A crash's leftover UPnP mappings deleted when the gateway was found.
+    pub reclaimed_stale: u64,
+    /// Mappings held right now (a gauge).
+    pub held: u64,
+    /// REQUESTs and READYs that carried this node's reachable address
+    /// (`"e"`): a mapping, or no NAT.
+    pub advertised: u64,
+    /// Punches toward a peer that sent its reachable address.
+    pub peer_reachable: u64,
+    /// Punches that dialled a reachable peer (reversal, this side dials).
+    pub reversal_dial: u64,
+    /// Punches that listened first (reversal, this side is reachable).
+    pub reversal_listen: u64,
+    /// Punches whose path settled on the peer's reachable address.
+    pub path_on_reachable: u64,
+    /// Punches that listened first and were heard within the hold: the
+    /// reversal itself worked.
+    pub reversal_heard_in_hold: u64,
 }
 
 /// The tag that marks this node's UPnP mappings in the router's table: the

@@ -8,6 +8,7 @@
 - [Interface isolation](concepts/interface-isolation.md)
 - [An interface that holds several peers](concepts/multi-peer-interfaces.md)
 - [The core lock budget](concepts/core-lock-budget.md)
+- [Punch port mapping and connection reversal](concepts/punch-port-mapping.md)
 - [The self-deadlock tripwire](concepts/self-deadlock-tripwire.md)
 - [Bluetooth interfaces](concepts/bluetooth-interfaces.md)
 - [The I2P interface](concepts/i2p-interface.md)

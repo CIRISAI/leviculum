@@ -178,6 +178,16 @@ pub enum Signal {
         /// only here, inside the encrypted link, never on the punch path; a
         /// nomination proves it ([`nomination_frame`]). Sent with `"n"`.
         nomination_secret: Option<NominationSecret>,
+        /// +ciris (gap 1, `"e"`): where the initiator's session socket is
+        /// reachable from anywhere: the external address its router mapped
+        /// for that socket (PCP, NAT-PMP or UPnP-IGD), or its own address
+        /// when it sits on no NAT. Sent only by a node whose host turned
+        /// punch port mapping on. The responder punches it beside
+        /// `initiator_public`, and connection reversal keys on it.
+        initiator_reachable: Option<SocketAddr>,
+        /// +ciris (gap 1, `"w"`): the initiator understands `"e"` and
+        /// connection reversal. Without it from both ends, both punch.
+        initiator_reverses: bool,
     },
     Accept {
         session: SessionId,
@@ -208,6 +218,12 @@ pub enum Signal {
         /// "n" but not "k" answers "n" without this; the initiator then
         /// punches plain instead of sending frames it would drop.
         responder_holds_secret: bool,
+        /// +ciris (gap 1, `"e"`): the responder's reachable address, as in
+        /// REQUEST.
+        responder_reachable: Option<SocketAddr>,
+        /// +ciris (gap 1, `"w"`): the responder understands reversal, as in
+        /// REQUEST.
+        responder_reverses: bool,
     },
     Complete {
         session: SessionId,
@@ -239,6 +255,8 @@ impl Signal {
             initiator_birthday: false,
             initiator_nominates: false,
             nomination_secret: None,
+            initiator_reachable: None,
+            initiator_reverses: false,
         }
     }
 
@@ -253,6 +271,8 @@ impl Signal {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         }
     }
 
@@ -298,6 +318,8 @@ impl Signal {
                 initiator_birthday,
                 initiator_nominates,
                 nomination_secret,
+                initiator_reachable,
+                initiator_reverses,
             } => {
                 let stun = *protocol != ProbeProtocol::Rnsp;
                 let local = !initiator_local.is_empty();
@@ -310,7 +332,9 @@ impl Signal {
                         + u8::from(!initiator_predicted.is_empty())
                         + u8::from(*initiator_birthday)
                         + u8::from(*initiator_nominates)
-                        + u8::from(nomination_secret.is_some()),
+                        + u8::from(nomination_secret.is_some())
+                        + u8::from(initiator_reachable.is_some())
+                        + u8::from(*initiator_reverses),
                 );
                 write_session(&mut buf, session);
                 msgpack::write_fixstr(&mut buf, "f");
@@ -332,6 +356,7 @@ impl Signal {
                     msgpack::write_fixstr(&mut buf, "k");
                     msgpack::write_bin(&mut buf, &secret.0);
                 }
+                write_reachable(&mut buf, *initiator_reachable, *initiator_reverses);
             }
             Signal::Accept { session } => {
                 msgpack::write_fixmap_header(&mut buf, 1);
@@ -357,6 +382,8 @@ impl Signal {
                 responder_birthday,
                 responder_nominated,
                 responder_holds_secret,
+                responder_reachable,
+                responder_reverses,
             } => {
                 let local = !responder_local.is_empty();
                 msgpack::write_fixmap_header(
@@ -366,7 +393,9 @@ impl Signal {
                         + u8::from(!responder_predicted.is_empty())
                         + u8::from(*responder_birthday)
                         + u8::from(*responder_nominated)
-                        + u8::from(*responder_holds_secret),
+                        + u8::from(*responder_holds_secret)
+                        + u8::from(responder_reachable.is_some())
+                        + u8::from(*responder_reverses),
                 );
                 write_session(&mut buf, session);
                 msgpack::write_fixstr(&mut buf, "a");
@@ -379,6 +408,7 @@ impl Signal {
                 write_birthday(&mut buf, *responder_birthday);
                 write_flag(&mut buf, "n", *responder_nominated);
                 write_flag(&mut buf, "v", *responder_holds_secret);
+                write_reachable(&mut buf, *responder_reachable, *responder_reverses);
             }
         }
         buf
@@ -410,6 +440,8 @@ impl Signal {
                 initiator_birthday: fields.birthday,
                 initiator_nominates: fields.nominate,
                 nomination_secret: fields.nomination_secret,
+                initiator_reachable: fields.reachable,
+                initiator_reverses: fields.reverses,
             },
             MSG_UPGRADE_ACCEPT => Signal::Accept { session },
             MSG_UPGRADE_REJECT => Signal::Reject {
@@ -428,6 +460,8 @@ impl Signal {
                 responder_birthday: fields.birthday,
                 responder_nominated: fields.nominate,
                 responder_holds_secret: fields.holds_secret,
+                responder_reachable: fields.reachable,
+                responder_reverses: fields.reverses,
             },
             _ => Signal::Complete {
                 session,
@@ -455,6 +489,8 @@ struct Fields {
     nominate: bool,
     holds_secret: bool,
     nomination_secret: Option<NominationSecret>,
+    reachable: Option<SocketAddr>,
+    reverses: bool,
 }
 
 impl Fields {
@@ -479,6 +515,8 @@ impl Fields {
                 b"b" => fields.birthday = msgpack::read_bool(data, &mut pos)?,
                 b"n" => fields.nominate = msgpack::read_bool(data, &mut pos)?,
                 b"v" => fields.holds_secret = msgpack::read_bool(data, &mut pos)?,
+                b"e" => fields.reachable = read_reachable(data, &mut pos)?,
+                b"w" => fields.reverses = msgpack::read_bool(data, &mut pos)?,
                 b"k" => {
                     let bin = msgpack::read_msgpack_bin(data, &mut pos)?;
                     fields.nomination_secret = Some(NominationSecret(bin.try_into().ok()?));
@@ -558,6 +596,24 @@ fn write_flag(buf: &mut Vec<u8>, key: &str, value: bool) {
         msgpack::write_fixstr(buf, key);
         msgpack::write_bool(buf, true);
     }
+}
+
+/// +ciris (gap 1): `"e"` (the sender's reachable address) and `"w"` (it
+/// understands reversal), each written only when set; an older decoder
+/// skips both.
+fn write_reachable(buf: &mut Vec<u8>, reachable: Option<SocketAddr>, reverses: bool) {
+    if let Some(addr) = reachable {
+        msgpack::write_fixstr(buf, "e");
+        write_endpoint(buf, &addr);
+    }
+    write_flag(buf, "w", reverses);
+}
+
+/// +ciris (gap 1): `"e"`, kept only when it can be punched: port 0 and an
+/// unspecified address are dropped (the key is skipped, not an error).
+fn read_reachable(data: &[u8], pos: &mut usize) -> Option<Option<SocketAddr>> {
+    let addr = read_endpoint(data, pos)?;
+    Some((addr.port() != 0 && !addr.ip().is_unspecified()).then_some(addr))
 }
 
 /// Ports past [`MAX_PREDICTED_PORTS`], below 1024 (well-known, never a NAT
@@ -1224,6 +1280,8 @@ mod tests {
             initiator_birthday: false,
             initiator_nominates: false,
             nomination_secret: None,
+            initiator_reachable: None,
+            initiator_reverses: false,
         };
         let golden = hex(
             "83a173c41011111111111111111111111111111111a16692c404cb007107cd10f7a16192c404c6336417cd9c40",
@@ -1246,6 +1304,8 @@ mod tests {
             initiator_birthday: false,
             initiator_nominates: false,
             nomination_secret: None,
+            initiator_reachable: None,
+            initiator_reverses: false,
         };
         let golden = hex(
             "84a173c41011111111111111111111111111111111a16692c404cb007107cd10f7a16192c41020010db800000000000000000000000105a17001",
@@ -1278,6 +1338,8 @@ mod tests {
                     responder_birthday: false,
                     responder_nominated: false,
                     responder_holds_secret: false,
+                    responder_reachable: None,
+                    responder_reverses: false,
                 },
                 "82a173c41011111111111111111111111111111111a16192c404c6336417cd9c40",
             ),
@@ -1326,6 +1388,8 @@ mod tests {
                 responder_birthday: false,
                 responder_nominated: false,
                 responder_holds_secret: false,
+                responder_reachable: None,
+                responder_reverses: false,
             })
         );
     }
@@ -1347,6 +1411,8 @@ mod tests {
             initiator_birthday: false,
             initiator_nominates: false,
             nomination_secret: None,
+            initiator_reachable: None,
+            initiator_reverses: false,
         };
         let Ok(Signal::Request {
             initiator_predicted,
@@ -1366,6 +1432,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         let Ok(Signal::Ready {
             responder_predicted,
@@ -1409,6 +1477,8 @@ mod tests {
             responder_birthday: birthday,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         for birthday in [false, true] {
             let bytes = ready(birthday).encode();
@@ -1434,6 +1504,8 @@ mod tests {
             initiator_birthday: true,
             initiator_nominates: false,
             nomination_secret: None,
+            initiator_reachable: None,
+            initiator_reverses: false,
         };
         assert_eq!(
             Signal::decode(MSG_UPGRADE_REQUEST, &request.encode()),
@@ -1455,6 +1527,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         let mut old = Vec::new();
         msgpack::write_fixmap_header(&mut old, 3);
@@ -1472,6 +1546,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         let bytes = with.encode();
         assert_eq!(bytes[0], 0x80 | 4, "one more map entry");
@@ -1492,6 +1568,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: true,
             responder_holds_secret: holds,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         for holds in [true, false] {
             let bytes = ready(holds).encode();
@@ -1520,6 +1598,8 @@ mod tests {
             initiator_birthday: false,
             initiator_nominates: false,
             nomination_secret: None,
+            initiator_reachable: None,
+            initiator_reverses: false,
         };
         assert_eq!(
             Signal::decode(MSG_UPGRADE_REQUEST, &request.encode()),
@@ -1535,6 +1615,8 @@ mod tests {
             responder_birthday: false,
             responder_nominated: false,
             responder_holds_secret: false,
+            responder_reachable: None,
+            responder_reverses: false,
         };
         assert_eq!(
             Signal::decode(MSG_UPGRADE_READY, &ready.encode()),
@@ -1547,6 +1629,8 @@ mod tests {
                 responder_birthday: false,
                 responder_nominated: false,
                 responder_holds_secret: false,
+                responder_reachable: None,
+                responder_reverses: false,
             })
         );
     }
@@ -1888,5 +1972,89 @@ mod tests {
         }
         assert!(!punch_seq_nominates(KEEPALIVE_SEQ));
         assert!(!punch_seq_nominates(mtu_probe_seq(1280)));
+    }
+
+    /// +ciris (gap 1): `"e"` and `"w"` ride REQUEST and READY only when
+    /// set, round-trip, and a peer that never sends them decodes as before.
+    #[test]
+    fn reachable_and_reversal_round_trip_and_default_off() {
+        let m: SocketAddr = "198.51.100.1:41000".parse().unwrap();
+        let mut request = Signal::request(
+            [1; 16],
+            "203.0.113.7:4343".parse().unwrap(),
+            "198.51.100.1:5000".parse().unwrap(),
+            ProbeProtocol::Rnsp,
+        );
+        let plain = request.encode();
+        if let Signal::Request {
+            initiator_reachable,
+            initiator_reverses,
+            ..
+        } = &mut request
+        {
+            *initiator_reachable = Some(m);
+            *initiator_reverses = true;
+        }
+        let with = request.encode();
+        assert!(with.len() > plain.len());
+        assert_eq!(
+            Signal::decode(MSG_UPGRADE_REQUEST, &with),
+            Ok(request.clone())
+        );
+        let Ok(Signal::Request {
+            initiator_reachable: None,
+            initiator_reverses: false,
+            ..
+        }) = Signal::decode(MSG_UPGRADE_REQUEST, &plain)
+        else {
+            panic!("an old REQUEST decodes with neither");
+        };
+
+        let mut ready = Signal::ready([1; 16], "192.0.2.9:6000".parse().unwrap());
+        let plain = ready.encode();
+        if let Signal::Ready {
+            responder_reachable,
+            responder_reverses,
+            ..
+        } = &mut ready
+        {
+            *responder_reachable = Some(m);
+            *responder_reverses = true;
+        }
+        assert_eq!(
+            Signal::decode(MSG_UPGRADE_READY, &ready.encode()),
+            Ok(ready)
+        );
+        assert!(matches!(
+            Signal::decode(MSG_UPGRADE_READY, &plain),
+            Ok(Signal::Ready {
+                responder_reachable: None,
+                responder_reverses: false,
+                ..
+            })
+        ));
+    }
+
+    /// +ciris (gap 1): a reachable address that cannot be punched (port 0,
+    /// unspecified) is dropped, not trusted.
+    #[test]
+    fn an_unpunchable_reachable_address_is_dropped() {
+        for bad in ["0.0.0.0:41000", "198.51.100.1:0"] {
+            let mut ready = Signal::ready([1; 16], "192.0.2.9:6000".parse().unwrap());
+            if let Signal::Ready {
+                responder_reachable,
+                ..
+            } = &mut ready
+            {
+                *responder_reachable = Some(bad.parse().unwrap());
+            }
+            assert!(matches!(
+                Signal::decode(MSG_UPGRADE_READY, &ready.encode()),
+                Ok(Signal::Ready {
+                    responder_reachable: None,
+                    ..
+                })
+            ));
+        }
     }
 }

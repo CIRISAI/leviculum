@@ -106,6 +106,12 @@ pub struct PunchCounts {
     /// Birthday sockets this side opened toward the peer (its own NAT is the
     /// random one).
     pub birthday_sockets: u32,
+    /// +ciris (punch port mapping): this side was the reversal listener and
+    /// heard the peer's dial inside its hold: the reversal itself worked.
+    pub reversal_heard_in_hold: bool,
+    /// +ciris (punch port mapping): the path settled on the peer's
+    /// reachable address (its router mapping, or no NAT).
+    pub path_on_reachable: bool,
 }
 
 /// What a probe found, as the driver hands it to

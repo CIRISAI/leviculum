@@ -40,7 +40,7 @@ pub use nat::{
     DirectLinkOutcome, DirectLinkOutcomes, DirectLinkRecord, NatMapping, NatProbe, NatReport,
     NatUnknown, OutcomeCounts,
 };
-pub use session::{Failure, Phase, Role, Session, Step};
+pub use session::{Failure, Phase, Reversal, Role, Session, Step};
 pub use wire::{ProbeProtocol, SessionId, Signal};
 
 /// +ciris: the probe's classes and the punch's counts, for the host. Declared

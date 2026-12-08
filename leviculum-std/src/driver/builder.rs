@@ -1350,6 +1350,8 @@ impl ReticulumNodeBuilder {
             Some(settings) => settings,
             None => crate::direct_link::DirectLinkSettings::from_config(&config.reticulum)?,
         };
+        // +ciris (gap 1): on without the feature is refused at build.
+        direct_link.validate()?;
 
         let mut node_core = core_builder.build(rand_core::OsRng, clock, storage);
         node_core.set_defer_resource_assembly(self.assemble_resources_off_lock);

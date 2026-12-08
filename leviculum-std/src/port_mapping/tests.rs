@@ -87,6 +87,7 @@ impl Discover for MockDiscover {
             Discovered {
                 clients,
                 global_v6: Vec::new(),
+                network: 0,
             }
         })
     }
@@ -607,7 +608,7 @@ fn validation_refuses_what_cannot_work() {
 #[cfg(feature = "port-mapping")]
 mod against_fakes {
     use super::*;
-    use crate::port_mapping::clients::{NatPmpClient, PcpClient, UpnpClient};
+    use crate::port_mapping::clients::{NatPmpClient, PcpClient, ReclaimOnce, UpnpClient};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
 
@@ -1327,6 +1328,15 @@ mod against_fakes {
             ),
             // Unrelated.
             entry(3074, "UDP", 3074, "127.0.0.5", "Microsoft Multiplayer"),
+            // +ciris (gap 1): ours by tag, host and port, but a punch
+            // session's (`dl:`): the session reclaim's, not this one's.
+            entry(
+                42003,
+                "TCP",
+                4242,
+                "127.0.0.1",
+                &format!("leviculum:{TAG}:dl:tcp/4242"),
+            ),
         ];
         let mut table = vec![entry(41000, "TCP", 4242, "127.0.0.1", &ours)];
         table.extend(others.clone());
@@ -1343,7 +1353,7 @@ mod against_fakes {
             41000,
             "the external port survives the restart"
         );
-        assert_eq!(igd.listings(), 7, "six entries read, then the end");
+        assert_eq!(igd.listings(), 8, "seven entries read, then the end");
         let after = b.table.lock_recover().clone();
         assert_eq!(after[0], entry(41000, "TCP", 4242, "127.0.0.1", &ours));
         assert_eq!(
@@ -1590,6 +1600,182 @@ mod against_fakes {
             client.map(&req(4242)).await,
             Err(MapError::Unsupported(..))
         ));
+    }
+    // +ciris (gap 1): the punch's session sockets, on the same clients.
+
+    fn upnp_sessions(
+        igd: &FakeIgd,
+        removed: Arc<super::super::session::ReclaimCount>,
+    ) -> UpnpClient {
+        UpnpClient::for_sessions(
+            LOOPBACK,
+            igd.ssdp,
+            TAG.into(),
+            Arc::new(ReclaimOnce::new(removed)),
+        )
+        .trusting(LOOPBACK.into())
+    }
+
+    /// A crash leaves this node's session mappings in the router's table
+    /// (IGDv1 routers grant only permanent ones). The first time this
+    /// process finds the gateway it deletes every one of them, and nothing
+    /// else: another node's, another host's, this node's listener mapping
+    /// (#101, no `dl:`), or anyone else's. The reclaim runs once.
+    #[tokio::test]
+    async fn our_stale_session_mappings_are_deleted_once_and_nothing_else_is_touched() {
+        let ours = |p: u16| format!("leviculum:{TAG}:dl:udp/{p}");
+        let others = vec![
+            entry(
+                42000,
+                "UDP",
+                4242,
+                "127.0.0.1",
+                "leviculum:ffffffffffff:dl:udp/4242",
+            ),
+            entry(42001, "UDP", 4243, "127.0.0.9", &ours(4243)),
+            entry(
+                42002,
+                "TCP",
+                5555,
+                "127.0.0.1",
+                &format!("leviculum:{TAG}:tcp/5555"),
+            ),
+            entry(3074, "UDP", 3074, "127.0.0.5", "Game console"),
+        ];
+        let mut table = vec![entry(41000, "UDP", 50001, "127.0.0.1", &ours(50001))];
+        table.extend(others.clone());
+        table.push(entry(41001, "UDP", 50002, "127.0.0.1", &ours(50002)));
+        let b = IgdBehaviour {
+            table: Arc::new(Mutex::new(table)),
+            ..Default::default()
+        };
+        let igd = FakeIgd::start(b.clone()).await;
+        let counter = Arc::new(super::super::session::ReclaimCount::default());
+        let client = upnp_sessions(&igd, Arc::clone(&counter));
+        let lease = client.map(&req(4242)).await.expect("UPnP maps");
+        assert_eq!(lease.external.port(), 4242);
+        assert_eq!(counter.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let after = b.table.lock_recover().clone();
+        assert_eq!(after[..others.len()], others[..], "only our leftovers went");
+        let listings = igd.listings();
+        client.unmap(tcp(4242), &lease).await.unwrap();
+        client.map(&req(4244)).await.expect("UPnP maps again");
+        assert_eq!(igd.listings(), listings, "the reclaim runs once");
+    }
+
+    /// The session mapper over the real UPnP client: map, then drop the
+    /// handle, and read what the delete did from the counters.
+    async fn session_map_then_drop(b: IgdBehaviour) -> crate::port_mapping::PunchPortMapStats {
+        use crate::port_mapping::engine::{BoxFut, Discover, Discovered};
+        use crate::port_mapping::session::{Counters, SessionPortMapper};
+        struct One(Arc<dyn MappingClient>);
+        impl Discover for One {
+            fn discover(&self) -> BoxFut<'_, Discovered> {
+                Box::pin(async move {
+                    Discovered {
+                        clients: vec![Arc::clone(&self.0)],
+                        global_v6: Vec::new(),
+                        network: 1,
+                    }
+                })
+            }
+        }
+        let igd = FakeIgd::start(b).await;
+        let client: Arc<dyn MappingClient> = Arc::new(upnp_sessions(&igd, Arc::default()));
+        let counters = Arc::new(Counters::default());
+        let mapper = SessionPortMapper::new(Arc::new(One(client)), Arc::clone(&counters));
+        let mut m = mapper.map(4242);
+        let ext = m
+            .external_by(tokio::time::Instant::now() + Duration::from_secs(10))
+            .await;
+        assert_eq!(ext, Some(SocketAddr::new(PUBLIC.into(), 4242)));
+        assert_eq!(counters.snapshot().held, 1);
+        drop(m);
+        mapper.shutdown(Duration::from_secs(10)).await;
+        counters.snapshot()
+    }
+
+    #[tokio::test]
+    async fn a_session_mapping_is_deleted_when_its_handle_goes() {
+        let s = session_map_then_drop(IgdBehaviour::default()).await;
+        assert_eq!(
+            (s.mapped_upnp, s.removed, s.remove_failed, s.held),
+            (1, 1, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_delete_is_counted_remove_failed() {
+        let s = session_map_then_drop(IgdBehaviour {
+            permanent_only: true,
+            delete_refuses: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!((s.removed, s.remove_failed, s.held), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_never_answers_is_counted_remove_failed() {
+        let s = session_map_then_drop(IgdBehaviour {
+            delete_hangs: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!((s.removed, s.remove_failed), (0, 1));
+    }
+
+    /// The session mapper over the real PCP client and the loopback fake:
+    /// PCP maps first, and the delete goes out when the handle goes.
+    #[tokio::test]
+    async fn the_session_mapper_maps_over_pcp_and_deletes() {
+        use crate::port_mapping::engine::{BoxFut, Discover, Discovered};
+        use crate::port_mapping::session::{Counters, SessionPortMapper};
+        let _port = PMP_PORT.lock().await;
+        let Some(fake) = FakePmp::start(PmpBehaviour {
+            speaks_pcp: true,
+            external: PUBLIC,
+            assign: Some(40002),
+            lifetime: 1200,
+        })
+        .await
+        else {
+            return;
+        };
+        struct Two(Vec<Arc<dyn MappingClient>>);
+        impl Discover for Two {
+            fn discover(&self) -> BoxFut<'_, Discovered> {
+                Box::pin(async move {
+                    Discovered {
+                        clients: self.0.clone(),
+                        global_v6: Vec::new(),
+                        network: 1,
+                    }
+                })
+            }
+        }
+        let pcp: Arc<dyn MappingClient> = Arc::new(PcpClient::new(
+            crab_nat::GatewayAddress::IpV4(LOOPBACK),
+            LOOPBACK.into(),
+        ));
+        let pmp: Arc<dyn MappingClient> = Arc::new(NatPmpClient::new(LOOPBACK));
+        let counters = Arc::new(Counters::default());
+        let mapper = SessionPortMapper::new(Arc::new(Two(vec![pcp, pmp])), Arc::clone(&counters));
+        let mut m = mapper.map(4343);
+        let ext = m
+            .external_by(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
+        assert_eq!(ext, Some(SocketAddr::new(PUBLIC.into(), 40002)));
+        drop(m);
+        mapper.shutdown(Duration::from_secs(5)).await;
+        let s = counters.snapshot();
+        assert_eq!((s.mapped_pcp, s.mapped_nat_pmp, s.removed), (1, 0, 1));
+        let reqs = fake.requests();
+        assert_eq!(
+            &reqs.last().unwrap()[4..8],
+            &[0, 0, 0, 0],
+            "the delete is lifetime 0"
+        );
     }
 }
 

@@ -49,7 +49,8 @@ websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots"]
 # an ordinary router can be reached directly. PCP and NAT-PMP through
 # crab_nat, UPnP-IGD through igd-next. Compiled in by default, but a node
 # maps nothing unless its config or builder turns it on. Off, turning it on
-# is a config error naming this feature.
+# is a config error naming this feature. +ciris (gap 1): the punch's session
+# sockets map on the same clients, off unless `punch_port_mapping` is on.
 port-mapping = ["dep:crab_nat", "dep:igd-next"]
 # INTERNAL. Enables the `cf_*` test targets, which exist to NOT compile: they
 # are the enforcement of the two prohibitions the core-lock budget places on

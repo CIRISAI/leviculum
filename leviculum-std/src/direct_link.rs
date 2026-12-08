@@ -15,6 +15,7 @@
 //! direct_connect_policy = reject      # | accept_all | identified_only | ask_host
 //! nat_probe_addrs = rns2.example.org:4343, stun:stun.example.net:3478
 //! answer_probes = yes                 # answer direct-link peers' NAT probes
+//! punch_port_mapping = no             # +ciris (gap 1): yes maps the session socket
 //! ```
 //!
 //! +ciris (leviculum#100): a node tells its NAT type
@@ -31,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use leviculum_core::direct_link::wire::{self, PunchKind, SessionId};
-use leviculum_core::direct_link::{ProbeProtocol, Role};
+use leviculum_core::direct_link::{ProbeProtocol, Reversal, Role};
 use leviculum_core::node::{DirectLinkJob, DirectLinkPolicy};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
@@ -97,6 +98,15 @@ pub struct DirectLinkSettings {
     /// which it answers a prober's change request "from another IP" (the
     /// filtering test). Unset, it answers "from another port" only.
     pub facilitator_alt_ip: Option<std::net::IpAddr>,
+    /// +ciris (gap 1): ask the home router to forward a port to each
+    /// direct-link session socket (PCP, then NAT-PMP, then UPnP-IGD), tell
+    /// the peer the mapped address, and use connection reversal (see
+    /// [`crate::port_mapping`]). **Off by default**: it opens a port on the
+    /// user's router, so the host asks the user first. Needs the
+    /// `port-mapping` cargo feature (on by default); without it, on is a
+    /// config error. Off, a peer that maps is still dialled (its address is
+    /// punched beside its reflexive one); this node maps nothing.
+    pub punch_port_mapping: bool,
 }
 
 impl DirectLinkSettings {
@@ -159,6 +169,22 @@ impl DirectLinkSettings {
                     .map(str::trim),
                 Some("yes" | "true" | "on" | "1")
             ),
+            punch_port_mapping: match config
+                .direct_link
+                .punch_port_mapping
+                .as_deref()
+                .map(str::trim)
+            {
+                None | Some("") | Some("no" | "false" | "off" | "0") => false,
+                Some("yes" | "true" | "on" | "1") => true,
+                // A typo here would silently decide whether this node opens
+                // a port on the user's router.
+                Some(other) => {
+                    return Err(Error::Config(format!(
+                        "punch_port_mapping must be yes or no, not {other:?}"
+                    )))
+                }
+            },
             protocol2: match config.direct_link.probe_protocol2.as_deref().map(str::trim) {
                 None | Some("") | Some("rnsp") => ProbeProtocol::Rnsp,
                 Some("stun") => ProbeProtocol::Stun,
@@ -209,6 +235,18 @@ impl DirectLinkSettings {
     /// event loop never looks for direct-link work.
     pub fn active(&self) -> bool {
         self.facilitator.is_some() || self.policy != DirectLinkPolicy::Reject
+    }
+
+    /// +ciris (gap 1): refuse settings this build cannot honour.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.punch_port_mapping && !cfg!(feature = "port-mapping") {
+            return Err(Error::Config(
+                "punch_port_mapping = yes needs leviculum-std's `port-mapping` feature, \
+                 which this build leaves out"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -268,6 +306,10 @@ pub struct DirectLinkKeys {
     /// test (see `DirectLinkSettings::facilitator_alt_ip`).
     #[serde(default)]
     pub probe_alt_ip: Option<String>,
+    /// +ciris (gap 1): `yes` maps each session socket on the home router
+    /// (see `DirectLinkSettings::punch_port_mapping`). Default `no`.
+    #[serde(default)]
+    pub punch_port_mapping: Option<String>,
     /// An INI `probe_port` that did not parse, kept so validation refuses it
     /// (TOML rejects a bad value while parsing).
     #[serde(skip)]
@@ -322,6 +364,9 @@ pub(crate) fn apply_ini_key(config: &mut crate::config::ReticulumConfig, key: &s
             config.direct_link.probe_observers_protocol = Some(value.trim().to_ascii_lowercase())
         }
         "probe_alt_ip" => config.direct_link.probe_alt_ip = Some(value.trim().to_string()),
+        "punch_port_mapping" => {
+            config.direct_link.punch_port_mapping = Some(value.trim().to_ascii_lowercase())
+        }
         _ => {
             crate::port_mapping::apply_ini_key(config, key, value);
         }
@@ -359,6 +404,14 @@ pub(crate) const RESOLVE_RETRY: Duration = Duration::from_secs(30);
 // Probe
 
 /// Probe attempts and the wait for each answer.
+/// +ciris (gap 1): how long from a probe's start the session waits for its
+/// router mapping before it sends REQUEST or READY without one. PCP and
+/// NAT-PMP answer within a round trip to the router; a network's first
+/// session may have to find out that a method is silent, which the mapper
+/// then remembers. Inside DISCOVERY_EXTRAS_UNTIL's budget, so a responder's
+/// READY still beats the initiator's READY_TIMEOUT.
+const MAP_WAIT: Duration = Duration::from_millis(2_000);
+
 const PROBE_ATTEMPTS: u32 = 3;
 const PROBE_WAIT: Duration = Duration::from_secs(2);
 /// +ciris (fourth review F): past this into discovery the second observer
@@ -973,6 +1026,7 @@ pub(crate) async fn punch_with_counted(
         PunchShape {
             window: plan.window,
             nomination: plan.nomination,
+            listen_hold: plan.listen_hold,
         },
     )
     .await
@@ -1005,6 +1059,10 @@ pub(crate) struct PunchPlan {
     pub(crate) nomination: Option<Role>,
     /// The secret a nomination proves (it came over the encrypted link).
     pub(crate) nomination_secret: Option<wire::NominationSecret>,
+    /// +ciris (gap 1): connection reversal, this side listening: for this
+    /// long it punches only sources it heard from (and escalates no
+    /// sooner). Zero: punch every target from the start.
+    pub(crate) listen_hold: Duration,
 }
 
 impl PunchPlan {
@@ -1021,6 +1079,7 @@ impl PunchPlan {
             window: PUNCH_WINDOW,
             nomination: None,
             nomination_secret: None,
+            listen_hold: Duration::ZERO,
         }
     }
 }
@@ -1030,6 +1089,8 @@ impl PunchPlan {
 pub(crate) struct PunchShape {
     pub(crate) window: Duration,
     pub(crate) nomination: Option<Role>,
+    /// +ciris (gap 1): see [`PunchPlan::listen_hold`].
+    pub(crate) listen_hold: Duration,
 }
 
 impl PunchShape {
@@ -1039,6 +1100,7 @@ impl PunchShape {
         PunchShape {
             window: PUNCH_WINDOW,
             nomination: None,
+            listen_hold: Duration::ZERO,
         }
     }
 }
@@ -1483,7 +1545,12 @@ pub(crate) async fn punch_with_ports_counted(
         Duration::ZERO
     };
     let deadline = now + punch_span(shape.window) + grace;
-    let escalate_at = now + ESCALATE_AFTER;
+    // +ciris (gap 1): a reversal listener escalates no sooner than its hold
+    // ends: until then the peer is dialling an address that should work.
+    let escalate_at = now + ESCALATE_AFTER.max(shape.listen_hold);
+    if !shape.listen_hold.is_zero() {
+        diag.listen_until = Some(now + shape.listen_hold);
+    }
     let result = match extras {
         None => punch_inner(
             socket,
@@ -2121,7 +2188,16 @@ async fn punch_inner(
                     diag.nominations += 1;
                     continue;
                 }
+                // +ciris (gap 1): a reversal listener punches only what it
+                // heard from until its hold ends (RFC 5128 section 3.2): the
+                // peer dials this side's reachable address.
+                let holding = diag
+                    .listen_until
+                    .is_some_and(|until| tokio::time::Instant::now() < until);
                 for (index, target) in targets.iter().enumerate() {
+                    if holding && !heard.contains(target) {
+                        continue;
+                    }
                     let frame = wire::punch_frame(
                         PunchKind::Punch,
                         session,
@@ -2215,6 +2291,12 @@ async fn punch_inner(
                         // Before the ack leaves: from here the peer can
                         // settle on this socket (see punch_birthday).
                         diag.primary_heard.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if diag
+                            .listen_until
+                            .is_some_and(|until| tokio::time::Instant::now() < until)
+                        {
+                            diag.heard_in_hold = true;
+                        }
                         let ack = wire::punch_frame(PunchKind::Ack, session, token, their_seq);
                         let _ = socket.send_to(&ack, on_socket(socket, src)).await;
                         diag.heard(src);
@@ -2720,6 +2802,10 @@ pub(crate) struct PunchDiag {
     pub(crate) birthday_tranches: Arc<std::sync::atomic::AtomicUsize>,
     /// +ciris: a bind or send failed while opening birthday sockets.
     pub(crate) birthday_quota: Arc<std::sync::atomic::AtomicBool>,
+    /// +ciris (gap 1): a reversal listener's hold ends here.
+    pub(crate) listen_until: Option<tokio::time::Instant>,
+    /// +ciris (gap 1): a punch was heard inside the hold.
+    pub(crate) heard_in_hold: bool,
 }
 
 impl PunchDiag {
@@ -2781,6 +2867,8 @@ impl PunchDiag {
             path: None,
             birthday_tranches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             birthday_quota: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            listen_until: None,
+            heard_in_hold: false,
         }
     }
 
@@ -2845,6 +2933,8 @@ impl PunchDiag {
             knocks: self.knocks,
             sprayed_ports: u32::try_from(self.sprayed).unwrap_or(u32::MAX),
             birthday_sockets: u32::try_from(self.birthday_sockets()).unwrap_or(u32::MAX),
+            reversal_heard_in_hold: self.heard_in_hold,
+            path_on_reachable: false,
         }
     }
 
@@ -2943,6 +3033,8 @@ impl PunchDiag {
             birthday_tranches = self.birthday_tranches.load(std::sync::atomic::Ordering::Relaxed),
             birthday_quota = self.birthday_quota.load(std::sync::atomic::Ordering::Relaxed),
             spray_pps = SPRAY_PPS,
+            reversal_listen = self.listen_until.is_some(),
+            heard_in_hold = self.heard_in_hold,
             // The punch summary: no free-text message (the event catalog).
         );
     }
@@ -3541,15 +3633,16 @@ pub(crate) enum Outcome {
         class: NatClass,
         /// +ciris: a second observer answered this probe.
         second_answered: bool,
-        /// +ciris (leviculum#100): the NAT type the probe found beside the
-        /// session's own probes, when it ran in time (not when the socket
-        /// failed to bind).
         /// +ciris (gap 5): an observer at another IP answered.
         distinct_ip: bool,
         /// +ciris (gap 5): an observer saw another public IP (pooling).
         pooled: bool,
         /// +ciris (gap 5): the NAT's filtering.
         filtering: NatFiltering,
+        /// +ciris (gap 1): where the session socket is reachable from
+        /// anywhere: its router mapping, or its own address on no NAT.
+        /// Always `None` while punch port mapping is off.
+        reachable: Option<SocketAddr>,
         /// +ciris (leviculum#100): the NAT type the probe found beside the
         /// session's own probes, when it ran in time (not when the socket
         /// failed to bind).
@@ -3586,6 +3679,10 @@ pub(crate) struct PunchJobPlan {
     escalated_window: bool,
     nomination: Option<Role>,
     nomination_secret: Option<wire::NominationSecret>,
+    /// +ciris (gap 1): the peer's reachable address, and the reversal.
+    peer_reachable: Option<SocketAddr>,
+    reversal: Reversal,
+    reversal_hold: Duration,
 }
 
 /// +ciris (gap 5): the host's observers, one slot each, filled as each
@@ -3647,6 +3744,17 @@ pub(crate) struct DirectLinkRuntime {
     /// its observer resolves.
     observers: ObserverSlots,
     observer_resolvers: Vec<AbortOnDrop>,
+    /// +ciris (gap 1): the router mapper, while punch port mapping is on.
+    port_map: Option<Arc<crate::port_mapping::session::SessionPortMapper>>,
+    /// +ciris (gap 1): the counters, kept with the switch off too (they
+    /// count the peer side: a reachable peer dialled).
+    port_map_counters: Arc<crate::port_mapping::session::Counters>,
+    /// +ciris (gap 1): each session socket's mapping, until the session
+    /// ends or its interface takes it over.
+    mappings: HashMap<SessionId, crate::port_mapping::session::SessionMapping>,
+    /// +ciris (gap 1): mappings the live direct interfaces run on, by
+    /// interface index; deleted when the interface closes.
+    iface_mappings: HashMap<usize, crate::port_mapping::session::SessionMapping>,
 }
 
 impl DirectLinkRuntime {
@@ -3673,6 +3781,10 @@ impl DirectLinkRuntime {
             observer2_resolver: None,
             observers: Arc::new(std::sync::Mutex::new(Vec::new())),
             observer_resolvers: Vec::new(),
+            port_map: None,
+            port_map_counters: Arc::default(),
+            mappings: HashMap::new(),
+            iface_mappings: HashMap::new(),
         }
     }
 
@@ -3813,6 +3925,64 @@ impl DirectLinkRuntime {
         out
     }
 
+    /// +ciris (gap 1): the counters a node shares with its host. Set before
+    /// the run starts; the runtime counts into them.
+    pub(crate) fn set_port_map_counters(
+        &mut self,
+        counters: Arc<crate::port_mapping::session::Counters>,
+    ) {
+        self.port_map_counters = counters;
+    }
+
+    /// +ciris (gap 1): turn punch port mapping on (or off) for this run.
+    /// `identity_hash` names this node's UPnP entries (hashed, see
+    /// [`crate::port_mapping`]). Without the `port-mapping` feature it stays
+    /// off (the settings refuse on at build).
+    pub(crate) fn set_port_mapping(&mut self, enabled: bool, identity_hash: &[u8]) {
+        self.port_map = None;
+        if !enabled {
+            self.port_map_counters
+                .enabled
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        #[cfg(feature = "port-mapping")]
+        {
+            use crate::port_mapping::{clients, session, upnp_tag};
+            let reclaim = Arc::new(clients::ReclaimOnce::new(Arc::clone(
+                &self.port_map_counters.reclaim,
+            )));
+            let discover = Arc::new(clients::SystemDiscover::for_sessions(
+                None,
+                crate::port_mapping::PortMappingConfig::default().methods,
+                upnp_tag(identity_hash),
+                reclaim,
+            ));
+            self.port_map = Some(Arc::new(session::SessionPortMapper::new(
+                discover,
+                Arc::clone(&self.port_map_counters),
+            )));
+            self.port_map_counters
+                .enabled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!("direct link: punch port mapping is on");
+        }
+        #[cfg(not(feature = "port-mapping"))]
+        let _ = identity_hash;
+    }
+
+    /// +ciris (gap 1): the clean stop: delete every mapping this run holds,
+    /// bounded.
+    pub(crate) async fn release_port_mappings(&mut self) {
+        if let Some(mapper) = &self.port_map {
+            mapper
+                .shutdown(crate::port_mapping::session::STOP_BOUND)
+                .await;
+        }
+        self.mappings.clear();
+        self.iface_mappings.clear();
+    }
+
     /// +ciris (review item 6, re-review 8): the second observer, from the
     /// settings: resolved now and every RESOLVE_REFRESH (RESOLVE_RETRY while
     /// it does not resolve), each lookup bounded.
@@ -3868,6 +4038,9 @@ impl DirectLinkRuntime {
                 escalated_window,
                 nomination,
                 nomination_secret,
+                peer_reachable,
+                reversal,
+                reversal_hold_ms,
                 ..
             } => {
                 self.fast_liveness.insert(session, fast_liveness);
@@ -3886,6 +4059,9 @@ impl DirectLinkRuntime {
                         escalated_window,
                         nomination,
                         nomination_secret,
+                        peer_reachable,
+                        reversal,
+                        reversal_hold: Duration::from_millis(reversal_hold_ms),
                     },
                 )
             }
@@ -3898,6 +4074,8 @@ impl DirectLinkRuntime {
                 if self.peers.remove(&interface_index).is_some() {
                     self.peers_changed(None);
                 }
+                // +ciris (gap 1): its router mapping goes with it.
+                self.iface_mappings.remove(&interface_index);
             }
         }
     }
@@ -3921,6 +4099,7 @@ impl DirectLinkRuntime {
                     distinct_ip: false,
                     pooled: false,
                     filtering: NatFiltering::Unknown,
+                    reachable: None,
                 });
                 return;
             }
@@ -3945,6 +4124,18 @@ impl DirectLinkRuntime {
         // Resolved in the background and cached (re-review item 8): never
         // a lookup per session.
         let observers = self.observers_cached();
+        // +ciris (gap 1): the router is asked while the facilitator is
+        // probed, from the same socket's port.
+        let mapping = match (&self.port_map, socket.local_addr()) {
+            (Some(mapper), Ok(local)) => {
+                let m = mapper.map(local.port());
+                let watch = m.watch();
+                self.mappings.insert(session, m);
+                Some(watch)
+            }
+            _ => None,
+        };
+        let counters = Arc::clone(&self.port_map_counters);
         let task = tokio::spawn(async move {
             let probe_start = tokio::time::Instant::now();
             let deadline = probe_start + DISCOVERY_DEADLINE;
@@ -4028,6 +4219,28 @@ impl DirectLinkRuntime {
             // address-dependent one; one configured but silent, or skipped
             // on a late probe, leaves this node where a node with none is.
             let (predicted, birthday, evidence) = decide_classified(c, steps);
+            // +ciris (gap 1): wait for the router no longer than MAP_WAIT
+            // from the probe's start; a node on no NAT is reachable at its
+            // own address. Only with the switch on.
+            let reachable = match mapping {
+                Some(mut watch) => {
+                    let mapped = watch.external_by(probe_start + MAP_WAIT).await;
+                    if mapped.is_none()
+                        && watch.phase() == crate::port_mapping::session::MapPhase::Asking
+                    {
+                        crate::port_mapping::session::Counters::bump(&counters.late);
+                    }
+                    mapped.or(if c.class == NatClass::NoNat {
+                        public
+                    } else {
+                        None
+                    })
+                }
+                None => None,
+            };
+            if reachable.is_some() && public.is_some() {
+                crate::port_mapping::session::Counters::bump(&counters.advertised);
+            }
             log_probe_diag(
                 &session,
                 &socket,
@@ -4071,6 +4284,7 @@ impl DirectLinkRuntime {
                     pooled: c.pooled,
                     filtering,
                     nat,
+                    reachable,
                 })
                 .await;
         });
@@ -4112,7 +4326,28 @@ impl DirectLinkRuntime {
             },
             nomination: job.nomination,
             nomination_secret: job.nomination_secret,
+            listen_hold: if job.reversal == Reversal::Listen {
+                job.reversal_hold
+            } else {
+                Duration::ZERO
+            },
         };
+        // +ciris (gap 1): the peer side is counted with the switch off too.
+        {
+            use crate::port_mapping::session::Counters;
+            let c = &self.port_map_counters;
+            if job.peer_reachable.is_some() {
+                Counters::bump(&c.peer_reachable);
+            }
+            match job.reversal {
+                Reversal::Dial => Counters::bump(&c.reversal_dial),
+                Reversal::Listen => Counters::bump(&c.reversal_listen),
+                Reversal::None => {}
+            }
+        }
+        let counters = Arc::clone(&self.port_map_counters);
+        let peer_reachable = job.peer_reachable.map(canonical);
+        let reversal = job.reversal;
         let Some(socket) = self.sockets.get(&session).cloned() else {
             // No probe socket (it failed to bind, or was released): there is
             // no NAT mapping to punch from.
@@ -4145,10 +4380,23 @@ impl DirectLinkRuntime {
                 targets = targets.len(),
                 spray,
                 birthday,
+                peer_reachable = peer_reachable.is_some(),
+                reversal = reversal.as_str(),
                 "direct link: punching"
             );
-            let (seen, counts) =
+            let (seen, mut counts) =
                 punch_with_counted(&socket, &targets, &predicted, &session, &token, plan).await;
+            // +ciris (gap 1): did the path settle on the peer's reachable
+            // address? Counted, never logged as an address.
+            if let (Some((p, _)), Some(reach)) = (&seen, peer_reachable) {
+                if canonical(p.peer) == reach {
+                    counts.path_on_reachable = true;
+                    crate::port_mapping::session::Counters::bump(&counters.path_on_reachable);
+                }
+            }
+            if counts.reversal_heard_in_hold {
+                crate::port_mapping::session::Counters::bump(&counters.reversal_heard_in_hold);
+            }
             match &seen {
                 Some((_, winner)) => tracing::info!(
                     link = %label.link,
@@ -4217,6 +4465,8 @@ impl DirectLinkRuntime {
         self.fast_liveness.remove(session);
         self.birthday.remove(session);
         self.labels.remove(session);
+        // +ciris (gap 1): the session's router mapping is deleted with it.
+        self.mappings.remove(session);
     }
 
     /// The punch for `session` succeeded toward `peer`: build its interface
@@ -4235,9 +4485,17 @@ impl DirectLinkRuntime {
         self.tasks.remove(&session);
         self.labels.remove(&session);
         let probe_socket = self.sockets.remove(&session)?;
+        // +ciris (gap 1): the mapping lives as long as the interface on the
+        // session socket; a path on a birthday socket leaves it unused (and
+        // dropping it deletes it).
+        let mapping = self.mappings.remove(&session);
+        let on_session_socket = winner.is_none();
         // +ciris: a birthday socket the peer reached carries the path.
         let socket = winner.unwrap_or(probe_socket);
         let token = self.tokens.remove(&session)?;
+        if let (true, Some(m)) = (on_session_socket, mapping) {
+            self.iface_mappings.insert(id.0, m);
+        }
         let timing = if self.fast_liveness.remove(&session).unwrap_or(false) {
             self.fast_timing
         } else {
@@ -4287,6 +4545,7 @@ impl DirectLinkRuntime {
     /// An interface disconnected; forget its task if it was a direct one.
     pub(crate) fn interface_gone(&mut self, id: InterfaceId) {
         self.interfaces.remove(&id.0);
+        self.iface_mappings.remove(&id.0);
         self.registering.remove(&id);
         self.reannounce.retain(|(_, index)| *index != id.0);
         if self.peers.remove(&id.0).is_some() {
@@ -6026,6 +6285,7 @@ mod tests {
         let shape = |role| PunchShape {
             window: Duration::from_secs(4),
             nomination: nominate.then_some(role),
+            listen_hold: Duration::ZERO,
         };
         let (ra, rb) = tokio::join!(
             punch_with_ports(
@@ -6172,6 +6432,7 @@ mod tests {
         let shape = |role| PunchShape {
             window: PUNCH_WINDOW,
             nomination: Some(role),
+            listen_hold: Duration::ZERO,
         };
         let (ra, rb) = tokio::join!(
             punch_with_ports(
@@ -6232,6 +6493,7 @@ mod tests {
         let shape = PunchShape {
             window: Duration::from_millis(1_500),
             nomination: Some(Role::Responder),
+            listen_hold: Duration::ZERO,
         };
         let (r, _) = tokio::join!(
             punch_with_ports(
@@ -6295,6 +6557,7 @@ mod tests {
         let shape = PunchShape {
             window: Duration::from_millis(1_500),
             nomination: Some(Role::Responder),
+            listen_hold: Duration::ZERO,
         };
         let (r, _) = tokio::join!(
             punch_with_ports(
@@ -6698,6 +6961,7 @@ mod tests {
                 ],
                 observers_protocol: ProbeProtocol::Stun,
                 facilitator_alt_ip: Some("192.0.2.10".parse().unwrap()),
+                punch_port_mapping: false,
             }
         );
         assert!(on.active());
@@ -7258,5 +7522,159 @@ mod tests {
         assert_eq!(got.len(), MAX_OBSERVERS);
         assert_eq!(got[0].0, a);
         assert_eq!(got.iter().filter(|(o, _)| *o == a).count(), 1);
+    }
+
+    // +ciris (gap 1): connection reversal on loopback.
+
+    fn listening(hold_ms: u64) -> PunchShape {
+        PunchShape {
+            window: PUNCH_WINDOW,
+            nomination: None,
+            listen_hold: Duration::from_millis(hold_ms),
+        }
+    }
+
+    /// A reversal listener sends nothing toward a target it has not heard
+    /// from while its hold runs, then punches as before.
+    #[tokio::test]
+    async fn a_reversal_listener_punches_no_unheard_target_inside_its_hold() {
+        let a = Arc::new(loopback().await);
+        let quiet = loopback().await;
+        let target = quiet.local_addr().unwrap();
+        let (session, token) = ([0x31u8; 16], [0x32u8; 32]);
+        let punch = {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move {
+                punch_with_ports_counted(
+                    &a,
+                    None,
+                    &[target],
+                    &[],
+                    &session,
+                    &token,
+                    None,
+                    test_budget(),
+                    listening(800),
+                )
+                .await
+            })
+        };
+        let mut buf = [0u8; 256];
+        let early =
+            tokio::time::timeout(Duration::from_millis(600), quiet.recv_from(&mut buf)).await;
+        assert!(
+            early.is_err(),
+            "nothing reaches an unheard target inside the hold"
+        );
+        let late =
+            tokio::time::timeout(Duration::from_millis(1_000), quiet.recv_from(&mut buf)).await;
+        assert!(
+            late.is_ok(),
+            "after the hold the listener punches as before"
+        );
+        punch.abort();
+    }
+
+    /// The dialler punches the listener's (reachable) address; the listener
+    /// answers what it hears at once, well inside its hold, and says so.
+    #[tokio::test]
+    async fn a_dialler_reaches_a_listener_inside_the_hold() {
+        let a = loopback().await;
+        let b = loopback().await;
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let (session, token) = ([0x41u8; 16], [0x42u8; 32]);
+        let (to_b, to_a) = ([b_addr], [a_addr]);
+        let started = tokio::time::Instant::now();
+        let listener = punch_with_ports_counted(
+            &a,
+            None,
+            &to_b,
+            &[],
+            &session,
+            &token,
+            None,
+            test_budget(),
+            listening(3_000),
+        );
+        let dialler = punch_with_ports_counted(
+            &b,
+            None,
+            &to_a,
+            &[],
+            &session,
+            &token,
+            None,
+            test_budget(),
+            PunchShape::plain(),
+        );
+        let ((la, ca), (lb, _)) = tokio::join!(listener, dialler);
+        assert_eq!(la.map(|(p, _)| p.peer), Some(b_addr));
+        assert_eq!(lb.map(|(p, _)| p.peer), Some(a_addr));
+        assert!(
+            ca.reversal_heard_in_hold,
+            "the listener heard the dial in its hold"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2_000),
+            "settled inside the hold, not after it"
+        );
+    }
+
+    /// Two listeners (each thought itself reachable, neither dials): both
+    /// punch once their holds end, so a mapping the router never honoured
+    /// costs at most the hold.
+    #[tokio::test]
+    async fn two_listeners_fall_back_to_the_plain_punch_after_the_hold() {
+        let a = loopback().await;
+        let b = loopback().await;
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let (session, token) = ([0x51u8; 16], [0x52u8; 32]);
+        let (to_b, to_a) = ([b_addr], [a_addr]);
+        let started = tokio::time::Instant::now();
+        let ((la, ca), (lb, cb)) = tokio::join!(
+            punch_with_ports_counted(
+                &a,
+                None,
+                &to_b,
+                &[],
+                &session,
+                &token,
+                None,
+                test_budget(),
+                listening(600)
+            ),
+            punch_with_ports_counted(
+                &b,
+                None,
+                &to_a,
+                &[],
+                &session,
+                &token,
+                None,
+                test_budget(),
+                listening(600)
+            ),
+        );
+        assert_eq!(la.map(|(p, _)| p.peer), Some(b_addr));
+        assert_eq!(lb.map(|(p, _)| p.peer), Some(a_addr));
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        assert!(!ca.reversal_heard_in_hold && !cb.reversal_heard_in_hold);
+    }
+
+    /// The switch: off by default, read as yes/no, a typo refused.
+    #[test]
+    fn the_punch_port_mapping_key_is_off_by_default_and_strict() {
+        let read = |v: Option<&str>| {
+            let mut c = crate::config::ReticulumConfig::default();
+            if let Some(v) = v {
+                apply_ini_key(&mut c, "punch_port_mapping", v);
+            }
+            DirectLinkSettings::from_config(&c).map(|s| s.punch_port_mapping)
+        };
+        assert!(!DirectLinkSettings::default().punch_port_mapping);
+        assert_eq!(read(None).ok(), Some(false));
+        assert_eq!(read(Some("yes")).ok(), Some(true));
+        assert_eq!(read(Some("No")).ok(), Some(false));
+        assert!(read(Some("maybe")).is_err());
     }
 }
