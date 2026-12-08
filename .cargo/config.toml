@@ -91,3 +91,11 @@ check-embedded = "build -p leviculum-core --target thumbv7em-none-eabihf --targe
 
 [target.aarch64-unknown-linux-gnu]
 linker = "aarch64-linux-gnu-gcc"
+
+# +ciris (leviculum#101): a test that turns port mapping on points it at a
+# loopback fake; this keeps the default off for everything cargo runs here, so
+# no test, and no lnsd a test spawns, reaches the real router of the machine
+# or CI runner. Shipped binaries are not affected: the variable is read at run
+# time, and nothing sets it outside this workspace.
+[env]
+LEVICULUM_PORT_MAPPING_DEFAULT = "off"

@@ -617,6 +617,26 @@ See the upstream
 [Reticulum Manual](https://reticulum.network/manual/) for the
 protocol-level meaning of the radio and IFAC parameters.
 
+## Port mapping (+ciris, leviculum#101)
+
+These keys go in the `[reticulum]` section. With port mapping on, the node
+asks its router (PCP, then NAT-PMP, then UPnP-IGD) to forward its TCP and
+WebSocket server ports, and the direct-link facilitator's UDP port, from the
+internet. It renews the mappings and deletes them on a clean stop. Off by
+default on the 0.34 CIRIS line; `port_mapping = yes` turns it on. The
+external address is logged at debug only. See
+[Port mapping](../concepts/port-mapping.md).
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `port_mapping` | yes/no | no | Ask the router to open this node's listening ports. Any other word is a config error. |
+| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP. UPnP finds its gateway by SSDP either way. |
+
+```ini
+[reticulum]
+  port_mapping = yes
+```
+
 ## Direct links (+ciris, leviculum#70)
 
 These keys go in the `[reticulum]` section.

@@ -11,6 +11,21 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+### Added
+
+- Router port mapping, ported from 0.35 main (leviculum#101: a0a62abb9,
+  aa13c38a7, f09c24ae2, 8a7784ab4, 7e6e2380e, and core 3df1e5604). The code is
+  the same: PCP, then NAT-PMP, then UPnP-IGD for the TCP and WebSocket server
+  ports and the direct-link facilitator's UDP port; renewal, the Renewing
+  state, gateway change, stale reclaim, RemoveFailed;
+  `ReticulumNode::{port_mappings, reachability, set_port_mapping}` and
+  `NodeEvent::PortMappingChanged`. The keys are the same (`port_mapping`,
+  `port_mapping_gateway`). One difference from main: the default is **off**
+  here. A node maps nothing unless its config says `port_mapping = yes` or
+  its builder says `enable_port_mapping(true)`. `LEVICULUM_PORT_MAPPING_DEFAULT=on`
+  moves the default. New default cargo feature `port-mapping` (crab_nat,
+  igd-next). Docs: docs/src/concepts/port-mapping.md.
+
 ## [0.34.0+ciris.5] — CIRIS fork
 
 ### Added

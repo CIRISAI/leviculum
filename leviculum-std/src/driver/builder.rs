@@ -102,6 +102,8 @@ pub struct ReticulumNodeBuilder {
     /// In-driver core processor (Codeberg #196), moved into the event loop by
     /// `ReticulumNode::start()`.
     core_processor: Option<Box<dyn CoreProcessor>>,
+    /// +ciris (leviculum#101): over config; methods in `port_mapping.rs`.
+    pub(super) port_map_cfg: Option<crate::port_mapping::PortMappingConfig>,
 }
 
 impl Default for ReticulumNodeBuilder {
@@ -145,6 +147,7 @@ impl ReticulumNodeBuilder {
             events_enabled: true,
             discovery_job_interval_secs_explicit: None,
             core_processor: None,
+            port_map_cfg: None,
         }
     }
 
@@ -1286,6 +1289,7 @@ impl ReticulumNodeBuilder {
             node.max_assembled_resource_size = bytes;
         }
         node.direct_link = direct_link;
+        super::port_mapping::configure(&mut node, self.port_map_cfg.take(), &config.reticulum)?;
         node.outbound_socket_hook = self.outbound_socket_hook.clone();
         node.host_resolver = self.host_resolver.clone();
         // Where both shared-instance channels live (D2 of the 2026-10-11
