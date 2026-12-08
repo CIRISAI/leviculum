@@ -58,6 +58,9 @@
 # 86 -> 87: the reconnect backoff cap commit (CIRIS fork, 2026-10-13).
 # 97 -> 100: the leviculum#97 stop_shared commit, the leviculum#96/#98
 # direct-link commit and its citation repoint (CIRIS fork, 2026-11-06).
+# 268 -> 390 in the v0.35.0+ciris.3 release commit (CIRIS fork, 2026-12-08):
+# the v0.34.0+ciris.4/.5 punch line, NAT gaps 5 and 1 and the punch-strategy
+# docs merged onto main, the five merge commits and this release commit.
 #
 # The 16, newest first, all on master:
 #   5c79cc9 2026-07-31 feat(link): per-link delivery telemetry
@@ -79,7 +82,7 @@
 
 baseline 8d309ab69a2d451b54f61dc003fb0d509bb12524
 legacy 16
-foreign 268
+foreign 390
 
 # Every `ours` line is an identity this guard stops exempting -- i.e. one
 # whose commit messages it checks. `lp@lew-palm.de` is what Lew, the

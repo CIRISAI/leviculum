@@ -10,6 +10,82 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.35.0+ciris.3] — CIRIS fork
+
+One line again: the 0.34 punch line (v0.34.0+ciris.4 and .5), NAT gaps 5
+and 1, and the punch-strategy design land on 0.35 by merge, so CIRISEdge
+can pin a tag on main. Each came in as its own merge commit; their
+messages record every conflict and how it was settled. Behaviour is the
+union of both sides.
+
+### Added
+
+- Everything in v0.34.0+ciris.4 and v0.34.0+ciris.5 (their sections below):
+  the predictive and birthday punch, the egress scheduler,
+  `NodeEvent::DirectLinkProbed`, `PunchCounts`, and the leviculum#113
+  channel fixes, now beside #99's keepalive, #100's NAT type, #101's port
+  mapping and #107's path MTU. A session probes its facilitator and
+  observers from its own socket while #100's NAT-type probe runs from a
+  fresh socket beside it; the facilitator answers #100's padded peer
+  probes first and keeps ciris.5's reply limits (per source, per IP,
+  global) in front of both.
+- NAT gap 5, classification drives the punch: observers at IPs other than
+  the facilitator's (`probe_observers`, `probe_observers_protocol`;
+  `DirectLinkSettings::observers`), the RFC 5780 filtering test answered
+  from another port or, with `probe_alt_ip`, another IP, and the
+  late-probe fallback inside the discovery deadline.
+  `NodeEvent::DirectLinkProbed` and `ProbeFindings` carry
+  `distinct_ip_observer`, `pooled` and `filtering`.
+- Punch port mapping and connection reversal (NAT gap 1; leviculum#101,
+  leviculum#112 item 3; STRATEGY.md rows R5 and R3b). Off by default:
+  `[reticulum] punch_port_mapping = yes`, or
+  `DirectLinkSettings::punch_port_mapping`. Design and limits:
+  docs/src/concepts/punch-port-mapping.md.
+  - Each direct-link session asks the router to forward a UDP port to its
+    session socket while the socket probes the facilitator: PCP, then
+    NAT-PMP, then UPnP-IGD (on #101's clients, discovery and renewal
+    rules; IPv4 only; UPnP entries tagged `dl:` apart from #101's), with
+    the method that worked first next time and a silent one skipped for
+    10 minutes.
+    The mapping is renewed at half-life while the punch and then the
+    direct interface use the socket, deleted when either ends and on a
+    clean stop; a crash's UPnP leftovers are deleted when the gateway is
+    next found. A router behind another NAT is detected and its mapping
+    deleted.
+  - Wire: REQUEST and READY carry `"e"` (the session socket's reachable
+    address: the mapping, or its own address on no NAT; only with the
+    switch on) and `"w"` (reversal understood; every build). Older peers
+    skip both.
+  - The peer's `"e"` is punched first. With `"w"` from both ends the
+    reachable end listens (`core::direct_link::Reversal`): for
+    `max(600 ms, 2 x RTT)`, capped at 3 s, it punches only sources it
+    heard from and escalates no sooner; then it punches as before. Both
+    reachable: the initiator dials.
+  - `ReticulumNode::punch_port_mapping_stats` (`port_mapping::PunchPortMapStats`)
+    and `PunchCounts::{path_on_reachable, reversal_heard_in_hold}`. No
+    address at info or above.
+  - No new cargo feature or dependency: #101's `port-mapping` feature
+    (crab_nat, igd-next) carries both.
+- The punch strategy (docs/direct_link: STRATEGY.md, the Strategy TLA+
+  model with its matrix, vectors and oracle, CONFORMANCE, EVIDENCE,
+  GAP_REVIEW, SURVEY, REFERENCES) and the 2026-12 NAT traversal survey.
+
+### Changed
+
+- #100's per-source facilitator limit is replaced by ciris.5's
+  `ReplyLimit`, which bounds the replies to padded peer probes and
+  change requests alike; #100's "first punch heard" log line gives way to
+  ciris.5's punch diagnostics, which carry it.
+- A responder that runs its own facilitator now counts it among the
+  peers a NAT re-probe asks (direct_link_upgrade expects two probes).
+
+### Wire
+
+- Gap 1's reachable address rides REQUEST and READY as `"e"`, not the
+  `"m"` its branch used: `"m"` is #107's path MTU on COMPLETE, and one
+  parser reads every signal's keys. Gap 1 was never tagged, so no
+  released build sends an endpoint as `"m"`.
+
 ## [0.35.0+ciris.2] — CIRIS fork
 
 ### Added
