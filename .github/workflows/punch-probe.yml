@@ -53,25 +53,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # ubuntu (random EDM about half the draws) against windows/macos (EIM)
+          # second run: macOS runners never started in the first, so ubuntu
+          # (random EDM on some draws) against windows (EIM), and ubuntu
+          # against ubuntu (one random side, or both)
           - { pair: p1, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { pair: p1, role: dial, os: windows-latest, target: x86_64-pc-windows-msvc }
           - { pair: p2, role: listen, os: windows-latest, target: x86_64-pc-windows-msvc }
           - { pair: p2, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { pair: p3, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { pair: p3, role: dial, os: macos-latest, target: aarch64-apple-darwin }
-          - { pair: p4, role: listen, os: macos-latest, target: aarch64-apple-darwin }
+          - { pair: p3, role: dial, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { pair: p4, role: listen, os: windows-latest, target: x86_64-pc-windows-msvc }
           - { pair: p4, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { pair: p5, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { pair: p5, role: dial, os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { pair: p6, role: listen, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { pair: p5, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { pair: p6, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { pair: p6, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { pair: p7, role: listen, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { pair: p7, role: dial, os: windows-latest, target: x86_64-pc-windows-msvc }
-          # EIM control
-          - { pair: p8, role: listen, os: macos-latest, target: aarch64-apple-darwin }
-          - { pair: p8, role: dial, os: windows-latest, target: x86_64-pc-windows-msvc }
-          # ubuntu against ubuntu: both-random when both draw EDM
+          - { pair: p7, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { pair: p7, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { pair: p8, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { pair: p8, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { pair: p9, role: listen, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { pair: p9, role: dial, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
     env:
