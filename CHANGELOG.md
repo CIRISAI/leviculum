@@ -11,6 +11,8 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+## [0.34.0+ciris.6] — CIRIS fork
+
 ### Added
 
 - Router port mapping, ported from 0.35 main (leviculum#101: a0a62abb9,
@@ -1694,6 +1696,8 @@ upstream itself and dropped from the fork's patch series.
   interface dies mid-send (#25). Being offered upstream.
 
 ## [Unreleased]
+
+## [0.34.0+ciris.6] — CIRIS fork
 
 Toolchain: Rust 1.97.1
 
