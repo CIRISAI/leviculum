@@ -71,6 +71,21 @@ fn announce_count(core: &Arc<Mutex<StdNodeCore>>) -> usize {
     n
 }
 
+/// The probes' sample vectors are shared by every event loop in the
+/// process; fail with the reason instead of printing numbers mixed from
+/// another loop (a test of the same binary run beside the bench).
+fn assert_alone(label: &str, started: usize) {
+    let live = lock_probe::LOOPS_LIVE.load(Ordering::SeqCst);
+    let now_started = lock_probe::LOOPS_STARTED.load(Ordering::SeqCst);
+    assert!(
+        live == 1 && now_started == started,
+        "{label}: {live} event loops live and {} started during the run; \
+         their lock samples mix with this one's. Run the bench alone: \
+         `--lib lock_probe_bench -- --test-threads=1`",
+        now_started - started
+    );
+}
+
 fn take(samples: &std::sync::Mutex<Vec<u64>>) -> Vec<u64> {
     samples
         .lock()
@@ -114,6 +129,8 @@ async fn run(label: &str, announces: usize, spin_ns: usize) {
     let mut out_rx = std::mem::replace(&mut harness.out_rx, mpsc::channel(1).1);
     let drain = tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let loops_started = lock_probe::LOOPS_STARTED.load(Ordering::SeqCst);
+    assert_alone(label, loops_started);
     lock_probe::HEAD_SPIN_NS.store(spin_ns, Ordering::Relaxed);
     let _ = take(&lock_probe::HEAD_NS);
     let _ = take(&lock_probe::PACKET_NS);
@@ -141,6 +158,7 @@ async fn run(label: &str, announces: usize, spin_ns: usize) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let handled_secs = started.elapsed().as_secs_f64();
+    assert_alone(label, loops_started);
     let head = spans(take(&lock_probe::HEAD_NS));
     let packet = spans(take(&lock_probe::PACKET_NS));
     lock_probe::HEAD_SPIN_NS.store(0, Ordering::Relaxed);

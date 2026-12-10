@@ -4870,6 +4870,8 @@ async fn run_event_loop(
     // inside its own call frame, several `dispatch_output` frames down from
     // here (Codeberg #196).
     let mut core_processor = core_processor.map(processor::ProcessorSlot::new);
+    #[cfg(feature = "lock-probe")]
+    let _live_loop = lock_probe::LiveLoop::enter();
 
     /// Close the completion registry on ANY exit from the loop task —
     /// orderly return or panic unwind. Without this, a panic in the loop
@@ -6269,6 +6271,29 @@ pub(crate) mod lock_probe {
     pub(crate) static HEAD_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     pub(crate) static PACKET_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     pub(crate) static HEAD_SPIN_NS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Event loops running in this process, and event loops ever started:
+    /// every loop pushes into the same sample vectors, so a measurement is
+    /// valid only while its own loop is the one alive and no other started.
+    pub(crate) static LOOPS_LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static LOOPS_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts one running event loop for as long as it lives.
+    pub(crate) struct LiveLoop;
+
+    impl LiveLoop {
+        pub(crate) fn enter() -> Self {
+            LOOPS_STARTED.fetch_add(1, Ordering::SeqCst);
+            LOOPS_LIVE.fetch_add(1, Ordering::SeqCst);
+            LiveLoop
+        }
+    }
+
+    impl Drop for LiveLoop {
+        fn drop(&mut self) {
+            LOOPS_LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     /// The positive control's busy-wait, inside the head's lock.
     pub(crate) fn spin_in_head() {
