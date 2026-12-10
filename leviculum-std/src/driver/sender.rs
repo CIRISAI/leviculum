@@ -88,7 +88,7 @@ impl PacketSender {
     /// The truncated packet hash, usable for tracking delivery proofs.
     pub async fn send(&self, data: &[u8]) -> Result<[u8; TRUNCATED_HASHBYTES], Error> {
         let first_hop_timeout_ms = self.first_hop_timeout_ms().await;
-        super::dispatch_committed(&self.action_dispatch_tx, || {
+        super::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             // Python prices the receipt with the daemon's answer
             // (Packet.py:433-434); the core takes it before the send.
@@ -113,7 +113,7 @@ impl PacketSender {
         data: &[u8],
     ) -> Result<([u8; TRUNCATED_HASHBYTES], usize), Error> {
         let first_hop_timeout_ms = self.first_hop_timeout_ms().await;
-        super::dispatch_committed(&self.action_dispatch_tx, || {
+        super::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             // Python prices the receipt with the daemon's answer
             // (Packet.py:433-434); the core takes it before the send.

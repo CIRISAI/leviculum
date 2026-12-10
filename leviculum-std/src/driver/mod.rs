@@ -3159,7 +3159,7 @@ impl ReticulumNode {
         let first_hop_timeout_ms = self.shared_instance_first_hop_timeout_ms(dest_hash).await;
         // Request link from NodeCore. A refusal by the configured link cap
         // (`max_links`, #388) surfaces as `Error::Link(TableFull)`.
-        let link_id = dispatch_committed(&self.action_dispatch_tx, || {
+        let link_id = dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             let (link_id, _was_routed, output) = inner.connect_with_first_hop_timeout(
                 *dest_hash,
@@ -3565,7 +3565,7 @@ impl ReticulumNode {
         &self,
         dest_hash: &leviculum_core::DestinationHash,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(((), inner.request_path_unthrottled(dest_hash)))
         })
@@ -3579,7 +3579,7 @@ impl ReticulumNode {
         &self,
         dest_hash: &leviculum_core::DestinationHash,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(((), inner.request_path(dest_hash)))
         })
@@ -3906,7 +3906,7 @@ impl ReticulumNode {
         dest_hash: &leviculum_core::DestinationHash,
         app_data: Option<&[u8]>,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let output = self
                 .inner
                 .lock_recover()
@@ -3923,7 +3923,7 @@ impl ReticulumNode {
     /// # Arguments
     /// * `link_id` - The link ID of the link to close
     pub async fn close_link(&self, link_id: &LinkId) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(((), inner.close_link(link_id)))
         })
@@ -3939,7 +3939,7 @@ impl ReticulumNode {
     /// Takes the core lock while it builds the packet: a task beside the
     /// node calls it, never a `CoreProcessor` hook.
     pub async fn send_link_packet(&self, link_id: &LinkId, data: &[u8]) -> Result<[u8; 32], Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(inner.send_packet_on_link(link_id, data)?)
         })
@@ -3954,7 +3954,7 @@ impl ReticulumNode {
         link_id: &LinkId,
         identity: &leviculum_core::Identity,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(((), inner.identify_link(link_id, identity)?))
         })
@@ -4004,7 +4004,7 @@ impl ReticulumNode {
         data: Option<&[u8]>,
         timeout_ms: Option<u64>,
     ) -> Result<[u8; 16], Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             inner
                 .send_request(link_id, path, data, timeout_ms)
@@ -4022,7 +4022,7 @@ impl ReticulumNode {
         request_id: &[u8; 16],
         response_data: &[u8],
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             let output = inner
                 .send_response(link_id, request_id, response_data)
@@ -4060,7 +4060,7 @@ impl ReticulumNode {
         response_data: &[u8],
         compress: bool,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let (_resource_hash, output) = {
                 let mut inner = self.inner.lock_recover();
                 inner
@@ -4084,7 +4084,7 @@ impl ReticulumNode {
         data: &[u8],
         metadata: &[u8],
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let (_resource_hash, output) = {
                 let mut inner = self.inner.lock_recover();
                 inner
@@ -4141,7 +4141,7 @@ impl ReticulumNode {
                 &mut rand_core::OsRng,
             )
             .map_err(Error::Resource)?;
-            let committed = dispatch_committed(&self.action_dispatch_tx, || {
+            let committed = dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
                 let (resource_hash, output) = {
                     let mut inner = self.inner.lock_recover();
                     inner
@@ -4184,7 +4184,7 @@ impl ReticulumNode {
     ///
     /// Call this after receiving a `NodeEvent::ResourceAdvertised` event.
     pub async fn accept_resource(&self, link_id: &LinkId) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(((), inner.accept_resource(link_id).map_err(Error::Resource)?))
         })
@@ -4195,7 +4195,7 @@ impl ReticulumNode {
     ///
     /// Call this after receiving a `NodeEvent::ResourceAdvertised` event.
     pub async fn reject_resource(&self, link_id: &LinkId) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             Ok(((), inner.reject_resource(link_id).map_err(Error::Resource)?))
         })
@@ -4219,7 +4219,7 @@ impl ReticulumNode {
         data: &[u8],
     ) -> Result<[u8; TRUNCATED_HASHBYTES], Error> {
         let first_hop_timeout_ms = self.shared_instance_first_hop_timeout_ms(dest_hash).await;
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             // Python prices the receipt with the daemon's answer
             // (Packet.py:433-434); the core takes it before the send.
@@ -4239,7 +4239,7 @@ impl ReticulumNode {
         packet_hash: &[u8; 32],
         dest_hash: &DestinationHash,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut inner = self.inner.lock_recover();
             let output = inner
                 .send_proof(packet_hash, dest_hash)
@@ -4343,19 +4343,20 @@ impl ReticulumNode {
         dest_signing_key: &[u8; 32],
     ) -> Result<(LinkHandle, LinkEstablishedFuture), Error> {
         let first_hop_timeout_ms = self.shared_instance_first_hop_timeout_ms(dest_hash).await;
-        let (link_id, established) = dispatch_committed(&self.action_dispatch_tx, || {
-            let (link_id, _was_routed, output) = {
-                let mut inner = self.inner.lock_recover();
-                inner.connect_with_first_hop_timeout(
-                    *dest_hash,
-                    dest_signing_key,
-                    first_hop_timeout_ms,
-                )?
-            };
-            let established = self.completions.register_link_established(link_id);
-            Ok(((link_id, established), output))
-        })
-        .await?;
+        let (link_id, established) =
+            dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
+                let (link_id, _was_routed, output) = {
+                    let mut inner = self.inner.lock_recover();
+                    inner.connect_with_first_hop_timeout(
+                        *dest_hash,
+                        dest_signing_key,
+                        first_hop_timeout_ms,
+                    )?
+                };
+                let established = self.completions.register_link_established(link_id);
+                Ok(((link_id, established), output))
+            })
+            .await?;
         Ok((
             LinkHandle::new(
                 link_id,
@@ -4401,7 +4402,7 @@ impl ReticulumNode {
                 &mut rand_core::OsRng,
             )
             .map_err(Error::Resource)?;
-            let committed = dispatch_committed(&self.action_dispatch_tx, || {
+            let committed = dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
                 let (resource_hash, output) = {
                     let mut inner = self.inner.lock_recover();
                     inner
@@ -4448,7 +4449,7 @@ impl ReticulumNode {
         data: Option<&[u8]>,
         timeout_ms: Option<u64>,
     ) -> Result<([u8; 16], RequestResponseFuture), Error> {
-        dispatch_committed(&self.action_dispatch_tx, || {
+        dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let (request_id, output) = {
                 let mut inner = self.inner.lock_recover();
                 match inner.send_request(link_id, path, data, timeout_ms) {
@@ -7192,8 +7193,15 @@ fn kind_from_interface_type(interface_type: &str) -> leviculum_core::traits::Int
 /// the lock is never held across an await and each entry's own acquisition
 /// stays visible to the core-lock census. Work that must follow the commit
 /// but precede the dispatch (registering a completion waiter) goes inside
-/// `commit`, after the lock is dropped. A refused commit (`Err`) drops the
-/// reservation and enqueues nothing.
+/// `commit`, after the lock is dropped.
+///
+/// A refused commit (`Err`) may still have changed the core before its
+/// error (a channel that queued an envelope and then failed to build the
+/// packet leaves a retransmit deadline). Nothing else reads the core
+/// between the loop's timer ticks (LV-1480), so the reservation carries an
+/// output with only the core's deadline, read from `core` under the gate,
+/// and the loop folds it like any other (LV-1440). Without it such a
+/// deadline waited for the next tick, up to a second late.
 ///
 /// Fails with [`Error::NotRunning`] before `commit` runs when the event loop
 /// is gone or has closed the channel for shutdown.
@@ -7203,6 +7211,7 @@ fn kind_from_interface_type(interface_type: &str) -> leviculum_core::traits::Int
 /// already queued or not at all (order 1656).
 pub(crate) async fn dispatch_committed<T>(
     action_dispatch_tx: &ActionTx,
+    core: &Mutex<StdNodeCore>,
     commit: impl FnOnce() -> Result<(T, TickOutput), Error>,
 ) -> Result<T, Error> {
     let permit = action_dispatch_tx
@@ -7211,9 +7220,18 @@ pub(crate) async fn dispatch_committed<T>(
         .await
         .map_err(|_| Error::NotRunning)?;
     let _gate = action_dispatch_tx.gate.lock_recover();
-    let (value, output) = commit()?;
-    permit.send(output);
-    Ok(value)
+    match commit() {
+        Ok((value, output)) => {
+            permit.send(output);
+            Ok(value)
+        }
+        Err(error) => {
+            let mut output = TickOutput::empty();
+            output.next_deadline_ms = core.lock_recover().next_deadline();
+            permit.send(output);
+            Err(error)
+        }
+    }
 }
 
 /// The sending half of the event loop's action channel, with the gate that
@@ -7440,7 +7458,7 @@ pub(crate) async fn run_path_self_repair(
                 .assess(now_ms, &sight);
             if let Verdict::Repair { was } = verdict {
                 let app_data = { inner.lock_recover().recall_app_data(&dest) };
-                let announced = dispatch_committed(&action_tx, || {
+                let announced = dispatch_committed(&action_tx, &inner, || {
                     let mut core = inner.lock_recover();
                     // The snapshot above is a beat old: a policy installed
                     // since, or a destination deregistered since, wins.
@@ -12308,6 +12326,154 @@ mod tests {
     async fn an_on_event_deadline_the_hook_does_not_report_is_served_at_it() {
         let after_ms = keepalive_after_hook_pull_ms(true).await;
         assert_served_at_the_hook_deadline("on_event", after_ms);
+    }
+
+    /// LV-1440 (audit 2456 finding 4): a commit through
+    /// [`dispatch_committed`] that changes the core so that a deadline
+    /// arises and then returns `Err` still hands the loop the core's
+    /// deadline. Since the loop head's second `next_deadline()` walk went
+    /// (LV-1480), nothing else reads the core between the timer's ticks, so
+    /// a refused commit that enqueued nothing left the deadline to the next
+    /// tick, up to a second late.
+    ///
+    /// Two rounds on one live link, each started right after a timer tick
+    /// (a keepalive the timer arm sent, which re-arms the timer about a
+    /// second ahead), each pulling the link's keepalive to `AHEAD_MS` ahead:
+    ///
+    /// 1. under the lock alone, with no output and no wake: the deadline is
+    ///    in no output, and the bound measured is the timer's, at the
+    ///    latest one tick (1000 ms) after the deadline plus the loop's
+    ///    latency;
+    /// 2. inside a `dispatch_committed` commit that returns `Err`: the
+    ///    keepalive leaves at its deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deadline_an_err_commit_leaves_in_the_core_is_served_at_it() {
+        const AHEAD_MS: u64 = 200;
+        const MIN_SECS: u64 = leviculum_core::constants::LINK_KEEPALIVE_MIN_SECS;
+        /// The timer's longest sleep (`delta.clamp(1, 1000)` in the timer
+        /// arm).
+        const TICK_MS: u128 = 1000;
+        /// Room for the loop's latency and a CPU quota's throttled periods
+        /// (100 ms each).
+        const SLACK_MS: u128 = 250;
+        let (core, _td) = shared_test_core();
+
+        let peer_identity = leviculum_core::Identity::generate(&mut rand_core::OsRng);
+        let signing_key = peer_identity.ed25519_verifying().to_bytes();
+        let mut peer = leviculum_core::node::NodeCoreBuilder::new().build(
+            rand_core::OsRng,
+            SystemClock::new(),
+            leviculum_core::MemoryStorage::with_defaults(),
+        );
+        let mut destination = Destination::new(
+            Some(peer_identity),
+            leviculum_core::Direction::In,
+            leviculum_core::DestinationType::Single,
+            "test",
+            &["errcommit"],
+        )
+        .expect("destination");
+        destination.set_accepts_links(true);
+        let dest_hash = *destination.hash();
+        peer.register_destination(destination);
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while harness.out_rx.try_recv().is_ok() {}
+
+        let link_id = {
+            let mut guard = core.lock_recover();
+            let (link_id, _, request) = guard.connect(dest_hash, &signing_key).expect("connect");
+            let proof = peer.handle_packet(InterfaceId(0), &handshake_packet(&request));
+            let established = guard.handle_packet(InterfaceId(0), &handshake_packet(&proof));
+            assert!(
+                established
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, NodeEvent::LinkEstablished { .. })),
+                "the initiator's link comes up"
+            );
+            guard
+                .link_mut(&link_id)
+                .expect("link")
+                .set_keepalive_override(Some(MIN_SECS));
+            link_id
+        };
+        let action_tx = ActionTx::detached(harness.action_tx.clone());
+
+        // Pull the keepalive to `AHEAD_MS` ahead of the core's clock under
+        // the lock already held; returns the instant that stands for the
+        // core's `now_ms` and the core's deadline after the pull.
+        let pull = |guard: &mut StdNodeCore| {
+            let now_ms = guard.now_ms();
+            let pinned = std::time::Instant::now();
+            guard
+                .link_mut(&link_id)
+                .expect("link")
+                .record_keepalive_sent(now_ms - (MIN_SECS * 1000 - AHEAD_MS));
+            assert_eq!(
+                guard.next_deadline(),
+                Some(now_ms + AHEAD_MS),
+                "premise: the pull made the keepalive the core's next deadline"
+            );
+            pinned
+        };
+        let premise_after_tick = |ticked: std::time::Instant, pinned: std::time::Instant| {
+            let ms = pinned.duration_since(ticked).as_millis();
+            assert!(
+                ms < 300,
+                "premise: the deadline was pinned {ms} ms after the tick; it \
+                 has to lie well before the timer's next one"
+            );
+        };
+
+        // Round 1: a deadline in no output, served by the timer alone.
+        let ticked =
+            next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(MIN_SECS + 2)).await;
+        let pinned = pull(&mut core.lock_recover());
+        premise_after_tick(ticked, pinned);
+        let deadline = pinned + Duration::from_millis(AHEAD_MS);
+        let sent = next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(3)).await;
+        let unfolded_late_ms = sent.saturating_duration_since(deadline).as_millis();
+        println!("UNFOLDED_KEEPALIVE_AFTER_DEADLINE_MS {unfolded_late_ms}");
+        assert!(
+            unfolded_late_ms <= TICK_MS + SLACK_MS,
+            "a deadline in no output left {unfolded_late_ms} ms after it, \
+             more than one timer tick ({TICK_MS} ms) plus {SLACK_MS} ms"
+        );
+
+        // Round 2: the same pull inside a commit that is refused. Round 1's
+        // keepalive went out on a timer tick, which re-armed the timer.
+        let ticked = sent;
+        let mut pinned = None;
+        let refused = dispatch_committed(&action_tx, &core, || {
+            pinned = Some(pull(&mut core.lock_recover()));
+            Err::<((), TickOutput), _>(Error::NotRunning)
+        })
+        .await;
+        assert!(
+            matches!(refused, Err(Error::NotRunning)),
+            "the commit's own error comes back: {refused:?}"
+        );
+        let pinned = pinned.expect("the commit ran");
+        premise_after_tick(ticked, pinned);
+        let deadline = pinned + Duration::from_millis(AHEAD_MS);
+        let sent = next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(3)).await;
+        let early_ms = deadline.saturating_duration_since(sent).as_millis();
+        let late_ms = sent.saturating_duration_since(deadline).as_millis();
+        println!(
+            "ERR_COMMIT_KEEPALIVE_AFTER_DEADLINE_MS {late_ms} \
+             ERR_COMMIT_KEEPALIVE_BEFORE_DEADLINE_MS {early_ms}"
+        );
+        assert!(
+            early_ms < 20 && late_ms < SLACK_MS,
+            "the keepalive an Err commit pulled left {late_ms} ms after its \
+             deadline ({early_ms} ms before it); near 800 ms after it, the \
+             loop slept to the timer's next tick"
+        );
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
     }
 
     /// The hourly deaf window this lane removes: a SendPacket pushed while
