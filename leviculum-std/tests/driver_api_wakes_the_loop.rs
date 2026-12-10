@@ -2,19 +2,20 @@
 //! loop, or a deadline it pulls earlier waits for the timer's next tick
 //! (LV-1482).
 //!
-//! The loop folds the core's next deadline once per turn, at its head
-//! (LV-1448, `driver_loop_deadline_fold.rs`). A change made through the node
-//! API outside the loop reaches that head only when something wakes the
-//! loop: an output through `dispatch_committed`, or
-//! `ActionTx::wake`. `set_link_keepalive` did neither, so a keepalive pulled
-//! 200 ms ahead went out about a second later
+//! The loop learns the core's next deadline from the outputs it dispatches:
+//! each carries the deadline the core call that made it computed (LV-1480,
+//! `driver_loop_deadline_fold.rs`). A change made through the node API
+//! outside the loop reaches it only with an output: one through
+//! `dispatch_committed`, or the deadline `ActionTx::wake` carries.
+//! `set_link_keepalive` sent neither, so a keepalive pulled 200 ms ahead
+//! went out about a second later
 //! (`set_link_keepalive_pulling_a_deadline_earlier_is_served_at_it` in
 //! `src/driver/mod.rs`).
 //!
 //! This guard reads every `impl ReticulumNode` block of `src/driver/mod.rs`.
 //! A `pub` method that takes the core lock, calls a method leviculum-core
 //! declares on `&mut self`, and neither goes through `dispatch_committed`
-//! nor calls `action_dispatch_tx.wake()` is red, unless it stands in
+//! nor calls `action_dispatch_tx.wake(..)` is red, unless it stands in
 //! [`NO_DEADLINE`] with the reason it cannot pull a core deadline earlier.
 //! What the deadline reads is `NodeCore::next_deadline`
 //! (`leviculum-core/src/node/mod.rs`): `Transport::next_deadline`,
@@ -66,7 +67,8 @@ const NO_DEADLINE: &[(&str, &str)] = &[
         "registers interfaces, their settings and the discovery destination \
          (itself, through initialize_interfaces and \
          build_discovery_announce_wiring) before it spawns the event loop; \
-         the loop's first head fold reads whatever deadline they left",
+         the loop's first timer tick, due on entry, reads whatever \
+         deadline they left",
     ),
     (
         "interface_stats",
@@ -370,7 +372,7 @@ fn unwoken_reach(
         return reach;
     }
     let flat: String = method.body.split_whitespace().collect();
-    if flat.contains("dispatch_committed(") || flat.contains("self.action_dispatch_tx.wake()") {
+    if flat.contains("dispatch_committed(") || flat.contains("self.action_dispatch_tx.wake(") {
         return reach;
     }
     let calls = calls(&flat);
@@ -431,7 +433,7 @@ fn every_core_mutating_method_wakes_the_loop_or_is_listed() {
         unlisted.is_empty(),
         "these public ReticulumNode methods take the core lock and change the \
          core (the core methods they call are named) without \
-         dispatch_committed or action_dispatch_tx.wake(): {unlisted:?}. A \
+         dispatch_committed or action_dispatch_tx.wake(..): {unlisted:?}. A \
          change that can pull a deadline NodeCore::next_deadline reads earlier \
          must wake the loop; one that cannot goes into NO_DEADLINE with why"
     );
@@ -482,7 +484,7 @@ fn reported(src: &str, core_mut: &BTreeSet<String>, name: &str) -> bool {
 /// A probe's methods, given the line that wakes the loop (or none).
 type Probe<'a> = Box<dyn Fn(&str) -> String + 'a>;
 
-const WAKE: &str = "        self.action_dispatch_tx.wake();\n";
+const WAKE: &str = "        self.action_dispatch_tx.wake(None);\n";
 
 /// The guard catches a method it has never seen, in each shape in which a
 /// public method of `src/driver/mod.rs` takes the core lock today (the

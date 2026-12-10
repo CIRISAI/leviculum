@@ -58,31 +58,43 @@ injected `Clock`/`Storage`/`Interface` traits that make this portable.
 
 ## Driver Event Loop
 
-The `leviculum-std` driver has 6 `select!` branches. Each turn of the loop
-starts at its head, which takes the core lock once, reads
-`NodeCore::next_deadline()` and folds it into `next_poll`, the instant the
-timer branch sleeps until; a deadline already past is floored at now + 1 ms
-(LV-1448). No branch folds a deadline itself: every branch that calls the
-core returns to the head before the loop sleeps again, so work the core
-asked for in any of them is woken for at its own deadline.
+The `leviculum-std` driver runs one `loop` around a `tokio::select!`
+whose timer arm sleeps until `next_poll`. Every core call in the loop
+that can bring a deadline earlier returns a `TickOutput` whose
+`next_deadline_ms` is the core's next deadline as that call left it (the
+core computes it once per call; the setters the loop calls without an
+output only add, remove or delay state no deadline reads earlier), and
+every output goes through `dispatch_output`, which
+folds that deadline into `next_poll` itself; a deadline already past is
+floored at now + 1 ms (LV-1480). `dispatch_output` returns nothing, so no
+arm can drop the core's deadline, and no arm folds the core's deadline
+itself. The loop head takes the core lock only to read the clock; it
+walks no `next_deadline()` of its own (the head walk of LV-1448 cost
++27 % / +76 % lock time per packet at 1000 / 5000 cached announces).
+A deadline a `CoreProcessor` hook leaves in the core is read under the
+lock the hook ran in, by `processor::run_event_tap` and
+`processor::run_tick`, because a hook's own output need not carry it.
+`leviculum-std/tests/driver_loop_deadline_fold.rs` holds the driver to
+this shape.
 
-A change made through the node API outside the loop reaches the head only
-when something wakes the loop. Most `ReticulumNode` methods hand the core's
-output to the loop through `dispatch_committed`, and that output is the
-wake. A public method that changes the core without an output must call
-`ActionTx::wake` once it has released the core lock: the wake is an empty
-output on the action channel (branch 2), so the head folds the deadline the
-change left, which may now be earlier (LV-1482: `set_link_keepalive` pulled
-a keepalive earlier and the loop served it at the timer's next tick, up to
-a second late). The methods that change the core unwoken because they
-cannot pull a deadline earlier are listed, each with its reason, in
+A change made through the node API outside the loop reaches it only with
+an output. Most `ReticulumNode` methods hand the core's output to the loop
+through `dispatch_committed`, and that output carries the deadline. A
+public method that changes the core without an output must read
+`NodeCore::next_deadline()` under the lock it changed the core in and pass
+it to `ActionTx::wake` once it has released the lock: the wake is an
+output on the action channel that carries only that deadline (LV-1482:
+`set_link_keepalive` pulled a keepalive earlier and the loop served it at
+the timer's next tick, up to a second late). The methods that change the
+core unwoken because they cannot pull a deadline earlier are listed, each
+with its reason, in
 `leviculum-std/tests/driver_api_wakes_the_loop.rs`, which goes red on any
 other.
 
 ```rust
 loop {
-    // Loop head: one fold per turn.
-    next_poll = min(next_poll, max(core.next_deadline(), now + 1 ms));
+    // Loop head: reads the clock, folds no deadline.
+    // post_dispatch(output) folds output.next_deadline_ms into next_poll.
     select! {
         // 1. Packet from any interface
         (iface_id, data) = registry.recv_any() => {

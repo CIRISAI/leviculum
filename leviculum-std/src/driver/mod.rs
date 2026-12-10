@@ -3457,21 +3457,24 @@ impl ReticulumNode {
     /// core lock: never from a `CoreProcessor` hook.
     ///
     /// A shorter interval pulls the link's keepalive and stale deadlines
-    /// earlier, so the call wakes the event loop, whose head folds the
-    /// core's deadline (LV-1482); without the wake the loop learned it at
-    /// its next foreign wake or the timer's next tick, up to a second late.
+    /// earlier, so the call hands the event loop the core's deadline it
+    /// left (`ActionTx::wake`, LV-1482, LV-1480); without the wake the loop
+    /// learned it at the timer's next tick, up to a second late.
     pub fn set_link_keepalive(&self, link_id: &LinkId, secs: u64) -> bool {
-        let found = match self.inner.lock_recover().link_mut(link_id) {
-            Some(link) => {
-                link.set_keepalive_override(Some(secs));
-                true
+        let woken = {
+            let mut core = self.inner.lock_recover();
+            match core.link_mut(link_id) {
+                Some(link) => {
+                    link.set_keepalive_override(Some(secs));
+                    Some(core.next_deadline())
+                }
+                None => None,
             }
-            None => false,
         };
-        if found {
-            self.action_dispatch_tx.wake();
+        if let Some(next_deadline_ms) = woken {
+            self.action_dispatch_tx.wake(next_deadline_ms);
         }
-        found
+        woken.is_some()
     }
 
     /// The keepalive interval of a link in milliseconds and the keepalive
@@ -5036,7 +5039,7 @@ async fn run_event_loop(
             };
             #[cfg(feature = "lock-probe")]
             lock_probe::push(&lock_probe::PACKET_NS, probe_span);
-            let processor_delay = dispatch_output(
+            dispatch_output(
                 output,
                 &mut registry,
                 event_sink.as_mut(),
@@ -5051,8 +5054,8 @@ async fn run_event_loop(
                 &mut discovery_heard_ifac,
                 &completions,
                 core_processor.as_mut(),
+                &mut next_poll,
             );
-            tighten_next_poll(&mut next_poll, processor_delay);
         }};
     }
 
@@ -5070,14 +5073,12 @@ async fn run_event_loop(
         // tokio::time::sleep_until arm below. When all queues are empty
         // or the head is already ready, no sleep arm is activated.
         //
-        // The same lock folds the core's own next deadline into the timer
-        // arm's `next_poll` (LV-1448). Every branch below that calls the
-        // core comes back here before the loop sleeps again, so a deadline
-        // any of them left behind (a paced re-announce, an owed re-offer
-        // chunk) is honoured without the branch folding anything itself;
-        // a branch that dropped it waited for the timer's next tick, up to
-        // a second (LV-1440). `tests/driver_loop_deadline_fold.rs` holds
-        // the loop to this one place.
+        // The head reads only the clock. The core's own deadline reaches
+        // the timer arm's `next_poll` with every output, inside
+        // `dispatch_output` (LV-1480): each core call computes it for its
+        // output anyway, so the head walks no `next_deadline()` of its own
+        // (9672ded61 did, at +27 % / +76 % lock time per packet).
+        // `tests/driver_loop_deadline_fold.rs` holds every dispatch to it.
         let retry_wake_instant: Option<tokio::time::Instant> = {
             let core = inner.lock_recover();
             #[cfg(feature = "lock-probe")]
@@ -5085,11 +5086,6 @@ async fn run_event_loop(
             #[cfg(feature = "lock-probe")]
             lock_probe::spin_in_head();
             let now_ms = core.now_ms();
-            fold_core_deadline(
-                &mut next_poll,
-                core_wake_deadline(core.next_deadline(), now_ms),
-                now_ms,
-            );
             #[cfg(feature = "lock-probe")]
             let probe_span = probe_start.elapsed();
             drop(core);
@@ -5198,7 +5194,7 @@ async fn run_event_loop(
                             let mut core = inner.lock_recover();
                             core.handle_interface_teardown(iface_id, cause.class())
                         };
-                        let processor_delay = dispatch_output(
+                        dispatch_output(
                             output,
                             &mut registry,
                             event_sink.as_mut(),
@@ -5210,8 +5206,8 @@ async fn run_event_loop(
                             &mut discovery_heard_ifac,
                             &completions,
                             core_processor.as_mut(),
+                            &mut next_poll,
                         );
-                        tighten_next_poll(&mut next_poll, processor_delay);
                         // Clear retry queue for disconnected interface. The legacy
                         // is_interface_congested flag was removed in Phase F;
                         // Transport's interface_next_slot_ms falls back to
@@ -5250,7 +5246,7 @@ async fn run_event_loop(
                                     count: purged.len(),
                                     reason: FrameDropReason::RetryQueuePurged,
                                 });
-                                tighten_next_poll(&mut next_poll, dispatch_output(
+                                dispatch_output(
                                     purge_output,
                                     &mut registry,
                                     event_sink.as_mut(),
@@ -5265,7 +5261,8 @@ async fn run_event_loop(
                                     &mut discovery_heard_ifac,
                                     &completions,
                                     core_processor.as_mut(),
-                                ));
+                                    &mut next_poll,
+                                );
                             }
                         }
                         if !registry.remove(iface_id) {
@@ -5293,7 +5290,7 @@ async fn run_event_loop(
             // Branch 2: Dispatch TickOutput from outside the event loop
             // (connect, send_on_link, close_link, announce send here)
             Some(output) = action_dispatch_rx.recv() => {
-                let processor_delay = dispatch_output(
+                dispatch_output(
                     output,
                     &mut registry,
                     event_sink.as_mut(),
@@ -5305,8 +5302,8 @@ async fn run_event_loop(
                     &mut discovery_heard_ifac,
                     &completions,
                     core_processor.as_mut(),
+                    &mut next_poll,
                 );
-                tighten_next_poll(&mut next_poll, processor_delay);
             }
 
             // Branch 3: Timer, persistent deadline, not recomputed per iteration
@@ -5361,7 +5358,17 @@ async fn run_event_loop(
                     output.next_deadline_ms,
                     tick_output.as_ref().and_then(|o| o.next_deadline_ms),
                 );
-                let tap_delay = dispatch_output(
+                // Re-arm the timer from this tick's deadlines first: the
+                // dispatches below only ever bring it forward (LV-1480).
+                let interval = match next {
+                    Some(deadline_ms) => {
+                        let delta = deadline_ms.saturating_sub(now_ms);
+                        Duration::from_millis(delta.clamp(1, 1000))
+                    }
+                    None => Duration::from_secs(1),
+                };
+                next_poll = tokio::time::Instant::now() + interval;
+                dispatch_output(
                     output,
                     &mut registry,
                     event_sink.as_mut(),
@@ -5373,18 +5380,19 @@ async fn run_event_loop(
                     &mut discovery_heard_ifac,
                     &completions,
                     core_processor.as_mut(),
+                    &mut next_poll,
                 );
                 // The processor's periodic output goes out on the driver's own
                 // send path, detached exactly like the tap's: no responder, no
                 // discovery persistence, no re-entry into the tap. The event
                 // sink stays attached — these events belong on the
                 // application's stream like any other.
+                //
+                // Its deadline is in `next` above; an output that is only a
+                // deadline has nothing to dispatch.
                 if let Some(tick_output) = tick_output {
-                    if !tick_output.is_empty() {
-                        // No return value to fold in: the tap is detached on
-                        // this call, so nothing here can ask for a deadline.
-                        // `on_tick`'s own deadline is already in `next` above.
-                        let _ = dispatch_output(
+                    if !tick_output.actions.is_empty() || !tick_output.events.is_empty() {
+                        dispatch_output(
                             tick_output,
                             &mut registry,
                             event_sink.as_mut(),
@@ -5396,20 +5404,10 @@ async fn run_event_loop(
                             &mut discovery_heard_ifac,
                             &completions,
                             None,
+                            &mut next_poll,
                         );
                     }
                 }
-
-                // Advance next_poll based on next_deadline_ms
-                let interval = match next {
-                    Some(deadline_ms) => {
-                        let delta = deadline_ms.saturating_sub(now_ms);
-                        Duration::from_millis(delta.clamp(1, 1000))
-                    }
-                    None => Duration::from_secs(1),
-                };
-                next_poll = tokio::time::Instant::now() + interval;
-                tighten_next_poll(&mut next_poll, tap_delay);
             }
 
             // Branch 4: Shutdown — bounded graceful drain (Codeberg #77).
@@ -5436,8 +5434,9 @@ async fn run_event_loop(
                     // held only across a synchronous commit
                     // (`dispatch_committed`), so this wait is that long.
                     while let Some(output) = action_dispatch_rx.recv().await {
-                        // Shutting down; there is no next poll to bring forward.
-                        let _ = dispatch_output(
+                        // Shutting down: the loop breaks below, so what this
+                        // folds into next_poll is never slept on.
+                        dispatch_output(
                             output,
                             &mut registry,
                             event_sink.as_mut(),
@@ -5449,6 +5448,7 @@ async fn run_event_loop(
                             &mut discovery_heard_ifac,
                             &completions,
                             core_processor.as_mut(),
+                            &mut next_poll,
                         );
                     }
                     // Bounded graceful flush: dispatch only pushes onto the
@@ -5499,7 +5499,7 @@ async fn run_event_loop(
                 // the core paces it onto the new interface itself.
                 let _commit_gate = commit_gate.lock_recover();
                 while let Ok(output) = action_dispatch_rx.try_recv() {
-                    let processor_delay = dispatch_output(
+                    dispatch_output(
                         output,
                         &mut registry,
                         event_sink.as_mut(),
@@ -5511,8 +5511,8 @@ async fn run_event_loop(
                         &mut discovery_heard_ifac,
                         &completions,
                         core_processor.as_mut(),
+                        &mut next_poll,
                     );
-                    tighten_next_poll(&mut next_poll, processor_delay);
                 }
                 tracing::info!("New connection: {} ({})", handle.info.name, handle.info.id);
                 let is_local = handle.info.is_local_client;
@@ -5607,7 +5607,7 @@ async fn run_event_loop(
                         let mut core = inner.lock_recover();
                         core.handle_interface_up(iface_idx)
                     };
-                    tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
+                    dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut(), &mut next_poll);
                 }
             }
 
@@ -5631,7 +5631,7 @@ async fn run_event_loop(
                     let mut core = inner.lock_recover();
                     core.handle_interface_up(iface_id.0)
                 };
-                tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
+                dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut(), &mut next_poll);
             }
 
             // Branch 6b: the shared instance this node is a client of went
@@ -5652,7 +5652,7 @@ async fn run_event_loop(
                     let mut core = inner.lock_recover();
                     core.handle_shared_instance_disconnected(iface_id)
                 };
-                tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
+                dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut(), &mut next_poll);
             }
 
             // Branch 6c: Per-peer transitions on a multi-peer interface
@@ -5699,16 +5699,21 @@ async fn run_event_loop(
                             // core keeps deciding only what an announce is.
                             let clock_ok = core.has_plausible_wall_clock();
                             let now_ms = core.now_ms();
-                            output.actions.extend(
-                                peer_up_announce(
-                                    &mut core,
-                                    &mut peer_announce_gate,
-                                    iface_id,
-                                    peer,
-                                    now_ms,
-                                    clock_ok,
-                                )
-                                .actions,
+                            let announce = peer_up_announce(
+                                &mut core,
+                                &mut peer_announce_gate,
+                                iface_id,
+                                peer,
+                                now_ms,
+                                clock_ok,
+                            );
+                            output.actions.extend(announce.actions);
+                            // The announce's deadline was computed after
+                            // it, and a paced release to the new peer is
+                            // in it (LV-1440, LV-1480).
+                            output.next_deadline_ms = merged_next_deadline(
+                                output.next_deadline_ms,
+                                announce.next_deadline_ms,
                             );
                             output
                         }
@@ -5716,8 +5721,8 @@ async fn run_event_loop(
                 };
                 // LV-1440: a peer-up that leaves re-offers owed asks for the
                 // next chunk at once, and a paced announce to the new peer
-                // for a release a spacing on; the loop head folds both.
-                tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
+                // for a release a spacing on; the dispatch folds both.
+                dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut(), &mut next_poll);
             }
 
             // Branch 6b: Tunnel synthesize initiation (Codeberg #64).
@@ -5731,7 +5736,7 @@ async fn run_event_loop(
                     let mut core = inner.lock_recover();
                     core.send_tunnel_synthesize(iface_id.0)
                 };
-                tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
+                dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut(), &mut next_poll);
             }
 
             // Branch 7: Periodic storage flush (persist identities + packet
@@ -5861,7 +5866,7 @@ async fn run_event_loop(
                             let mut core = inner.lock_recover();
                             core.handle_interface_teardown(iface_id, cause.class())
                         };
-                        let processor_delay = dispatch_output(
+                        dispatch_output(
                             output,
                             &mut registry,
                             event_sink.as_mut(),
@@ -5873,8 +5878,8 @@ async fn run_event_loop(
                             &mut discovery_heard_ifac,
                             &completions,
                             core_processor.as_mut(),
+                            &mut next_poll,
                         );
-                        tighten_next_poll(&mut next_poll, processor_delay);
                         let _ = forget_interface_retry_state(
                             iface_id.0,
                             &mut retry_queues,
@@ -5946,7 +5951,7 @@ async fn run_event_loop(
                                     label,
                                     app_data.len(),
                                 );
-                                let processor_delay = dispatch_output(
+                                dispatch_output(
                                     output,
                                     &mut registry,
                                     event_sink.as_mut(),
@@ -5958,8 +5963,8 @@ async fn run_event_loop(
                                     &mut discovery_heard_ifac,
                                     &completions,
                                     core_processor.as_mut(),
+                                    &mut next_poll,
                                 );
-                                tighten_next_poll(&mut next_poll, processor_delay);
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -6271,7 +6276,6 @@ pub(crate) mod lock_probe {
     pub(crate) static HEAD_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     pub(crate) static PACKET_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     pub(crate) static HEAD_SPIN_NS: AtomicUsize = AtomicUsize::new(0);
-
     /// Event loops running in this process, and event loops ever started:
     /// every loop pushes into the same sample vectors, so a measurement is
     /// valid only while its own loop is the one alive and no other started.
@@ -6315,11 +6319,11 @@ pub(crate) mod lock_probe {
     }
 }
 
-/// Bring `next_poll` forward to the core's own deadline, `deadline_ms` on
-/// the core clock read as `now_ms` in the same lock. Called once, at the
-/// head of `run_event_loop`'s loop, with `NodeCore::next_deadline()`: work
-/// the core asked for outside the timer otherwise waited for the timer's
-/// next tick, up to a second (LV-1440, LV-1448).
+/// Bring `next_poll` forward to a deadline on the core clock, `deadline_ms`,
+/// with the core clock read as `now_ms`. Called from `dispatch_output` with
+/// the deadline every output carries (LV-1480): work the core asked for
+/// outside the timer otherwise waited for the timer's next tick, up to a
+/// second (LV-1440, LV-1448).
 fn fold_core_deadline(next_poll: &mut tokio::time::Instant, deadline_ms: Option<u64>, now_ms: u64) {
     if let Some(deadline_ms) = deadline_ms {
         let delta = deadline_ms.saturating_sub(now_ms);
@@ -6330,7 +6334,7 @@ fn fold_core_deadline(next_poll: &mut tokio::time::Instant, deadline_ms: Option<
     }
 }
 
-/// The core deadline the loop head folds: `deadline_ms`, but never before
+/// The core deadline `dispatch_output` folds: `deadline_ms`, but never before
 /// `now_ms + 1`. The timer arm clamps its own interval to at least 1 ms
 /// for the same reason: a deadline `handle_timeout` leaves in the past
 /// (one it cannot act on yet) must not turn the loop into a spin that
@@ -6339,13 +6343,10 @@ fn core_wake_deadline(deadline_ms: Option<u64>, now_ms: u64) -> Option<u64> {
     deadline_ms.map(|d| d.max(now_ms.saturating_add(1)))
 }
 
-/// Bring `next_poll` forward when a processor asked to be woken sooner.
-///
-/// Codeberg #196: `on_tick`'s `next_deadline_ms` was honoured by the timer
-/// branch while `on_event`'s was read by nobody, which made the same field
-/// mean two different things depending on which hook filled it in. This is the
-/// `on_event` half; `dispatch_output` returns the delay because that is where
-/// the tap runs and where `now_ms` is already in hand.
+/// Bring `next_poll` forward to `delay` from now. `dispatch_output` uses it
+/// for the early look a held reliable delivery needs (#280); a deadline on
+/// the core clock, the core's or a processor's, goes through
+/// [`fold_core_deadline`] instead.
 fn tighten_next_poll(next_poll: &mut tokio::time::Instant, delay: Option<Duration>) {
     if let Some(delay) = delay {
         let wake_at = tokio::time::Instant::now() + delay;
@@ -6362,10 +6363,14 @@ fn tighten_next_poll(next_poll: &mut tokio::time::Instant, delay: Option<Duratio
 /// without being forwarded — identical to the NRF daemon path, where
 /// the events vector simply falls out of scope.
 ///
-/// Returns how long the caller may wait before polling again, when the
-/// registered processor's event tap asked for a deadline. `None` means "no
-/// request"; the caller keeps whatever it had. Fold it in with
-/// [`tighten_next_poll`].
+/// Brings `next_poll`, the instant the loop's timer arm sleeps until,
+/// forward to every deadline this dispatch learns of (LV-1480): the core's
+/// own (`output.next_deadline_ms`, computed by the core call that made the
+/// output), the one a `/status` response or the processor's answer carries
+/// (through the recursive dispatch), the processor tap's, and the early
+/// look a held reliable delivery needs. It returns nothing, so no caller
+/// can drop a deadline; `tests/driver_loop_deadline_fold.rs` holds every
+/// call to handing it the loop's own `next_poll`.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_output(
     output: TickOutput,
@@ -6382,10 +6387,22 @@ fn dispatch_output(
     discovery_heard_ifac: &mut HeardIfacMap,
     completions: &CompletionRegistry,
     core_processor: Option<&mut processor::ProcessorSlot>,
-) -> Option<Duration> {
+    next_poll: &mut tokio::time::Instant,
+) {
     // Drain retry queues before dispatching new actions
     let drain_now_ms = inner.lock_recover().now_ms();
     drain_retry_queues(retry_queues, registry, drain_now_ms);
+
+    // The core's deadline as the call that made this output left it
+    // (LV-1480). Read on the clock now, a little after the core computed
+    // it, so the wake can only come early, never late; floored at 1 ms
+    // ahead so a deadline `handle_timeout` cannot act on yet does not spin
+    // the loop.
+    fold_core_deadline(
+        next_poll,
+        core_wake_deadline(output.next_deadline_ms, drain_now_ms),
+        drain_now_ms,
+    );
 
     // Dispatch new actions to interfaces (protocol logic in core). The
     // registry's own slice, not a collected one: this runs on every tick
@@ -6547,14 +6564,30 @@ fn dispatch_output(
     //
     // The event list is built only when a processor is registered: without
     // one it was an allocation per tick that nothing read (513).
-    let processor_output = core_processor.and_then(|slot| {
-        let tap_events: Vec<&NodeEvent> = drop_events.iter().chain(output.events.iter()).collect();
-        processor::run_event_tap(slot, inner, &tap_events)
-    });
-    let processor_deadline = processor_output
-        .as_ref()
-        .and_then(|out| out.next_deadline_ms)
-        .map(|deadline_ms| Duration::from_millis(deadline_ms.saturating_sub(drain_now_ms)));
+    //
+    // The tap's deadline and the core's as the hook left it are folded
+    // here; see `processor::run_event_tap` for why the second is apart.
+    let (processor_output, tap_core_deadline) = match core_processor {
+        Some(slot) => {
+            let tap_events: Vec<&NodeEvent> =
+                drop_events.iter().chain(output.events.iter()).collect();
+            processor::run_event_tap(slot, inner, &tap_events)
+        }
+        None => (None, None),
+    };
+    fold_core_deadline(
+        next_poll,
+        core_wake_deadline(
+            merged_next_deadline(
+                processor_output
+                    .as_ref()
+                    .and_then(|out| out.next_deadline_ms),
+                tap_core_deadline,
+            ),
+            drain_now_ms,
+        ),
+        drain_now_ms,
+    );
 
     // Forward events to the application via the split-plane EventSink:
     // control events with priority (anything the full channel cannot take is
@@ -6596,7 +6629,7 @@ fn dispatch_output(
     // on the recursive call: a response carries no `RequestReceived`, so this
     // never recurses further.
     for resp in mgmt_responses {
-        let _ = dispatch_output(
+        dispatch_output(
             resp,
             registry,
             None,
@@ -6614,6 +6647,8 @@ fn dispatch_output(
             // The `/status` response is the driver's own; it is not the
             // processor's business and must not re-enter the tap.
             None,
+            // A response sent as a Resource carries the resource's deadline.
+            next_poll,
         );
     }
 
@@ -6625,7 +6660,7 @@ fn dispatch_output(
     // `core_processor: None` on the recursive call is the recursion bound:
     // depth is exactly one, so a processor never sees the events it emitted.
     if let Some(resp) = processor_output {
-        let _ = dispatch_output(
+        dispatch_output(
             resp,
             registry,
             // The processor's answer produces ordinary core events (a
@@ -6643,15 +6678,12 @@ fn dispatch_output(
             discovery_heard_ifac,
             completions,
             None,
+            next_poll,
         );
     }
 
-    // #280: a held reliable delivery needs the loop back soon; take whichever
-    // deadline is nearer.
-    match (processor_deadline, reliable_retry) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    // #280: a held reliable delivery needs the loop back soon.
+    tighten_next_poll(next_poll, reliable_retry);
 }
 
 /// Persist a discovery announce into the discovered-interface registry, if it
@@ -7221,17 +7253,33 @@ impl ActionTx {
         Self::new(tx, Arc::new(Mutex::new(())))
     }
 
-    /// Bring the event loop back to its head, where it folds the core's
-    /// next deadline (LV-1448), after a change to the core made outside
-    /// the loop and without an output of its own (LV-1482). Call it after
-    /// the core lock is released, so the loop's fold sees the change.
+    /// Hand the event loop the core's next deadline, `next_deadline_ms`
+    /// as `NodeCore::next_deadline` read it, after a change to the core
+    /// made outside the loop and without an output of its own (LV-1482).
+    /// Read the deadline under the lock the change was made in and call
+    /// this after releasing it.
     ///
-    /// The wake is an empty output on the action channel. It never waits:
-    /// a full channel holds outputs the loop has still to take, and every
-    /// one it takes ends at the head as well; a closed one means there is
-    /// no loop to wake (before `start()`, or after shutdown).
-    pub(crate) fn wake(&self) {
-        let _ = self.tx.try_send(TickOutput::empty());
+    /// The wake is an output on the action channel that carries only that
+    /// deadline; the loop's dispatch folds it like any other (LV-1480). It
+    /// never waits. On a full channel (the outputs in it carry deadlines
+    /// read before this change, so the change is not in them) it is sent
+    /// from a task of the calling runtime once there is room; called
+    /// outside a runtime with the channel full, it is dropped and the
+    /// change waits for the loop's next timer tick, at most a second. It
+    /// carries no action, so its place behind outputs committed later does
+    /// not matter. A closed channel means there is no loop to wake (before
+    /// `start()`, or after shutdown).
+    pub(crate) fn wake(&self, next_deadline_ms: Option<u64>) {
+        let mut output = TickOutput::empty();
+        output.next_deadline_ms = next_deadline_ms;
+        if let Err(mpsc::error::TrySendError::Full(output)) = self.tx.try_send(output) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let tx = self.tx.clone();
+                runtime.spawn(async move {
+                    let _ = tx.send(output).await;
+                });
+            }
+        }
     }
 }
 
@@ -8751,6 +8799,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             None,
+            &mut tokio::time::Instant::now(),
         );
     }
 
@@ -8848,6 +8897,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             None,
+            &mut tokio::time::Instant::now(),
         );
 
         let ev = rx
@@ -10524,6 +10574,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
 
         let mut delivered = 0;
@@ -10592,6 +10643,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
 
         let frame = out_rx
@@ -10640,6 +10692,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
 
         assert_eq!(
@@ -10689,6 +10742,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
 
         assert!(seen.lock_recover().is_empty());
@@ -10758,6 +10812,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
 
         assert!(
@@ -10803,8 +10858,8 @@ mod tests {
     /// branch while `on_event`'s was read by nobody, so the same field meant
     /// two different things depending on which hook filled it in.
     ///
-    /// `dispatch_output` now hands the tap's deadline back as a delay for the
-    /// caller to fold into `next_poll`.
+    /// `dispatch_output` now folds the tap's deadline into the `next_poll`
+    /// it is handed (LV-1480; before, it handed it back as a delay).
     #[tokio::test(flavor = "current_thread")]
     async fn a_deadline_from_on_event_reaches_the_driver() {
         let (core, _td) = shared_test_core();
@@ -10822,7 +10877,9 @@ mod tests {
         let mut output = TickOutput::empty();
         output.events.push(packet_received(0));
 
-        let delay = dispatch_output(
+        let far = tokio::time::Instant::now() + Duration::from_secs(3600);
+        let mut next_poll = far;
+        dispatch_output(
             output,
             &mut registry,
             None,
@@ -10837,8 +10894,13 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
-        )
-        .expect("the tap asked for a deadline; the driver must be told");
+            &mut next_poll,
+        );
+        assert_ne!(
+            next_poll, far,
+            "the tap asked for a deadline; the driver must be told"
+        );
+        let delay = next_poll.saturating_duration_since(tokio::time::Instant::now());
 
         // The clock the delay is measured against is read at the top of
         // dispatch_output, so the answer is 40 ms minus however long the call
@@ -10898,6 +10960,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
 
         assert_eq!(
@@ -10954,6 +11017,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
         std::panic::set_hook(previous_hook);
 
@@ -10998,6 +11062,7 @@ mod tests {
             &mut BTreeMap::new(),
             &CompletionRegistry::new(),
             Some(&mut slot),
+            &mut tokio::time::Instant::now(),
         );
         assert!(
             seen.lock_recover().is_empty(),
@@ -11156,6 +11221,15 @@ mod tests {
         core: Arc<Mutex<StdNodeCore>>,
         flush_interval_secs: u64,
     ) -> FlushLoopHarness {
+        spawn_flush_loop_with_processor(core, flush_interval_secs, None)
+    }
+
+    /// [`spawn_flush_loop`] with a registered `CoreProcessor`.
+    fn spawn_flush_loop_with_processor(
+        core: Arc<Mutex<StdNodeCore>>,
+        flush_interval_secs: u64,
+        processor: Option<Box<dyn CoreProcessor>>,
+    ) -> FlushLoopHarness {
         use crate::interfaces::{InterfaceCounters, InterfaceInfo};
         let mut registry = InterfaceRegistry::new();
         let (in_tx, in_rx) = mpsc::channel(4);
@@ -11229,7 +11303,7 @@ mod tests {
                 bootstrap: None,
             },
             None,
-            None,
+            processor,
             CompletionRegistry::new(),
         ));
 
@@ -11544,9 +11618,9 @@ mod tests {
 
     /// LV-1440: a peer-up that leaves re-offers owed (more cached
     /// announces than one `REOFFER_CHUNK`) sets the core's deadline to
-    /// now. The driver must fold that deadline into its poll (the loop
-    /// head does, LV-1448), so the next chunk leaves at once and not on
-    /// the timer's next tick, up to a second later.
+    /// now. The driver must fold that deadline into its poll (the
+    /// peer-up's dispatch does, LV-1480), so the next chunk leaves at once
+    /// and not on the timer's next tick, up to a second later.
     #[tokio::test(flavor = "current_thread")]
     async fn peer_up_reoffer_chunks_leave_at_the_core_deadline() {
         use leviculum_core::packet::{Packet, PacketType};
@@ -11900,8 +11974,8 @@ mod tests {
     /// LV-1482: `set_link_keepalive` that pulls a live link's keepalive
     /// deadline earlier is served at that deadline, not at the timer's next
     /// tick. The call changes the core outside the event loop, so nothing
-    /// but a wake brings the loop back to its head, where the deadline is
-    /// folded (LV-1448).
+    /// but the wake, which carries the core's deadline, tells the loop
+    /// (LV-1480).
     ///
     /// The phase is set, the wall time of nothing else counts: the node is
     /// built first, then the test syncs on a timer tick (the first
@@ -12042,6 +12116,198 @@ mod tests {
 
         harness.shutdown_tx.send(true).expect("loop is live");
         harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// The keepalive deadline a `CoreProcessor` hook pulls to
+    /// `HOOK_AHEAD_MS` ahead and reports in no output.
+    const HOOK_AHEAD_MS: u64 = 200;
+
+    /// Run a node whose processor, once armed, pulls a live link's
+    /// keepalive to [`HOOK_AHEAD_MS`] ahead and returns an empty output, so
+    /// the deadline is in the core and in no output the hook made; from
+    /// `on_event` when `in_event` (the arming is followed by an output
+    /// with one event, whose dispatch runs the tap), else from `on_tick`.
+    /// Returns
+    /// how long after the pull the keepalive left.
+    async fn keepalive_after_hook_pull_ms(in_event: bool) -> u128 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const AHEAD_MS: u64 = HOOK_AHEAD_MS;
+        const LONG_SECS: u64 = 360;
+        const MIN_SECS: u64 = leviculum_core::constants::LINK_KEEPALIVE_MIN_SECS;
+
+        /// When the hook pulled the keepalive: the instant, the core clock,
+        /// and the core's deadline after it.
+        type Pinned = Option<(std::time::Instant, u64, Option<u64>)>;
+
+        /// Pulls the keepalive once, when armed, and reports nothing.
+        struct PullKeepalive {
+            link_id: LinkId,
+            in_event: bool,
+            armed: Arc<AtomicBool>,
+            pinned: Arc<Mutex<Pinned>>,
+        }
+        impl PullKeepalive {
+            fn pull(&mut self, core: &mut StdNodeCore, now_ms: u64) {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(link) = core.link_mut(&self.link_id) {
+                        // The shortest interval, and the last keepalive went
+                        // out one interval minus `AHEAD_MS` ago: the next is
+                        // due `AHEAD_MS` after `now_ms`.
+                        link.set_keepalive_override(Some(MIN_SECS));
+                        link.record_keepalive_sent(now_ms - (MIN_SECS * 1000 - AHEAD_MS));
+                    }
+                    *self.pinned.lock_recover() =
+                        Some((std::time::Instant::now(), now_ms, core.next_deadline()));
+                }
+            }
+        }
+        impl CoreProcessor for PullKeepalive {
+            fn on_event(&mut self, core: &mut StdNodeCore, _event: &NodeEvent) -> TickOutput {
+                if self.in_event {
+                    let now_ms = core.now_ms();
+                    self.pull(core, now_ms);
+                }
+                TickOutput::empty()
+            }
+            fn on_tick(&mut self, core: &mut StdNodeCore, now_ms: u64) -> TickOutput {
+                if !self.in_event {
+                    self.pull(core, now_ms);
+                }
+                TickOutput::empty()
+            }
+        }
+
+        let (core, _td) = shared_test_core();
+
+        // A responder with a destination that accepts links.
+        let peer_identity = leviculum_core::Identity::generate(&mut rand_core::OsRng);
+        let signing_key = peer_identity.ed25519_verifying().to_bytes();
+        let mut peer = leviculum_core::node::NodeCoreBuilder::new().build(
+            rand_core::OsRng,
+            SystemClock::new(),
+            leviculum_core::MemoryStorage::with_defaults(),
+        );
+        let mut destination = Destination::new(
+            Some(peer_identity),
+            leviculum_core::Direction::In,
+            leviculum_core::DestinationType::Single,
+            "test",
+            &["ontick"],
+        )
+        .expect("destination");
+        destination.set_accepts_links(true);
+        let dest_hash = *destination.hash();
+        peer.register_destination(destination);
+
+        // The link on interface 0 of the loop's core, established by hand,
+        // with a keepalive interval that puts nothing inside the window.
+        let link_id = {
+            let mut guard = core.lock_recover();
+            let (link_id, _, request) = guard.connect(dest_hash, &signing_key).expect("connect");
+            let proof = peer.handle_packet(InterfaceId(0), &handshake_packet(&request));
+            let established = guard.handle_packet(InterfaceId(0), &handshake_packet(&proof));
+            assert!(
+                established
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, NodeEvent::LinkEstablished { .. })),
+                "the initiator's link comes up"
+            );
+            guard
+                .link_mut(&link_id)
+                .expect("link")
+                .set_keepalive_override(Some(LONG_SECS));
+            link_id
+        };
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let pinned = Arc::new(Mutex::new(None));
+        let mut harness = spawn_flush_loop_with_processor(
+            Arc::clone(&core),
+            3600,
+            Some(Box::new(PullKeepalive {
+                link_id,
+                in_event,
+                armed: Arc::clone(&armed),
+                pinned: Arc::clone(&pinned),
+            })),
+        );
+        // The entry tick runs; the next is a second away.
+        settle_entry_tick(&core, &mut harness.out_rx).await;
+        // The core's clock starts at zero with the core; the hook dates the
+        // last keepalive one short interval back, which needs that much
+        // clock behind it.
+        while core.lock_recover().now_ms() < MIN_SECS * 1000 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        while harness.out_rx.try_recv().is_ok() {}
+
+        armed.store(true, Ordering::SeqCst);
+        if in_event {
+            // An event that changes nothing in the core, through the
+            // action channel: its dispatch runs the tap.
+            let mut output = TickOutput::empty();
+            output.events.push(NodeEvent::PathLost {
+                destination_hash: leviculum_core::DestinationHash::new([0x77; 16]),
+            });
+            harness.action_tx.send(output).await.expect("loop is live");
+        }
+        let give_up = tokio::time::Instant::now() + Duration::from_secs(3);
+        let (pinned_at, pinned_ms, due) = loop {
+            if let Some(p) = *pinned.lock_recover() {
+                break p;
+            }
+            assert!(
+                tokio::time::Instant::now() < give_up,
+                "the hook ran within the timer's second"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            due,
+            Some(pinned_ms + AHEAD_MS),
+            "premise: the hook pulled the core's deadline to the keepalive"
+        );
+
+        let sent = next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(3)).await;
+        let after_ms = sent.saturating_duration_since(pinned_at).as_millis();
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
+        after_ms
+    }
+
+    /// The keepalive a hook pulled left at its deadline: the timer's next
+    /// tick is up to a second after the hook ran, and the bound leaves room
+    /// for a CPU quota's throttled periods (100 ms each).
+    fn assert_served_at_the_hook_deadline(hook: &str, after_ms: u128) {
+        println!("HOOK_KEEPALIVE_AFTER_PIN_MS {hook} {after_ms}");
+        let ahead = u128::from(HOOK_AHEAD_MS);
+        assert!(
+            after_ms + 50 >= ahead && after_ms < ahead + 300,
+            "{hook}: the keepalive the hook pulled to {ahead} ms ahead left \
+             {after_ms} ms after it; near a second it waited for the timer's \
+             next tick"
+        );
+    }
+
+    /// LV-1480 (B2): a deadline a `CoreProcessor`'s `on_tick` leaves in the
+    /// core, at the timer arm's dispatch of the hook's output, is served at
+    /// it, not at the timer's next tick. Before LV-1480 that dispatch threw
+    /// its return away (`let _ =`) and the loop head's second walk was what
+    /// caught it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_on_tick_deadline_the_hook_does_not_report_is_served_at_it() {
+        let after_ms = keepalive_after_hook_pull_ms(false).await;
+        assert_served_at_the_hook_deadline("on_tick", after_ms);
+    }
+
+    /// LV-1480: the same for a deadline `on_event` leaves in the core while
+    /// the tap runs inside a packet's dispatch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_on_event_deadline_the_hook_does_not_report_is_served_at_it() {
+        let after_ms = keepalive_after_hook_pull_ms(true).await;
+        assert_served_at_the_hook_deadline("on_event", after_ms);
     }
 
     /// The hourly deaf window this lane removes: a SendPacket pushed while
@@ -12320,6 +12586,7 @@ mod tests {
             &mut BTreeMap::new(),
             &completions,
             None,
+            &mut tokio::time::Instant::now(),
         );
 
         assert_eq!(fut.await, Ok(()));
@@ -12367,6 +12634,7 @@ mod tests {
             &mut BTreeMap::new(),
             &completions,
             None,
+            &mut tokio::time::Instant::now(),
         );
 
         assert_eq!(fut.await, Ok(()));
@@ -12465,6 +12733,7 @@ mod tests {
             &mut BTreeMap::new(),
             &node.completions,
             None,
+            &mut tokio::time::Instant::now(),
         );
 
         assert_eq!(fut.await, Ok(()));
@@ -12507,6 +12776,7 @@ mod tests {
             &mut BTreeMap::new(),
             &completions,
             None,
+            &mut tokio::time::Instant::now(),
         );
 
         match tap.try_recv() {
@@ -12741,6 +13011,7 @@ mod tests {
             &mut BTreeMap::new(),
             &node.completions,
             None,
+            &mut tokio::time::Instant::now(),
         );
         assert!(
             poll_completion(&mut fut).is_pending(),
@@ -12773,6 +13044,7 @@ mod tests {
             &mut BTreeMap::new(),
             &node.completions,
             None,
+            &mut tokio::time::Instant::now(),
         );
         assert!(matches!(poll_completion(&mut fut), Poll::Ready(Ok(_))));
     }
