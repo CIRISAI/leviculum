@@ -12565,6 +12565,7 @@ mod tests {
     /// outputs told the loop nothing: the keepalive waited for the tick.
     #[tokio::test(flavor = "current_thread")]
     async fn a_wake_on_a_full_channel_outside_a_runtime_is_served_at_its_deadline() {
+        let _serial = HELD_WAKE_CARRIERS.lock().await;
         const AHEAD_MS: u64 = 200;
         const MIN_SECS: u64 = leviculum_core::constants::LINK_KEEPALIVE_MIN_SECS;
         /// Room for the loop's latency and a CPU quota's throttled periods
@@ -12700,6 +12701,7 @@ mod tests {
     /// their deadlines; a later wake only moves it earlier.
     #[test]
     fn full_channel_wakes_outside_a_runtime_hold_one_earliest_deadline() {
+        let _serial = HELD_WAKE_CARRIERS.blocking_lock();
         let (tx, mut rx) = mpsc::channel::<TickOutput>(1);
         let action_tx = ActionTx::detached(tx);
         let mut filler = TickOutput::empty();
@@ -12741,6 +12743,196 @@ mod tests {
             rx.try_recv().is_err(),
             "three wakes on a full channel leave one output, not three"
         );
+    }
+
+    /// Serialises the tests that start a `lev-held-wake` carrier: the
+    /// tests below count those threads process-wide, so a carrier of a
+    /// test running beside them would be counted as theirs.
+    static HELD_WAKE_CARRIERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The `lev-held-wake` carrier threads alive in this process, by the
+    /// name [`ActionTx::hold`] gives them, read from `/proc/self/task`.
+    fn held_wake_carriers() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .expect("procfs")
+            .filter_map(Result::ok)
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .map(|comm| comm.trim() == "lev-held-wake")
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// Wait up to `within` for `idle` to hold; returns whether it did.
+    fn held_wake_settles(within: Duration, mut idle: impl FnMut() -> bool) -> bool {
+        let give_up = std::time::Instant::now() + within;
+        while !idle() {
+            if std::time::Instant::now() >= give_up {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// LV-1440 (audit 2472 condition 1): the carrier of a held wake ends
+    /// once it has delivered and the slot stays empty. With the re-carry
+    /// check in `carry_held_wake` turned from `||` into `&&`, the carrier
+    /// would go round forever and this test sees its thread left running.
+    #[test]
+    fn held_wake_carrier_ends_after_delivery() {
+        let _serial = HELD_WAKE_CARRIERS.blocking_lock();
+        let (tx, mut rx) = mpsc::channel::<TickOutput>(1);
+        let action_tx = ActionTx::detached(tx);
+        action_tx
+            .tx
+            .try_send(TickOutput::empty())
+            .expect("room for the filler");
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        action_tx.wake(Some(300));
+        assert!(
+            action_tx.held.carrying.load(Ordering::Acquire),
+            "premise: a carrier waits for room"
+        );
+        let filler = rx.blocking_recv().expect("the filler");
+        assert_eq!(filler.next_deadline_ms, None, "the filler comes first");
+        let mut woken = None;
+        held_wake_settles(Duration::from_secs(3), || {
+            woken = rx.try_recv().ok();
+            woken.is_some()
+        });
+        let woken = woken.expect("the held deadline reaches the channel within 3 s");
+        assert_eq!(woken.next_deadline_ms, Some(300));
+
+        assert!(
+            held_wake_settles(Duration::from_secs(3), || held_wake_carriers() == 0),
+            "the carrier thread ends once the slot stays empty"
+        );
+        for _ in 0..200 {
+            assert!(
+                !action_tx.held.carrying.load(Ordering::Acquire),
+                "no carrier keeps running after delivery"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(action_tx.held.earliest.lock_recover().is_none());
+        assert!(rx.try_recv().is_err(), "one output, not more");
+    }
+
+    /// LV-1440 (audit 2472 condition 2): a closed channel ends the carrier
+    /// that waits for room (the `reserve` error exit of `carry_held_wake`),
+    /// clears `carrying`, and a wake on the closed channel starts none.
+    #[test]
+    fn held_wake_carrier_ends_on_a_closed_channel() {
+        let _serial = HELD_WAKE_CARRIERS.blocking_lock();
+        let (tx, rx) = mpsc::channel::<TickOutput>(1);
+        let action_tx = ActionTx::detached(tx);
+        action_tx
+            .tx
+            .try_send(TickOutput::empty())
+            .expect("room for the filler");
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        action_tx.wake(Some(300));
+        assert!(
+            action_tx.held.carrying.load(Ordering::Acquire),
+            "premise: a carrier waits for room"
+        );
+        assert!(
+            held_wake_settles(Duration::from_secs(3), || held_wake_carriers() == 1),
+            "premise: the carrier thread runs"
+        );
+        drop(rx);
+
+        assert!(
+            held_wake_settles(Duration::from_secs(3), || {
+                held_wake_carriers() == 0 && !action_tx.held.carrying.load(Ordering::Acquire)
+            }),
+            "a closed channel ends the carrier and clears `carrying` \
+             (carriers {}, carrying {})",
+            held_wake_carriers(),
+            action_tx.held.carrying.load(Ordering::Acquire)
+        );
+        action_tx.wake(Some(100));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            held_wake_carriers(),
+            0,
+            "a wake on a closed channel starts no carrier"
+        );
+        assert!(!action_tx.held.carrying.load(Ordering::Acquire));
+    }
+
+    /// LV-1440 (audit 2472 condition 3): the hand-off between the carrier
+    /// and a wake that arrives while it sends. Four threads with no runtime
+    /// wake with distinct deadlines on a channel of capacity 1 while this
+    /// thread drains it; once they have joined and the carrier has ended,
+    /// the slot is empty and the earliest deadline reached the channel. A
+    /// wake that fills the slot after the carrier's take but sees it still
+    /// running is left to the carrier's re-carry; without it, that deadline
+    /// stays in the slot with no carrier.
+    #[test]
+    fn held_wake_concurrent_wakes_lose_no_deadline() {
+        const WAKERS: u64 = 4;
+        const WAKES: u64 = 50;
+        const TOP_MS: u64 = 10_000;
+        let _serial = HELD_WAKE_CARRIERS.blocking_lock();
+        let drain = |rx: &mut mpsc::Receiver<TickOutput>, min_seen: &mut u64| {
+            let mut any = false;
+            while let Ok(output) = rx.try_recv() {
+                any = true;
+                if let Some(deadline_ms) = output.next_deadline_ms {
+                    *min_seen = (*min_seen).min(deadline_ms);
+                }
+            }
+            any
+        };
+        for round in 0..200u64 {
+            let (tx, mut rx) = mpsc::channel::<TickOutput>(1);
+            let action_tx = ActionTx::detached(tx);
+            action_tx
+                .tx
+                .try_send(TickOutput::empty())
+                .expect("room for the filler");
+            let wakers: Vec<_> = (0..WAKERS)
+                .map(|w| {
+                    let waker = action_tx.clone();
+                    std::thread::spawn(move || {
+                        assert!(tokio::runtime::Handle::try_current().is_err());
+                        for i in 0..WAKES {
+                            waker.wake(Some(TOP_MS - (w * WAKES + i)));
+                            std::thread::yield_now();
+                        }
+                    })
+                })
+                .collect();
+            let mut min_seen = u64::MAX;
+            while !wakers.iter().all(|h| h.is_finished()) {
+                if !drain(&mut rx, &mut min_seen) {
+                    std::thread::yield_now();
+                }
+            }
+            for h in wakers {
+                h.join().expect("waker ends");
+            }
+            // Keep draining: a carrier still waiting for room ends only once
+            // it has some.
+            let settled = held_wake_settles(Duration::from_secs(3), || {
+                drain(&mut rx, &mut min_seen);
+                held_wake_carriers() == 0 && !action_tx.held.carrying.load(Ordering::Acquire)
+            });
+            drain(&mut rx, &mut min_seen);
+            assert!(settled, "round {round}: the carrier ends");
+            assert!(
+                action_tx.held.earliest.lock_recover().is_none(),
+                "round {round}: a deadline was left in the slot with no carrier"
+            );
+            assert_eq!(
+                min_seen,
+                TOP_MS - (WAKERS * WAKES - 1),
+                "round {round}: the earliest wake's deadline reached the channel"
+            );
+        }
     }
 
     /// The hourly deaf window this lane removes: a SendPacket pushed while
