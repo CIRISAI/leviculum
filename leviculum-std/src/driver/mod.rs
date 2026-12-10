@@ -7266,8 +7266,8 @@ pub(crate) struct ActionTx {
 ///
 /// Bound: `earliest` holds one deadline, the earliest any such wake
 /// brought; a later wake can only move it earlier. `carrying` lets at most
-/// one thread wait for room in the channel; it takes the slot and sends one
-/// output with that deadline. Wakes that arrive while it waits add nothing
+/// one thread wait for room in the channel; once it has room, it takes the
+/// slot and sends one output with that deadline. Wakes that arrive while it waits add nothing
 /// but, at most, an earlier deadline in the slot.
 #[derive(Default)]
 struct HeldWake {
@@ -7350,20 +7350,23 @@ impl ActionTx {
     }
 }
 
-/// The carrier of [`HeldWake`]: wait for room in the channel, send the held
-/// deadline as an output of its own, and end once the slot stays empty. It
-/// runs on a thread with no runtime, so `blocking_send` is allowed; a
-/// closed channel (shutdown) ends it at once.
+/// The carrier of [`HeldWake`]: wait for room in the channel, then take the
+/// slot and send its deadline as an output of its own, and end once the
+/// slot stays empty. The slot is taken only once there is room, so every
+/// wake made while the channel stayed full lands in that one output. It
+/// runs on a thread with no runtime; tokio's channel needs none to reserve.
+/// A closed channel (shutdown) ends it at once.
 fn carry_held_wake(tx: &mpsc::Sender<TickOutput>, held: &HeldWake) {
     loop {
+        let Ok(permit) = futures::executor::block_on(tx.reserve()) else {
+            held.carrying.store(false, Ordering::Release);
+            return;
+        };
         let taken = held.earliest.lock_recover().take();
         if let Some(deadline_ms) = taken {
             let mut output = TickOutput::empty();
             output.next_deadline_ms = Some(deadline_ms);
-            if tx.blocking_send(output).is_err() {
-                held.carrying.store(false, Ordering::Release);
-                return;
-            }
+            permit.send(output);
         }
         held.carrying.store(false, Ordering::Release);
         // A wake that filled the slot after the take above but saw this
