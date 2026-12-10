@@ -7257,12 +7257,32 @@ pub(crate) async fn dispatch_committed<T>(
 pub(crate) struct ActionTx {
     tx: mpsc::Sender<TickOutput>,
     gate: Arc<Mutex<()>>,
+    held: Arc<HeldWake>,
+}
+
+/// The store of a wake made outside a runtime while the action channel was
+/// full (LV-1440): one slot and at most one carrier thread, shared by every
+/// clone of an [`ActionTx`].
+///
+/// Bound: `earliest` holds one deadline, the earliest any such wake
+/// brought; a later wake can only move it earlier. `carrying` lets at most
+/// one thread wait for room in the channel; it takes the slot and sends one
+/// output with that deadline. Wakes that arrive while it waits add nothing
+/// but, at most, an earlier deadline in the slot.
+#[derive(Default)]
+struct HeldWake {
+    earliest: Mutex<Option<u64>>,
+    carrying: AtomicBool,
 }
 
 impl ActionTx {
     /// The sender the event loop drains, sharing `gate` with it.
     pub(crate) fn new(tx: mpsc::Sender<TickOutput>, gate: Arc<Mutex<()>>) -> Self {
-        Self { tx, gate }
+        Self {
+            tx,
+            gate,
+            held: Arc::new(HeldWake::default()),
+        }
     }
 
     /// A sender with a gate of its own: the placeholder before `start()`,
@@ -7282,11 +7302,12 @@ impl ActionTx {
     /// never waits. On a full channel (the outputs in it carry deadlines
     /// read before this change, so the change is not in them) it is sent
     /// from a task of the calling runtime once there is room; called
-    /// outside a runtime with the channel full, it is dropped and the
-    /// change waits for the loop's next timer tick, at most a second. It
-    /// carries no action, so its place behind outputs committed later does
-    /// not matter. A closed channel means there is no loop to wake (before
-    /// `start()`, or after shutdown).
+    /// outside a runtime with the channel full, the deadline is held in one
+    /// slot and a single carrier thread sends it once there is room
+    /// ([`HeldWake`], LV-1440), so the loop still serves it at the deadline.
+    /// It carries no action, so its place behind outputs committed later
+    /// does not matter. A closed channel means there is no loop to wake
+    /// (before `start()`, or after shutdown).
     pub(crate) fn wake(&self, next_deadline_ms: Option<u64>) {
         let mut output = TickOutput::empty();
         output.next_deadline_ms = next_deadline_ms;
@@ -7296,7 +7317,60 @@ impl ActionTx {
                 runtime.spawn(async move {
                     let _ = tx.send(output).await;
                 });
+            } else if let Some(deadline_ms) = next_deadline_ms {
+                self.hold(deadline_ms);
             }
+        }
+    }
+
+    /// Keep `deadline_ms` for the loop after a wake outside a runtime found
+    /// the channel full: into the one slot, earliest wins, and a carrier
+    /// thread started unless one is already waiting (see [`HeldWake`]).
+    fn hold(&self, deadline_ms: u64) {
+        {
+            let mut earliest = self.held.earliest.lock_recover();
+            *earliest = merged_next_deadline(*earliest, Some(deadline_ms));
+        }
+        if self.held.carrying.swap(true, Ordering::AcqRel) {
+            // The waiting carrier reads the slot after it got room.
+            return;
+        }
+        let tx = self.tx.clone();
+        let held = Arc::clone(&self.held);
+        let spawned = std::thread::Builder::new()
+            .name("lev-held-wake".into())
+            .spawn(move || carry_held_wake(&tx, &held));
+        if let Err(error) = spawned {
+            self.held.carrying.store(false, Ordering::Release);
+            tracing::warn!(
+                "wake: no carrier thread for a held deadline ({error}); \
+                 the loop serves it at its next timer tick"
+            );
+        }
+    }
+}
+
+/// The carrier of [`HeldWake`]: wait for room in the channel, send the held
+/// deadline as an output of its own, and end once the slot stays empty. It
+/// runs on a thread with no runtime, so `blocking_send` is allowed; a
+/// closed channel (shutdown) ends it at once.
+fn carry_held_wake(tx: &mpsc::Sender<TickOutput>, held: &HeldWake) {
+    loop {
+        let taken = held.earliest.lock_recover().take();
+        if let Some(deadline_ms) = taken {
+            let mut output = TickOutput::empty();
+            output.next_deadline_ms = Some(deadline_ms);
+            if tx.blocking_send(output).is_err() {
+                held.carrying.store(false, Ordering::Release);
+                return;
+            }
+        }
+        held.carrying.store(false, Ordering::Release);
+        // A wake that filled the slot after the take above but saw this
+        // carrier still running left it to us: carry it, unless a new
+        // carrier has started meanwhile.
+        if held.earliest.lock_recover().is_none() || held.carrying.swap(true, Ordering::AcqRel) {
+            return;
         }
     }
 }
@@ -12474,6 +12548,196 @@ mod tests {
 
         harness.shutdown_tx.send(true).expect("loop is live");
         harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// LV-1440 (audit 2456 finding 5): [`ActionTx::wake`] called outside a
+    /// runtime while the action channel is full keeps its deadline, and the
+    /// loop serves it at that deadline, not at the timer's next tick.
+    ///
+    /// Right after a timer tick (which re-arms the timer about a second
+    /// ahead) the link's keepalive is pulled to `AHEAD_MS` ahead under the
+    /// lock alone, the action channel is filled with outputs that carry no
+    /// deadline, and a thread with no runtime calls `wake` with the core's
+    /// deadline. Before the fix that wake was dropped, and the filler
+    /// outputs told the loop nothing: the keepalive waited for the tick.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wake_on_a_full_channel_outside_a_runtime_is_served_at_its_deadline() {
+        const AHEAD_MS: u64 = 200;
+        const MIN_SECS: u64 = leviculum_core::constants::LINK_KEEPALIVE_MIN_SECS;
+        /// Room for the loop's latency and a CPU quota's throttled periods
+        /// (100 ms each); the timer's next tick lies about 800 ms after the
+        /// deadline.
+        const SLACK_MS: u128 = 250;
+        let (core, _td) = shared_test_core();
+
+        let peer_identity = leviculum_core::Identity::generate(&mut rand_core::OsRng);
+        let signing_key = peer_identity.ed25519_verifying().to_bytes();
+        let mut peer = leviculum_core::node::NodeCoreBuilder::new().build(
+            rand_core::OsRng,
+            SystemClock::new(),
+            leviculum_core::MemoryStorage::with_defaults(),
+        );
+        let mut destination = Destination::new(
+            Some(peer_identity),
+            leviculum_core::Direction::In,
+            leviculum_core::DestinationType::Single,
+            "test",
+            &["fullwake"],
+        )
+        .expect("destination");
+        destination.set_accepts_links(true);
+        let dest_hash = *destination.hash();
+        peer.register_destination(destination);
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while harness.out_rx.try_recv().is_ok() {}
+
+        let link_id = {
+            let mut guard = core.lock_recover();
+            let (link_id, _, request) = guard.connect(dest_hash, &signing_key).expect("connect");
+            let proof = peer.handle_packet(InterfaceId(0), &handshake_packet(&request));
+            let established = guard.handle_packet(InterfaceId(0), &handshake_packet(&proof));
+            assert!(
+                established
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, NodeEvent::LinkEstablished { .. })),
+                "the initiator's link comes up"
+            );
+            guard
+                .link_mut(&link_id)
+                .expect("link")
+                .set_keepalive_override(Some(MIN_SECS));
+            link_id
+        };
+        let action_tx = ActionTx::detached(harness.action_tx.clone());
+
+        // Sync on the timer: the keepalive the timer arm sends re-arms it a
+        // full second ahead.
+        let ticked =
+            next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(MIN_SECS + 2)).await;
+
+        // Pull the keepalive to `AHEAD_MS` ahead, with no output and no wake.
+        let (pinned, deadline_ms) = {
+            let mut guard = core.lock_recover();
+            let now_ms = guard.now_ms();
+            let pinned = std::time::Instant::now();
+            guard
+                .link_mut(&link_id)
+                .expect("link")
+                .record_keepalive_sent(now_ms - (MIN_SECS * 1000 - AHEAD_MS));
+            let deadline_ms = guard.next_deadline();
+            assert_eq!(
+                deadline_ms,
+                Some(now_ms + AHEAD_MS),
+                "premise: the pull made the keepalive the core's next deadline"
+            );
+            (pinned, deadline_ms)
+        };
+        let pinned_after_tick_ms = pinned.duration_since(ticked).as_millis();
+        assert!(
+            pinned_after_tick_ms < 300,
+            "premise: the deadline was pinned {pinned_after_tick_ms} ms after the \
+             tick; it has to lie well before the timer's next one"
+        );
+
+        // Fill the channel. The loop runs only when this task awaits, so it
+        // stays full until the wake below has been made.
+        let mut filled = 0;
+        while harness.action_tx.try_send(TickOutput::empty()).is_ok() {
+            filled += 1;
+        }
+        assert!(
+            filled > 0,
+            "premise: the channel took outputs before it was full"
+        );
+        assert!(
+            matches!(
+                harness.action_tx.try_send(TickOutput::empty()),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "premise: the channel is full"
+        );
+
+        // The wake, from a thread with no runtime.
+        let waker = action_tx.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "premise: the wake is made outside a runtime"
+            );
+            waker.wake(deadline_ms);
+        })
+        .join()
+        .expect("the wake thread ends");
+
+        let deadline = pinned + Duration::from_millis(AHEAD_MS);
+        let sent = next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(3)).await;
+        let early_ms = deadline.saturating_duration_since(sent).as_millis();
+        let late_ms = sent.saturating_duration_since(deadline).as_millis();
+        println!(
+            "FULL_WAKE_KEEPALIVE_AFTER_DEADLINE_MS {late_ms} \
+             FULL_WAKE_KEEPALIVE_BEFORE_DEADLINE_MS {early_ms}"
+        );
+        assert!(
+            early_ms < 20 && late_ms < SLACK_MS,
+            "the keepalive a full-channel wake carried left {late_ms} ms after \
+             its deadline ({early_ms} ms before it); near 800 ms after it, the \
+             wake was dropped and the loop slept to the timer's next tick"
+        );
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// LV-1440: the store a full-channel wake outside a runtime uses is
+    /// bounded. Wakes made while the channel stays full leave exactly one
+    /// output behind them once there is room, carrying the earliest of
+    /// their deadlines; a later wake only moves it earlier.
+    #[test]
+    fn full_channel_wakes_outside_a_runtime_hold_one_earliest_deadline() {
+        let (tx, mut rx) = mpsc::channel::<TickOutput>(1);
+        let action_tx = ActionTx::detached(tx);
+        let mut filler = TickOutput::empty();
+        filler.next_deadline_ms = Some(9_999);
+        action_tx.tx.try_send(filler).expect("room for the filler");
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        for deadline_ms in [500, 300, 400] {
+            action_tx.wake(Some(deadline_ms));
+        }
+
+        let first = rx.blocking_recv().expect("the filler");
+        assert_eq!(
+            first.next_deadline_ms,
+            Some(9_999),
+            "the filler comes first"
+        );
+
+        let give_up = std::time::Instant::now() + Duration::from_secs(2);
+        let woken = loop {
+            match rx.try_recv() {
+                Ok(output) => break Some(output),
+                Err(_) if std::time::Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break None,
+            }
+        };
+        let woken = woken.expect("the held deadline reaches the channel once there is room");
+        assert_eq!(
+            woken.next_deadline_ms,
+            Some(300),
+            "the held deadline is the earliest of the wakes"
+        );
+        assert!(woken.actions.is_empty() && woken.events.is_empty());
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            rx.try_recv().is_err(),
+            "three wakes on a full channel leave one output, not three"
+        );
     }
 
     /// The hourly deaf window this lane removes: a SendPacket pushed while
