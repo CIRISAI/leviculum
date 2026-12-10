@@ -100,11 +100,11 @@ re-exported as `leviculum_std::LinkHandle`. Incoming data is delivered via
 
 | Signature | Purpose |
 |-----------|---------|
-| `fn link_id(&self) -> &LinkId` — `stream.rs:74` | The link's id |
-| `fn is_closed(&self) -> bool` — `stream.rs:79` | Handle state |
-| `async fn try_send(&self, data: &[u8]) -> Result<(), Error>` — `stream.rs:88` | Non-blocking send; surfaces `Busy` / `PacingDelay` |
-| `async fn send(&self, data: &[u8]) -> Result<(), Error>` — `stream.rs:105` | Send, retrying pacing/busy internally |
-| `async fn close(&mut self) -> Result<(), Error>` — `stream.rs:137` | Graceful close (sends LINKCLOSE) |
+| `fn link_id(&self) -> &LinkId` — `leviculum-std/src/driver/stream.rs#fn:LinkHandle::link_id` | The link's id |
+| `fn is_closed(&self) -> bool` — `leviculum-std/src/driver/stream.rs#LinkHandle::is_closed` | Handle state |
+| `async fn try_send(&self, data: &[u8]) -> Result<(), Error>` — `leviculum-std/src/driver/stream.rs#LinkHandle::try_send` | Non-blocking send; surfaces `Busy` / `PacingDelay` |
+| `async fn send(&self, data: &[u8]) -> Result<(), Error>` — `leviculum-std/src/driver/stream.rs#LinkHandle::send` | Send, retrying pacing/busy internally |
+| `async fn close(&mut self) -> Result<(), Error>` — `leviculum-std/src/driver/stream.rs#LinkHandle::close` | Graceful close (sends LINKCLOSE) |
 
 ### `PacketSender`
 
