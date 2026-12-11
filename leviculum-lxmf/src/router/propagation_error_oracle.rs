@@ -530,10 +530,22 @@ fn measured_lines(probes: &[(Row, Probe, [u8; 32])], mutant: Option<Property>) -
 }
 
 fn mutant_from_env() -> Option<Property> {
-    let wanted = std::env::var("LV1412_ORACLE_MUTANT").ok()?;
-    Property::ALL
+    mutant_named(std::env::var("LV1412_ORACLE_MUTANT").ok().as_deref())
+}
+
+/// The mutant a name selects; no name, no mutant. A name that selects
+/// nothing panics, so a mistyped mutant run is red, not a green run of the
+/// unmutated oracle.
+fn mutant_named(wanted: Option<&str>) -> Option<Property> {
+    let wanted = wanted?;
+    let found = Property::ALL
         .into_iter()
-        .find(|property| property.name() == wanted)
+        .find(|property| property.name() == wanted);
+    assert!(
+        found.is_some(),
+        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv"
+    );
+    found
 }
 
 fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
@@ -657,6 +669,14 @@ fn lv1412_oracle_each_property_mutant_differs_from_the_register() {
         Property::ALL.into_iter().collect::<BTreeSet<_>>(),
         "every property has a row whose mutant flips it"
     );
+}
+
+/// A mistyped mutant name (`LV1412_ORACLE_MUTANT=II`) must not run the
+/// oracle without a mutant and report green.
+#[test]
+#[should_panic(expected = "LV1412_ORACLE_MUTANT")]
+fn lv1412_oracle_an_unknown_mutant_name_is_refused() {
+    let _ = mutant_named(Some("II"));
 }
 
 /// Positive control: without its fault every row runs clean through the
