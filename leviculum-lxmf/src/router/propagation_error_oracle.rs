@@ -11,8 +11,11 @@
 //!   row's product writes before its `?` reached the caller ([`BeforeError`]:
 //!   the identify row's `LinkEstablished` status, the acknowledge row's
 //!   `MessageReceived` with nothing booked as delivered that the caller did
-//!   not get, the connect-after-announce row's record of the announced
-//!   node, and core packets where a row merges them);
+//!   not get, and core packets where a row merges them). For
+//!   connect-after-announce, (i) is only "no `Err`": the transport records
+//!   the announced node (`remember_announce`, PC:976, written at PC:505)
+//!   before the `?` at PC:985, and that record survives the `Err`, so it is
+//!   no output that has to reach the caller;
 //! - (ii) exactly one error report with the row's stage, decided only by
 //!   [`is_error_report_for_stage`];
 //! - (iii) a connect failure leaves the client in `PathRequested` with a
@@ -193,13 +196,16 @@ struct Row {
 /// The output a row's product code writes before its error site, which (i)
 /// requires the caller to have. Read off the product, per row:
 ///
-/// - connect-after-announce: the transport records the node (PC:976,
-///   `remember_announce`) and pushes `NodeAnnounced` (PC:977-979) before
-///   PC:985. The runtime's only use of `NodeAnnounced` is the move to
+/// - connect-after-announce: nothing. The transport records the node
+///   (`remember_announce`, PC:976, written at PC:505) and pushes
+///   `NodeAnnounced` (PC:977-979) before PC:985. The record is transport
+///   state: it is written before the `?` and survives the `Err`, so it is
+///   not output that reaches the caller, and (i) is only "no `Err`" for this
+///   row. The runtime's only use of `NodeAnnounced` is the move to
 ///   `LinkEstablishing` (PR:361-366), which the design forbids when no link
 ///   was started ("same, if step 2 carried the output on naively":
-///   LinkEstablishing with no deadline is moved on by nothing). So the
-///   effect (i) asks for is the node's record; the state is (iii)'s.
+///   LinkEstablishing with no deadline is moved on by nothing); the state is
+///   (iii)'s.
 /// - connect-after-path-found: nothing; `connect_or_ask` (PC:993) is the
 ///   first write of the transport arm, and the runtime's arm (PR:324-336)
 ///   runs only after the transport returned.
@@ -222,14 +228,12 @@ struct Row {
 struct BeforeError {
     sync_states: &'static [PropagationClientState],
     message_received: bool,
-    known_node: bool,
     packets: bool,
 }
 
 const NOTHING_BEFORE_ERROR: BeforeError = BeforeError {
     sync_states: &[],
     message_received: false,
-    known_node: false,
     packets: false,
 };
 
@@ -265,10 +269,7 @@ fn rows() -> Vec<Row> {
             drive: Drive::AnnounceAtLinkCap,
             pick: is_announce,
             feed_only_picked: true,
-            before_error: BeforeError {
-                known_node: true,
-                ..NOTHING_BEFORE_ERROR
-            },
+            before_error: NOTHING_BEFORE_ERROR,
         },
         Row {
             id: "connect-after-path-found",
@@ -338,8 +339,6 @@ struct Probe {
     state: Option<PropagationClientState>,
     deadline: Option<u64>,
     booked: bool,
-    /// The router knows the node as a propagation node.
-    known_node: bool,
 }
 
 fn select_and_request(pair: &mut MailboxPair) -> Vec<Vec<u8>> {
@@ -518,11 +517,6 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
                 .router
                 .delivered_ids
                 .contains_key(&pair.message_id),
-        known_node: pair
-            .client
-            .router
-            .known_propagation_node(&pair.server.propagation_destination)
-            .is_some(),
     };
     (pair, probe)
 }
@@ -557,7 +551,6 @@ fn failing(
                         })
                     })
                     && (!before.message_received || (received && probe.booked))
-                    && (!before.known_node || probe.known_node)
                     && (!before.packets || !probe.actions.is_empty())
             }
             Property::Two => {
@@ -740,7 +733,6 @@ fn probe_failing_everything() -> Probe {
         state: Some(PropagationClientState::LinkEstablishing),
         deadline: None,
         booked: false,
-        known_node: false,
     }
 }
 
@@ -812,7 +804,6 @@ fn swallow(probe: &Probe) -> Probe {
         state: probe.state,
         deadline: probe.deadline,
         booked: probe.booked,
-        known_node: probe.known_node,
     }
 }
 
@@ -878,7 +869,6 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
             state: Some(PropagationClientState::PathRequested),
             deadline: Some(1),
             booked: false,
-            known_node: true,
         };
     }
     let mut events = Vec::new();
@@ -900,7 +890,6 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
         state: Some(PropagationClientState::TransferFailed),
         deadline: None,
         booked: row.before_error.message_received,
-        known_node: true,
     }
 }
 
