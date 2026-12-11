@@ -7,9 +7,12 @@
 //! after the call:
 //!
 //! - (i) the output collected before the error is there: no call of the
-//!   probe returned `Err` (an `Err` carries no output), and for the
-//!   acknowledge row nothing is booked as delivered whose `MessageReceived`
-//!   the caller did not get;
+//!   probe returned `Err` (an `Err` carries no output), AND the output the
+//!   row's product writes before its `?` reached the caller ([`BeforeError`]:
+//!   the identify row's `LinkEstablished` status, the acknowledge row's
+//!   `MessageReceived` with nothing booked as delivered that the caller did
+//!   not get, the connect-after-announce row's record of the announced
+//!   node, and core packets where a row merges them);
 //! - (ii) exactly one error report with the row's stage, decided only by
 //!   [`is_error_report_for_stage`];
 //! - (iii) a connect failure leaves the client in `PathRequested` with a
@@ -65,6 +68,15 @@ enum Property {
     Two,
     Three,
     Four,
+}
+
+/// A mutant of the oracle: one property's check replaced by one that
+/// checks nothing, or "swallow", a fix that turns the `Err` into `Ok` with
+/// an empty output (the probe's errors and events emptied).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mutant {
+    Property(Property),
+    Swallow,
 }
 
 impl Property {
@@ -154,7 +166,52 @@ struct Row {
     /// Feed only the picked events of the held output (one site per row),
     /// instead of the whole output.
     feed_only_picked: bool,
+    /// What the product writes before the row's `?`; (i) checks it.
+    before_error: BeforeError,
 }
+
+/// The output a row's product code writes before its error site, which (i)
+/// requires the caller to have. Read off the product, per row:
+///
+/// - connect-after-announce: the transport records the node (PC:976,
+///   `remember_announce`) and pushes `NodeAnnounced` (PC:977-979) before
+///   PC:985. The runtime's only use of `NodeAnnounced` is the move to
+///   `LinkEstablishing` (PR:361-366), which the design forbids when no link
+///   was started ("same, if step 2 carried the output on naively":
+///   LinkEstablishing with no deadline is moved on by nothing). So the
+///   effect (i) asks for is the node's record; the state is (iii)'s.
+/// - connect-after-path-found: nothing; `connect_or_ask` (PC:993) is the
+///   first write of the transport arm, and the runtime's arm (PR:324-336)
+///   runs only after the transport returned.
+/// - identify: `PropagationSyncState(LinkEstablished)` (PR:655, before
+///   PR:656).
+/// - get-request: nothing router-visible; between the list answer and
+///   PR:752 the runtime writes no output (PR:686-745), and the transport's
+///   `ResponseReceived` arm writes only its own event (PC:1028-1040).
+/// - acknowledge: `MessageReceived` for the download (`deliver_unstamped`,
+///   PR:791, before PR:809-815), booked only with it.
+///
+/// No row merges core packets before its `?`: identify's first core write
+/// is the failing call (PR:656), get-request's and acknowledge's are the
+/// failing `submit_mailbox_request` (PR:746, PR:809), `deliver_unstamped`
+/// holds the node only by shared reference (PR:791) and writes no packet,
+/// and the connect arms' first core write is `connect_or_ask` (PC:985,
+/// PC:993). `packets` is therefore false in every row today; the probe keeps
+/// the core actions so a row that gains such a write can require them.
+#[derive(Clone, Copy)]
+struct BeforeError {
+    sync_states: &'static [PropagationClientState],
+    message_received: bool,
+    known_node: bool,
+    packets: bool,
+}
+
+const NOTHING_BEFORE_ERROR: BeforeError = BeforeError {
+    sync_states: &[],
+    message_received: false,
+    known_node: false,
+    packets: false,
+};
 
 fn is_announce(event: &NodeEvent) -> bool {
     matches!(event, NodeEvent::AnnounceReceived { .. })
@@ -188,6 +245,10 @@ fn rows() -> Vec<Row> {
             drive: Drive::AnnounceAtLinkCap,
             pick: is_announce,
             feed_only_picked: true,
+            before_error: BeforeError {
+                known_node: true,
+                ..NOTHING_BEFORE_ERROR
+            },
         },
         Row {
             id: "connect-after-path-found",
@@ -197,6 +258,7 @@ fn rows() -> Vec<Row> {
             drive: Drive::AnnounceAtLinkCap,
             pick: is_path_found,
             feed_only_picked: true,
+            before_error: NOTHING_BEFORE_ERROR,
         },
         Row {
             id: "identify",
@@ -206,6 +268,10 @@ fn rows() -> Vec<Row> {
             drive: Drive::DrainWithLinkClosedAtNode { nth: 1 },
             pick: is_link_up,
             feed_only_picked: false,
+            before_error: BeforeError {
+                sync_states: &[PropagationClientState::LinkEstablished],
+                ..NOTHING_BEFORE_ERROR
+            },
         },
         Row {
             id: "get-request",
@@ -215,12 +281,14 @@ fn rows() -> Vec<Row> {
             drive: Drive::DrainWithLinkClosedAtNode { nth: 1 },
             pick: is_response,
             feed_only_picked: false,
+            before_error: NOTHING_BEFORE_ERROR,
         },
         // Row 5 of the inventory (the row-5 patch): the download answer is
         // handled on a link the node no longer holds. Its expectation, from
         // the patch: "Nothing may be booked as delivered whose
         // `MessageReceived` the caller does not get", and the caller gets
-        // `MessageReceived` for the message (checked in (i)).
+        // `MessageReceived` for the message (checked in (i), through
+        // `before_error.message_received`).
         Row {
             id: "acknowledge",
             site: "PR:815",
@@ -229,6 +297,10 @@ fn rows() -> Vec<Row> {
             drive: Drive::DrainWithLinkClosedAtNode { nth: 2 },
             pick: is_response,
             feed_only_picked: false,
+            before_error: BeforeError {
+                message_received: true,
+                ..NOTHING_BEFORE_ERROR
+            },
         },
     ]
 }
@@ -239,11 +311,15 @@ struct Probe {
     errors: Vec<RouterError>,
     /// Router events of the probed call.
     events: Vec<RouterEvent>,
+    /// Core actions (packets) of the probed call.
+    actions: Vec<Action>,
     /// Everything the app got in this round before the call, plus `events`.
     round: Vec<RouterEvent>,
     state: Option<PropagationClientState>,
     deadline: Option<u64>,
     booked: bool,
+    /// The router knows the node as a propagation node.
+    known_node: bool,
 }
 
 fn select_and_request(pair: &mut MailboxPair) -> Vec<Vec<u8>> {
@@ -386,6 +462,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         .collect();
     let mut errors = Vec::new();
     let mut out_events = Vec::new();
+    let mut actions = Vec::new();
     while let Some(event) = events.pop_front() {
         match pair
             .client
@@ -394,6 +471,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         {
             Ok(output) => {
                 out_events.extend(output.events);
+                actions.extend(output.core.actions);
                 events.extend(output.core.events);
             }
             Err(error) => errors.push(error),
@@ -405,6 +483,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         entry,
         errors,
         events: out_events,
+        actions,
         round,
         state: pair.client.router.propagation_client_state(),
         deadline: pair
@@ -419,6 +498,11 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
                 .router
                 .delivered_ids
                 .contains_key(&pair.message_id),
+        known_node: pair
+            .client
+            .router
+            .known_propagation_node(&pair.server.propagation_destination)
+            .is_some(),
     };
     (pair, probe)
 }
@@ -441,8 +525,20 @@ fn failing(
         }
         match property {
             Property::One => {
+                let before = row.before_error;
                 probe.errors.is_empty()
-                    && (row.stage != Stage::Acknowledge || (received && probe.booked))
+                    && before.sync_states.iter().all(|state| {
+                        probe.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                RouterEvent::PropagationSyncState(status)
+                                    if status.state == *state
+                            )
+                        })
+                    })
+                    && (!before.message_received || (received && probe.booked))
+                    && (!before.known_node || probe.known_node)
+                    && (!before.packets || !probe.actions.is_empty())
             }
             Property::Two => {
                 probe
@@ -519,31 +615,40 @@ fn probe_all() -> Vec<(Row, Probe, [u8; 32])> {
         .collect()
 }
 
-fn measured_lines(probes: &[(Row, Probe, [u8; 32])], mutant: Option<Property>) -> BTreeSet<String> {
+fn measured_lines(probes: &[(Row, Probe, [u8; 32])], mutant: Option<Mutant>) -> BTreeSet<String> {
     probes
         .iter()
         .filter_map(|(row, probe, message_id)| {
-            let failing = failing(row, probe, message_id, mutant);
+            let failing = match mutant {
+                None => failing(row, probe, message_id, None),
+                Some(Mutant::Property(property)) => failing(row, probe, message_id, Some(property)),
+                Some(Mutant::Swallow) => failing(row, &swallow(probe), message_id, None),
+            };
             (!failing.is_empty()).then(|| register_line(row, &failing))
         })
         .collect()
 }
 
-fn mutant_from_env() -> Option<Property> {
+fn mutant_from_env() -> Option<Mutant> {
     mutant_named(std::env::var("LV1412_ORACLE_MUTANT").ok().as_deref())
 }
 
 /// The mutant a name selects; no name, no mutant. A name that selects
 /// nothing panics, so a mistyped mutant run is red, not a green run of the
 /// unmutated oracle.
-fn mutant_named(wanted: Option<&str>) -> Option<Property> {
+fn mutant_named(wanted: Option<&str>) -> Option<Mutant> {
     let wanted = wanted?;
-    let found = Property::ALL
-        .into_iter()
-        .find(|property| property.name() == wanted);
+    let found = if wanted == "swallow" {
+        Some(Mutant::Swallow)
+    } else {
+        Property::ALL
+            .into_iter()
+            .find(|property| property.name() == wanted)
+            .map(Mutant::Property)
+    };
     assert!(
         found.is_some(),
-        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv"
+        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv, swallow"
     );
     found
 }
@@ -571,7 +676,8 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
 /// LV-1412 oracle: the rows today's code fails are exactly the register.
 /// `LV1412_ORACLE_MUTANT=<i|ii|iii|iv>` replaces that property's check by
 /// one that checks nothing; each turns this test red while the property
-/// fails in at least one row.
+/// fails in at least one row. `LV1412_ORACLE_MUTANT=swallow` empties each
+/// probe's errors and events instead (see [`swallow`]).
 #[test]
 fn lv1412_oracle_failing_rows_equal_the_register() {
     let probes = probe_all();
@@ -608,10 +714,12 @@ fn probe_failing_everything() -> Probe {
         entry: None,
         errors: vec![RouterError::PropagationNodeUnavailable],
         events: Vec::new(),
+        actions: Vec::new(),
         round: Vec::new(),
         state: Some(PropagationClientState::LinkEstablishing),
         deadline: None,
         booked: false,
+        known_node: false,
     }
 }
 
@@ -669,6 +777,59 @@ fn lv1412_oracle_each_property_mutant_differs_from_the_register() {
         Property::ALL.into_iter().collect::<BTreeSet<_>>(),
         "every property has a row whose mutant flips it"
     );
+}
+
+/// The "swallow" mutant: a fix that turns the `Err` into `Ok` with an empty
+/// output. It empties the probed call's errors and events.
+fn swallow(probe: &Probe) -> Probe {
+    Probe {
+        entry: probe.entry,
+        errors: Vec::new(),
+        events: Vec::new(),
+        actions: probe.actions.clone(),
+        round: probe.round[..probe.round.len() - probe.events.len()].to_vec(),
+        state: probe.state,
+        deadline: probe.deadline,
+        booked: probe.booked,
+        known_node: probe.known_node,
+    }
+}
+
+/// (i) checks the output the product writes before the error site, not only
+/// the absence of an `Err`: under "swallow" every row whose product writes
+/// router output before its `?` fails (i). Those are identify (the
+/// `LinkEstablished` status, PR:655 before PR:656) and acknowledge (the
+/// `MessageReceived` of the download, PR:791 before PR:809-815). Every other row
+/// still fails at least one property under "swallow".
+#[test]
+fn lv1412_oracle_swallowed_output_fails_property_one() {
+    let writes_before_error = ["identify", "acknowledge"];
+    let declared: Vec<&str> = rows()
+        .iter()
+        .filter(|row| !row.before_error.sync_states.is_empty() || row.before_error.message_received)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        declared, writes_before_error,
+        "the rows whose `before_error` names a router event"
+    );
+    for (row, probe, message_id) in probe_all() {
+        let swallowed = swallow(&probe);
+        let failing = failing(&row, &swallowed, &message_id, None);
+        if writes_before_error.contains(&row.id) {
+            assert!(
+                failing.contains(&Property::One),
+                "row {}: an empty output with no Err passes (i): {:?}",
+                row.id,
+                failing
+            );
+        }
+        assert!(
+            !failing.is_empty(),
+            "row {}: \"swallow\" passes the oracle",
+            row.id
+        );
+    }
 }
 
 /// A mistyped mutant name (`LV1412_ORACLE_MUTANT=II`) must not run the
