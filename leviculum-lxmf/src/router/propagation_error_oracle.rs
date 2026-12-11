@@ -760,7 +760,7 @@ fn applicable(row: &Row) -> BTreeSet<Property> {
 /// they mean something only while the register test is green, and only for
 /// a property that fails in at least one row.
 #[test]
-fn lv1412_oracle_each_property_mutant_differs_from_the_register() {
+fn lv1412_oracle_each_property_mutant_flips_a_hand_built_probe() {
     let probe = probe_failing_everything();
     let message_id = [0u8; 32];
     let mut flipped: BTreeSet<Property> = BTreeSet::new();
