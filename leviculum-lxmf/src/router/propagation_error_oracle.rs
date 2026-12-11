@@ -792,6 +792,134 @@ fn lv1412_oracle_each_property_mutant_differs_from_the_register() {
     );
 }
 
+/// A hand-built probe with no `Err` and no output at all; the clause tests
+/// below add exactly the output their twin needs.
+fn probe_without_err_or_output() -> Probe {
+    Probe {
+        entry: None,
+        errors: Vec::new(),
+        events: Vec::new(),
+        actions: Vec::new(),
+        round: Vec::new(),
+        state: Some(PropagationClientState::TransferFailed),
+        deadline: None,
+        booked: false,
+    }
+}
+
+fn row_named(id: &str) -> Row {
+    rows()
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("the row exists")
+}
+
+/// The `sync_states` clause of (i) decides (i) on its own: the identify row
+/// requires the `LinkEstablished` status written before its error. A probe
+/// with no `Err` that lacks only that status fails (i); its twin with the
+/// status does not.
+#[test]
+fn lv1412_oracle_missing_sync_state_alone_fails_property_one() {
+    let row = row_named("identify");
+    assert_eq!(
+        row.before_error.sync_states,
+        &[PropagationClientState::LinkEstablished]
+    );
+    let message_id = [0u8; 32];
+    let without = probe_without_err_or_output();
+    assert!(
+        failing(&row, &without, &message_id, None).contains(&Property::One),
+        "no Err and no LinkEstablished status must fail (i)"
+    );
+    let with = Probe {
+        events: vec![sync_state(PropagationClientState::LinkEstablished)],
+        ..probe_without_err_or_output()
+    };
+    assert!(
+        !failing(&row, &with, &message_id, None).contains(&Property::One),
+        "no Err and the LinkEstablished status passes (i)"
+    );
+}
+
+/// The `message_received` clause of (i) decides (i) on its own: the
+/// acknowledge row requires the download's `MessageReceived`, and nothing
+/// booked as delivered that the caller did not get. A probe with no `Err`
+/// that lacks only the event fails (i), and so does one that has the event
+/// but did not book it; the twin with both does not.
+#[test]
+fn lv1412_oracle_missing_message_received_alone_fails_property_one() {
+    let row = row_named("acknowledge");
+    assert!(row.before_error.message_received);
+    let (pair, control) = run_row(&row, false);
+    let received = control
+        .events
+        .iter()
+        .find(|event| {
+            matches!(event, RouterEvent::MessageReceived(message)
+                if message.message_id == pair.message_id)
+        })
+        .cloned()
+        .expect("the control run receives the download");
+    let not_received = Probe {
+        booked: true,
+        ..probe_without_err_or_output()
+    };
+    assert!(
+        failing(&row, &not_received, &pair.message_id, None).contains(&Property::One),
+        "no Err and no MessageReceived must fail (i)"
+    );
+    let not_booked = Probe {
+        events: vec![received.clone()],
+        ..probe_without_err_or_output()
+    };
+    assert!(
+        failing(&row, &not_booked, &pair.message_id, None).contains(&Property::One),
+        "no Err and an unbooked MessageReceived must fail (i)"
+    );
+    let with = Probe {
+        events: vec![received],
+        booked: true,
+        ..probe_without_err_or_output()
+    };
+    assert!(
+        !failing(&row, &with, &pair.message_id, None).contains(&Property::One),
+        "no Err and the booked MessageReceived passes (i)"
+    );
+}
+
+/// The `packets` clause of (i) decides (i) on its own. No row sets it today
+/// (see [`BeforeError`]), so the test uses a test-local row that does. A
+/// probe with no `Err`, no events and no core actions fails (i); its twin
+/// with one core action does not.
+#[test]
+fn lv1412_oracle_missing_packets_alone_fails_property_one() {
+    let row = Row {
+        before_error: BeforeError {
+            packets: true,
+            ..NOTHING_BEFORE_ERROR
+        },
+        ..row_named("connect-after-path-found")
+    };
+    let message_id = [0u8; 32];
+    let without = probe_without_err_or_output();
+    assert!(
+        failing(&row, &without, &message_id, None).contains(&Property::One),
+        "no Err and no core packet must fail (i)"
+    );
+    let with = Probe {
+        actions: vec![Action::SendPacket {
+            iface: InterfaceId(0),
+            data: vec![0u8; 1],
+            peer: None,
+        }],
+        ..probe_without_err_or_output()
+    };
+    assert!(
+        !failing(&row, &with, &message_id, None).contains(&Property::One),
+        "no Err and one core packet passes (i)"
+    );
+}
+
 /// The "swallow" mutant: a fix that turns the `Err` into `Ok` with an empty
 /// output. It empties the probed call's errors and events.
 fn swallow(probe: &Probe) -> Probe {
