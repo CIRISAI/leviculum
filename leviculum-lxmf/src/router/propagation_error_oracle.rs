@@ -3,7 +3,7 @@
 //!
 //! Each row forces one error at one site, from the client state the design's
 //! table names (`lv1412-fix-design-2026-12-10.md`, "State x error site"),
-//! through the public `LxmfRouter::handle_event`, and checks four properties
+//! through the public `LxmfRouter::handle_event`, and checks five properties
 //! after the call:
 //!
 //! - (i) the output collected before the error is there: no call of the
@@ -23,7 +23,22 @@
 //!   and exactly one event decided by [`is_round_end_with_link_up`]. A state
 //!   that only a `LinkClosed` would move on fails;
 //! - (iv) after an error behind the link setup the app has been told the
-//!   link came up (`PropagationSyncState` with `LinkEstablished`).
+//!   link came up (`PropagationSyncState` with `LinkEstablished`);
+//! - (v) a lasting error produces no unbounded stream of reports (the
+//!   design's binding condition 1). The fault stays and the client runs N =
+//!   [`LASTING_FAULT_TICKS`] ticks of [`TICK_STEP_MS`] core clock (112 ticks,
+//!   28 s, twice the path wait; see [`tick_lasting_fault`]). (v) holds when
+//!   the error reports for the row's stage, from the probed call and the
+//!   ticks, are at most the attempts at the row's site, and no attempt falls
+//!   in the second half of the window, which starts after every retry
+//!   horizon of the stages (the path deadline, PR:1728-1729; out of
+//!   `PathRequested`, `tick_client` does nothing, PR:937-939). An attempt is
+//!   what [`is_attempt`] counts per row: a core `LinkRefused` for the connect
+//!   rows, a fed row event for the link rows. No counter in the router is
+//!   read or added. Today the reports come from the stand-in
+//!   [`is_error_report_for_stage`], which matches nothing, so (v) counts 0
+//!   reports and checks only that the attempts end; it compares reports with
+//!   attempts once order 1 fills that helper.
 //!
 //! The set of rows today's code fails is checked in beside this file
 //! (`propagation_error_oracle_register.txt`). The test is green exactly when
@@ -85,29 +100,37 @@ enum Stage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-/// The properties (i) to (iv), in the order of the module doc.
+/// The properties (i) to (v), in the order of the module doc.
 enum Property {
     One,
     Two,
     Three,
     Four,
+    Five,
 }
 
 /// A mutant of the oracle: one property's check replaced by one that
 /// checks nothing, or "swallow", a fix that turns the `Err` into `Ok` with
-/// an empty output (the probe's errors and events emptied).
+/// an empty output (the probe's errors and events emptied), or
+/// [`Mutant::ReportsEveryTick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mutant {
     Property(Property),
     Swallow,
+    /// `LV1412_ORACLE_MUTANT=v`: a fix that reports the error once per tick
+    /// of the lasting fault, whatever the attempts (see [`reports_every_tick`]).
+    /// (v) is the property it must fail; unlike `i` to `iv`, this mutant does
+    /// not remove (v)'s check, it feeds the check the stream (v) forbids.
+    ReportsEveryTick,
 }
 
 impl Property {
-    const ALL: [Property; 4] = [
+    const ALL: [Property; 5] = [
         Property::One,
         Property::Two,
         Property::Three,
         Property::Four,
+        Property::Five,
     ];
 
     fn name(self) -> &'static str {
@@ -116,6 +139,7 @@ impl Property {
             Property::Two => "ii",
             Property::Three => "iii",
             Property::Four => "iv",
+            Property::Five => "v",
         }
     }
 }
@@ -339,6 +363,58 @@ struct Probe {
     state: Option<PropagationClientState>,
     deadline: Option<u64>,
     booked: bool,
+    /// Ticks of the lasting fault after the probed call: [`LASTING_FAULT_TICKS`]
+    /// when the row ran with its fault, else 0.
+    ticks: usize,
+    /// Error reports for the row's stage ([`is_error_report_for_stage`]) in
+    /// the router output of those ticks. The probed call's own reports are
+    /// counted from `events`.
+    tick_reports: usize,
+    /// Attempts at the row's site from the probed call on, counted as
+    /// [`is_attempt`] defines them.
+    attempts: usize,
+    /// Of `attempts`, those seen in the second half of the ticks.
+    late_attempts: usize,
+}
+
+/// Core-clock step of one tick of the lasting fault, the step the path-wait
+/// tests of `propagation_runtime_tests.rs` tick with.
+const TICK_STEP_MS: u64 = 250;
+
+/// N, the number of ticks (v) runs a lasting fault for: twice the default
+/// path wait (`PROPAGATION_PATH_TIMEOUT_MS`, 14 s), 112 ticks, 28 s of core
+/// clock. The path wait is the longest horizon any row's attempts have: the
+/// connect rows' client sits in `PathRequested` whose deadline
+/// (`path_deadline_ms`, set by `request_messages_from_propagation_node`,
+/// PR:1728-1729) ends the wait at most 14 s after the probed call, and the
+/// link rows' client is out of `PathRequested`, where `tick_client` does
+/// nothing (PR:937-939). So the second half of the window starts after every
+/// horizon, and an attempt in it is one no retry or backoff of the stage
+/// bounds.
+const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_MS) as usize;
+
+/// Whether `event`, seen by the oracle from the probed call on, is one
+/// attempt at the row's site:
+///
+/// - connect rows: a `NodeEvent::LinkRefused` for the propagation node. The
+///   core emits one for every `NodeCore::connect` its link cap refuses
+///   (`log_link_refused`, `leviculum-core/src/node/link_management.rs`),
+///   and the transport's `connect` (PC:679-681) is the only dial to that node.
+///   The event surfaces with the core's next drain, so the probed call's own
+///   attempt is counted at the first tick.
+/// - link rows: a fed node event `pick` matches. Each one reaches the row's
+///   site once: the initiator's `LinkEstablished` reaches `identify` (PR:378
+///   -> PR:656), the List answer the get request (PR:400 -> PR:752), the Get
+///   answer the acknowledgement (PR:403 -> PR:815). With the link closed at
+///   the node, nothing else reaches those sites.
+fn is_attempt(row: &Row, event: &NodeEvent, node: &DestinationHash) -> bool {
+    match row.drive {
+        Drive::AnnounceAtLinkCap => matches!(
+            event,
+            NodeEvent::LinkRefused { destination_hash, .. } if destination_hash == node
+        ),
+        Drive::DrainWithLinkClosedAtNode { .. } => (row.pick)(event),
+    }
 }
 
 fn select_and_request(pair: &mut MailboxPair) -> Vec<Vec<u8>> {
@@ -479,10 +555,13 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         .into_iter()
         .filter(|event| !row.feed_only_picked || (row.pick)(event))
         .collect();
+    let node = pair.server.propagation_destination;
+    let mut attempts = 0;
     let mut errors = Vec::new();
     let mut out_events = Vec::new();
     let mut actions = Vec::new();
     while let Some(event) = events.pop_front() {
+        attempts += usize::from(is_attempt(row, &event, &node));
         match pair
             .client
             .router
@@ -498,7 +577,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
     }
     let mut round = pair.client.events.clone();
     round.extend(out_events.iter().cloned());
-    let probe = Probe {
+    let mut probe = Probe {
         entry,
         errors,
         events: out_events,
@@ -517,8 +596,57 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
                 .router
                 .delivered_ids
                 .contains_key(&pair.message_id),
+        ticks: 0,
+        tick_reports: 0,
+        attempts,
+        late_attempts: 0,
     };
+    if faulted {
+        tick_lasting_fault(&mut pair, row, &mut probe);
+    }
     (pair, probe)
+}
+
+/// (v)'s window: the fault stays (the link cap, or the link the node closed),
+/// and the client runs [`LASTING_FAULT_TICKS`] ticks of [`TICK_STEP_MS`] core
+/// clock, as an app loop does: the core's `handle_timeout`, then the router's
+/// public `tick` (which runs `tick_client`), every node event of either fed
+/// back to the router. Packets the client sends are lost. Only the counts of
+/// (v) are taken; the fields (i) to (iv) read were taken before.
+fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
+    let node = pair.server.propagation_destination;
+    for tick in 0..LASTING_FAULT_TICKS {
+        pair.client_clock
+            .set(pair.client_clock.get() + TICK_STEP_MS);
+        let mut core = pair.client.node.handle_timeout();
+        let mut events: Vec<RouterEvent> = Vec::new();
+        if let Ok(ticked) = pair.client.router.tick(&mut pair.client.node) {
+            events.extend(ticked.events);
+            core.merge(ticked.core);
+        }
+        let mut pending: VecDeque<NodeEvent> = core.events.into();
+        let mut attempts = 0;
+        while let Some(event) = pending.pop_front() {
+            attempts += usize::from(is_attempt(row, &event, &node));
+            if let Ok(output) = pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+            {
+                events.extend(output.events);
+                pending.extend(output.core.events);
+            }
+        }
+        probe.attempts += attempts;
+        if tick >= LASTING_FAULT_TICKS / 2 {
+            probe.late_attempts += attempts;
+        }
+        probe.tick_reports += events
+            .iter()
+            .filter(|event| is_error_report_for_stage(event, row.stage))
+            .count();
+    }
+    probe.ticks = LASTING_FAULT_TICKS;
 }
 
 /// The properties `row` fails. A `mutant` names one property whose check is
@@ -584,6 +712,15 @@ fn failing(
                         )
                     })
             }
+            Property::Five => {
+                let reports = probe
+                    .events
+                    .iter()
+                    .filter(|event| is_error_report_for_stage(event, row.stage))
+                    .count()
+                    + probe.tick_reports;
+                reports <= probe.attempts && probe.late_attempts == 0
+            }
         }
     };
     Property::ALL
@@ -623,6 +760,17 @@ fn probe_all() -> Vec<(Row, Probe, [u8; 32])> {
                 "row {}: driven from the state it names",
                 row.id
             );
+            // (v)'s counter works: the probed call's own attempt is seen,
+            // so "reports <= attempts" is no comparison against a counter
+            // that never counts.
+            assert!(
+                probe.attempts >= 1 && probe.ticks == LASTING_FAULT_TICKS,
+                "row {}: (v) counts the probed call's attempt over its ticks: \
+                 attempts={} ticks={}",
+                row.id,
+                probe.attempts,
+                probe.ticks
+            );
             (row, probe, pair.message_id)
         })
         .collect()
@@ -636,6 +784,9 @@ fn measured_lines(probes: &[(Row, Probe, [u8; 32])], mutant: Option<Mutant>) -> 
                 None => failing(row, probe, message_id, None),
                 Some(Mutant::Property(property)) => failing(row, probe, message_id, Some(property)),
                 Some(Mutant::Swallow) => failing(row, &swallow(probe), message_id, None),
+                Some(Mutant::ReportsEveryTick) => {
+                    failing(row, &reports_every_tick(probe), message_id, None)
+                }
             };
             (!failing.is_empty()).then(|| register_line(row, &failing))
         })
@@ -653,6 +804,8 @@ fn mutant_named(wanted: Option<&str>) -> Option<Mutant> {
     let wanted = wanted?;
     let found = if wanted == "swallow" {
         Some(Mutant::Swallow)
+    } else if wanted == Property::Five.name() {
+        Some(Mutant::ReportsEveryTick)
     } else {
         Property::ALL
             .into_iter()
@@ -661,7 +814,7 @@ fn mutant_named(wanted: Option<&str>) -> Option<Mutant> {
     };
     assert!(
         found.is_some(),
-        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv, swallow"
+        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv, v, swallow"
     );
     found
 }
@@ -670,12 +823,17 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
     let mut text = String::new();
     for (row, probe, _) in probes {
         text.push_str(&format!(
-            "  {}: errors={:?} state={:?} deadline={:?} core_actions={} events={:?}\n",
+            "  {}: errors={:?} state={:?} deadline={:?} core_actions={} \
+             ticks={} tick_reports={} attempts={} late_attempts={} events={:?}\n",
             row.id,
             probe.errors,
             probe.state,
             probe.deadline,
             probe.actions.len(),
+            probe.ticks,
+            probe.tick_reports,
+            probe.attempts,
+            probe.late_attempts,
             probe
                 .events
                 .iter()
@@ -691,7 +849,9 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
 /// `LV1412_ORACLE_MUTANT=<i|ii|iii|iv>` replaces that property's check by
 /// one that checks nothing; each turns this test red while the property
 /// fails in at least one row. `LV1412_ORACLE_MUTANT=swallow` empties each
-/// probe's errors and events instead (see [`swallow`]).
+/// probe's errors and events instead (see [`swallow`]), and
+/// `LV1412_ORACLE_MUTANT=v` reports once per tick of the lasting fault (see
+/// [`reports_every_tick`]), which fails (v) in every row.
 #[test]
 fn lv1412_oracle_failing_rows_equal_the_register() {
     let probes = probe_all();
@@ -733,6 +893,10 @@ fn probe_failing_everything() -> Probe {
         state: Some(PropagationClientState::LinkEstablishing),
         deadline: None,
         booked: false,
+        ticks: LASTING_FAULT_TICKS,
+        tick_reports: 1,
+        attempts: 0,
+        late_attempts: 0,
     }
 }
 
@@ -804,6 +968,10 @@ fn probe_without_err_or_output() -> Probe {
         state: Some(PropagationClientState::TransferFailed),
         deadline: None,
         booked: false,
+        ticks: LASTING_FAULT_TICKS,
+        tick_reports: 0,
+        attempts: 1,
+        late_attempts: 0,
     }
 }
 
@@ -932,6 +1100,23 @@ fn swallow(probe: &Probe) -> Probe {
         state: probe.state,
         deadline: probe.deadline,
         booked: probe.booked,
+        ticks: probe.ticks,
+        tick_reports: probe.tick_reports,
+        attempts: probe.attempts,
+        late_attempts: probe.late_attempts,
+    }
+}
+
+/// The "v" mutant: a fix that reports the error once per tick of the lasting
+/// fault, whatever the attempts. Everything else of the probe stays.
+fn reports_every_tick(probe: &Probe) -> Probe {
+    Probe {
+        events: probe.events.clone(),
+        round: probe.round.clone(),
+        errors: probe.errors.clone(),
+        actions: probe.actions.clone(),
+        tick_reports: probe.ticks,
+        ..*probe
     }
 }
 
@@ -1013,6 +1198,10 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
             state: Some(PropagationClientState::PathRequested),
             deadline: Some(1),
             booked: false,
+            ticks: LASTING_FAULT_TICKS,
+            tick_reports: 0,
+            attempts: 1,
+            late_attempts: 0,
         };
     }
     let mut events = Vec::new();
@@ -1034,6 +1223,10 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
         state: Some(PropagationClientState::TransferFailed),
         deadline: None,
         booked: row.before_error.message_received,
+        ticks: LASTING_FAULT_TICKS,
+        tick_reports: 0,
+        attempts: 1,
+        late_attempts: 0,
     }
 }
 
@@ -1066,6 +1259,62 @@ fn lv1412_oracle_a_fixed_outcome_fails_only_the_error_report() {
             row.id
         );
     }
+}
+
+/// (v) decides on the counts alone: a hand-built probe with more error
+/// reports than attempts fails (v); its twin with as many reports as attempts
+/// passes. A probe whose attempts go on into the second half of the window
+/// fails (v) too: its attempts are not bounded by the stage's own retry.
+#[test]
+fn lv1412_oracle_more_reports_than_attempts_fails_property_five() {
+    let message_id = [0u8; 32];
+    for row in rows() {
+        let more = Probe {
+            attempts: 2,
+            tick_reports: 3,
+            ..probe_without_err_or_output()
+        };
+        assert!(
+            failing(&row, &more, &message_id, None).contains(&Property::Five),
+            "row {}: three reports for two attempts must fail (v)",
+            row.id
+        );
+        let equal = Probe {
+            attempts: 2,
+            tick_reports: 2,
+            ..probe_without_err_or_output()
+        };
+        assert!(
+            !failing(&row, &equal, &message_id, None).contains(&Property::Five),
+            "row {}: two reports for two attempts pass (v)",
+            row.id
+        );
+        let unbounded = Probe {
+            attempts: 2,
+            late_attempts: 1,
+            ..probe_without_err_or_output()
+        };
+        assert!(
+            failing(&row, &unbounded, &message_id, None).contains(&Property::Five),
+            "row {}: an attempt in the second half of the window must fail (v)",
+            row.id
+        );
+    }
+}
+
+/// `LV1412_ORACLE_MUTANT=v` selects the per-tick reporter, and that mutant
+/// fails (v) on a probe with fewer attempts than ticks.
+#[test]
+fn lv1412_oracle_mutant_v_reports_every_tick_and_fails_property_five() {
+    assert_eq!(mutant_named(Some("v")), Some(Mutant::ReportsEveryTick));
+    let row = row_named("identify");
+    let probe = probe_without_err_or_output();
+    let message_id = [0u8; 32];
+    assert!(!failing(&row, &probe, &message_id, None).contains(&Property::Five));
+    assert!(
+        failing(&row, &reports_every_tick(&probe), &message_id, None).contains(&Property::Five),
+        "one report per tick for one attempt must fail (v)"
+    );
 }
 
 /// A mistyped mutant name (`LV1412_ORACLE_MUTANT=II`) must not run the
