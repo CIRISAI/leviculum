@@ -558,7 +558,8 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
 
 /// LV-1412 oracle: the rows today's code fails are exactly the register.
 /// `LV1412_ORACLE_MUTANT=<i|ii|iii|iv>` replaces that property's check by
-/// one that checks nothing; each must turn this test red.
+/// one that checks nothing; each turns this test red while the property
+/// fails in at least one row.
 #[test]
 fn lv1412_oracle_failing_rows_equal_the_register() {
     let probes = probe_all();
@@ -586,20 +587,76 @@ fn lv1412_oracle_failing_rows_equal_the_register() {
     );
 }
 
-/// Each property's check bites: with it replaced by one that checks
-/// nothing, the measured set no longer equals the register.
+/// A probe that fails every property a row can fail: an `Err`, no output,
+/// a state that is neither an end state nor `PathRequested`, no deadline,
+/// nothing booked, and no `LinkEstablished` in the round. (iv) applies to
+/// the link-setup rows only, so a connect row cannot fail it.
+fn probe_failing_everything() -> Probe {
+    Probe {
+        entry: None,
+        errors: vec![RouterError::PropagationNodeUnavailable],
+        events: Vec::new(),
+        round: Vec::new(),
+        state: Some(PropagationClientState::LinkEstablishing),
+        deadline: None,
+        booked: false,
+    }
+}
+
+/// The properties a row can fail at all.
+fn applicable(row: &Row) -> BTreeSet<Property> {
+    Property::ALL
+        .into_iter()
+        .filter(|property| *property != Property::Four || row.stage != Stage::Connect)
+        .collect()
+}
+
+/// Each property's check bites: against a probe that fails every property
+/// the row can fail, the mutant of a property removes exactly that property
+/// from the row's failing set, and nothing else.
+///
+/// The probe is built by hand, not taken from the live register, so this
+/// test does not depend on which rows today's code fails: it stays green
+/// when a fix makes a property hold in every row, and with an empty
+/// register. Its earlier form compared the mutants' measured set with the
+/// register: that was meaningful only while
+/// `lv1412_oracle_failing_rows_equal_the_register` was green, it had no red
+/// state with an empty register, and it went red when a fix healed a
+/// property in every row. The same limits still hold for the mutant runs
+/// against the live probes (`LV1412_ORACLE_MUTANT`, on the register test):
+/// they mean something only while the register test is green, and only for
+/// a property that fails in at least one row.
 #[test]
 fn lv1412_oracle_each_property_mutant_differs_from_the_register() {
-    let probes = probe_all();
-    let registered = register_lines(REGISTER);
-    for property in Property::ALL {
-        assert_ne!(
-            measured_lines(&probes, Some(property)),
-            registered,
-            "mutant ({}) leaves the oracle green",
-            property.name()
+    let probe = probe_failing_everything();
+    let message_id = [0u8; 32];
+    let mut flipped: BTreeSet<Property> = BTreeSet::new();
+    for row in rows() {
+        let expected = applicable(&row);
+        assert_eq!(
+            failing(&row, &probe, &message_id, None),
+            expected,
+            "row {}: the hand-built probe fails every applicable property",
+            row.id
         );
+        for property in expected.iter().copied() {
+            let mut without = expected.clone();
+            without.remove(&property);
+            assert_eq!(
+                failing(&row, &probe, &message_id, Some(property)),
+                without,
+                "row {}: mutant ({}) flips exactly its own property",
+                row.id,
+                property.name()
+            );
+            flipped.insert(property);
+        }
     }
+    assert_eq!(
+        flipped,
+        Property::ALL.into_iter().collect::<BTreeSet<_>>(),
+        "every property has a row whose mutant flips it"
+    );
 }
 
 /// Positive control: without its fault every row runs clean through the
