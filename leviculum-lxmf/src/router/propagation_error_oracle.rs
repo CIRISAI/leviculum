@@ -657,11 +657,12 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
     let mut text = String::new();
     for (row, probe, _) in probes {
         text.push_str(&format!(
-            "  {}: errors={:?} state={:?} deadline={:?} events={:?}\n",
+            "  {}: errors={:?} state={:?} deadline={:?} core_actions={} events={:?}\n",
             row.id,
             probe.errors,
             probe.state,
             probe.deadline,
+            probe.actions.len(),
             probe
                 .events
                 .iter()
@@ -827,6 +828,88 @@ fn lv1412_oracle_swallowed_output_fails_property_one() {
         assert!(
             !failing.is_empty(),
             "row {}: \"swallow\" passes the oracle",
+            row.id
+        );
+    }
+}
+
+fn sync_state(state: PropagationClientState) -> RouterEvent {
+    RouterEvent::PropagationSyncState(PropagationSyncStatus {
+        state,
+        progress: 0.0,
+        transfer_size: None,
+    })
+}
+
+/// The probe of a row in the shape of the design's fixed outcome. A connect
+/// row stays in `PathRequested` with its deadline. A link-setup row ends the
+/// round: state `TransferFailed`, exactly one `TransferFailed` status, the
+/// output written before the error delivered (the `LinkEstablished` status,
+/// the received and booked download), and `LinkEstablished` in the round.
+/// No row has an `Err`. `received` is the download's `MessageReceived`.
+fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
+    if row.stage == Stage::Connect {
+        return Probe {
+            entry: Some(row.entry),
+            errors: Vec::new(),
+            events: Vec::new(),
+            actions: Vec::new(),
+            round: Vec::new(),
+            state: Some(PropagationClientState::PathRequested),
+            deadline: Some(1),
+            booked: false,
+            known_node: true,
+        };
+    }
+    let mut events = Vec::new();
+    for state in row.before_error.sync_states {
+        events.push(sync_state(*state));
+    }
+    if row.before_error.message_received {
+        events.push(received.clone());
+    }
+    events.push(sync_state(PropagationClientState::TransferFailed));
+    let mut round = vec![sync_state(PropagationClientState::LinkEstablished)];
+    round.extend(events.iter().cloned());
+    Probe {
+        entry: Some(row.entry),
+        errors: Vec::new(),
+        events,
+        actions: Vec::new(),
+        round,
+        state: Some(PropagationClientState::TransferFailed),
+        deadline: None,
+        booked: row.before_error.message_received,
+        known_node: true,
+    }
+}
+
+/// The oracle can be passed: a probe in the shape of the design's fixed
+/// outcome fails only (ii), the one property the stubbed
+/// [`is_error_report_for_stage`] blocks until order 1 gives the product a
+/// `PropagationError` event and fills that helper.
+#[test]
+fn lv1412_oracle_a_fixed_outcome_fails_only_the_error_report() {
+    let acknowledge = rows()
+        .into_iter()
+        .find(|row| row.stage == Stage::Acknowledge)
+        .expect("the acknowledge row");
+    let (pair, control) = run_row(&acknowledge, false);
+    let received = control
+        .events
+        .iter()
+        .find(|event| {
+            matches!(event, RouterEvent::MessageReceived(message)
+                if message.message_id == pair.message_id)
+        })
+        .cloned()
+        .expect("the control run receives the download");
+    for row in rows() {
+        let probe = fixed_outcome(&row, &received);
+        assert_eq!(
+            failing(&row, &probe, &pair.message_id, None),
+            BTreeSet::from([Property::Two]),
+            "row {}: the fixed outcome fails only (ii)",
             row.id
         );
     }
