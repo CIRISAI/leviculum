@@ -43,9 +43,10 @@
 //!   `leviculum-core/src/node/mod.rs`). Nothing runs between PR:656 and
 //!   PR:674. Forcing it needs a product seam; not worked around.
 //! - get request encode (PR:741) and acknowledge encode (PR:808): not
-//!   forceable. Both are `MessageGetRequest::encode`, whose only return is
-//!   `Ok(output)` (`leviculum-lxmf/src/propagation.rs:410`, body :392-411),
-//!   for every value of `wants`, `haves` and the transfer limit. The rows
+//!   forceable. Both are
+//!   `leviculum-lxmf/src/propagation.rs#MessageGetRequest::encode`, whose
+//!   only return is its final `Ok(output)`, for every value of `wants`,
+//!   `haves` and the transfer limit. The rows
 //!   at PR:752 and PR:815 cover the send half of these two sites.
 //! - identify from `PathRequested` (PR:368, `NodeAnnounced` arm): not
 //!   reachable. It needs `transport.active_link` (PR:366) to name a link
