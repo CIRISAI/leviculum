@@ -390,7 +390,9 @@ const TICK_STEP_MS: u64 = 250;
 /// link rows' client is out of `PathRequested`, where `tick_client` does
 /// nothing (PR:937-939). So the second half of the window starts after every
 /// horizon, and an attempt in it is one no retry or backoff of the stage
-/// bounds.
+/// bounds. Tick index `t` runs at window start + (t + 1) x [`TICK_STEP_MS`]
+/// and books the dials it made, so a dial at exactly window start + 14 s is
+/// in tick 55, the last of the first half, and one a step later is late.
 const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_MS) as usize;
 
 /// Whether `event`, seen by the oracle from the probed call on, is one
@@ -400,8 +402,10 @@ const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_
 ///   core emits one for every `NodeCore::connect` its link cap refuses
 ///   (`log_link_refused`, `leviculum-core/src/node/link_management.rs`),
 ///   and the transport's `connect` (PC:679-681) is the only dial to that node.
-///   The event surfaces with the core's next drain, so the probed call's own
-///   attempt is counted at the first tick.
+///   The event surfaces with the core's next drain. A dial inside the window
+///   is counted in the tick that made it, because [`tick_lasting_fault`]
+///   drains the core again at the same clock value; the probed call's own
+///   dial, made before the window, is counted at the first tick.
 /// - link rows: a fed node event `pick` matches. Each one reaches the row's
 ///   site once: the initiator's `LinkEstablished` reaches `identify` (PR:378
 ///   -> PR:656), the List answer the get request (PR:400 -> PR:752), the Get
@@ -607,12 +611,20 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
     (pair, probe)
 }
 
+/// Bound on the core drains at one clock value in one tick of
+/// [`tick_lasting_fault`]: an event that feeds an event forever is a defect
+/// the oracle names instead of hanging on it.
+const MAX_SAME_CLOCK_DRAINS: usize = 16;
+
 /// (v)'s window: the fault stays (the link cap, or the link the node closed),
 /// and the client runs [`LASTING_FAULT_TICKS`] ticks of [`TICK_STEP_MS`] core
 /// clock, as an app loop does: the core's `handle_timeout`, then the router's
 /// public `tick` (which runs `tick_client`), every node event of either fed
-/// back to the router. Packets the client sends are lost. Only the counts of
-/// (v) are taken; the fields (i) to (iv) read were taken before.
+/// back to the router. After the router's `tick` and after each round of fed
+/// events the core is drained again at the same clock value until it holds
+/// no event, so a refused dial is counted in the tick that made it. Packets
+/// the client sends are lost. Only the counts of (v) are taken; the fields
+/// (i) to (iv) read were taken before.
 fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
     let node = pair.server.propagation_destination;
     for tick in 0..LASTING_FAULT_TICKS {
@@ -624,18 +636,39 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
             events.extend(ticked.events);
             core.merge(ticked.core);
         }
+        // A dial the core refuses leaves its `LinkRefused` in the core, not
+        // in the output of the call that dialled (PC:679-681 maps the refusal
+        // to an `Err`, and `router.tick` returns that `Err`). The core is
+        // drained again at the same clock value, after `router.tick` and
+        // after each round of fed events, until it holds no event, so every
+        // refused dial is booked in the tick that made it.
+        core.merge(pair.client.node.handle_timeout());
         let mut pending: VecDeque<NodeEvent> = core.events.into();
         let mut attempts = 0;
-        while let Some(event) = pending.pop_front() {
-            attempts += usize::from(is_attempt(row, &event, &node));
-            if let Ok(output) = pair
-                .client
-                .router
-                .handle_event(&mut pair.client.node, &event)
-            {
-                events.extend(output.events);
-                pending.extend(output.core.events);
+        let mut drains = 0;
+        loop {
+            while let Some(event) = pending.pop_front() {
+                attempts += usize::from(is_attempt(row, &event, &node));
+                if let Ok(output) = pair
+                    .client
+                    .router
+                    .handle_event(&mut pair.client.node, &event)
+                {
+                    events.extend(output.events);
+                    pending.extend(output.core.events);
+                }
             }
+            let drained = pair.client.node.handle_timeout();
+            if drained.events.is_empty() {
+                break;
+            }
+            drains += 1;
+            assert!(
+                drains < MAX_SAME_CLOCK_DRAINS,
+                "row {}: the core still holds events after {drains} drains at one clock value",
+                row.id
+            );
+            pending.extend(drained.events);
         }
         probe.attempts += attempts;
         if tick >= LASTING_FAULT_TICKS / 2 {
@@ -1350,4 +1383,141 @@ fn lv1412_oracle_rows_run_clean_without_their_fault() {
         seen.insert(row.id, probe.state);
     }
     assert_eq!(seen.len(), rows().len(), "row ids are unique");
+}
+
+/// A client at the link cap (`max_links = Some(0)`) that heard the node's
+/// announce and selected it, with one propagated upload queued and stamped,
+/// its `attempts` at 3 and its next dial `offset_ms` after the start of
+/// (v)'s window. No mailbox round runs, so the upload's dial (`tick_outbound`
+/// -> `ensure_link` -> PC:679-681) is the only one, and the link cap refuses
+/// it. After that dial the upload holds 4 attempts and its next try, one
+/// `PATH_REQUEST_WAIT_MS` later, fails the message without a dial. Returns
+/// the pair, the connect row whose site counts a `LinkRefused`, and a probe
+/// with nothing counted yet.
+fn upload_dial_at_link_cap(offset_ms: u64) -> (MailboxPair, Row, Probe) {
+    let mut pair = mailbox_pair();
+    let (client, clock) = mailbox_client_on(
+        PropagationClientConfig::default(),
+        NodeCoreBuilder::new().max_links(Some(0)),
+    );
+    pair.client = client;
+    pair.client_clock = clock;
+    for packet in announce_packets(&mut pair.server) {
+        let core = pair.client.node.handle_packet(InterfaceId(0), &packet);
+        let _ = pair.client.absorb_core(core);
+    }
+    let node = pair.server.propagation_destination;
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(&mut pair.client.node, Some(node))
+        .expect("select propagation node");
+    let _ = pair.client.absorb_router(selected);
+
+    let sender = identity(1);
+    let source = *LxmfNode::delivery_destination(identity_copy(&sender))
+        .expect("delivery")
+        .hash();
+    let (_, recipient) = mailbox_source();
+    let message = Message::create(
+        recipient.into_bytes(),
+        source.into_bytes(),
+        &sender,
+        NOW_UNIX,
+        b"upload".to_vec(),
+        b"at the link cap".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Propagated,
+    )
+    .expect("signed LXMF message");
+    let message_id = message.message_id;
+    let queued = pair
+        .client
+        .router
+        .enqueue(&pair.client.node, message)
+        .expect("queue propagated message");
+    let _ = pair.client.absorb_router(queued);
+    let prepared = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("prepare the upload");
+    let _ = pair.client.absorb_router(prepared);
+    let stamped = pair
+        .client
+        .router
+        .set_outbound_propagation_stamp(&message_id, [0x5a; 32], pair.client.node.now_ms())
+        .expect("attach propagation stamp");
+    let _ = pair.client.absorb_router(stamped);
+
+    let start = pair.client_clock.get();
+    let entry = pair
+        .client
+        .router
+        .outbound
+        .get_mut(&message_id)
+        .expect("queued upload");
+    assert!(
+        entry
+            .propagation()
+            .is_some_and(|prepared| prepared.stamp.is_some()),
+        "the upload is prepared and stamped, so its next due tick dials"
+    );
+    entry.attempts = 3;
+    entry.next_attempt_ms = start + offset_ms;
+
+    let row = row_named("connect-after-announce");
+    let probe = Probe {
+        entry: pair.client.router.propagation_client_state(),
+        errors: Vec::new(),
+        events: Vec::new(),
+        actions: Vec::new(),
+        round: Vec::new(),
+        state: pair.client.router.propagation_client_state(),
+        deadline: None,
+        booked: false,
+        ticks: 0,
+        tick_reports: 0,
+        attempts: 0,
+        late_attempts: 0,
+    };
+    (pair, row, probe)
+}
+
+/// Audit 2493: a refused dial at exactly the path deadline (window start +
+/// `PROPAGATION_PATH_TIMEOUT_MS`, tick index `LASTING_FAULT_TICKS / 2 - 1`)
+/// is the last one a correct fix may make. It is booked in the tick that
+/// made it, in the first half of the window, so it is not late and (v)
+/// holds.
+#[test]
+fn audit2493_a_dial_at_the_path_deadline_is_not_late() {
+    let (mut pair, row, mut probe) = upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS);
+    tick_lasting_fault(&mut pair, &row, &mut probe);
+    assert_eq!(
+        (probe.attempts, probe.late_attempts),
+        (1, 0),
+        "one refused dial, at the path deadline, not late"
+    );
+    assert!(
+        !failing(&row, &probe, &[0u8; 32], None).contains(&Property::Five),
+        "(v) holds for a dial at the path deadline"
+    );
+}
+
+/// Audit 2493: a refused dial one `TICK_STEP_MS` after the path deadline
+/// falls in the second half of the window; it is late and (v) fails.
+#[test]
+fn audit2493_a_dial_after_the_path_deadline_is_late() {
+    let (mut pair, row, mut probe) =
+        upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS + TICK_STEP_MS);
+    tick_lasting_fault(&mut pair, &row, &mut probe);
+    assert_eq!(
+        (probe.attempts, probe.late_attempts),
+        (1, 1),
+        "one refused dial, one tick after the path deadline, late"
+    );
+    assert!(
+        failing(&row, &probe, &[0u8; 32], None).contains(&Property::Five),
+        "(v) fails for a dial after the path deadline"
+    );
 }
