@@ -939,8 +939,16 @@ fn swallow(probe: &Probe) -> Probe {
 /// the absence of an `Err`: under "swallow" every row whose product writes
 /// router output before its `?` fails (i). Those are identify (the
 /// `LinkEstablished` status, PR:655 before PR:656) and acknowledge (the
-/// `MessageReceived` of the download, PR:791 before PR:809-815). Every other row
-/// still fails at least one property under "swallow".
+/// `MessageReceived` of the download, PR:791 before PR:809-815).
+///
+/// Under "swallow", connect-after-announce, connect-after-path-found and
+/// get-request do NOT fail (i): nothing their product writes before the
+/// error reaches the caller, so for them (i) is only "no `Err`", and
+/// "swallow" removes the `Err`. For connect-after-announce the node record
+/// is transport state written by `remember_announce` (PC:976) before the `?`
+/// at PC:985 and kept across the `Err`, so "swallow" cannot take it away
+/// (see [`BeforeError`]). The test asserts both halves. Every row still
+/// fails at least one property under "swallow".
 #[test]
 fn lv1412_oracle_swallowed_output_fails_property_one() {
     let writes_before_error = ["identify", "acknowledge"];
@@ -960,6 +968,14 @@ fn lv1412_oracle_swallowed_output_fails_property_one() {
             assert!(
                 failing.contains(&Property::One),
                 "row {}: an empty output with no Err passes (i): {:?}",
+                row.id,
+                failing
+            );
+        } else {
+            assert!(
+                !failing.contains(&Property::One),
+                "row {}: nothing before its error reaches the caller, so \"swallow\" \
+                 passes (i): {:?}",
                 row.id,
                 failing
             );
