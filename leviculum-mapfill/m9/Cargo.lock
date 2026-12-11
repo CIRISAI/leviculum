@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-mapfill"
-version = "0.10.0-dev.35"
+version = "0.10.0-dev.36"
 dependencies = [
  "embedded-graphics",
 ]
