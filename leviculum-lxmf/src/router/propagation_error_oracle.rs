@@ -42,6 +42,25 @@
 //!   initiator link (core `identify_link` vs `send_request`, both
 //!   `leviculum-core/src/node/mod.rs`). Nothing runs between PR:656 and
 //!   PR:674. Forcing it needs a product seam; not worked around.
+//! - get request encode (PR:741) and acknowledge encode (PR:808): not
+//!   forceable. Both are `MessageGetRequest::encode`, whose only return is
+//!   `Ok(output)` (`leviculum-lxmf/src/propagation.rs:410`, body :392-411),
+//!   for every value of `wants`, `haves` and the transfer limit. The rows
+//!   at PR:752 and PR:815 cover the send half of these two sites.
+//! - identify from `PathRequested` (PR:368, `NodeAnnounced` arm): not
+//!   reachable. It needs `transport.active_link` (PR:366) to name a link
+//!   while the state is `PathRequested`. That state is entered only at
+//!   PR:1735, in `request_messages_from_propagation_node`, whose branch is
+//!   taken only when the node holds no active listed link (PR:1714-1720,
+//!   else `begin_list_request` runs first), and which then calls
+//!   `ensure_link` (PR:1736-1738); `ensure_link` drops a listed link the
+//!   node no longer holds active (PC:555-561). The only insert into the
+//!   listed links is the transport's `LinkEstablished` arm (PC:1008), and
+//!   the runtime answers its event in any active state, `PathRequested`
+//!   included (`sync_is_active`, PR:1764-1772), with `begin_list_request` (PR:377-378),
+//!   which sets `LinkEstablished` (PR:655) before its own `?`. So no
+//!   `NodeAnnounced` finds the state `PathRequested` with a listed link; the
+//!   identify `?` on a fresh link is the `identify` row (PR:378 -> PR:656).
 //! - PR:1344 (`tick_outbound`) and PR:1367 (`commit_upload`): not reachable.
 //!   The only transport event those outputs carry is `UploadSubmitted`
 //!   (PC:841-845), and its arm (PR:493-511) has no `?`.
