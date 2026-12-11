@@ -1,0 +1,630 @@
+//! LV-1412 order 0: an oracle over (error site x client state) on the LXMF
+//! propagation path. Tests only; nothing here changes product behaviour.
+//!
+//! Each row forces one error at one site, from the client state the design's
+//! table names (`lv1412-fix-design-2026-12-10.md`, "State x error site"),
+//! through the public `LxmfRouter::handle_event`, and checks four properties
+//! after the call:
+//!
+//! - (i) the output collected before the error is there: no call of the
+//!   probe returned `Err` (an `Err` carries no output), and for the
+//!   acknowledge row nothing is booked as delivered whose `MessageReceived`
+//!   the caller did not get;
+//! - (ii) exactly one error report with the row's stage, decided only by
+//!   [`is_error_report_for_stage`];
+//! - (iii) a connect failure leaves the client in `PathRequested` with a
+//!   deadline; an error behind the link setup ENDS the round: an end state
+//!   and exactly one event decided by [`is_round_end_with_link_up`]. A state
+//!   that only a `LinkClosed` would move on fails;
+//! - (iv) after an error behind the link setup the app has been told the
+//!   link came up (`PropagationSyncState` with `LinkEstablished`).
+//!
+//! The set of rows today's code fails is checked in beside this file
+//! (`propagation_error_oracle_register.txt`). The test is green exactly when
+//! the measured set equals the register: a new failing row is red, and so is
+//! a listed row that passes (then its line goes).
+//!
+//! The "double" is the real `NodeCore` with a fault the test can set from
+//! outside: `NodeCore` is a concrete type and the propagation transport has
+//! no trait seam, so the faults are a link cap (`max_links`) and a link the
+//! node closes before the router sees the held core output (the mechanism
+//! of the row-5 patch `lv1412-row5-test-92421161.patch`).
+//!
+//! Rows that are not tested, with the line that shows why:
+//! - list request encode/send (PR:674, PR:681): not forceable apart from
+//!   identify. `MessageGetRequest::encode` always returns `Ok`
+//!   (`leviculum-lxmf/src/propagation.rs`, inventory "do NOT drop"), and
+//!   `submit_mailbox_request` refuses only on the conditions `identify`
+//!   refuses on first: `link_destinations` (PC:701 vs PC:866) and an active
+//!   initiator link (core `identify_link` vs `send_request`, both
+//!   `leviculum-core/src/node/mod.rs`). Nothing runs between PR:656 and
+//!   PR:674. Forcing it needs a product seam; not worked around.
+//! - PR:1344 (`tick_outbound`) and PR:1367 (`commit_upload`): not reachable.
+//!   The only transport event those outputs carry is `UploadSubmitted`
+//!   (PC:841-845), and its arm (PR:493-511) has no `?`.
+
+use super::*;
+use alloc::{collections::BTreeMap, format, string::String};
+
+const REGISTER: &str = include_str!("propagation_error_oracle_register.txt");
+
+/// The site of an error, as the design's `PropagationError { stage }` will
+/// name it. Test-only: the product has no such type yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Connect,
+    Identify,
+    GetRequest,
+    Acknowledge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// The properties (i) to (iv), in the order of the module doc.
+enum Property {
+    One,
+    Two,
+    Three,
+    Four,
+}
+
+impl Property {
+    const ALL: [Property; 4] = [
+        Property::One,
+        Property::Two,
+        Property::Three,
+        Property::Four,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Property::One => "i",
+            Property::Two => "ii",
+            Property::Three => "iii",
+            Property::Four => "iv",
+        }
+    }
+}
+
+/// (ii) is checked here and nowhere else. `RouterEvent` has no variant that
+/// reports a propagation error today (the design's `PropagationError` does
+/// not exist yet), so this body matches nothing, and every reachable row
+/// fails (ii) against today's code. Order 1 may change this body, and
+/// nothing else in the oracle.
+fn is_error_report_for_stage(output: &RouterEvent, stage: Stage) -> bool {
+    let _ = (output, stage);
+    false
+}
+
+/// The event that names the end of a round and says the link was up. Today
+/// that is the status `TransferFailed`, which the runtime emits for a round
+/// that ends after the link came up (PR:629-633, `LinkClosed` in
+/// LinkEstablished, RequestSent, Receiving or ResponseReceived). If order 1
+/// picks a new event for it, it changes this body, and nothing else.
+fn is_round_end_with_link_up(output: &RouterEvent) -> bool {
+    matches!(
+        output,
+        RouterEvent::PropagationSyncState(status)
+            if status.state == PropagationClientState::TransferFailed
+    )
+}
+
+/// States from which a new round can start at once.
+fn is_end_state(state: PropagationClientState) -> bool {
+    matches!(
+        state,
+        PropagationClientState::Idle
+            | PropagationClientState::Complete
+            | PropagationClientState::NoPath
+            | PropagationClientState::LinkFailed
+            | PropagationClientState::TransferFailed
+            | PropagationClientState::NoIdentity
+            | PropagationClientState::NoAccess
+            | PropagationClientState::Failed
+    )
+}
+
+/// How a row reaches its client core output.
+#[derive(Clone, Copy)]
+enum Drive {
+    /// The client asked for a path to the node it has no path to; the row
+    /// holds the core output of the node's propagation announce. Fault: the
+    /// client node holds no link slot (`max_links = Some(0)`), so
+    /// `NodeCore::connect` refuses (`TableFull`) and PC:679-681 returns
+    /// `LinkUnavailable`.
+    AnnounceAtLinkCap,
+    /// A full drain against a reference node; the row holds the client core
+    /// output carrying the `nth` event `pick` matches. Fault: the node closes
+    /// the link and the client core processes its LINKCLOSE before the
+    /// router sees the held output (the row-5 patch's mechanism), so
+    /// `identify` and `submit_mailbox_request` refuse with
+    /// `LinkUnavailable`. The `LinkClosed` that follows is not fed: a state
+    /// that only it would move on fails (iii).
+    DrainWithLinkClosedAtNode { nth: usize },
+}
+
+struct Row {
+    id: &'static str,
+    site: &'static str,
+    /// The client state when the probed call starts.
+    entry: PropagationClientState,
+    stage: Stage,
+    drive: Drive,
+    /// The core event the row is about; its link id is the one closed.
+    pick: fn(&NodeEvent) -> bool,
+    /// Feed only the picked events of the held output (one site per row),
+    /// instead of the whole output.
+    feed_only_picked: bool,
+}
+
+fn is_announce(event: &NodeEvent) -> bool {
+    matches!(event, NodeEvent::AnnounceReceived { .. })
+}
+
+fn is_path_found(event: &NodeEvent) -> bool {
+    matches!(event, NodeEvent::PathFound { .. })
+}
+
+fn is_link_up(event: &NodeEvent) -> bool {
+    matches!(
+        event,
+        NodeEvent::LinkEstablished {
+            is_initiator: true,
+            ..
+        }
+    )
+}
+
+fn is_response(event: &NodeEvent) -> bool {
+    matches!(event, NodeEvent::ResponseReceived { .. })
+}
+
+fn rows() -> Vec<Row> {
+    vec![
+        Row {
+            id: "connect-after-announce",
+            site: "PC:985",
+            entry: PropagationClientState::PathRequested,
+            stage: Stage::Connect,
+            drive: Drive::AnnounceAtLinkCap,
+            pick: is_announce,
+            feed_only_picked: true,
+        },
+        Row {
+            id: "connect-after-path-found",
+            site: "PC:993",
+            entry: PropagationClientState::PathRequested,
+            stage: Stage::Connect,
+            drive: Drive::AnnounceAtLinkCap,
+            pick: is_path_found,
+            feed_only_picked: true,
+        },
+        Row {
+            id: "identify",
+            site: "PR:656",
+            entry: PropagationClientState::LinkEstablishing,
+            stage: Stage::Identify,
+            drive: Drive::DrainWithLinkClosedAtNode { nth: 1 },
+            pick: is_link_up,
+            feed_only_picked: false,
+        },
+        Row {
+            id: "get-request",
+            site: "PR:752",
+            entry: PropagationClientState::RequestSent,
+            stage: Stage::GetRequest,
+            drive: Drive::DrainWithLinkClosedAtNode { nth: 1 },
+            pick: is_response,
+            feed_only_picked: false,
+        },
+        // Row 5 of the inventory (the row-5 patch): the download answer is
+        // handled on a link the node no longer holds. Its expectation, from
+        // the patch: "Nothing may be booked as delivered whose
+        // `MessageReceived` the caller does not get", and the caller gets
+        // `MessageReceived` for the message (checked in (i)).
+        Row {
+            id: "acknowledge",
+            site: "PR:815",
+            entry: PropagationClientState::Receiving,
+            stage: Stage::Acknowledge,
+            drive: Drive::DrainWithLinkClosedAtNode { nth: 2 },
+            pick: is_response,
+            feed_only_picked: false,
+        },
+    ]
+}
+
+/// What one probed call left behind.
+struct Probe {
+    entry: Option<PropagationClientState>,
+    errors: Vec<RouterError>,
+    /// Router events of the probed call.
+    events: Vec<RouterEvent>,
+    /// Everything the app got in this round before the call, plus `events`.
+    round: Vec<RouterEvent>,
+    state: Option<PropagationClientState>,
+    deadline: Option<u64>,
+    booked: bool,
+}
+
+fn select_and_request(pair: &mut MailboxPair) -> Vec<Vec<u8>> {
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select propagation node");
+    let mut to_server = pair.client.absorb_router(selected);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    to_server.extend(pair.client.absorb_router(requested));
+    to_server
+}
+
+fn announce_packets(server: &mut MailboxServer) -> Vec<Vec<u8>> {
+    let announce = server
+        .node
+        .announce_destination(
+            &server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    take_packets(announce.actions)
+}
+
+/// The client asks for a path, then hears the node's announce; returns the
+/// core output of that announce, unhandled by the router.
+fn hold_announce(pair: &mut MailboxPair, faulted: bool) -> TickOutput {
+    let builder = if faulted {
+        NodeCoreBuilder::new().max_links(Some(0))
+    } else {
+        NodeCoreBuilder::new()
+    };
+    let (client, clock) = mailbox_client_on(PropagationClientConfig::default(), builder);
+    pair.client = client;
+    pair.client_clock = clock;
+    let _ = select_and_request(pair);
+    let mut held = TickOutput::default();
+    for packet in announce_packets(&mut pair.server) {
+        held.merge(pair.client.node.handle_packet(InterfaceId(0), &packet));
+    }
+    held
+}
+
+/// Drain against a reference node and hold back the client core output
+/// that carries the `nth` event `pick` matches (the row-5 patch's loop).
+fn hold_in_drain(pair: &mut MailboxPair, pick: fn(&NodeEvent) -> bool, nth: usize) -> TickOutput {
+    pair.server.reference_node = true;
+    let announce = announce_packets(&mut pair.server);
+    pump(&mut pair.client, &mut pair.server, Vec::new(), announce);
+    let mut to_server = select_and_request(pair);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut seen = 0;
+    for _ in 0..512 {
+        if !to_server.is_empty() {
+            to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        }
+        for packet in core::mem::take(&mut to_client) {
+            let core = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            seen += core.events.iter().filter(|event| pick(event)).count();
+            if seen >= nth {
+                return core;
+            }
+            to_server.extend(pair.client.absorb_core(core));
+        }
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+    }
+    panic!("the drain never produced event {nth} of the row");
+}
+
+/// The node closes `link_id`; the client core processes the LINKCLOSE. The
+/// client core's output (its `LinkClosed`) is returned unfed.
+fn close_link_at_node(pair: &mut MailboxPair, held: &mut TickOutput, link_id: LinkId) {
+    // What the client core already sent goes out first (the RTT packet
+    // that activates the node's side of a fresh link); the node's replies
+    // are lost with the link.
+    let _ = pair
+        .server
+        .receive(take_packets(core::mem::take(&mut held.actions)));
+    let close = pair.server.node.close_link(&link_id);
+    for packet in take_packets(close.actions) {
+        let _unfed = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+    assert!(
+        !pair
+            .client
+            .node
+            .link(&link_id)
+            .is_some_and(|link| link.is_active()),
+        "the fault took: the client node no longer holds the link as active"
+    );
+}
+
+fn picked_link(held: &TickOutput, pick: fn(&NodeEvent) -> bool) -> LinkId {
+    held.events
+        .iter()
+        .find_map(|event| match event {
+            NodeEvent::LinkEstablished { link_id, .. }
+            | NodeEvent::ResponseReceived { link_id, .. }
+                if pick(event) =>
+            {
+                Some(*link_id)
+            }
+            _ => None,
+        })
+        .expect("the held output carries the row's link event")
+}
+
+fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
+    let mut pair = mailbox_pair();
+    let mut held = match row.drive {
+        Drive::AnnounceAtLinkCap => hold_announce(&mut pair, faulted),
+        Drive::DrainWithLinkClosedAtNode { nth } => {
+            let mut held = hold_in_drain(&mut pair, row.pick, nth);
+            if faulted {
+                let link_id = picked_link(&held, row.pick);
+                close_link_at_node(&mut pair, &mut held, link_id);
+            }
+            held
+        }
+    };
+    assert!(
+        held.events.iter().any(|event| (row.pick)(event)),
+        "row {}: the held output carries the row's event",
+        row.id
+    );
+    let entry = pair.client.router.propagation_client_state();
+    let mut events: VecDeque<NodeEvent> = core::mem::take(&mut held.events)
+        .into_iter()
+        .filter(|event| !row.feed_only_picked || (row.pick)(event))
+        .collect();
+    let mut errors = Vec::new();
+    let mut out_events = Vec::new();
+    while let Some(event) = events.pop_front() {
+        match pair
+            .client
+            .router
+            .handle_event(&mut pair.client.node, &event)
+        {
+            Ok(output) => {
+                out_events.extend(output.events);
+                events.extend(output.core.events);
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    let mut round = pair.client.events.clone();
+    round.extend(out_events.iter().cloned());
+    let probe = Probe {
+        entry,
+        errors,
+        events: out_events,
+        round,
+        state: pair.client.router.propagation_client_state(),
+        deadline: pair
+            .client
+            .router
+            .propagation
+            .as_ref()
+            .and_then(|runtime| runtime.next_deadline()),
+        booked: pair.client.router.has_message(&pair.server.fresh)
+            && pair
+                .client
+                .router
+                .delivered_ids
+                .contains_key(&pair.message_id),
+    };
+    (pair, probe)
+}
+
+/// The properties `row` fails. A `mutant` names one property whose check is
+/// replaced by one that checks nothing.
+fn failing(
+    row: &Row,
+    probe: &Probe,
+    message_id: &[u8; 32],
+    mutant: Option<Property>,
+) -> BTreeSet<Property> {
+    let received = probe.events.iter().any(
+        |event| matches!(event, RouterEvent::MessageReceived(message) if message.message_id == *message_id),
+    );
+    let link_setup = row.stage != Stage::Connect;
+    let holds = |property: Property| -> bool {
+        if mutant == Some(property) {
+            return true;
+        }
+        match property {
+            Property::One => {
+                probe.errors.is_empty()
+                    && (row.stage != Stage::Acknowledge || (received && probe.booked))
+            }
+            Property::Two => {
+                probe
+                    .events
+                    .iter()
+                    .filter(|event| is_error_report_for_stage(event, row.stage))
+                    .count()
+                    == 1
+            }
+            Property::Three if link_setup => {
+                probe.state.is_some_and(is_end_state)
+                    && probe
+                        .events
+                        .iter()
+                        .filter(|event| is_round_end_with_link_up(event))
+                        .count()
+                        == 1
+            }
+            Property::Three => {
+                probe.state == Some(PropagationClientState::PathRequested)
+                    && probe.deadline.is_some()
+            }
+            Property::Four => {
+                !link_setup
+                    || probe.round.iter().any(|event| {
+                        matches!(
+                            event,
+                            RouterEvent::PropagationSyncState(status)
+                                if status.state == PropagationClientState::LinkEstablished
+                        )
+                    })
+            }
+        }
+    };
+    Property::ALL
+        .into_iter()
+        .filter(|property| !holds(*property))
+        .collect()
+}
+
+fn register_line(row: &Row, failing: &BTreeSet<Property>) -> String {
+    let names: Vec<&str> = failing.iter().map(|property| property.name()).collect();
+    format!(
+        "{} site={} state={:?} fails={} LV-1412",
+        row.id,
+        row.site,
+        row.entry,
+        names.join(",")
+    )
+}
+
+fn register_lines(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+/// Every row probed with its fault: (row, probe, message id).
+fn probe_all() -> Vec<(Row, Probe, [u8; 32])> {
+    rows()
+        .into_iter()
+        .map(|row| {
+            let (pair, probe) = run_row(&row, true);
+            assert_eq!(
+                probe.entry,
+                Some(row.entry),
+                "row {}: driven from the state it names",
+                row.id
+            );
+            (row, probe, pair.message_id)
+        })
+        .collect()
+}
+
+fn measured_lines(probes: &[(Row, Probe, [u8; 32])], mutant: Option<Property>) -> BTreeSet<String> {
+    probes
+        .iter()
+        .filter_map(|(row, probe, message_id)| {
+            let failing = failing(row, probe, message_id, mutant);
+            (!failing.is_empty()).then(|| register_line(row, &failing))
+        })
+        .collect()
+}
+
+fn mutant_from_env() -> Option<Property> {
+    let wanted = std::env::var("LV1412_ORACLE_MUTANT").ok()?;
+    Property::ALL
+        .into_iter()
+        .find(|property| property.name() == wanted)
+}
+
+fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
+    let mut text = String::new();
+    for (row, probe, _) in probes {
+        text.push_str(&format!(
+            "  {}: errors={:?} state={:?} deadline={:?} events={:?}\n",
+            row.id,
+            probe.errors,
+            probe.state,
+            probe.deadline,
+            probe
+                .events
+                .iter()
+                .map(|event| format!("{event:?}"))
+                .map(|text| text.chars().take(80).collect::<String>())
+                .collect::<Vec<_>>()
+        ));
+    }
+    text
+}
+
+/// LV-1412 oracle: the rows today's code fails are exactly the register.
+/// `LV1412_ORACLE_MUTANT=<i|ii|iii|iv>` replaces that property's check by
+/// one that checks nothing; each must turn this test red.
+#[test]
+fn lv1412_oracle_failing_rows_equal_the_register() {
+    let probes = probe_all();
+    let measured = measured_lines(&probes, mutant_from_env());
+    let registered = register_lines(REGISTER);
+    let missing: Vec<&String> = measured.difference(&registered).collect();
+    let healed: Vec<&String> = registered.difference(&measured).collect();
+    assert!(
+        missing.is_empty() && healed.is_empty(),
+        "LV-1412 oracle differs from its register\n\
+         failing, not in the register:\n{}\n\
+         in the register, not failing (remove the line):\n{}\n\
+         probes:\n{}",
+        missing
+            .iter()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        healed
+            .iter()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        describe(&probes),
+    );
+}
+
+/// Each property's check bites: with it replaced by one that checks
+/// nothing, the measured set no longer equals the register.
+#[test]
+fn lv1412_oracle_each_property_mutant_differs_from_the_register() {
+    let probes = probe_all();
+    let registered = register_lines(REGISTER);
+    for property in Property::ALL {
+        assert_ne!(
+            measured_lines(&probes, Some(property)),
+            registered,
+            "mutant ({}) leaves the oracle green",
+            property.name()
+        );
+    }
+}
+
+/// Positive control: without its fault every row runs clean through the
+/// same drive, so what the oracle measures is the fault's doing.
+#[test]
+fn lv1412_oracle_rows_run_clean_without_their_fault() {
+    let mut seen: BTreeMap<&str, Option<PropagationClientState>> = BTreeMap::new();
+    for row in rows() {
+        let (_, probe) = run_row(&row, false);
+        assert!(
+            probe.errors.is_empty(),
+            "row {}: no error without the fault: {:?}",
+            row.id,
+            probe.errors
+        );
+        assert_eq!(probe.entry, Some(row.entry), "row {}", row.id);
+        if row.stage == Stage::Connect {
+            assert_eq!(
+                probe.state,
+                Some(PropagationClientState::LinkEstablishing),
+                "row {}: the link was started",
+                row.id
+            );
+        }
+        seen.insert(row.id, probe.state);
+    }
+    assert_eq!(seen.len(), rows().len(), "row ids are unique");
+}

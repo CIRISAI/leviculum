@@ -49,8 +49,14 @@ fn node() -> TestNode {
 }
 
 fn node_and_clock() -> (TestNode, Rc<Cell<u64>>) {
+    node_and_clock_with(NodeCoreBuilder::new())
+}
+
+/// [`node_and_clock`] on a builder the caller configured, for instance with
+/// a link cap.
+fn node_and_clock_with(builder: NodeCoreBuilder) -> (TestNode, Rc<Cell<u64>>) {
     let clock = Rc::new(Cell::new(1_000));
-    let node = NodeCoreBuilder::new().build(
+    let node = builder.build(
         OsRng,
         TestClock(Rc::clone(&clock)),
         MemoryStorage::with_defaults(),
@@ -1239,6 +1245,14 @@ fn mailbox_source() -> (Identity, DestinationHash) {
 /// A mailbox client on the fixture's delivery identity, on a node of its
 /// own. Called twice, it gives two devices sharing one identity.
 fn mailbox_client(config: PropagationClientConfig) -> (ClientHarness, Rc<Cell<u64>>) {
+    mailbox_client_on(config, NodeCoreBuilder::new())
+}
+
+/// [`mailbox_client`] on a node built from `builder`.
+fn mailbox_client_on(
+    config: PropagationClientConfig,
+    builder: NodeCoreBuilder,
+) -> (ClientHarness, Rc<Cell<u64>>) {
     let client_identity = identity(1);
     let client_identity_hash = *client_identity.hash();
     let client_delivery =
@@ -1246,7 +1260,7 @@ fn mailbox_client(config: PropagationClientConfig) -> (ClientHarness, Rc<Cell<u6
     let client_propagation =
         PropagationTransport::destination(identity_copy(&client_identity)).expect("client PN");
 
-    let (mut client_node, client_clock) = node_and_clock();
+    let (mut client_node, client_clock) = node_and_clock_with(builder);
     let lxmf = LxmfNode::register(&mut client_node, client_delivery, LxmfNodeConfig::default())
         .expect("register delivery");
     let propagation = PropagationTransport::register(&mut client_node, client_propagation)
@@ -4944,3 +4958,6 @@ fn audit_each_round_gets_its_own_single_repeat() {
     );
     let _ = sync_states(&pair.client);
 }
+
+#[path = "propagation_error_oracle.rs"]
+mod propagation_error_oracle;
