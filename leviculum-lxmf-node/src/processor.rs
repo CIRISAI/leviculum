@@ -722,12 +722,15 @@ impl LxmfHelperProcessor {
                 self.emitter
                     .error(&format!("sync_failed_state_{:#x}", status.state as u8));
             }
-            // The cause of a failed round (LV-1412). The router follows it
-            // with the round end in the same output, and that round end is
-            // the step's verdict above (`sync_failed_state_0xf2`), which the
-            // driver retries on; so this arm neither emits `lxmf_error` nor
-            // ends the wait. A diagnostic naming the stage, no event name
-            // (see the comment below).
+            // The cause of a failed round (LV-1412). From `Identify` on the
+            // router follows it with the round end in the same output, and
+            // that round end is the step's verdict above
+            // (`sync_failed_state_0xf2`), which the driver retries on; a
+            // `Connect` error leaves the round in `PathRequested` with its
+            // deadline, where it may still succeed or end in another state.
+            // Either way the verdict is the round end's, so this arm neither
+            // emits `lxmf_error` nor ends the wait. A diagnostic naming the
+            // stage, no event name (see the comment below).
             RouterEvent::PropagationError { stage, error } => self.emitter.log(format!(
                 "[lxmf-node] propagation error stage={stage:?}: {error}"
             )),
@@ -1901,8 +1904,10 @@ mod tests {
         (events, logs)
     }
 
-    /// LV-1412: a propagation error and the round end that follows it (the
-    /// router's contract on `RouterEvent::PropagationError`) give the driver
+    /// LV-1412: a propagation error and a round end after it (from
+    /// `Identify` on the router's contract on `RouterEvent::PropagationError`
+    /// puts `TransferFailed` there; a `Connect` error is fed the same way
+    /// here, as the end it may still meet) give the driver
     /// ONE verdict, the round end's `sync_failed_state_0xf2` it retries on
     /// (`periculum/src/executor.rs`, `lxmf_sync_verdict`), and the cause as a
     /// diagnostic line naming the stage. Once per stage.

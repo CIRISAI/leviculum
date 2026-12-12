@@ -384,13 +384,19 @@ pub enum RouterEvent {
     /// One step of a propagation round failed: the cause, as data, where it
     /// was a `debug!` line before (LV-1412).
     ///
-    /// The contract: a `PropagationError` is followed in the SAME output by
-    /// the end of the round, `PropagationSyncState` with
-    /// [`PropagationClientState::TransferFailed`]. The error carries the
-    /// cause (the stage), the round end carries the end. An app gives one
-    /// report per round: the end is the report, the cause refines its words.
-    /// A round can also end without an error before it (a link that closes
-    /// under the round), so an app never waits for this event to report.
+    /// The contract: from [`PropagationStage::Identify`] on, a
+    /// `PropagationError` is followed in the SAME output by the end of the
+    /// round, `PropagationSyncState` with
+    /// [`PropagationClientState::TransferFailed`]. A
+    /// [`PropagationStage::Connect`] error is not a round end: it leaves the
+    /// client in [`PropagationClientState::PathRequested`] with its
+    /// deadline, and the round may still succeed or end in another state
+    /// (`NoPath` at the deadline). The error carries the cause (the stage),
+    /// the round end carries the end. An app gives one report per round: the
+    /// end is the report, the cause may refine its words, and it belongs to
+    /// its round alone. A round can also end without an error before it (a
+    /// link that closes under the round), so an app never waits for this
+    /// event to report.
     ///
     /// What bounds the number of these events is the oracle's property (v),
     /// that under a lasting fault the reporting ends; a step that broke it

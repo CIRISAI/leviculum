@@ -304,7 +304,7 @@ pub enum OutboxEvent {
     /// most once a hook. A message small enough for a packet has none.
     Progress { message_id: [u8; 32], permille: u16 },
     /// The message left the router's outbound queue, which the router does
-    /// only in a terminal state (`leviculum-lxmf/src/router.rs:916-918`).
+    /// only in a terminal state (`leviculum-lxmf/src/router.rs:922-924`).
     /// `last` is the last state seen for it, when there was one, and
     /// `failure` why its last attempt failed, when one did: `Failed` alone
     /// does not say whether a link never came or died mid-transfer (1330).
