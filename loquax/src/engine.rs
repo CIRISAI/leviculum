@@ -317,10 +317,12 @@ pub struct Engine {
     /// ([`OutboxEvent::Progress`], 1662), as the router's outbound entry
     /// holds it.
     progress: BTreeMap<[u8; 32], u16>,
-    /// The stage of the propagation error that came before the end of the
-    /// running propagation round, if one did (LV-1412). The round end words
-    /// the one `SyncFailed` of the round by it and clears it, so a round
-    /// that ends without an error keeps the round end's own words.
+    /// The stage of the propagation error the running propagation round
+    /// met, if it met one (LV-1412). It belongs to that round alone: the
+    /// round's end, a completed round and a new fetch discard it, and an
+    /// established link discards a `Connect` stage. Only the failures it
+    /// says more about than the state does (see
+    /// `round_end_words`) take its words.
     last_propagation_error: Option<PropagationStage>,
     /// Why the last failed attempt of a tracked message failed, for its
     /// [`OutboxEvent::Left`] (1330).
@@ -694,35 +696,45 @@ impl Engine {
                 });
             }
             RouterEvent::PropagationSyncComplete(result) => {
+                self.last_propagation_error = None;
                 self.emit(OutboxEvent::SyncDone {
                     received: result.received,
                     duplicates: result.duplicates,
                 });
             }
             RouterEvent::PropagationSyncState(status) => {
-                if status.state == PropagationClientState::LinkEstablished {
-                    self.emit(OutboxEvent::SyncLinked);
+                match status.state {
+                    PropagationClientState::LinkEstablished => {
+                        // The link a connect error was about came up after all.
+                        if self.last_propagation_error == Some(PropagationStage::Connect) {
+                            self.last_propagation_error = None;
+                        }
+                        self.emit(OutboxEvent::SyncLinked);
+                    }
+                    PropagationClientState::Complete => self.last_propagation_error = None,
+                    _ => {}
                 }
                 if let Some(word) = sync_failure(status.state) {
                     let path = (status.state == PropagationClientState::NoPath)
                         .then(|| ready.router.propagation_client_path_attempts(core))
                         .flatten();
-                    // The round end is the one report of the round; an error
-                    // before it only refines the words.
-                    let word = self
-                        .last_propagation_error
-                        .take()
-                        .map_or(word, propagation_error_words);
+                    // The round end is the one report of the round and ends
+                    // the remembered stage; the stage only refines its words.
+                    let stage = self.last_propagation_error.take();
+                    let word = round_end_words(status.state, stage).unwrap_or(word);
                     self.emit(OutboxEvent::SyncFailed {
                         detail: word.to_string(),
                         path,
                     });
                 }
             }
-            // Only remembered: the round end that follows in the same output
-            // (the router's contract on this event) reports, so the round
-            // has one `SyncFailed` also on the path that ends without an
-            // error. Not `Broken`: that aborts running sends.
+            // Only remembered: the round end reports, so the round has one
+            // `SyncFailed` also on the path that ends without an error. From
+            // `Identify` on, `TransferFailed` follows in the same output; a
+            // `Connect` error leaves the round in `PathRequested` with its
+            // deadline, where it may still succeed or end in another state
+            // (the router's contract on this event). Not `Broken`: that
+            // aborts running sends.
             RouterEvent::PropagationError { stage, .. } => {
                 self.last_propagation_error = Some(stage);
             }
@@ -1325,6 +1337,8 @@ impl Engine {
         path_budget_ms: u64,
         out: &mut TickOutput,
     ) {
+        // A new round: what the last one remembered is not its cause.
+        self.last_propagation_error = None;
         let started = ready
             .router
             .set_propagation_path_timeout_ms(path_budget_ms)
@@ -1868,6 +1882,24 @@ fn sync_failure(state: PropagationClientState) -> Option<&'static str> {
         PropagationClientState::NoIdentity => Some("the node does not know our identity"),
         PropagationClientState::NoAccess => Some("the node refused us access"),
         PropagationClientState::Failed => Some("the sync failed"),
+        _ => None,
+    }
+}
+
+/// The words of a round end in `state` with the remembered error `stage`,
+/// where the stage says more than the state does: any stage behind a
+/// `TransferFailed`, and a connect error behind `NoPath`. `None` keeps the
+/// state's own words, so the node's own refusal (`NoIdentity`, `NoAccess`)
+/// and `LinkFailed` and `Failed` are never hidden by a stage.
+fn round_end_words(
+    state: PropagationClientState,
+    stage: Option<PropagationStage>,
+) -> Option<&'static str> {
+    match (state, stage?) {
+        (PropagationClientState::TransferFailed, stage)
+        | (PropagationClientState::NoPath, stage @ PropagationStage::Connect) => {
+            Some(propagation_error_words(stage))
+        }
         _ => None,
     }
 }
@@ -3721,8 +3753,10 @@ mod tests {
         })
     }
 
-    /// LV-1412: a propagation error and the round end that follows it (the
-    /// router's contract on `RouterEvent::PropagationError`) give ONE
+    /// LV-1412: a propagation error and a `TransferFailed` round end after it
+    /// (from `Identify` on, the router's contract on
+    /// `RouterEvent::PropagationError`; a `Connect` error fed the same way
+    /// here, as the end it may still meet) give ONE
     /// `SyncFailed`, worded by the error's stage. Behind the link setup the
     /// node did answer, so those words must not say it did not.
     #[test]
@@ -3793,6 +3827,313 @@ mod tests {
         assert_eq!(first.len(), 1, "{first:?}");
         let second = sync_failures(&mut engine, &mut core, vec![transfer_failed()]);
         assert_eq!(second, vec!["the transfer failed".to_string()]);
+    }
+
+    /// Uses `sync_failures` and `transfer_failed` of this module.
+    #[test]
+    fn audit2502_a_completed_round_forgets_the_remembered_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let status = |state| {
+            RouterEvent::PropagationSyncState(leviculum_lxmf::router::PropagationSyncStatus {
+                state,
+                progress: 0.0,
+                transfer_size: None,
+            })
+        };
+        let completed = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![
+                RouterEvent::PropagationError {
+                    stage: PropagationStage::Connect,
+                    error: RouterError::PropagationNodeUnavailable,
+                },
+                status(PropagationClientState::LinkEstablished),
+                status(PropagationClientState::Complete),
+                RouterEvent::PropagationSyncComplete(
+                    leviculum_lxmf::router::PropagationSyncResult {
+                        received: 0,
+                        duplicates: 0,
+                    },
+                ),
+            ],
+        );
+        assert!(completed.is_empty(), "{completed:?}");
+        let next = sync_failures(&mut engine, &mut core, vec![transfer_failed()]);
+        assert_eq!(next, vec!["the transfer failed".to_string()]);
+    }
+
+    /// A round with a connect error can still complete (oracle property iii).
+    /// Its stage must not word the failure of a later round.
+    #[test]
+    fn audit_stage_does_not_survive_a_completed_round() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let first = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![
+                RouterEvent::PropagationError {
+                    stage: PropagationStage::Connect,
+                    error: RouterError::PropagationNodeUnavailable,
+                },
+                RouterEvent::PropagationSyncComplete(
+                    leviculum_lxmf::router::PropagationSyncResult {
+                        received: 0,
+                        duplicates: 0,
+                    },
+                ),
+            ],
+        );
+        assert!(first.is_empty(), "{first:?}");
+        let second = sync_failures(&mut engine, &mut core, vec![transfer_failed()]);
+        assert_eq!(second, vec!["the transfer failed".to_string()]);
+    }
+
+    fn sync_state(state: PropagationClientState) -> RouterEvent {
+        RouterEvent::PropagationSyncState(leviculum_lxmf::router::PropagationSyncStatus {
+            state,
+            progress: 0.0,
+            transfer_size: None,
+        })
+    }
+
+    fn connect_error() -> RouterEvent {
+        RouterEvent::PropagationError {
+            stage: PropagationStage::Connect,
+            error: RouterError::PropagationNodeUnavailable,
+        }
+    }
+
+    /// LV-1412: a round that reaches `Complete` ends there, also before the
+    /// router's `PropagationSyncComplete`; a stage it remembered does not
+    /// word the failure of the next round.
+    #[test]
+    fn a_completed_state_forgets_the_remembered_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let first = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![
+                connect_error(),
+                sync_state(PropagationClientState::Complete),
+            ],
+        );
+        assert!(first.is_empty(), "{first:?}");
+        let next = sync_failures(&mut engine, &mut core, vec![transfer_failed()]);
+        assert_eq!(next, vec!["the transfer failed".to_string()]);
+    }
+
+    /// LV-1412: a connect error is about a link that did not come up; once
+    /// the link is established after all, the connect stage no longer says
+    /// why the round fails.
+    #[test]
+    fn an_established_link_forgets_a_remembered_connect_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let reports = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![
+                connect_error(),
+                sync_state(PropagationClientState::LinkEstablished),
+                transfer_failed(),
+            ],
+        );
+        assert_eq!(reports, vec!["the transfer failed".to_string()]);
+    }
+
+    /// LV-1412: a new fetch starts a new round, so a stage the previous round
+    /// left behind does not word the new round's failure.
+    #[test]
+    fn a_new_fetch_forgets_the_remembered_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let first = sync_failures(&mut engine, &mut core, vec![connect_error()]);
+        assert!(first.is_empty(), "{first:?}");
+        engine.submit(Command::Fetch {
+            path_budget_ms: 1_000,
+        });
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        // Whatever the fetch itself said (no node is selected here) is not
+        // the subject of this test.
+        let _ = drain(&mut engine);
+        let next = sync_failures(&mut engine, &mut core, vec![transfer_failed()]);
+        assert_eq!(next, vec!["the transfer failed".to_string()]);
+    }
+
+    /// Uses `sync_failures` of this module.
+    #[test]
+    fn audit2502_a_stage_does_not_hide_the_nodes_own_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let reports = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![
+                RouterEvent::PropagationError {
+                    stage: PropagationStage::Connect,
+                    error: RouterError::PropagationNodeUnavailable,
+                },
+                RouterEvent::PropagationSyncState(leviculum_lxmf::router::PropagationSyncStatus {
+                    state: PropagationClientState::NoIdentity,
+                    progress: 0.0,
+                    transfer_size: None,
+                }),
+            ],
+        );
+        assert_eq!(
+            reports,
+            vec!["the node does not know our identity".to_string()]
+        );
+    }
+
+    /// A connect error, then a link that came up and a node that refuses us:
+    /// the report must name the refusal, not the link.
+    #[test]
+    fn audit_stage_does_not_hide_a_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        for (state, words) in [
+            (
+                PropagationClientState::NoAccess,
+                "the node refused us access",
+            ),
+            (
+                PropagationClientState::NoIdentity,
+                "the node does not know our identity",
+            ),
+        ] {
+            let reports = sync_failures(
+                &mut engine,
+                &mut core,
+                vec![
+                    RouterEvent::PropagationError {
+                        stage: PropagationStage::Connect,
+                        error: RouterError::PropagationNodeUnavailable,
+                    },
+                    RouterEvent::PropagationSyncState(
+                        leviculum_lxmf::router::PropagationSyncStatus {
+                            state,
+                            progress: 0.0,
+                            transfer_size: None,
+                        },
+                    ),
+                ],
+            );
+            assert_eq!(reports, vec![words.to_string()], "{state:?}");
+        }
+    }
+
+    /// LV-1412: the round end with a remembered stage, worded by `state`
+    /// alone, and the stage gone afterwards.
+    fn assert_state_keeps_its_words(state: PropagationClientState, words: &str) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let reports = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![
+                RouterEvent::PropagationError {
+                    stage: PropagationStage::Acknowledge,
+                    error: RouterError::PropagationNodeUnavailable,
+                },
+                sync_state(state),
+            ],
+        );
+        assert_eq!(reports, vec![words.to_string()], "{state:?}");
+        let next = sync_failures(&mut engine, &mut core, vec![transfer_failed()]);
+        assert_eq!(next, vec!["the transfer failed".to_string()], "{state:?}");
+    }
+
+    /// LV-1412: the node's own refusal of access keeps its words.
+    #[test]
+    fn a_stage_does_not_hide_a_refused_access() {
+        assert_state_keeps_its_words(
+            PropagationClientState::NoAccess,
+            "the node refused us access",
+        );
+    }
+
+    /// LV-1412: the node not knowing our identity keeps its words.
+    #[test]
+    fn a_stage_does_not_hide_an_unknown_identity() {
+        assert_state_keeps_its_words(
+            PropagationClientState::NoIdentity,
+            "the node does not know our identity",
+        );
+    }
+
+    /// LV-1412: a link that did not come up keeps its words.
+    #[test]
+    fn a_stage_does_not_hide_a_failed_link() {
+        assert_state_keeps_its_words(
+            PropagationClientState::LinkFailed,
+            "the propagation node did not answer",
+        );
+    }
+
+    /// LV-1412: a failed sync keeps its words.
+    #[test]
+    fn a_stage_does_not_hide_a_failed_sync() {
+        assert_state_keeps_its_words(PropagationClientState::Failed, "the sync failed");
+    }
+
+    /// LV-1412: only a connect error says more than "no path"; a later stage
+    /// does not word a round that ends without a path.
+    #[test]
+    fn a_later_stage_does_not_word_a_missing_path() {
+        assert_state_keeps_its_words(
+            PropagationClientState::NoPath,
+            "no path to the propagation node",
+        );
+    }
+
+    /// LV-1412 control: a connect error words the round end `NoPath` that
+    /// follows it at the path deadline.
+    #[test]
+    fn a_connect_error_words_a_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let now_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, now_ms);
+        let reports = sync_failures(
+            &mut engine,
+            &mut core,
+            vec![connect_error(), sync_state(PropagationClientState::NoPath)],
+        );
+        assert_eq!(
+            reports,
+            vec!["could not open a link to the propagation node".to_string()]
+        );
     }
 
     /// A short status line must not pay for a link handshake; a body that
