@@ -295,7 +295,7 @@ default for a user who runs two clients on the same identity, because the
 first one to sync takes the mail. This must be a visible setting with the
 consequence spelled out, not a config-file default nobody reads. Loquax
 does not expose it yet: it enables the client with
-`PropagationClientConfig::default()` (`loquax/src/engine.rs:1899`).
+`PropagationClientConfig::default()` (`loquax/src/engine.rs:1932`).
 
 Set to `true`, our client keeps every message on the node. That is a
 deviation from the reference client, whose flag only keeps messages it
@@ -344,7 +344,7 @@ round on the link already paid for.
 - The sync schedule (there is none in the library).
 - Persistence of known propagation nodes and of the selection, since
   neither is in the router snapshot (`snapshot`,
-  `leviculum-lxmf/src/router.rs:2374-2391`); replay via
+  `leviculum-lxmf/src/router.rs:2398-2415`); replay via
   `restore_known_propagation_node`
   (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`).
   The table holds at most `MAX_KNOWN_PROPAGATION_NODES` nodes, and a
@@ -388,7 +388,7 @@ Two further facts a UI must not paper over. `Message::verification` can be
 `Unverified` when the source identity has never been announced to us
 (`leviculum-lxmf/src/message.rs:232-234`), and such messages **are
 delivered to the application anyway**
-(`leviculum-lxmf/src/router.rs:1727-1730`). And the router discards the
+(`leviculum-lxmf/src/router.rs:1751-1754`). And the router discards the
 display name from announces entirely, so **the client must maintain its own
 hash-to-name map** from raw `NodeEvent::AnnounceReceived`.
 
@@ -434,7 +434,7 @@ disappears.**
    `Conversations.py`, lines 2186-2204). The library will tell you: our own
    helper checks `core.storage().get_identity(&peer)` before composing and
    reports which call was skipped rather than timing out later
-   (`leviculum-lxmf-node/src/processor.rs:1294-1303`).
+   (`leviculum-lxmf-node/src/processor.rs:1303-1312`).
 6. **Contact status as persisted state**, columba's `ACTIVE` /
    `PENDING_IDENTITY` / `UNRESOLVED`, rather than a live lookup, so the
    list can be rendered without touching the network.

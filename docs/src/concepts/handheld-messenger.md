@@ -69,7 +69,7 @@ map as decided on 2026-10-25, and what is open.
   for the nRF and the M9's ESP32-S3 triples. What the M9 still lacks is
   its frontend, the Browse tab (slice 4b, not built).
 - **`leviculum-lxmf`, `no_std + alloc`** (`leviculum-lxmf/src/lib.rs:38`):
-  - delivery (`LxmfRouter`, `leviculum-lxmf/src/router.rs:505`);
+  - delivery (`LxmfRouter`, `leviculum-lxmf/src/router.rs:529`);
   - propagation nodes, both the client and the node
     (`PropagationNode`, `leviculum-lxmf/src/propagation_node.rs:1036`);
   - stamps (`CooperativeStamper`, `leviculum-lxmf/src/stamp.rs:269`).
