@@ -1,0 +1,11 @@
+# LV-1006 order A register: one line per row of board_call_transient.rs
+# that fails today, its id first, then the figures it failed with. The
+# heap table (heap_of_one_tick_per_mixture_of_due_sources) and the progress
+# test (every_source_drains_and_progresses_when_everything_is_due) are green
+# exactly when their measured failing rows equal these lines. Order B
+# empties this file; a row it heals removes its line.
+rebroadcast_k16 peak=14032 LV-1006
+held_release_owed peak=9656 control=2232 LV-1006
+node_event_owed_4_4 peak=8508 control=992 LV-1006
+expiry_32 peak=18560 LV-1006
+progress_b:doubled path_lost=1 relearned_reports=2 LV-1006

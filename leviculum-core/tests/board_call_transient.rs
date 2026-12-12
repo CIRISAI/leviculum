@@ -25,6 +25,11 @@
 //!  * `one_announce`: the control, one relayed announce through
 //!    `handle_packet`.
 //!
+//! LV-1006 order A adds the instrument for one `handle_timeout` with
+//! several sources due at once (`heap_of_one_tick_per_mixture_of_due_sources`,
+//! `every_source_drains_and_progresses_when_everything_is_due`), judged
+//! against the register `board_call_transient_register.txt`.
+//!
 //! The ceiling a call may cost is `CALL_TRANSIENT_BYTES`
 //! (`leviculum-heap-budget`, provisional until the bench run at full
 //! tables). It is asserted on the peer-up call and on every call of its
@@ -68,16 +73,18 @@ use common::alloc_instrument::{
     Replay, PEAK,
 };
 
-use leviculum_core::constants::{MTU, TRUNCATED_HASHBYTES};
+use leviculum_core::constants::{
+    LINK_REQUEST_MAX_RETRIES, MTU, PATHFINDER_RW_MS, TRUNCATED_HASHBYTES,
+};
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::packet::{HeaderType, Packet, TransportType};
 use leviculum_core::traits::Clock;
 use leviculum_core::transport::{
-    AnnounceTxOccasion, TransportEvent, PATH_LOST_CHUNK, REOFFER_CHUNK,
+    AnnounceTxOccasion, TransportEvent, OWED_CALL_EVENTS, PATH_LOST_CHUNK, REOFFER_CHUNK,
 };
 use leviculum_core::{
-    Action, Destination, DestinationType, Direction, Identity, InterfaceId, NodeCore,
-    NodeCoreBuilder, NodeEvent, TickOutput,
+    Action, Destination, DestinationHash, DestinationType, Direction, Identity, InterfaceId,
+    NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
 };
 use leviculum_heap_budget::CALL_TRANSIENT_BYTES;
 
@@ -377,6 +384,13 @@ struct SeqCall {
     /// Announce emissions of the call that are not re-offers (relay
     /// ladders, path responses, own announces).
     other_announces: usize,
+    /// The destinations of those emissions, in emission order (LV-1006
+    /// order A: which relay rebroadcasts a call paid).
+    others: Vec<[u8; TRUNCATED_HASHBYTES]>,
+    /// `LinkClosed` events of the call (a node-side source).
+    links_closed: usize,
+    /// Every event of the call's output.
+    events: usize,
 }
 
 /// Run one call of a sequence inside the window: its peak is taken from
@@ -417,21 +431,34 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
             _ => None,
         })
         .collect();
-    let other_announces = out
+    let others: Vec<[u8; TRUNCATED_HASHBYTES]> = out
         .events
         .iter()
-        .filter(|e| {
-            matches!(e, NodeEvent::AnnounceTransmitted { occasion, .. }
-                if *occasion != AnnounceTxOccasion::Reoffer)
+        .filter_map(|e| match e {
+            NodeEvent::AnnounceTransmitted {
+                destination_hash,
+                occasion,
+                ..
+            } if *occasion != AnnounceTxOccasion::Reoffer => Some(*destination_hash.as_bytes()),
+            _ => None,
         })
+        .collect();
+    let links_closed = out
+        .events
+        .iter()
+        .filter(|e| matches!(e, NodeEvent::LinkClosed { .. }))
         .count();
+    let events = out.events.len();
     drop(out);
     SeqCall {
         peak: peak_minus_entry,
         reoffered,
         sends_to_p2,
         lost,
-        other_announces,
+        other_announces: others.len(),
+        others,
+        links_closed,
+        events,
     }
 }
 
@@ -1290,4 +1317,1011 @@ fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
             control.peak,
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// LV-1006 order A: every source of a poll against the per-call bound
+// ---------------------------------------------------------------------------
+//
+// The sources one `handle_timeout` can pay (`NodeCore::handle_timeout` ->
+// `Transport::poll`, then the node-side checks), and the rows below that
+// set each of them due, alone and beside the others:
+//
+//  * owed re-offers and owed `PathLost` reports (`drive_owed_work`):
+//    `owed_4_8`, and beside every row marked "owed";
+//  * relay rebroadcasts (`check_announce_rebroadcasts`, no per-call bound):
+//    `rebroadcast_k6`, `rebroadcast_k16`, `owed_beside_k6`;
+//  * a held announce released (`process_held_announces`, after the owed
+//    work): `held_release_owed`, audit 2509's own test;
+//  * a node-side event (a link's last establishment timeout,
+//    `check_timeouts`): `node_event_owed_4_4`;
+//  * path expiry (`expire_paths`, no per-call bound): `expiry_32`,
+//    `expiry_beside_owed`.
+//
+// Rows without a helper, owed to order C of the cut
+// (`drafts/lv1006-heap-per-call-cut-2026-12-12.md`), not built here:
+//
+//  * `receipt_timeouts`:
+//    `leviculum-core/src/transport.rs#Transport::check_receipt_timeouts`, up to the board's 8 receipts
+//    (`EmbeddedStorage`, receipts cap) in one tick;
+//  * `link_table_clean`:
+//    `leviculum-core/src/transport.rs#Transport::clean_link_table`, up to 8 entries of the link
+//    table, each of which may request a path;
+//  * `discovery_retries`:
+//    `leviculum-core/src/transport.rs#Transport::retry_pending_discoveries`;
+//  * `node_link_checks`: the node-side link checks other than the
+//    establishment timeout, `check_keepalives`, `check_stale_links`,
+//    `check_channel_timeouts`, `check_resource_timeouts` and
+//    `check_request_timeouts`, and `check_mgmt_announces`, each called from
+//    `leviculum-core/src/node/mod.rs#NodeCore::handle_timeout`.
+//
+// Both tests judge their rows against one register,
+// `board_call_transient_register.txt`: a row fails, the register lists it,
+// or the test is red; a listed row that passes is red as well. Order B
+// empties the register; it is not a standing state.
+
+/// The rows that fail today (`board_call_transient_register.txt`), one per
+/// line: the row's id, then the figures it was registered with.
+const REGISTER: &str = include_str!("board_call_transient_register.txt");
+
+/// The ids of the register's lines that `mine` claims.
+fn registered(mine: fn(&str) -> bool) -> Vec<String> {
+    let mut ids: Vec<String> = REGISTER
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|id| mine(id))
+        .map(str::to_owned)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Green exactly when the measured failing rows (`failing`, each a register
+/// line) are the register's rows that `mine` claims.
+fn assert_matches_register(what: &str, mine: fn(&str) -> bool, failing: &[String]) {
+    let mut measured: Vec<String> = failing
+        .iter()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    measured.sort();
+    let listed = registered(mine);
+    let new: Vec<&String> = failing
+        .iter()
+        .filter(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|id| !listed.iter().any(|r| r == id))
+        })
+        .collect();
+    let healed: Vec<&String> = listed.iter().filter(|r| !measured.contains(r)).collect();
+    assert!(
+        new.is_empty() && healed.is_empty(),
+        "{what}: the failing rows differ from the register.\n failing now, not \
+         listed: {new:#?}\n listed, passing now: {healed:#?}\n every failing row \
+         measured:\n{}",
+        failing.join("\n")
+    );
+}
+
+/// One row of the heap table.
+struct TableRow {
+    id: &'static str,
+    /// Peak live bytes of the measured tick over its entry.
+    peak: usize,
+    /// For a mixed row: the same tick without the owed work.
+    control: Option<usize>,
+}
+
+impl TableRow {
+    /// A pure row is judged against the bound alone; a mixed row, as audit
+    /// 2509 condition 1 demands, against the same tick without the owed
+    /// work: `owed.peak <= max(control.peak, CALL_TRANSIENT_BYTES)`.
+    fn fails(&self) -> bool {
+        self.peak > self.control.unwrap_or(0).max(CALL_TRANSIENT_BYTES)
+    }
+
+    fn line(&self) -> String {
+        match self.control {
+            Some(control) => format!("{} peak={} control={control}", self.id, self.peak),
+            None => format!("{} peak={}", self.id, self.peak),
+        }
+    }
+}
+
+/// P2 comes up and P1 is lost: P2's re-offer and P1's `PathLost` reports
+/// are owed (the fill of `owed_reoffer_and_owed_losses_share_one_call_bound`).
+fn owe_reoffer_and_losses(node: &mut Board) -> Vec<SeqCall> {
+    let up = seq_call(|| node.handle_interface_peer_up(InterfaceId(BLE), P2));
+    assert_eq!(
+        up.reoffered.len(),
+        REOFFER_CHUNK,
+        "premise: P2's re-offer is partial"
+    );
+    let lost = seq_call(|| node.handle_interface_peer_lost(InterfaceId(BLE), P1));
+    assert_eq!(
+        lost.lost.len(),
+        PATH_LOST_CHUNK,
+        "premise: P1's reports are partial"
+    );
+    vec![up, lost]
+}
+
+/// Relayed announces of `k` fresh destinations on the serial port at one
+/// instant, its ingress control off so none is held; their relay ladders
+/// all fall due within `PATHFINDER_RW_MS`. Returns the destinations.
+fn feed_at_one_instant(node: &mut Board, clock: &StepClock, k: usize) -> Vec<Hash> {
+    node.set_interface_ingress_control(SERIAL, false);
+    let mut fed = Vec::with_capacity(k);
+    for _ in 0..k {
+        let mut dest = fresh_destination();
+        let raw = relayed_announce_of(&mut dest, clock.now_ms());
+        drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+        fed.push(*dest.hash().as_bytes());
+    }
+    fed
+}
+
+/// Premise of a rebroadcast row: every one of `fed` was rebroadcast in
+/// `tick`.
+fn assert_rebroadcast_in(row: &str, tick: &SeqCall, fed: &[Hash]) {
+    let missing = fed.iter().filter(|h| !tick.others.contains(h)).count();
+    assert_eq!(
+        missing,
+        0,
+        "premise {row}: {missing} of {} relay rebroadcasts did not fall due in the tick",
+        fed.len()
+    );
+}
+
+/// Set the clock to `at`, which must not be in the past.
+fn clock_to(clock: &StepClock, at: u64) {
+    let now = clock.now_ms();
+    assert!(at >= now, "the clock does not run backwards: {at} < {now}");
+    clock.advance(at - now);
+}
+
+/// Row `owed_4_8`: the first due tick after P2 came up and P1 was lost.
+/// Named for its figures at 562724ac4 (4 re-offers and 8 losses in one
+/// tick); since d44be8036 the tick pays what `OWED_CALL_EVENTS` leaves.
+fn row_owed_4_8() -> TableRow {
+    let (mut node, clock, _, _) = mixed_board();
+    tracker_reset();
+    let _before = owe_reoffer_and_losses(&mut node);
+    assert!(
+        node.next_deadline().is_some_and(|d| d <= clock.now_ms()),
+        "premise: the owed work asks for a call at once"
+    );
+    let tick = seq_call(|| node.handle_timeout());
+    assert!(
+        !tick.reoffered.is_empty() && !tick.lost.is_empty(),
+        "premise owed_4_8: both owed sources fired, {} re-offers and {} losses",
+        tick.reoffered.len(),
+        tick.lost.len()
+    );
+    assert_eq!(tick.other_announces, 0, "premise owed_4_8: no other source");
+    println!(
+        "CALL_TRANSIENT row=owed_4_8 peak={} reoffered={} lost={}",
+        tick.peak,
+        tick.reoffered.len(),
+        tick.lost.len()
+    );
+    TableRow {
+        id: "owed_4_8",
+        peak: tick.peak,
+        control: None,
+    }
+}
+
+/// Rows `rebroadcast_k6` and `rebroadcast_k16`: `k` relay rebroadcasts due
+/// together, and nothing else.
+fn row_rebroadcast(id: &'static str, k: usize) -> TableRow {
+    let (mut node, clock) = make_board();
+    let fed = feed_at_one_instant(&mut node, &clock, k);
+    clock.advance(PATHFINDER_RW_MS);
+    tracker_reset();
+    let tick = seq_call(|| node.handle_timeout());
+    assert_rebroadcast_in(id, &tick, &fed);
+    assert!(
+        tick.lost.is_empty() && tick.reoffered.is_empty(),
+        "premise {id}: no owed source fired"
+    );
+    println!(
+        "CALL_TRANSIENT row={id} peak={} rebroadcasts={} events={}",
+        tick.peak, tick.other_announces, tick.events
+    );
+    TableRow {
+        id,
+        peak: tick.peak,
+        control: None,
+    }
+}
+
+/// Row `owed_beside_k6`: the owed re-offer and losses of `owed_4_8` due in
+/// the same tick as six relay rebroadcasts; the control paid every owed
+/// call before the announces came.
+fn row_owed_beside_k6() -> TableRow {
+    let run = |owed: bool| -> SeqCall {
+        let (mut node, clock, via_p1, _) = mixed_board();
+        tracker_reset();
+        let mut before = owe_reoffer_and_losses(&mut node);
+        if !owed {
+            due_ticks(&mut node, &clock, &mut before);
+        }
+        let fed = feed_at_one_instant(&mut node, &clock, 6);
+        clock.advance(PATHFINDER_RW_MS);
+        tracker_reset();
+        let owed_losses = via_p1.len() - before.iter().map(|c| c.lost.len()).sum::<usize>();
+        let tick = seq_call(|| node.handle_timeout());
+        assert_rebroadcast_in("owed_beside_k6", &tick, &fed);
+        assert_eq!(
+            owed_losses > 0,
+            owed,
+            "premise owed_beside_k6 owed={owed}: losses owed at the tick's entry: {owed_losses}"
+        );
+        println!(
+            "CALL_TRANSIENT row=owed_beside_k6 owed={owed} peak={} rebroadcasts={} \
+             reoffered={} lost={}",
+            tick.peak,
+            tick.other_announces,
+            tick.reoffered.len(),
+            tick.lost.len()
+        );
+        tick
+    };
+    let control = run(false);
+    let owed = run(true);
+    TableRow {
+        id: "owed_beside_k6",
+        peak: owed.peak,
+        control: Some(control.peak),
+    }
+}
+
+/// Row `held_release_owed`: audit 2509's own test
+/// (`audit_owed_losses_beside_a_held_release_stay_under_the_bound`, its
+/// "Tests to run"), setup and premises word for word; its final assert is
+/// the row's criterion.
+fn row_held_release_owed() -> TableRow {
+    fn run(losses_owed: bool) -> SeqCall {
+        let (mut node, clock) = full_board(Some(P1));
+        clock.advance(1_000);
+        // A burst on LoRa: from the third announce on they are held.
+        for _ in 0..5 {
+            let raw = relayed_announce(clock.now_ms());
+            drop(node.handle_packet(InterfaceId(LORA), &raw));
+            clock.advance(50);
+        }
+        // The ladders of the announces that were not held retire here; the
+        // release penalty (15 s from the burst) has not elapsed yet.
+        for _ in 0..28 {
+            clock.advance(500);
+            drop(node.handle_timeout());
+        }
+        let via_p1: Vec<[u8; TRUNCATED_HASHBYTES]> = node
+            .path_table_entries()
+            .iter()
+            .filter(|e| e.interface_index == BLE)
+            .map(|e| e.hash)
+            .collect();
+        assert!(
+            via_p1.len() >= 2 * PATH_LOST_CHUNK,
+            "premise: a full chunk stays owed, {} paths via P1",
+            via_p1.len()
+        );
+        tracker_reset();
+        let mut calls = vec![seq_call(|| {
+            node.handle_interface_peer_lost(InterfaceId(BLE), P1)
+        })];
+        if !losses_owed {
+            due_ticks(&mut node, &clock, &mut calls);
+        }
+        clock.advance(2_000);
+        let paths_before = node.path_count();
+        let tick = seq_call(|| node.handle_timeout());
+        assert_eq!(
+            node.path_count(),
+            paths_before + 1,
+            "premise: the tick released one held announce"
+        );
+        println!(
+            "AUDIT_HELD losses_owed={losses_owed} peak_minus_entry={} lost={} other={}",
+            tick.peak,
+            tick.lost.len(),
+            tick.other_announces
+        );
+        let mut after = Vec::new();
+        due_ticks(&mut node, &clock, &mut after);
+        let mut lost: Vec<[u8; TRUNCATED_HASHBYTES]> = calls
+            .iter()
+            .chain(std::iter::once(&tick))
+            .chain(after.iter())
+            .flat_map(|c| c.lost.clone())
+            .collect();
+        lost.sort();
+        let mut want = via_p1.clone();
+        want.sort();
+        assert_eq!(lost, want, "every loss is reported exactly once");
+        tick
+    }
+    let control = run(false);
+    let owed = run(true);
+    assert_eq!(control.lost.len(), 0, "premise: the control owes nothing");
+    TableRow {
+        id: "held_release_owed",
+        peak: owed.peak,
+        control: Some(control.peak),
+    }
+}
+
+/// The smallest link helper of this file: an outgoing link to a
+/// destination nobody answers for, driven through its link-request retries
+/// (`LINK_REQUEST_MAX_RETRIES`, `check_timeouts`) until only its last
+/// attempt is pending. Returns the instant at which that attempt times out,
+/// so a `handle_timeout` there closes the link (`LinkClosed`, a node-side
+/// event after `Transport::poll`).
+fn pend_a_link_to_its_last_timeout(node: &mut Board, clock: &StepClock) -> u64 {
+    let (id, _, out) = node
+        .connect(DestinationHash::new([0x6c; 16]), &[0x42; 32])
+        .expect("connect");
+    drop(out);
+    for retry in 0..LINK_REQUEST_MAX_RETRIES {
+        let timeout = node
+            .link_mut(&id)
+            .expect("premise: the link is pending")
+            .establishment_timeout_ms_with(None);
+        clock.advance(timeout + 1);
+        let out = node.handle_timeout();
+        assert!(
+            !out.events
+                .iter()
+                .any(|e| matches!(e, NodeEvent::LinkClosed { .. })),
+            "premise: timeout {retry} retried the request, it did not close the link"
+        );
+        drop(out);
+    }
+    let timeout = node
+        .link_mut(&id)
+        .expect("premise: the last attempt is pending")
+        .establishment_timeout_ms_with(None);
+    clock.now_ms() + timeout + 1
+}
+
+/// Row `node_event_owed_4_4`: a link's last establishment timeout in the
+/// same tick as owed re-offers and owed losses (audit 2509 condition 1
+/// computed 8508 B for it; this row measures it). The control paid the
+/// owed work before the tick.
+fn row_node_event_owed_4_4() -> TableRow {
+    let run = |owed: bool| -> SeqCall {
+        let (mut node, clock, _, _) = mixed_board();
+        let closes_at = pend_a_link_to_its_last_timeout(&mut node, &clock);
+        tracker_reset();
+        let mut before = owe_reoffer_and_losses(&mut node);
+        if !owed {
+            due_ticks(&mut node, &clock, &mut before);
+        }
+        clock_to(&clock, closes_at);
+        tracker_reset();
+        let tick = seq_call(|| node.handle_timeout());
+        assert_eq!(
+            tick.links_closed, 1,
+            "premise node_event_owed_4_4 owed={owed}: the link timed out in the tick"
+        );
+        if owed {
+            assert_eq!(
+                (tick.reoffered.len(), tick.lost.len()),
+                (REOFFER_CHUNK, OWED_CALL_EVENTS - REOFFER_CHUNK),
+                "premise node_event_owed_4_4: 4 owed re-offers and 4 owed losses in the tick"
+            );
+        } else {
+            assert!(
+                tick.reoffered.is_empty() && tick.lost.is_empty(),
+                "premise: the control owes nothing"
+            );
+        }
+        println!(
+            "CALL_TRANSIENT row=node_event_owed_4_4 owed={owed} peak={} links_closed={} \
+             reoffered={} lost={} events={}",
+            tick.peak,
+            tick.links_closed,
+            tick.reoffered.len(),
+            tick.lost.len(),
+            tick.events
+        );
+        tick
+    };
+    let control = run(false);
+    let owed = run(true);
+    TableRow {
+        id: "node_event_owed_4_4",
+        peak: owed.peak,
+        control: Some(control.peak),
+    }
+}
+
+/// Row `expiry_32`: all 32 paths of a full board expire in one tick.
+fn row_expiry_32() -> TableRow {
+    let (mut node, clock) = full_board(None);
+    let last = node
+        .path_table_entries()
+        .iter()
+        .map(|e| e.expires_ms)
+        .max()
+        .expect("a path");
+    clock_to(&clock, last + 1);
+    tracker_reset();
+    let tick = seq_call(|| node.handle_timeout());
+    assert_eq!(
+        tick.lost.len(),
+        PATH_CAP,
+        "premise expiry_32: every path expired in the tick"
+    );
+    println!(
+        "CALL_TRANSIENT row=expiry_32 peak={} lost={} events={}",
+        tick.peak,
+        tick.lost.len(),
+        tick.events
+    );
+    TableRow {
+        id: "expiry_32",
+        peak: tick.peak,
+        control: None,
+    }
+}
+
+/// Row `expiry_beside_owed`: P1 is lost just before the first path would
+/// expire, and the tick in which the 16 serial paths expire still owes its
+/// reports. The control paid them before the paths expired.
+fn row_expiry_beside_owed() -> TableRow {
+    let run = |owed: bool| -> SeqCall {
+        let (mut node, clock, via_p1, _) = mixed_board();
+        let entries = node.path_table_entries();
+        let first = entries.iter().map(|e| e.expires_ms).min().expect("a path");
+        let serial: Vec<Hash> = entries
+            .iter()
+            .filter(|e| e.interface_index == SERIAL)
+            .map(|e| e.hash)
+            .collect();
+        let last_serial = entries
+            .iter()
+            .filter(|e| e.interface_index == SERIAL)
+            .map(|e| e.expires_ms)
+            .max()
+            .expect("a serial path");
+        clock_to(&clock, first - 1_000);
+        tracker_reset();
+        let mut before = vec![seq_call(|| {
+            node.handle_interface_peer_lost(InterfaceId(BLE), P1)
+        })];
+        if !owed {
+            due_ticks(&mut node, &clock, &mut before);
+        }
+        let owed_losses = via_p1.len() - before.iter().map(|c| c.lost.len()).sum::<usize>();
+        assert_eq!(
+            owed_losses > 0,
+            owed,
+            "premise expiry_beside_owed owed={owed}: losses owed: {owed_losses}"
+        );
+        clock_to(&clock, last_serial + 1);
+        tracker_reset();
+        let tick = seq_call(|| node.handle_timeout());
+        let expired = tick.lost.iter().filter(|h| serial.contains(h)).count();
+        assert_eq!(
+            expired,
+            serial.len(),
+            "premise expiry_beside_owed: every serial path expired in the tick"
+        );
+        println!(
+            "CALL_TRANSIENT row=expiry_beside_owed owed={owed} owed_losses_at_entry={owed_losses} \
+             peak={} lost={} events={}",
+            tick.peak,
+            tick.lost.len(),
+            tick.events
+        );
+        tick
+    };
+    let control = run(false);
+    let owed = run(true);
+    TableRow {
+        id: "expiry_beside_owed",
+        peak: owed.peak,
+        control: Some(control.peak),
+    }
+}
+
+/// LV-1006 order A, the heap table: the heap rise of ONE `handle_timeout`
+/// for each mixture of due sources, each row asserting as premises which
+/// sources fired in the measured call. Pure rows are judged against
+/// `CALL_TRANSIENT_BYTES`, mixed rows against the same tick without the
+/// owed work; the failing rows must be exactly the register's.
+#[test]
+fn heap_of_one_tick_per_mixture_of_due_sources() {
+    let _instrument = take_instrument();
+    let rows = [
+        row_owed_4_8(),
+        row_rebroadcast("rebroadcast_k6", 6),
+        row_rebroadcast("rebroadcast_k16", 16),
+        row_owed_beside_k6(),
+        row_held_release_owed(),
+        row_node_event_owed_4_4(),
+        row_expiry_32(),
+        row_expiry_beside_owed(),
+    ];
+    let mut failing = Vec::new();
+    for row in &rows {
+        println!(
+            "CALL_TRANSIENT_TABLE {} bound={CALL_TRANSIENT_BYTES} fails={}",
+            row.line(),
+            row.fails()
+        );
+        if row.fails() {
+            failing.push(row.line());
+        }
+    }
+    let ids: Vec<&str> = rows.iter().map(|r| r.id).collect();
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "row ids are unique");
+    for id in registered(is_table_row) {
+        assert!(
+            ids.contains(&id.as_str()),
+            "the register names {id}, a row this table does not measure"
+        );
+    }
+    assert_matches_register("the heap table", is_table_row, &failing);
+}
+
+/// A register id of the heap table (every id the progress test does not
+/// claim).
+fn is_table_row(id: &str) -> bool {
+    !is_progress_row(id)
+}
+
+/// A register id of the progress test.
+fn is_progress_row(id: &str) -> bool {
+    id.starts_with("progress_")
+}
+
+/// The sources of the progress test, in the order `Transport::poll` pays
+/// them.
+const SOURCES: [&str; 4] = ["expiry", "rebroadcast", "owed_losses", "owed_reoffers"];
+
+/// Calls a source may go without paying anything while it still owes work
+/// (the progress window W of the oversight's binding 1): a source may be
+/// passed over in one call, never in two in a row. With four sources and a
+/// shared budget of `OWED_CALL_EVENTS` = 8 events, a round robin pays each
+/// in every call, and a scheme that serves two sources a call still pays
+/// each in every second one.
+const PROGRESS_WINDOW: usize = 2;
+
+/// What "everything due at once" set due, and the calls that paid it.
+struct Everything {
+    /// The measured tick first, then the calls the core asked for at once.
+    calls: Vec<SeqCall>,
+    /// Paths that expire in the tick: the old serial paths and `relearned`.
+    expiring: Vec<Hash>,
+    /// The fresh destinations whose relay ladders fall due in the tick.
+    rebroadcast: Vec<Hash>,
+    /// P1's paths whose `PathLost` report was still owed at the tick.
+    owed_losses: Vec<Hash>,
+    /// Every path that was lost in the whole sequence: P1's and the
+    /// expired ones.
+    every_loss: Vec<Hash>,
+    /// `PathLost` reports before the tick.
+    lost_before: Vec<Hash>,
+    /// The re-offers to P2 the whole sequence must emit.
+    expected_reoffers: Vec<Hash>,
+    /// Re-offers to P2 before the tick (the peer-up call).
+    reoffered_before: Vec<Hash>,
+    /// The owed P1 destination that was learned again on the serial port
+    /// and expires in the tick (audit 2423 finding 4).
+    relearned: Hash,
+}
+
+/// "Everything due at once" (the oversight's binding 1 on LV-1006), the
+/// largest mixture one tick can be given: P1's owed `PathLost` reports,
+/// P2's owed re-offer, k = 16 relay rebroadcasts, and 16 path expiries, one
+/// of them a destination whose report was owed, learned again and then
+/// expired before the owed report drained (audit 2423 finding 4).
+///
+/// Not 32 expiries: the board's path table holds 32 paths, and the tick's
+/// 16 rebroadcasts need 16 of them learned after P1 was lost, while P1's
+/// paths must stand until it is lost. So 16 paths via P1 (lost, owed), 15
+/// via serial plus the relearned one (expiring), 16 fresh (rebroadcast).
+/// The mixture with 32 expiries, `everything_expiry_32`, is a row without a
+/// helper: it would need more than 32 paths at once.
+fn everything_due_at_once() -> Everything {
+    let (mut node, clock) = make_board();
+    let mut p1_dests = Vec::new();
+    for i in 0..PATH_CAP - 1 {
+        let mut dest = fresh_destination();
+        let raw = relayed_announce_of(&mut dest, clock.now_ms());
+        if i % 2 == 0 {
+            drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+            p1_dests.push(dest);
+        } else {
+            drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+        }
+        clock.advance(500);
+    }
+    drain_ladders(&mut node, &clock);
+    assert_eq!(node.path_count(), PATH_CAP - 1, "premise: 16 + 15 paths");
+    clock.advance(1_000);
+    let entries = node.path_table_entries();
+    let via_p1: Vec<Hash> = entries
+        .iter()
+        .filter(|e| e.interface_index == BLE)
+        .map(|e| e.hash)
+        .collect();
+    let serial: Vec<Hash> = entries
+        .iter()
+        .filter(|e| e.interface_index == SERIAL)
+        .map(|e| e.hash)
+        .collect();
+    assert_eq!((via_p1.len(), serial.len()), (16, 15), "premise: the fill");
+
+    tracker_reset();
+    let mut before = vec![seq_call(|| {
+        node.handle_interface_peer_lost(InterfaceId(BLE), P1)
+    })];
+    assert_eq!(
+        before[0].lost.len(),
+        PATH_LOST_CHUNK,
+        "premise: P1's reports are partial"
+    );
+    let owed_losses: Vec<Hash> = via_p1
+        .iter()
+        .copied()
+        .filter(|h| !before[0].lost.contains(h))
+        .collect();
+    let relearned = *owed_losses.last().expect("an owed report");
+    let dest = p1_dests
+        .iter_mut()
+        .find(|d| *d.hash().as_bytes() == relearned)
+        .expect("the destination of the owed report");
+    let raw = relayed_announce_of(dest, clock.now_ms());
+    before.push(seq_call(|| node.handle_packet(InterfaceId(SERIAL), &raw)));
+    assert!(
+        node.path_table_entries()
+            .iter()
+            .any(|e| e.hash == relearned && e.interface_index == SERIAL),
+        "premise: the owed destination was learned again"
+    );
+
+    // The fresh announces come 30 s later, so their paths outlive the
+    // relearned one by 30 s, then P2 comes up and is offered what is cached.
+    clock.advance(30_000);
+    let rebroadcast = feed_at_one_instant(&mut node, &clock, 16);
+    assert_eq!(
+        node.path_count(),
+        PATH_CAP,
+        "premise: the path table is full"
+    );
+    let standing: Vec<Hash> = node.path_table_entries().iter().map(|e| e.hash).collect();
+    let cached: Vec<Hash> = node
+        .announce_cache_entries()
+        .iter()
+        .map(|e| e.hash)
+        .filter(|h| standing.contains(h))
+        .collect();
+    before.push(seq_call(|| {
+        node.handle_interface_peer_up(InterfaceId(BLE), P2)
+    }));
+    let reoffered_before: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
+    assert_eq!(
+        reoffered_before.len(),
+        REOFFER_CHUNK,
+        "premise: P2's re-offer is partial"
+    );
+
+    let mut expiring = serial.clone();
+    expiring.push(relearned);
+    let entries = node.path_table_entries();
+    let expiry_of = |h: &Hash| {
+        entries
+            .iter()
+            .find(|e| e.hash == *h)
+            .map(|e| e.expires_ms)
+            .expect("a standing path")
+    };
+    let tick_at = expiring.iter().map(expiry_of).max().expect("a path") + 1;
+    let fresh_expiry = rebroadcast.iter().map(expiry_of).min().expect("a path");
+    assert!(
+        fresh_expiry >= tick_at,
+        "premise: the fresh paths outlive the tick"
+    );
+    // Re-offers: what the peer-up paid, and every other cached announce
+    // whose path survives the tick (the expiring ones are skipped by the
+    // owed drive, P1's are gone).
+    let expected_reoffers: Vec<Hash> = cached
+        .iter()
+        .copied()
+        .filter(|h| reoffered_before.contains(h) || !expiring.contains(h))
+        .collect();
+    clock_to(&clock, tick_at);
+
+    let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+    let mut every_loss = via_p1.clone();
+    every_loss.extend(serial.iter().copied());
+    tracker_reset();
+    let mut calls = vec![seq_call(|| node.handle_timeout())];
+    due_ticks(&mut node, &clock, &mut calls);
+    Everything {
+        calls,
+        expiring,
+        rebroadcast,
+        owed_losses,
+        every_loss,
+        lost_before,
+        expected_reoffers,
+        reoffered_before,
+        relearned,
+    }
+}
+
+/// What of `source` is still owed after `calls` (and what came before).
+fn pending(e: &Everything, source: &str, calls: &[SeqCall]) -> Vec<Hash> {
+    let lost: Vec<Hash> = calls.iter().flat_map(|c| c.lost.clone()).collect();
+    let reoffered: Vec<Hash> = calls.iter().flat_map(|c| c.reoffered.clone()).collect();
+    let others: Vec<Hash> = calls.iter().flat_map(|c| c.others.clone()).collect();
+    match source {
+        "expiry" => e
+            .expiring
+            .iter()
+            .copied()
+            .filter(|h| !lost.contains(h))
+            .collect(),
+        "rebroadcast" => e
+            .rebroadcast
+            .iter()
+            .copied()
+            .filter(|h| !others.contains(h))
+            .collect(),
+        "owed_losses" => e
+            .owed_losses
+            .iter()
+            .copied()
+            .filter(|h| !lost.contains(h))
+            .collect(),
+        _ => e
+            .expected_reoffers
+            .iter()
+            .copied()
+            .filter(|h| !e.reoffered_before.contains(h) && !reoffered.contains(h))
+            .collect(),
+    }
+}
+
+/// LV-1006 order A, the progress test (the oversight's binding 1): with
+/// everything due at once, every source drains within N calls, every
+/// `PathLost` arrives exactly once, the re-offers are exactly the expected
+/// set, and every source makes progress in every window of
+/// `PROGRESS_WINDOW` calls. Each of (a) to (e) that fails is a register
+/// line of its own.
+#[test]
+fn every_source_drains_and_progresses_when_everything_is_due() {
+    let _instrument = take_instrument();
+    let e = everything_due_at_once();
+    let mut failing = Vec::new();
+
+    // (e), a premise: a re-offer to P2 is still owed when the tick begins
+    // (audit 2509 condition 3), and so is every other source.
+    let at_entry: Vec<usize> = SOURCES.iter().map(|s| pending(&e, s, &[]).len()).collect();
+    println!(
+        "PROGRESS entry expiry={} rebroadcast={} owed_losses={} owed_reoffers={} \
+         lost_before={} relearned_owed={}",
+        at_entry[0],
+        at_entry[1],
+        at_entry[2],
+        at_entry[3],
+        e.lost_before.len(),
+        e.owed_losses.contains(&e.relearned),
+    );
+    if at_entry[3] == 0 {
+        failing.push("progress_e owed_reoffers_at_entry=0".to_owned());
+    }
+    assert!(
+        at_entry.iter().all(|n| *n > 0),
+        "premise: every source owes work when the tick begins: {at_entry:?}"
+    );
+
+    // (a) N: the deferrable events of the tick fill at most OWED_CALL_EVENTS
+    // a call, and the re-offers move at most REOFFER_CHUNK a call:
+    // N = ceil((expiry + rebroadcast + owed losses) / OWED_CALL_EVENTS)
+    //   + ceil(owed re-offers / REOFFER_CHUNK).
+    let n_bound = (at_entry[0] + at_entry[1] + at_entry[2]).div_ceil(OWED_CALL_EVENTS)
+        + at_entry[3].div_ceil(REOFFER_CHUNK);
+    let drained_after = (0..=e.calls.len()).find(|&i| {
+        SOURCES
+            .iter()
+            .all(|s| pending(&e, s, &e.calls[..i]).is_empty())
+    });
+    for (i, c) in e.calls.iter().enumerate() {
+        println!(
+            "PROGRESS call={i} peak={} lost={} rebroadcast={} reoffered={} events={}",
+            c.peak,
+            c.lost.len(),
+            c.others
+                .iter()
+                .filter(|h| e.rebroadcast.contains(h))
+                .count(),
+            c.reoffered.len(),
+            c.events
+        );
+    }
+    println!(
+        "PROGRESS n_bound={n_bound} = ({} + {} + {}).div_ceil({OWED_CALL_EVENTS}) + \
+         {}.div_ceil({REOFFER_CHUNK}) calls={} drained_after={drained_after:?}",
+        at_entry[0],
+        at_entry[1],
+        at_entry[2],
+        at_entry[3],
+        e.calls.len()
+    );
+    match drained_after {
+        Some(n) if n <= n_bound => {}
+        Some(n) => failing.push(format!("progress_a calls={n} n={n_bound}")),
+        None => failing.push(format!(
+            "progress_a calls=never n={n_bound} made={}",
+            e.calls.len()
+        )),
+    }
+
+    // (b) every PathLost expected arrives exactly once: none missing, none
+    // doubled, the relearned-then-expired destination included.
+    let mut lost: Vec<Hash> = e.lost_before.clone();
+    lost.extend(e.calls.iter().flat_map(|c| c.lost.clone()));
+    let missing = e.every_loss.iter().filter(|h| !lost.contains(h)).count();
+    let doubled = e
+        .every_loss
+        .iter()
+        .filter(|h| lost.iter().filter(|l| l == h).count() > 1)
+        .count();
+    let relearned_reports = lost.iter().filter(|l| **l == e.relearned).count();
+    let unexpected = lost.iter().filter(|h| !e.every_loss.contains(h)).count();
+    println!(
+        "PROGRESS losses expected={} reported={} missing={missing} doubled={doubled} \
+         unexpected={unexpected} relearned_reports={relearned_reports}",
+        e.every_loss.len(),
+        lost.len()
+    );
+    if missing > 0 {
+        failing.push(format!("progress_b:missing path_lost={missing}"));
+    }
+    if doubled > 0 {
+        failing.push(format!(
+            "progress_b:doubled path_lost={doubled} relearned_reports={relearned_reports}"
+        ));
+    }
+    if unexpected > 0 {
+        failing.push(format!("progress_b:unexpected path_lost={unexpected}"));
+    }
+
+    // (c) the re-offers of the whole sequence are exactly the expected set.
+    let mut reoffered = e.reoffered_before.clone();
+    reoffered.extend(e.calls.iter().flat_map(|c| c.reoffered.clone()));
+    let mut got = reoffered.clone();
+    got.sort();
+    let mut want = e.expected_reoffers.clone();
+    want.sort();
+    println!(
+        "PROGRESS reoffers expected={} got={}",
+        want.len(),
+        got.len()
+    );
+    if got != want {
+        let missing = want.iter().filter(|h| !got.contains(h)).count();
+        let extra = got.len() + missing - want.len();
+        failing.push(format!(
+            "progress_c reoffers_missing={missing} reoffers_extra={extra}"
+        ));
+    }
+
+    // (d) every source makes progress in every window of PROGRESS_WINDOW
+    // calls while it still owes work at the window's start.
+    for source in SOURCES {
+        let starved = (0..e.calls.len()).find(|&i| {
+            let owed = pending(&e, source, &e.calls[..i]);
+            let end = (i + PROGRESS_WINDOW).min(e.calls.len());
+            !owed.is_empty() && pending(&e, source, &e.calls[..end]).len() == owed.len()
+        });
+        if let Some(i) = starved {
+            failing.push(format!(
+                "progress_d:{source} window={PROGRESS_WINDOW} from_call={i}"
+            ));
+        }
+    }
+    failing.extend(stream_beside_owed_work());
+    assert_matches_register("the progress test", is_progress_row, &failing);
+}
+
+/// Rounds of the steady relay stream in [`stream_beside_owed_work`].
+const STREAM_ROUNDS: usize = 4;
+/// Relay rebroadcasts due in every call of the stream: half the shared
+/// budget, so the owed work has a room of four in each call.
+const STREAM_PER_CALL: usize = OWED_CALL_EVENTS / 2;
+
+/// The second row of the progress test, `stream`: the owed debts beside a
+/// steady relay stream, `STREAM_PER_CALL` rebroadcasts due in every call
+/// of a driver that ticks every `PATHFINDER_RW_MS`. Every call then leaves
+/// the owed work a room of four, the case in which one debt can take all of
+/// it (audit 2509 finding 2: "everything due at once" leaves the owed work
+/// a room of 0 and then of 8, where no split decides anything). The 16
+/// paths via P1 are learned first, so the 16 cached announces P2 is offered
+/// are the serial ones. Returns its failing register lines.
+fn stream_beside_owed_work() -> Vec<String> {
+    let (mut node, clock) = make_board();
+    for i in 0..PATH_CAP {
+        let raw = relayed_announce(clock.now_ms());
+        let out = if i < PATH_CAP / 2 {
+            node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw)
+        } else {
+            node.handle_packet(InterfaceId(SERIAL), &raw)
+        };
+        drop(out);
+        clock.advance(500);
+    }
+    drain_ladders(&mut node, &clock);
+    clock.advance(1_000);
+    let via_p1: Vec<Hash> = node
+        .path_table_entries()
+        .iter()
+        .filter(|e| e.interface_index == BLE)
+        .map(|e| e.hash)
+        .collect();
+    assert_eq!(via_p1.len(), PATH_CAP / 2, "premise: 16 paths via P1");
+    tracker_reset();
+    let before = owe_reoffer_and_losses(&mut node);
+    let mut calls: Vec<SeqCall> = Vec::new();
+    for round in 0..STREAM_ROUNDS {
+        let fed = feed_at_one_instant(&mut node, &clock, STREAM_PER_CALL);
+        clock.advance(PATHFINDER_RW_MS);
+        let tick = seq_call(|| node.handle_timeout());
+        assert_rebroadcast_in(&format!("stream round {round}"), &tick, &fed);
+        calls.push(tick);
+    }
+    let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+    let losses_owed_after = |n: usize| {
+        let lost: Vec<Hash> = calls[..n].iter().flat_map(|c| c.lost.clone()).collect();
+        via_p1
+            .iter()
+            .filter(|h| !lost_before.contains(h) && !lost.contains(h))
+            .count()
+    };
+    for (i, c) in calls.iter().enumerate() {
+        println!(
+            "PROGRESS_STREAM call={i} peak={} rebroadcast={} reoffered={} lost={} \
+             losses_owed_at_entry={}",
+            c.peak,
+            c.other_announces,
+            c.reoffered.len(),
+            c.lost.len(),
+            losses_owed_after(i)
+        );
+    }
+    assert!(
+        calls[..PROGRESS_WINDOW]
+            .iter()
+            .all(|c| !c.reoffered.is_empty()),
+        "premise: P2's re-offer was still owed in each call of the first window"
+    );
+    assert!(
+        losses_owed_after(0) > 0,
+        "premise: P1's reports were owed when the stream began"
+    );
+    let mut failing = Vec::new();
+    let starved = (0..calls.len()).find(|&i| {
+        let owed = losses_owed_after(i);
+        let end = (i + PROGRESS_WINDOW).min(calls.len());
+        owed > 0 && losses_owed_after(end) == owed
+    });
+    if let Some(i) = starved {
+        failing.push(format!(
+            "progress_d_stream:owed_losses window={PROGRESS_WINDOW} from_call={i}"
+        ));
+    }
+    failing
 }
