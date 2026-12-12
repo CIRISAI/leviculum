@@ -238,6 +238,17 @@ pub const REOFFER_CHUNK: usize = 4;
 /// from.
 pub const PATH_LOST_CHUNK: usize = 8;
 
+/// How many events one call's transport event list may hold before owed
+/// work waits for the next call (audit 2423): the owed re-offers and the
+/// owed `PathLost` reports share this limit, and what the same call queued
+/// before them (relay rebroadcasts, expired paths, receipt timeouts) counts
+/// against it. Eight keeps both event lists, the transport's and the
+/// node's built from it, at the eight slots a call without owed work grows
+/// them to; a ninth event would double both to sixteen. Owed work that
+/// finds no room goes out on the next call, which [`Transport::next_deadline`]
+/// asks for at once.
+pub const OWED_CALL_EVENTS: usize = 8;
+
 /// One peer's re-offer still owed (LV-1006).
 #[derive(Debug)]
 struct PendingReoffer {
@@ -3472,15 +3483,18 @@ pub struct Transport<C: Clock, S: Storage> {
     /// identities at the two layers).
     ingress_peer: Option<[u8; TRUNCATED_HASHBYTES]>,
 
-    /// Routes a returning relay proved circular, refused until their
-    /// destination emits anew (leviculum#852, [`LoopRefusal`]), at most
-    /// [`MAX_LOOP_REFUSALS`] entries; and the re-offers still owed to new
-    /// peers (LV-1006, [`Self::reoffer_stored_announces_to_peer`]), oldest
-    /// first, one per (interface, peer). Boxed, allocated with the first
-    /// entry and dropped with the last: a `Vec` inline would cost every
-    /// board 12 B of the node box (`NODE_BOX_BYTES`) for a table that is
-    /// empty almost always, and the two share one box because a second
-    /// pointer cost the board 8 B of it.
+    /// Three lists in one box ([`RareTables`]): the routes a returning
+    /// relay proved circular, refused until their destination emits anew
+    /// (leviculum#852, [`LoopRefusal`]), at most [`MAX_LOOP_REFUSALS`]
+    /// entries; the re-offers still owed to new peers (LV-1006,
+    /// [`Self::reoffer_stored_announces_to_peer`]), oldest first, one per
+    /// (interface, peer); and the lost paths whose `PathLost` report is
+    /// still owed (LV-1006, [`Self::owe_path_lost`]). Boxed, allocated with
+    /// the first entry of any of the three and freed only when all three
+    /// are empty: a `Vec` inline would cost every board 12 B of the node
+    /// box (`NODE_BOX_BYTES`) for a list that is empty almost always, and
+    /// the three share one box because each further pointer cost the board
+    /// 8 B of it.
     rare_tables: Option<Box<RareTables>>,
 
     /// Per-interface Reticulum propagation mode (Python `Interface.mode`).
@@ -5408,8 +5422,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.check_announce_rebroadcasts(now);
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
-        self.drive_pending_reoffers();
-        self.drive_owed_path_lost();
+        self.drive_owed_work();
         self.clean_link_table(now);
         self.clean_path_states();
         self.expire_pending_local_path_requests(now);
@@ -14351,15 +14364,33 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 dests,
             });
         }
-        self.drive_pending_reoffers()
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        self.drive_pending_reoffers(room)
     }
 
-    /// Emit the next [`REOFFER_CHUNK`] owed re-offers (LV-1006); returns
-    /// how many were emitted or queued. A destination no longer qualified
-    /// is skipped uncounted, so a call fills its chunk or empties the list.
-    fn drive_pending_reoffers(&mut self) -> usize {
+    /// Pay owed work of one [`Self::poll`] under the shared limit
+    /// [`OWED_CALL_EVENTS`] (audit 2423): the events this call already
+    /// queued count against it, then the owed re-offers take at most half
+    /// of the room left while `PathLost` reports are owed too (rounded up,
+    /// so a room of one still moves a re-offer), and the reports take what
+    /// the re-offers left. Neither debt starves the other while the room
+    /// is two or more; what does not fit goes out on the next call.
+    fn drive_owed_work(&mut self) {
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        let losses_owed = self.rare_tables.as_ref().is_some_and(|r| !r.2.is_empty());
+        let reoffer_room = if losses_owed { room.div_ceil(2) } else { room };
+        self.drive_pending_reoffers(reoffer_room);
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        self.drive_owed_path_lost(room);
+    }
+
+    /// Emit the next owed re-offers (LV-1006), at most [`REOFFER_CHUNK`]
+    /// and at most `room`; returns how many were emitted or queued. A
+    /// destination no longer qualified is skipped uncounted, so a call
+    /// fills its chunk or empties the list.
+    fn drive_pending_reoffers(&mut self, room: usize) -> usize {
         let mut sent = 0usize;
-        while sent < REOFFER_CHUNK {
+        while sent < REOFFER_CHUNK.min(room) {
             let Some(head) = self.rare_tables.as_mut().and_then(|r| r.1.first_mut()) else {
                 break;
             };
@@ -14480,9 +14511,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         sent
     }
 
-    /// Keep the owed re-offers `keep` accepts, freeing the shared box when
-    /// both its tables are empty. Returns how many announces the dropped
-    /// ones still owed.
+    /// Keep the owed re-offers `keep` accepts, freeing the shared box only
+    /// when all three of its lists are empty (the loop refusals, the owed
+    /// re-offers and the owed `PathLost` reports). Returns how many
+    /// announces the dropped ones still owed.
     fn retain_pending_reoffers(&mut self, keep: impl Fn(&PendingReoffer) -> bool) -> usize {
         let Some(tables) = self.rare_tables.as_mut() else {
             return 0;
@@ -14529,12 +14561,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
     }
 
-    /// Emit the next [`PATH_LOST_CHUNK`] owed `PathLost` reports (LV-1006).
-    /// A destination whose path was learned again since its loss is
-    /// skipped uncounted: the path stands, so its loss is no news.
-    fn drive_owed_path_lost(&mut self) {
+    /// Emit the next owed `PathLost` reports (LV-1006), at most
+    /// [`PATH_LOST_CHUNK`] and at most `room`. A destination whose path
+    /// was learned again since its loss is skipped uncounted: the path
+    /// stands, so its loss is no news.
+    fn drive_owed_path_lost(&mut self, room: usize) {
         let mut sent = 0usize;
-        while sent < PATH_LOST_CHUNK {
+        while sent < PATH_LOST_CHUNK.min(room) {
             let Some(destination_hash) = self.rare_tables.as_mut().and_then(|r| r.2.pop()) else {
                 break;
             };
@@ -38553,9 +38586,10 @@ mod tests {
             "two random identities produced identical jitter for the same dest"
         );
     }
-    /// The two tables that share the `RareTables` box (loop refusals and the
-    /// re-offers still owed to new peers, LV-1006): each writer frees the box
-    /// only when both are empty, and the heap census counts the owed list.
+    /// The three lists that share the `RareTables` box (loop refusals, the
+    /// re-offers still owed to new peers and the `PathLost` reports still
+    /// owed, LV-1006): each writer frees the box only when all three are
+    /// empty, and the heap census counts the owed lists.
     mod owed_reoffer_shared_box {
         use super::*;
         use crate::memory_storage::MemoryStorage;
@@ -38602,7 +38636,7 @@ mod tests {
                     .1
                     .push(owed(alloc::vec![[0x73; TRUNCATED_HASHBYTES]]));
             }
-            let sent = transport.drive_pending_reoffers();
+            let sent = transport.drive_pending_reoffers(REOFFER_CHUNK);
             assert_eq!(sent, 0, "premise: the owed destination has no path");
             assert!(
                 transport
@@ -38687,7 +38721,11 @@ mod tests {
                 core::mem::size_of::<PendingReoffer>(),
                 TRUNCATED_HASHBYTES,
             );
-            assert_eq!(transport.drive_pending_reoffers(), 0, "premise: no path");
+            assert_eq!(
+                transport.drive_pending_reoffers(REOFFER_CHUNK),
+                0,
+                "premise: no path"
+            );
             assert!(
                 transport.rare_tables.is_none(),
                 "premise: the completed re-offer freed the box"
@@ -38727,7 +38765,7 @@ mod tests {
         fn drain(transport: &mut Transport<MockClock, MemoryStorage>) -> Vec<Vec<u8>> {
             let mut calls = Vec::new();
             for _ in 0..16 {
-                transport.drive_owed_path_lost();
+                transport.drive_owed_work();
                 let lost: Vec<u8> = transport
                     .drain_events()
                     .filter_map(|e| match e {

@@ -28,8 +28,12 @@
 //! The ceiling a call may cost is `CALL_TRANSIENT_BYTES`
 //! (`leviculum-heap-budget`, provisional until the bench run at full
 //! tables). It is asserted on the peer-up call and on every call of its
-//! spread re-offer; `peer_lost` is not held to it yet (LV-1006 takes the
-//! rows one order at a time). Besides that the file asserts what holds by
+//! spread re-offer, on the `peer_lost` call and on every call of its
+//! spread `PathLost` reports, and on every call that pays both debts at
+//! once, beside due relay rebroadcasts too (audit 2423,
+//! `owed_reoffer_and_owed_losses_share_one_call_bound`,
+//! `owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick`). Besides
+//! that the file asserts what holds by
 //! construction, so it is a pin and a positive control, and it PRINTS the
 //! numbers:
 //!
@@ -370,6 +374,9 @@ struct SeqCall {
     sends_to_p2: usize,
     /// Destinations the call reported as `PathLost`, in emission order.
     lost: Vec<[u8; TRUNCATED_HASHBYTES]>,
+    /// Announce emissions of the call that are not re-offers (relay
+    /// ladders, path responses, own announces).
+    other_announces: usize,
 }
 
 /// Run one call of a sequence inside the window: its peak is taken from
@@ -410,12 +417,21 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
             _ => None,
         })
         .collect();
+    let other_announces = out
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(e, NodeEvent::AnnounceTransmitted { occasion, .. }
+                if *occasion != AnnounceTxOccasion::Reoffer)
+        })
+        .count();
     drop(out);
     SeqCall {
         peak: peak_minus_entry,
         reoffered,
         sends_to_p2,
         lost,
+        other_announces,
     }
 }
 
@@ -1016,4 +1032,262 @@ fn reoffers_to_p2(out: &TickOutput) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         .collect();
     assert_eq!(n, dests.len(), "one announce packet to P2 per re-offer");
     dests
+}
+
+/// A destination hash.
+type Hash = [u8; TRUNCATED_HASHBYTES];
+
+/// A board with a full, mixed path table (audit 2423): every even path
+/// runs through the BLE peer `P1`, every odd one through the serial port,
+/// so 16 each. Returns the paths via `P1` and the destinations whose
+/// announce is cached and whose path stands, in path-table order.
+fn mixed_board() -> (Box<Board>, StepClock, Vec<Hash>, Vec<Hash>) {
+    let (mut node, clock) = make_board();
+    for i in 0..PATH_CAP {
+        let raw = relayed_announce(clock.now_ms());
+        let out = if i % 2 == 0 {
+            node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw)
+        } else {
+            node.handle_packet(InterfaceId(SERIAL), &raw)
+        };
+        drop(out);
+        clock.advance(500);
+    }
+    drain_ladders(&mut node, &clock);
+    assert_eq!(
+        node.path_count(),
+        PATH_CAP,
+        "premise: the path table is full"
+    );
+    clock.advance(1_000);
+    let via_p1: Vec<[u8; TRUNCATED_HASHBYTES]> = node
+        .path_table_entries()
+        .iter()
+        .filter(|e| e.interface_index == BLE)
+        .map(|e| e.hash)
+        .collect();
+    let cached: Vec<[u8; TRUNCATED_HASHBYTES]> = node
+        .announce_cache_entries()
+        .iter()
+        .map(|e| e.hash)
+        .filter(|h| node.path_table_entries().iter().any(|p| p.hash == *h))
+        .collect();
+    (node, clock, via_p1, cached)
+}
+
+/// Every destination of `seen` once, and together exactly `expected`.
+fn assert_each_once(
+    what: &str,
+    seen: &[[u8; TRUNCATED_HASHBYTES]],
+    expected: &[[u8; TRUNCATED_HASHBYTES]],
+) {
+    let mut got = seen.to_vec();
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), seen.len(), "{what}: a destination came twice");
+    let mut want = expected.to_vec();
+    want.sort();
+    assert_eq!(got, want, "{what}: not every one exactly once");
+}
+
+/// Audit 2423, condition 1: P2's re-offer and P1's `PathLost` reports are
+/// owed at the same time, so the following `handle_timeout`s pay both
+/// debts. Every call stays under `CALL_TRANSIENT_BYTES` (at 562724ac4 the
+/// call after the loss paid 4 re-offers and 8 reports at once and raised
+/// the live heap by 10364 B), all 16 losses are reported exactly once, and
+/// every remaining re-offer reaches P2 exactly once.
+#[test]
+fn owed_reoffer_and_owed_losses_share_one_call_bound() {
+    let _instrument = take_instrument();
+    let (mut node, clock, via_p1, cached) = mixed_board();
+    assert_eq!(via_p1.len(), PATH_CAP / 2, "premise: 16 paths via P1");
+    tracker_reset();
+    let mut calls = vec![seq_call(|| {
+        node.handle_interface_peer_up(InterfaceId(BLE), P2)
+    })];
+    assert_eq!(
+        calls[0].reoffered.len(),
+        REOFFER_CHUNK,
+        "premise: P2's re-offer is partial"
+    );
+    calls.push(seq_call(|| {
+        node.handle_interface_peer_lost(InterfaceId(BLE), P1)
+    }));
+    assert!(
+        calls[1].lost.len() < via_p1.len(),
+        "premise: reports of the loss are owed"
+    );
+    due_ticks(&mut node, &clock, &mut calls);
+    assert!(
+        !calls[2].lost.is_empty() && !calls[2].reoffered.is_empty(),
+        "neither debt starves the other: the first tick paid {} re-offers and {} \
+         losses",
+        calls[2].reoffered.len(),
+        calls[2].lost.len()
+    );
+    let lost: Vec<_> = calls.iter().flat_map(|c| c.lost.clone()).collect();
+    let reoffered: Vec<_> = calls.iter().flat_map(|c| c.reoffered.clone()).collect();
+    let first = calls[0].reoffered.clone();
+    let expected_reoffers: Vec<_> = cached
+        .iter()
+        .copied()
+        .filter(|h| !via_p1.contains(h) || first.contains(h))
+        .collect();
+    for (i, c) in calls.iter().enumerate() {
+        println!(
+            "OWED_BOTH call={i} peak_minus_entry={} reoffered={} lost={}",
+            c.peak,
+            c.reoffered.len(),
+            c.lost.len()
+        );
+    }
+    assert_each_once("PathLost of the paths via P1", &lost, &via_p1);
+    assert_each_once("re-offers to P2", &reoffered, &expected_reoffers);
+    for (i, c) in calls.iter().enumerate() {
+        assert!(
+            c.peak <= CALL_TRANSIENT_BYTES,
+            "call {i} raised the live heap by {} B ({} re-offers, {} losses), \
+             over CALL_TRANSIENT_BYTES {} B",
+            c.peak,
+            c.reoffered.len(),
+            c.lost.len(),
+            CALL_TRANSIENT_BYTES,
+        );
+    }
+    assert!(
+        node.next_deadline().is_none_or(|d| d > clock.now_ms()),
+        "nothing is owed once both debts are paid"
+    );
+}
+
+/// What a `handle_timeout` owes besides its own work, in
+/// [`a_tick_of_rebroadcasts_with_owed_work`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Owed {
+    Nothing,
+    Losses,
+    LossesAndReoffer,
+}
+
+/// The tick of audit 2423's rows two: P2 is up and P1 is lost, then six
+/// new relayed announces arrive on the serial port, and one
+/// `handle_timeout` runs once their relay ladders are due. With
+/// `Owed::Nothing` every owed call was made before the announces came;
+/// otherwise the losses (and, with `LossesAndReoffer`, P2's re-offer) are
+/// still owed in that tick. Returns the tick, every `PathLost` of the
+/// sequence and every re-offer to P2 after the peer-up, and the paths via
+/// P1.
+fn a_tick_of_rebroadcasts_with_owed_work(owed: Owed) -> (SeqCall, Vec<Hash>, Vec<Hash>, Vec<Hash>) {
+    const NEW_ANNOUNCES: usize = 6;
+    let (mut node, clock, via_p1, _cached) = mixed_board();
+    let mut before = vec![seq_call(|| {
+        node.handle_interface_peer_up(InterfaceId(BLE), P2)
+    })];
+    if owed == Owed::Losses {
+        due_ticks(&mut node, &clock, &mut before);
+    }
+    before.push(seq_call(|| {
+        node.handle_interface_peer_lost(InterfaceId(BLE), P1)
+    }));
+    if owed == Owed::Nothing {
+        due_ticks(&mut node, &clock, &mut before);
+    }
+    for _ in 0..NEW_ANNOUNCES {
+        let raw = relayed_announce(clock.now_ms());
+        drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+        clock.advance(500);
+    }
+    clock.advance(2_000);
+    tracker_reset();
+    let tick = seq_call(|| node.handle_timeout());
+    let mut after = Vec::new();
+    due_ticks(&mut node, &clock, &mut after);
+    let lost: Vec<_> = before
+        .iter()
+        .chain(std::iter::once(&tick))
+        .chain(after.iter())
+        .flat_map(|c| c.lost.clone())
+        .collect();
+    let reoffered: Vec<_> = before
+        .iter()
+        .chain(std::iter::once(&tick))
+        .chain(after.iter())
+        .flat_map(|c| c.reoffered.clone())
+        .collect();
+    let owed_lost_at_tick = via_p1.len() - before.iter().map(|c| c.lost.len()).sum::<usize>();
+    println!(
+        "REBROADCAST_TICK owed={owed:?} owed_losses_at_entry={owed_lost_at_tick} \
+         peak_minus_entry={} other_announces={} reoffered={} lost={} later_calls={} \
+         later_peaks={:?}",
+        tick.peak,
+        tick.other_announces,
+        tick.reoffered.len(),
+        tick.lost.len(),
+        after.len(),
+        after.iter().map(|c| c.peak).collect::<Vec<_>>(),
+    );
+    if owed != Owed::Nothing {
+        assert!(
+            owed_lost_at_tick > 0,
+            "premise: losses were still owed when the tick began"
+        );
+    }
+    assert!(
+        tick.other_announces >= 5,
+        "premise: at least five relay emissions fell due in the tick, got {}",
+        tick.other_announces
+    );
+    for (i, c) in after.iter().enumerate() {
+        assert!(
+            c.peak <= CALL_TRANSIENT_BYTES,
+            "later call {i} raised the live heap by {} B, over \
+             CALL_TRANSIENT_BYTES {} B",
+            c.peak,
+            CALL_TRANSIENT_BYTES,
+        );
+    }
+    (tick, lost, reoffered, via_p1)
+}
+
+/// Audit 2423, condition 2 (both auditors): owed `PathLost` reports, and
+/// beside them an owed re-offer, fall into a `handle_timeout` that also
+/// emits six relay rebroadcasts. The owed work adds nothing to that tick's
+/// peak beyond `CALL_TRANSIENT_BYTES` or beyond what the same tick costs
+/// with nothing owed, whichever is larger, and every owed report and
+/// re-offer still goes out exactly once on the later calls.
+#[test]
+fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
+    let _instrument = take_instrument();
+    let (control, control_lost, _, via_p1) = a_tick_of_rebroadcasts_with_owed_work(Owed::Nothing);
+    assert_each_once("control: PathLost", &control_lost, &via_p1);
+    let allowed = control.peak.max(CALL_TRANSIENT_BYTES);
+    // Both variants run before any assertion, so a red run prints the
+    // peak of each.
+    let runs: Vec<_> = [Owed::Losses, Owed::LossesAndReoffer]
+        .into_iter()
+        .map(|owed| (owed, a_tick_of_rebroadcasts_with_owed_work(owed)))
+        .collect();
+    for (owed, (tick, lost, reoffered, via_p1)) in runs {
+        assert_eq!(
+            tick.other_announces, control.other_announces,
+            "premise {owed:?}: the same rebroadcasts fell due as in the control"
+        );
+        assert_each_once(&format!("{owed:?}: PathLost"), &lost, &via_p1);
+        let mut once = reoffered.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(
+            once.len(),
+            reoffered.len(),
+            "{owed:?}: a re-offer reached P2 twice"
+        );
+        assert!(
+            tick.peak <= allowed,
+            "{owed:?}: the tick with owed work raised the live heap by {} B, over \
+             max(CALL_TRANSIENT_BYTES {} B, the same tick with nothing owed {} B)",
+            tick.peak,
+            CALL_TRANSIENT_BYTES,
+            control.peak,
+        );
+    }
 }
