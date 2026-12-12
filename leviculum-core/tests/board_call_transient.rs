@@ -68,7 +68,9 @@ use leviculum_core::constants::{MTU, TRUNCATED_HASHBYTES};
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::packet::{HeaderType, Packet, TransportType};
 use leviculum_core::traits::Clock;
-use leviculum_core::transport::{AnnounceTxOccasion, TransportEvent, REOFFER_CHUNK};
+use leviculum_core::transport::{
+    AnnounceTxOccasion, TransportEvent, PATH_LOST_CHUNK, REOFFER_CHUNK,
+};
 use leviculum_core::{
     Action, Destination, DestinationType, Direction, Identity, InterfaceId, NodeCore,
     NodeCoreBuilder, NodeEvent, TickOutput,
@@ -163,15 +165,22 @@ fn make_board() -> (Box<Board>, StepClock) {
 /// A relayed announce of a fresh destination: Header 2, wire hops 1, the
 /// shape a Python transport instance forwards it in.
 fn relayed_announce(now_ms: u64) -> Vec<u8> {
-    let identity = Identity::generate(&mut OsRng);
-    let mut dest = Destination::new(
-        Some(identity),
+    relayed_announce_of(&mut fresh_destination(), now_ms)
+}
+
+fn fresh_destination() -> Destination {
+    Destination::new(
+        Some(Identity::generate(&mut OsRng)),
         Direction::In,
         DestinationType::Single,
         "lxmf",
         &["delivery"],
     )
-    .expect("destination");
+    .expect("destination")
+}
+
+/// A relayed announce of `dest`, a new emission of it at `now_ms`.
+fn relayed_announce_of(dest: &mut Destination, now_ms: u64) -> Vec<u8> {
     let ann = dest
         .announce(None, &mut OsRng, now_ms, now_ms / 1000)
         .expect("announce");
@@ -359,6 +368,8 @@ struct SeqCall {
     reoffered: Vec<[u8; TRUNCATED_HASHBYTES]>,
     /// Packets the call addressed to the BLE peer `P2`.
     sends_to_p2: usize,
+    /// Destinations the call reported as `PathLost`, in emission order.
+    lost: Vec<[u8; TRUNCATED_HASHBYTES]>,
 }
 
 /// Run one call of a sequence inside the window: its peak is taken from
@@ -391,11 +402,20 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
                 if *iface == InterfaceId(BLE) && *p == P2)
         })
         .count();
+    let lost: Vec<[u8; TRUNCATED_HASHBYTES]> = out
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            NodeEvent::PathLost { destination_hash } => Some(*destination_hash.as_bytes()),
+            _ => None,
+        })
+        .collect();
     drop(out);
     SeqCall {
         peak: peak_minus_entry,
         reoffered,
         sends_to_p2,
+        lost,
     }
 }
 
@@ -551,9 +571,22 @@ fn peer_lost_with_every_path() {
     let cost = measure(|| node.handle_interface_peer_lost(InterfaceId(BLE), P1));
     print_row("peer_lost", &cost);
     report_replay("peer_lost", &cost);
-    assert_eq!(cost.events, PATH_CAP, "one PathLost per path");
+    // Pin: the call reports the first PATH_LOST_CHUNK of the 32 losses
+    // (LV-1006); the rest go out on the following calls
+    // (`peer_lost_reports_every_path_over_later_calls`). Before LV-1006
+    // all 32 went out here.
+    assert_eq!(
+        cost.events, PATH_LOST_CHUNK,
+        "one PathLost per path of this call"
+    );
     assert_eq!(node.path_count(), 0, "premise: every path ran via P1");
     assert_saw_the_call("peer_lost", &cost);
+    assert!(
+        cost.peak <= CALL_TRANSIENT_BYTES,
+        "peer_lost raised the live heap by {} B, over CALL_TRANSIENT_BYTES {} B",
+        cost.peak,
+        CALL_TRANSIENT_BYTES,
+    );
 }
 
 /// O2 + O3, row `stall_tick`: the first tick after a 12 s stall.
@@ -736,4 +769,251 @@ fn audit_same_peer_lost_on_another_interface_keeps_the_ble_reoffer() {
         to_p2, 16,
         "a loss on LoRa cancelled the BLE re-offer: {to_p2} of 16 reached P2"
     );
+}
+
+/// O2, the peer-lost's reports spread over the calls after it (LV-1006):
+/// every call of the sequence stays under the bound, each of the 32 lost
+/// paths is reported once, in the order the paths were removed, and
+/// nothing of the owed reports stays live once the sequence is done
+/// (design edge case 4).
+#[test]
+fn peer_lost_reports_every_path_over_later_calls() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = full_board(Some(P1));
+    clock.advance(1_000);
+    let order: Vec<[u8; TRUNCATED_HASHBYTES]> =
+        node.path_table_entries().iter().map(|e| e.hash).collect();
+    tracker_reset();
+    let mut calls = vec![seq_call(|| {
+        node.handle_interface_peer_lost(InterfaceId(BLE), P1)
+    })];
+    due_ticks(&mut node, &clock, &mut calls);
+    let retained = live();
+    let lost: Vec<_> = calls.iter().flat_map(|c| c.lost.clone()).collect();
+    println!(
+        "PATH_LOST_SEQ calls={} lost={} retained_after_drop={retained}",
+        calls.len(),
+        lost.len()
+    );
+    assert_eq!(lost, order, "every lost path is reported once, in order");
+    assert_eq!(node.path_count(), 0, "every path ran via P1");
+    assert!(
+        calls.len() > 1,
+        "the reports were spread: {} call(s)",
+        calls.len()
+    );
+    for (i, c) in calls.iter().enumerate() {
+        println!(
+            "PATH_LOST_SEQ call={i} peak_minus_entry={} lost={}",
+            c.peak,
+            c.lost.len()
+        );
+        assert!(
+            c.peak <= CALL_TRANSIENT_BYTES,
+            "call {i} of the peer-lost raised the live heap by {} B, over \
+             CALL_TRANSIENT_BYTES {} B",
+            c.peak,
+            CALL_TRANSIENT_BYTES,
+        );
+        assert!(c.lost.len() <= PATH_LOST_CHUNK, "call {i}: over the chunk");
+    }
+    assert!(
+        node.next_deadline().is_none_or(|d| d > clock.now_ms()),
+        "nothing is owed once every loss is reported"
+    );
+    assert_eq!(
+        retained, 0,
+        "the sequence left {retained} B live once its outputs were dropped"
+    );
+}
+
+/// The lost peer comes back up between two partial calls of its reports
+/// and one destination whose report is still owed is learned through it
+/// again (LV-1006): the owed report of that destination is not emitted,
+/// since its path stands and the loss is no news; every other loss is
+/// reported once. Covers the re-learned skip of the owed `PathLost` drive.
+#[test]
+fn peer_back_up_between_partial_peer_lost_calls() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = make_board();
+    let mut dests = Vec::new();
+    for _ in 0..PATH_CAP {
+        let mut dest = fresh_destination();
+        let raw = relayed_announce_of(&mut dest, clock.now_ms());
+        drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+        dests.push(dest);
+        clock.advance(500);
+    }
+    drain_ladders(&mut node, &clock);
+    assert_eq!(
+        node.path_count(),
+        PATH_CAP,
+        "premise: the path table is full"
+    );
+    clock.advance(1_000);
+    let order: Vec<[u8; TRUNCATED_HASHBYTES]> =
+        node.path_table_entries().iter().map(|e| e.hash).collect();
+
+    let first = seq_call(|| node.handle_interface_peer_lost(InterfaceId(BLE), P1));
+    assert_eq!(
+        first.lost.len(),
+        PATH_LOST_CHUNK,
+        "premise: the first call is partial"
+    );
+    let relearned = *order.last().expect("a path");
+    assert!(
+        !first.lost.contains(&relearned),
+        "premise: its report is owed"
+    );
+    drop(node.handle_interface_peer_up(InterfaceId(BLE), P1));
+    let dest = dests
+        .iter_mut()
+        .find(|d| *d.hash().as_bytes() == relearned)
+        .expect("the destination of the path");
+    let raw = relayed_announce_of(dest, clock.now_ms());
+    drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+    assert!(
+        node.path_table_entries()
+            .iter()
+            .any(|e| e.hash == relearned),
+        "premise: the path was learned again"
+    );
+
+    let mut calls = vec![first];
+    due_ticks(&mut node, &clock, &mut calls);
+    let lost: Vec<_> = calls.iter().flat_map(|c| c.lost.clone()).collect();
+    let expected: Vec<_> = order.iter().copied().filter(|h| *h != relearned).collect();
+    println!(
+        "PATH_LOST_RELEARN calls={} lost={} relearned_reported={}",
+        calls.len(),
+        lost.len(),
+        lost.contains(&relearned)
+    );
+    assert!(
+        !lost.contains(&relearned),
+        "a PathLost was reported for a path learned again"
+    );
+    assert_eq!(
+        lost, expected,
+        "every other loss is reported once, in order"
+    );
+    assert_eq!(node.path_count(), 1, "only the re-learned path stands");
+}
+
+/// Reviewer note on LV-1006 (E121): peer `P2` owes a re-offer of several
+/// chunks, and peer `P1`, through which some of the owed destinations run,
+/// is lost between two of them. Its paths are gone, so the re-offer skips
+/// those destinations (`drive_pending_reoffers`, the `get_path` `continue`);
+/// every other cached announce still reaches `P2` exactly once, and
+/// afterwards nothing is owed.
+#[test]
+fn peer_lost_between_two_chunks_of_another_peers_reoffer() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = make_board();
+    for i in 0..PATH_CAP {
+        let raw = relayed_announce(clock.now_ms());
+        let out = if i % 2 == 0 {
+            node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw)
+        } else {
+            node.handle_packet(InterfaceId(SERIAL), &raw)
+        };
+        drop(out);
+        clock.advance(500);
+    }
+    drain_ladders(&mut node, &clock);
+    assert_eq!(
+        node.path_count(),
+        PATH_CAP,
+        "premise: the path table is full"
+    );
+    clock.advance(1_000);
+    let via_p1: Vec<[u8; TRUNCATED_HASHBYTES]> = node
+        .path_table_entries()
+        .iter()
+        .filter(|e| e.interface_index == BLE)
+        .map(|e| e.hash)
+        .collect();
+    let cached: Vec<[u8; TRUNCATED_HASHBYTES]> = node
+        .announce_cache_entries()
+        .iter()
+        .map(|e| e.hash)
+        .filter(|h| node.path_table_entries().iter().any(|p| p.hash == *h))
+        .collect();
+
+    let up = node.handle_interface_peer_up(InterfaceId(BLE), P2);
+    let mut to_p2 = reoffers_to_p2(&up);
+    drop(up);
+    assert_eq!(
+        to_p2.len(),
+        REOFFER_CHUNK,
+        "premise: P2's re-offer is partial"
+    );
+    let owed_via_p1 = cached
+        .iter()
+        .filter(|h| via_p1.contains(h) && !to_p2.contains(h))
+        .count();
+    assert!(
+        owed_via_p1 > 0,
+        "premise: P2 still owes a destination via P1"
+    );
+    let lost = node.handle_interface_peer_lost(InterfaceId(BLE), P1);
+    let after_loss_from = to_p2.len();
+    to_p2.extend(reoffers_to_p2(&lost));
+    drop(lost);
+    for _ in 0..64 {
+        match node.next_deadline() {
+            Some(due) if due <= clock.now_ms() => {
+                let out = node.handle_timeout();
+                to_p2.extend(reoffers_to_p2(&out));
+            }
+            _ => break,
+        }
+    }
+    let late_via_p1: Vec<_> = to_p2[after_loss_from..]
+        .iter()
+        .filter(|h| via_p1.contains(h))
+        .collect();
+    let mut expected: Vec<_> = cached
+        .iter()
+        .copied()
+        .filter(|h| !via_p1.contains(h) || to_p2[..after_loss_from].contains(h))
+        .collect();
+    let mut got = to_p2.clone();
+    println!(
+        "REOFFER_PEER_LOST cached={} via_p1_owed={owed_via_p1} to_p2={}",
+        cached.len(),
+        to_p2.len()
+    );
+    assert!(
+        late_via_p1.is_empty(),
+        "re-offered a path lost with P1: {late_via_p1:?}"
+    );
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), to_p2.len(), "a destination reached P2 twice");
+    expected.sort();
+    assert_eq!(got, expected, "every remaining cached announce reaches P2");
+    assert!(
+        node.next_deadline().is_none_or(|d| d > clock.now_ms()),
+        "a re-offer is still owed"
+    );
+}
+
+/// The destinations one call's output re-offered to the BLE peer `P2`.
+fn reoffers_to_p2(out: &TickOutput) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+    let n = announces_to(out, P2);
+    let dests: Vec<_> = out
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            NodeEvent::AnnounceTransmitted {
+                destination_hash,
+                occasion: AnnounceTxOccasion::Reoffer,
+                ..
+            } => Some(*destination_hash.as_bytes()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(n, dests.len(), "one announce packet to P2 per re-offer");
+    dests
 }

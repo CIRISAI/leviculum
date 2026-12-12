@@ -206,17 +206,37 @@ impl RefusalCause {
     }
 }
 
-/// The heap side of [`Transport`]'s two tables that are empty almost
+/// The heap side of [`Transport`]'s three tables that are empty almost
 /// always, sharing one box (see its field `rare_tables`): `.0` the loop
-/// refusals, `.1` the re-offers still owed to new peers (LV-1006).
+/// refusals, `.1` the re-offers still owed to new peers (LV-1006), `.2`
+/// the lost paths whose `PathLost` is still owed, the next one last
+/// (LV-1006, [`Transport::owe_path_lost`]).
 #[derive(Debug, Default)]
-struct RareTables(Vec<LoopRefusal>, Vec<PendingReoffer>);
+struct RareTables(
+    Vec<LoopRefusal>,
+    Vec<PendingReoffer>,
+    Vec<[u8; TRUNCATED_HASHBYTES]>,
+);
+
+impl RareTables {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty() && self.2.is_empty()
+    }
+}
 
 /// How many stored announces one entry call re-offers to new peers at most
 /// (LV-1006), so one call's event and action lists stay short: the board's
 /// per-call bound `CALL_TRANSIENT_BYTES` (`leviculum-heap-budget`) is
 /// asserted by `tests/board_call_transient.rs`.
 pub const REOFFER_CHUNK: usize = 4;
+
+/// How many `PathLost` reports one entry call emits at most for the paths
+/// a lost peer took with it (LV-1006); the rest are owed and go out on the
+/// following [`Transport::poll`]s (`Transport::owe_path_lost`). Eight
+/// keeps the call's event list at eight slots, where the 32 a full board
+/// table lost at once grew it to 32 slots plus the 16-slot list it grew
+/// from.
+pub const PATH_LOST_CHUNK: usize = 8;
 
 /// One peer's re-offer still owed (LV-1006).
 #[derive(Debug)]
@@ -5389,6 +5409,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
         self.drive_pending_reoffers();
+        self.drive_owed_path_lost();
         self.clean_link_table(now);
         self.clean_path_states();
         self.expire_pending_local_path_requests(now);
@@ -5611,7 +5632,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
         // A re-offer still owed to a new peer goes on at the next call
         // (LV-1006): its chunks are spread over calls, not over time.
-        if self.rare_tables.as_ref().is_some_and(|r| !r.1.is_empty()) {
+        // So does a `PathLost` still owed for a lost peer's path (LV-1006).
+        if self
+            .rare_tables
+            .as_ref()
+            .is_some_and(|r| !r.1.is_empty() || !r.2.is_empty())
+        {
             update(now);
         }
 
@@ -5840,6 +5866,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     + hc::vec_bytes(&r.0)
                     + hc::vec_bytes(&r.1)
                     + r.1.iter().map(|p| hc::vec_bytes(&p.dests)).sum::<usize>()
+                    + hc::vec_bytes(&r.2)
             })
             + self.interface_modes.heap_bytes()
             + self.interface_kinds.heap_bytes()
@@ -6554,7 +6581,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     && transport_id == Some(&r.next_hop)
             })
             .map(|r| r.cause);
-        if refusals.0.is_empty() && refusals.1.is_empty() {
+        if refusals.is_empty() {
             self.rare_tables = None;
         }
         refused
@@ -14468,10 +14495,59 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             }
             kept
         });
-        if tables.0.is_empty() && tables.1.is_empty() {
+        if tables.is_empty() {
             self.rare_tables = None;
         }
         dropped
+    }
+
+    /// Owe the `PathLost` of `later`, paths already removed, to the
+    /// following [`Self::poll`]s (LV-1006): [`PATH_LOST_CHUNK`] a call, in
+    /// `later`'s order, after what was owed before, and
+    /// [`Self::next_deadline`] asks for those calls at once. `now` are the
+    /// paths the caller reports in its own call; an owed report of one of
+    /// them or of `later` is dropped, so each loss is reported once.
+    pub fn owe_path_lost(
+        &mut self,
+        now: &[[u8; TRUNCATED_HASHBYTES]],
+        mut later: Vec<[u8; TRUNCATED_HASHBYTES]>,
+    ) {
+        if let Some(owed) = self.rare_tables.as_mut().map(|r| &mut r.2) {
+            if !owed.is_empty() {
+                owed.retain(|h| !now.contains(h) && !later.contains(h));
+            }
+        }
+        if !later.is_empty() {
+            later.reverse();
+            let owed = &mut self.rare_tables.get_or_insert_with(Box::default).2;
+            // What was owed before goes out first: it stays at the end.
+            later.append(owed);
+            *owed = later;
+        }
+        if self.rare_tables.as_ref().is_some_and(|r| r.is_empty()) {
+            self.rare_tables = None;
+        }
+    }
+
+    /// Emit the next [`PATH_LOST_CHUNK`] owed `PathLost` reports (LV-1006).
+    /// A destination whose path was learned again since its loss is
+    /// skipped uncounted: the path stands, so its loss is no news.
+    fn drive_owed_path_lost(&mut self) {
+        let mut sent = 0usize;
+        while sent < PATH_LOST_CHUNK {
+            let Some(destination_hash) = self.rare_tables.as_mut().and_then(|r| r.2.pop()) else {
+                break;
+            };
+            if self.storage.get_path(&destination_hash).is_some() {
+                continue;
+            }
+            self.events
+                .push(TransportEvent::PathLost { destination_hash });
+            sent += 1;
+        }
+        if self.rare_tables.as_ref().is_some_and(|r| r.is_empty()) {
+            self.rare_tables = None;
+        }
     }
 
     /// Drop the re-offer still owed to `peer` on `interface_index`, whose
@@ -38620,6 +38696,121 @@ mod tests {
                 transport.heap_bytes(),
                 without,
                 "the census returns to its figure without the box"
+            );
+        }
+    }
+
+    /// The `PathLost` reports a lost peer's paths still owe (LV-1006,
+    /// `owe_path_lost`): a second loss before the first is drained queues
+    /// behind it, each destination is reported once, the census counts the
+    /// list, and the shared box is freed when it drains.
+    mod owed_path_lost {
+        use super::*;
+        use crate::memory_storage::MemoryStorage;
+        use crate::test_utils::MockClock;
+
+        fn transport() -> Transport<MockClock, MemoryStorage> {
+            let clock = MockClock::new(crate::test_utils::TEST_TIME_MS);
+            let identity = Identity::generate(&mut rand_core::OsRng);
+            let config = TransportConfig {
+                enable_transport: true,
+                ..TransportConfig::default()
+            };
+            Transport::new(config, clock, MemoryStorage::with_defaults(), identity)
+        }
+
+        fn h(n: u8) -> [u8; TRUNCATED_HASHBYTES] {
+            [n; TRUNCATED_HASHBYTES]
+        }
+
+        /// Drive until nothing is owed; the reports in emission order.
+        fn drain(transport: &mut Transport<MockClock, MemoryStorage>) -> Vec<Vec<u8>> {
+            let mut calls = Vec::new();
+            for _ in 0..16 {
+                transport.drive_owed_path_lost();
+                let lost: Vec<u8> = transport
+                    .drain_events()
+                    .filter_map(|e| match e {
+                        TransportEvent::PathLost { destination_hash } => Some(destination_hash[0]),
+                        _ => None,
+                    })
+                    .collect();
+                if lost.is_empty() {
+                    return calls;
+                }
+                calls.push(lost);
+            }
+            panic!("the owed reports never drained");
+        }
+
+        #[test]
+        fn a_second_loss_queues_behind_the_first_and_reports_each_once() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1), h(2), h(3)]);
+            // The second loss reports 3 itself and owes 2 again and 4.
+            transport.owe_path_lost(&[h(3)], alloc::vec![h(2), h(4)]);
+            let calls = drain(&mut transport);
+            assert_eq!(
+                calls.concat(),
+                alloc::vec![1, 2, 4],
+                "each once, older first"
+            );
+            assert!(
+                transport.rare_tables.is_none(),
+                "the drained list freed the box"
+            );
+            let now = transport.clock.now_ms();
+            assert!(
+                !transport.next_deadline().is_some_and(|d| d <= now),
+                "nothing owed asks for a call"
+            );
+        }
+
+        #[test]
+        fn a_loss_that_reports_all_it_owed_frees_the_box() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1)]);
+            let now = transport.clock.now_ms();
+            assert!(
+                transport.next_deadline().is_some_and(|d| d <= now),
+                "an owed report asks for a call at once"
+            );
+            transport.owe_path_lost(&[h(1)], Vec::new());
+            assert!(
+                transport.rare_tables.is_none(),
+                "an emptied list freed the box"
+            );
+        }
+
+        #[test]
+        fn reports_go_out_a_chunk_per_call() {
+            let mut transport = transport();
+            let later: Vec<_> = (1..=PATH_LOST_CHUNK as u8 + 2).map(h).collect();
+            transport.owe_path_lost(&[], later);
+            let calls = drain(&mut transport);
+            let sizes: Vec<usize> = calls.iter().map(Vec::len).collect();
+            assert_eq!(sizes, alloc::vec![PATH_LOST_CHUNK, 2]);
+        }
+
+        #[test]
+        fn heap_bytes_counts_the_owed_reports() {
+            let mut transport = transport();
+            let without = transport.heap_bytes();
+            let mut later = Vec::with_capacity(5);
+            later.extend([h(1), h(2), h(3)]);
+            transport.owe_path_lost(&[], later);
+            let cap = transport.rare_tables.as_ref().map_or(0, |r| r.2.capacity());
+            assert_eq!(
+                transport.heap_bytes() - without,
+                core::mem::size_of::<RareTables>() + cap * TRUNCATED_HASHBYTES,
+                "the census of the owed reports: box + list capacity"
+            );
+            // The drained reports leave the transport's event list with
+            // its capacity; the box itself is gone.
+            drop(drain(&mut transport));
+            assert!(
+                transport.rare_tables.is_none(),
+                "the drained list freed the box"
             );
         }
     }

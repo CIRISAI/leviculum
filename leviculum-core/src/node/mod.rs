@@ -3552,7 +3552,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         iface: crate::transport::InterfaceId,
         peer: [u8; TRUNCATED_HASHBYTES],
     ) -> crate::transport::TickOutput {
-        let lost_paths = self.transport.drop_paths_via_peer(iface.0, &peer);
+        let mut lost_paths = self.transport.drop_paths_via_peer(iface.0, &peer);
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        let lost_count = lost_paths.len();
+        // LV-1006: one call reports at most PATH_LOST_CHUNK losses, so its
+        // event list stays short; the rest are owed to the following
+        // handle_timeout calls, which next_deadline asks for at once.
+        let later = if lost_paths.len() > crate::transport::PATH_LOST_CHUNK {
+            lost_paths.split_off(crate::transport::PATH_LOST_CHUNK)
+        } else {
+            Vec::new()
+        };
+        self.transport.owe_path_lost(&lost_paths, later);
         // A re-offer still owed to the lost peer (LV-1006) has no link left
         // to go out on.
         #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
@@ -3582,7 +3593,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             "Peer <{}> lost on {}, removed {} paths",
             HexShort(&peer),
             self.transport.iface_name(iface.0),
-            lost_paths.len()
+            lost_count
         );
 
         for hash in &lost_paths {
