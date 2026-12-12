@@ -372,6 +372,7 @@ fn peer_up_at_full_tables() {
 
 /// What one call of a sequence did, measured without forgetting what the
 /// earlier calls of the sequence left live.
+#[derive(Clone)]
 struct SeqCall {
     /// Peak live bytes during the call minus live at its entry.
     peak: usize,
@@ -1336,7 +1337,11 @@ fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
 //  * a node-side event (a link's last establishment timeout,
 //    `check_timeouts`): `node_event_owed_4_4`;
 //  * path expiry (`expire_paths`, no per-call bound): `expiry_32`,
-//    `expiry_beside_owed`.
+//    `expiry_beside_owed`, `expiry_4_beside_owed`;
+//  * all of them at once: `everything` (the tick of the progress test).
+//
+// Every row is judged by the largest call from the measured one until
+// nothing is due, so work a call defers to the next still counts.
 //
 // Rows without a helper, owed to order C of the cut
 // (`drafts/lv1006-heap-per-call-cut-2026-12-12.md`), not built here:
@@ -1409,24 +1414,29 @@ fn assert_matches_register(what: &str, mine: fn(&str) -> bool, failing: &[String
 /// One row of the heap table.
 struct TableRow {
     id: &'static str,
-    /// Peak live bytes of the measured tick over its entry.
-    peak: usize,
-    /// For a mixed row: the same tick without the owed work.
-    control: Option<usize>,
+    /// The measured tick and the calls after it until nothing was due.
+    load: Load,
+    /// For a mixed row: the same sequence without the owed work.
+    control: Option<Load>,
 }
 
 impl TableRow {
     /// A pure row is judged against the bound alone; a mixed row, as audit
-    /// 2509 condition 1 demands, against the same tick without the owed
-    /// work: `owed.peak <= max(control.peak, CALL_TRANSIENT_BYTES)`.
+    /// 2509 condition 1 demands, against the same sequence without the owed
+    /// work: `owed.peak <= max(control.peak, CALL_TRANSIENT_BYTES)`, each
+    /// peak the largest call until nothing was due.
     fn fails(&self) -> bool {
-        self.peak > self.control.unwrap_or(0).max(CALL_TRANSIENT_BYTES)
+        self.load.peak > self.control.map_or(0, |c| c.peak).max(CALL_TRANSIENT_BYTES)
     }
 
     fn line(&self) -> String {
+        let Load { peak, calls } = self.load;
         match self.control {
-            Some(control) => format!("{} peak={} control={control}", self.id, self.peak),
-            None => format!("{} peak={}", self.id, self.peak),
+            Some(c) => format!(
+                "{} peak={peak} calls={calls} control={} control_calls={}",
+                self.id, c.peak, c.calls
+            ),
+            None => format!("{} peak={peak} calls={calls}", self.id),
         }
     }
 }
@@ -1464,16 +1474,69 @@ fn feed_at_one_instant(node: &mut Board, clock: &StepClock, k: usize) -> Vec<Has
     fed
 }
 
-/// Premise of a rebroadcast row: every one of `fed` was rebroadcast in
-/// `tick`.
-fn assert_rebroadcast_in(row: &str, tick: &SeqCall, fed: &[Hash]) {
-    let missing = fed.iter().filter(|h| !tick.others.contains(h)).count();
+/// Premise of a rebroadcast row: every relay ladder of `fed` is due when
+/// the measured call begins (its retransmit instant has come).
+fn assert_rebroadcasts_due(row: &str, node: &Board, clock: &StepClock, fed: &[Hash]) {
+    let now = clock.now_ms();
+    let table = node.announce_table_entries();
+    let not_due = fed
+        .iter()
+        .filter(|h| {
+            !table
+                .iter()
+                .any(|e| e.hash == **h && e.retransmit_at_ms.is_some_and(|at| at <= now))
+        })
+        .count();
+    assert_eq!(
+        not_due,
+        0,
+        "premise {row}: {not_due} of {} relay rebroadcasts are not due when the call begins",
+        fed.len()
+    );
+}
+
+/// Premise of an expiry row: every path of `expiring` stands and is past
+/// its expiry when the measured call begins.
+fn assert_paths_expire(row: &str, node: &Board, clock: &StepClock, expiring: &[Hash]) {
+    let now = clock.now_ms();
+    let table = node.path_table_entries();
+    let not_due = expiring
+        .iter()
+        .filter(|h| !table.iter().any(|e| e.hash == **h && e.expires_ms < now))
+        .count();
+    assert_eq!(
+        not_due,
+        0,
+        "premise {row}: {not_due} of {} paths are not due to expire when the call begins",
+        expiring.len()
+    );
+}
+
+/// How many of `fed` the call `c` rebroadcast.
+fn rebroadcast_of(c: &SeqCall, fed: &[Hash]) -> usize {
+    c.others.iter().filter(|h| fed.contains(h)).count()
+}
+
+/// Every one of `fed` was rebroadcast somewhere in `calls`.
+fn assert_all_rebroadcast(row: &str, calls: &[SeqCall], fed: &[Hash]) {
+    let missing = fed
+        .iter()
+        .filter(|h| !calls.iter().any(|c| c.others.contains(h)))
+        .count();
     assert_eq!(
         missing,
         0,
-        "premise {row}: {missing} of {} relay rebroadcasts did not fall due in the tick",
+        "{row}: {missing} of {} fed relay rebroadcasts never went out before nothing was due",
         fed.len()
     );
+}
+
+/// No destination twice in `seen`.
+fn assert_none_twice(what: &str, seen: &[Hash]) {
+    let mut once = seen.to_vec();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), seen.len(), "{what}: a destination came twice");
 }
 
 /// Set the clock to `at`, which must not be in the past.
@@ -1483,34 +1546,96 @@ fn clock_to(clock: &StepClock, at: u64) {
     clock.advance(at - now);
 }
 
+/// What a row measures (the oversight's binding 1 on 2513): the measured
+/// call and every call after it while the core asks for one at once, so
+/// work a call defers to the next is judged too.
+#[derive(Clone, Copy)]
+struct Load {
+    /// The largest peak of those calls.
+    peak: usize,
+    /// How many calls it took until nothing was due.
+    calls: usize,
+}
+
+/// The measured call first, then the calls the core asked for at once.
+struct Drained {
+    calls: Vec<SeqCall>,
+}
+
+impl Drained {
+    /// The measured call.
+    fn tick(&self) -> &SeqCall {
+        &self.calls[0]
+    }
+
+    fn load(&self) -> Load {
+        Load {
+            peak: self.calls.iter().map(|c| c.peak).max().unwrap_or(0),
+            calls: self.calls.len(),
+        }
+    }
+
+    fn lost(&self) -> Vec<Hash> {
+        self.calls.iter().flat_map(|c| c.lost.clone()).collect()
+    }
+
+    fn reoffered(&self) -> Vec<Hash> {
+        self.calls
+            .iter()
+            .flat_map(|c| c.reoffered.clone())
+            .collect()
+    }
+}
+
+/// The measured `handle_timeout`, then the node driven until nothing is
+/// due.
+fn tick_until_idle(node: &mut Board, clock: &StepClock) -> Drained {
+    let mut calls = vec![seq_call(|| node.handle_timeout())];
+    due_ticks(node, clock, &mut calls);
+    Drained { calls }
+}
+
 /// Row `owed_4_8`: the first due tick after P2 came up and P1 was lost.
 /// Named for its figures at 562724ac4 (4 re-offers and 8 losses in one
 /// tick); since d44be8036 the tick pays what `OWED_CALL_EVENTS` leaves.
 fn row_owed_4_8() -> TableRow {
-    let (mut node, clock, _, _) = mixed_board();
+    let (mut node, clock, via_p1, _) = mixed_board();
     tracker_reset();
-    let _before = owe_reoffer_and_losses(&mut node);
+    let before = owe_reoffer_and_losses(&mut node);
     assert!(
         node.next_deadline().is_some_and(|d| d <= clock.now_ms()),
         "premise: the owed work asks for a call at once"
     );
-    let tick = seq_call(|| node.handle_timeout());
+    let run = tick_until_idle(&mut node, &clock);
+    let tick = run.tick();
     assert!(
         !tick.reoffered.is_empty() && !tick.lost.is_empty(),
         "premise owed_4_8: both owed sources fired, {} re-offers and {} losses",
         tick.reoffered.len(),
         tick.lost.len()
     );
-    assert_eq!(tick.other_announces, 0, "premise owed_4_8: no other source");
+    assert!(
+        run.calls.iter().all(|c| c.other_announces == 0),
+        "premise owed_4_8: no other source"
+    );
+    let mut lost: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+    lost.extend(run.lost());
+    assert_each_once("owed_4_8: PathLost", &lost, &via_p1);
+    let mut reoffered: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
+    reoffered.extend(run.reoffered());
+    assert_none_twice("owed_4_8: re-offer", &reoffered);
+    let load = run.load();
     println!(
-        "CALL_TRANSIENT row=owed_4_8 peak={} reoffered={} lost={}",
+        "CALL_TRANSIENT row=owed_4_8 peak={} calls={} tick_peak={} reoffered={} lost={}",
+        load.peak,
+        load.calls,
         tick.peak,
         tick.reoffered.len(),
         tick.lost.len()
     );
     TableRow {
         id: "owed_4_8",
-        peak: tick.peak,
+        load,
         control: None,
     }
 }
@@ -1521,30 +1646,40 @@ fn row_rebroadcast(id: &'static str, k: usize) -> TableRow {
     let (mut node, clock) = make_board();
     let fed = feed_at_one_instant(&mut node, &clock, k);
     clock.advance(PATHFINDER_RW_MS);
+    assert_rebroadcasts_due(id, &node, &clock, &fed);
     tracker_reset();
-    let tick = seq_call(|| node.handle_timeout());
-    assert_rebroadcast_in(id, &tick, &fed);
+    let run = tick_until_idle(&mut node, &clock);
+    let paid = rebroadcast_of(run.tick(), &fed);
+    assert!(paid > 0, "premise {id}: the call paid no relay rebroadcast");
+    assert_all_rebroadcast(id, &run.calls, &fed);
     assert!(
-        tick.lost.is_empty() && tick.reoffered.is_empty(),
+        run.lost().is_empty() && run.reoffered().is_empty(),
         "premise {id}: no owed source fired"
     );
+    let load = run.load();
     println!(
-        "CALL_TRANSIENT row={id} peak={} rebroadcasts={} events={}",
-        tick.peak, tick.other_announces, tick.events
+        "CALL_TRANSIENT row={id} peak={} calls={} tick_peak={} rebroadcasts={} events={}",
+        load.peak,
+        load.calls,
+        run.tick().peak,
+        paid,
+        run.tick().events
     );
     TableRow {
         id,
-        peak: tick.peak,
+        load,
         control: None,
     }
 }
 
 /// Row `owed_beside_k6`: the owed re-offer and losses of `owed_4_8` due in
 /// the same tick as six relay rebroadcasts; the control paid every owed
-/// call before the announces came.
+/// call before the announces came. In the owed run both a re-offer to P2
+/// and a `PathLost` are owed when the tick begins, and the tick pays at
+/// least one of each; the control's tick pays neither.
 fn row_owed_beside_k6() -> TableRow {
-    let run = |owed: bool| -> SeqCall {
-        let (mut node, clock, via_p1, _) = mixed_board();
+    let run = |owed: bool| -> Drained {
+        let (mut node, clock, via_p1, cached) = mixed_board();
         tracker_reset();
         let mut before = owe_reoffer_and_losses(&mut node);
         if !owed {
@@ -1552,40 +1687,104 @@ fn row_owed_beside_k6() -> TableRow {
         }
         let fed = feed_at_one_instant(&mut node, &clock, 6);
         clock.advance(PATHFINDER_RW_MS);
-        tracker_reset();
-        let owed_losses = via_p1.len() - before.iter().map(|c| c.lost.len()).sum::<usize>();
-        let tick = seq_call(|| node.handle_timeout());
-        assert_rebroadcast_in("owed_beside_k6", &tick, &fed);
+        assert_rebroadcasts_due("owed_beside_k6", &node, &clock, &fed);
+        let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+        let reoffered_before: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
+        // P1's paths are gone, so the re-offers still owed to P2 are the
+        // serial ones the peer-up call did not pay whose announce is still
+        // cached when the tick begins (the six fed announces can evict one
+        // from the cache, and the owed drive skips what is not cached).
+        let cached_now: Vec<Hash> = node
+            .announce_cache_entries()
+            .iter()
+            .map(|e| e.hash)
+            .collect();
+        let reoffers_owed: Vec<Hash> = cached
+            .iter()
+            .copied()
+            .filter(|h| {
+                !via_p1.contains(h) && !reoffered_before.contains(h) && cached_now.contains(h)
+            })
+            .collect();
+        let owed_losses = via_p1.len() - lost_before.len();
         assert_eq!(
-            owed_losses > 0,
-            owed,
-            "premise owed_beside_k6 owed={owed}: losses owed at the tick's entry: {owed_losses}"
+            (owed_losses > 0, !reoffers_owed.is_empty()),
+            (owed, owed),
+            "premise owed_beside_k6 owed={owed}: owed at the tick's entry: {owed_losses} \
+             losses, {} re-offers",
+            reoffers_owed.len()
         );
+        tracker_reset();
+        let r = tick_until_idle(&mut node, &clock);
+        let tick = r.tick();
+        assert!(
+            rebroadcast_of(tick, &fed) > 0,
+            "premise owed_beside_k6 owed={owed}: the tick paid no relay rebroadcast"
+        );
+        assert_all_rebroadcast("owed_beside_k6", &r.calls, &fed);
+        if owed {
+            assert!(
+                !tick.reoffered.is_empty() && !tick.lost.is_empty(),
+                "premise owed_beside_k6: the tick paid {} owed re-offers and {} owed losses, \
+                 not at least one of each",
+                tick.reoffered.len(),
+                tick.lost.len()
+            );
+        } else {
+            assert!(
+                tick.reoffered.is_empty() && tick.lost.is_empty(),
+                "premise owed_beside_k6: the control's tick paid owed work"
+            );
+        }
+        let mut lost = lost_before.clone();
+        lost.extend(r.lost());
+        assert_each_once(
+            &format!("owed_beside_k6 owed={owed}: PathLost"),
+            &lost,
+            &via_p1,
+        );
+        let mut reoffered = reoffered_before.clone();
+        reoffered.extend(r.reoffered());
+        assert_none_twice(&format!("owed_beside_k6 owed={owed}: re-offer"), &reoffered);
+        let missing = reoffers_owed
+            .iter()
+            .filter(|h| !reoffered.contains(h))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "owed_beside_k6 owed={owed}: owed re-offers never reached P2"
+        );
+        let load = r.load();
         println!(
-            "CALL_TRANSIENT row=owed_beside_k6 owed={owed} peak={} rebroadcasts={} \
-             reoffered={} lost={}",
+            "CALL_TRANSIENT row=owed_beside_k6 owed={owed} peak={} calls={} tick_peak={} \
+             rebroadcasts={} reoffered={} lost={} reoffers_owed_at_entry={} \
+             losses_owed_at_entry={owed_losses}",
+            load.peak,
+            load.calls,
             tick.peak,
-            tick.other_announces,
+            rebroadcast_of(tick, &fed),
             tick.reoffered.len(),
-            tick.lost.len()
+            tick.lost.len(),
+            reoffers_owed.len()
         );
-        tick
+        r
     };
     let control = run(false);
     let owed = run(true);
     TableRow {
         id: "owed_beside_k6",
-        peak: owed.peak,
-        control: Some(control.peak),
+        load: owed.load(),
+        control: Some(control.load()),
     }
 }
 
 /// Row `held_release_owed`: audit 2509's own test
 /// (`audit_owed_losses_beside_a_held_release_stay_under_the_bound`, its
 /// "Tests to run"), setup and premises word for word; its final assert is
-/// the row's criterion.
+/// the row's criterion, over the tick and the calls after it until nothing
+/// is due.
 fn row_held_release_owed() -> TableRow {
-    fn run(losses_owed: bool) -> SeqCall {
+    fn run(losses_owed: bool) -> (Load, usize) {
         let (mut node, clock) = full_board(Some(P1));
         clock.advance(1_000);
         // A burst on LoRa: from the third announce on they are held.
@@ -1644,15 +1843,28 @@ fn row_held_release_owed() -> TableRow {
         let mut want = via_p1.clone();
         want.sort();
         assert_eq!(lost, want, "every loss is reported exactly once");
-        tick
+        let load = Load {
+            peak: after.iter().map(|c| c.peak).fold(tick.peak, usize::max),
+            calls: 1 + after.len(),
+        };
+        println!(
+            "CALL_TRANSIENT row=held_release_owed losses_owed={losses_owed} peak={} calls={} \
+             tick_peak={} lost={} other={}",
+            load.peak,
+            load.calls,
+            tick.peak,
+            tick.lost.len(),
+            tick.other_announces
+        );
+        (load, tick.lost.len())
     }
-    let control = run(false);
-    let owed = run(true);
-    assert_eq!(control.lost.len(), 0, "premise: the control owes nothing");
+    let (control, control_lost) = run(false);
+    let (owed, _) = run(true);
+    assert_eq!(control_lost, 0, "premise: the control owes nothing");
     TableRow {
         id: "held_release_owed",
-        peak: owed.peak,
-        control: Some(control.peak),
+        load: owed,
+        control: Some(control),
     }
 }
 
@@ -1692,10 +1904,13 @@ fn pend_a_link_to_its_last_timeout(node: &mut Board, clock: &StepClock) -> u64 {
 /// Row `node_event_owed_4_4`: a link's last establishment timeout in the
 /// same tick as owed re-offers and owed losses (audit 2509 condition 1
 /// computed 8508 B for it; this row measures it). The control paid the
-/// owed work before the tick.
+/// owed work before the tick. Named for its figures at bb96d8db7, 4 owed
+/// re-offers and 4 owed losses beside the link event; the row asks only
+/// that the tick pays at least one of each, and that every owed loss
+/// arrives before nothing is due.
 fn row_node_event_owed_4_4() -> TableRow {
-    let run = |owed: bool| -> SeqCall {
-        let (mut node, clock, _, _) = mixed_board();
+    let run = |owed: bool| -> Drained {
+        let (mut node, clock, via_p1, _) = mixed_board();
         let closes_at = pend_a_link_to_its_last_timeout(&mut node, &clock);
         tracker_reset();
         let mut before = owe_reoffer_and_losses(&mut node);
@@ -1704,16 +1919,19 @@ fn row_node_event_owed_4_4() -> TableRow {
         }
         clock_to(&clock, closes_at);
         tracker_reset();
-        let tick = seq_call(|| node.handle_timeout());
+        let r = tick_until_idle(&mut node, &clock);
+        let tick = r.tick();
         assert_eq!(
             tick.links_closed, 1,
             "premise node_event_owed_4_4 owed={owed}: the link timed out in the tick"
         );
         if owed {
-            assert_eq!(
-                (tick.reoffered.len(), tick.lost.len()),
-                (REOFFER_CHUNK, OWED_CALL_EVENTS - REOFFER_CHUNK),
-                "premise node_event_owed_4_4: 4 owed re-offers and 4 owed losses in the tick"
+            assert!(
+                !tick.reoffered.is_empty() && !tick.lost.is_empty(),
+                "premise node_event_owed_4_4: the tick paid {} owed re-offers and {} owed \
+                 losses, not at least one of each",
+                tick.reoffered.len(),
+                tick.lost.len()
             );
         } else {
             assert!(
@@ -1721,75 +1939,100 @@ fn row_node_event_owed_4_4() -> TableRow {
                 "premise: the control owes nothing"
             );
         }
+        let mut lost: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+        lost.extend(r.lost());
+        assert_each_once(
+            &format!("node_event_owed_4_4 owed={owed}: PathLost"),
+            &lost,
+            &via_p1,
+        );
+        let mut reoffered: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
+        reoffered.extend(r.reoffered());
+        assert_none_twice(
+            &format!("node_event_owed_4_4 owed={owed}: re-offer"),
+            &reoffered,
+        );
+        let load = r.load();
         println!(
-            "CALL_TRANSIENT row=node_event_owed_4_4 owed={owed} peak={} links_closed={} \
-             reoffered={} lost={} events={}",
+            "CALL_TRANSIENT row=node_event_owed_4_4 owed={owed} peak={} calls={} tick_peak={} \
+             links_closed={} reoffered={} lost={} events={}",
+            load.peak,
+            load.calls,
             tick.peak,
             tick.links_closed,
             tick.reoffered.len(),
             tick.lost.len(),
             tick.events
         );
-        tick
+        r
     };
     let control = run(false);
     let owed = run(true);
     TableRow {
         id: "node_event_owed_4_4",
-        peak: owed.peak,
-        control: Some(control.peak),
+        load: owed.load(),
+        control: Some(control.load()),
     }
 }
 
-/// Row `expiry_32`: all 32 paths of a full board expire in one tick.
+/// Row `expiry_32`: all 32 paths of a full board due to expire in one
+/// tick.
 fn row_expiry_32() -> TableRow {
     let (mut node, clock) = full_board(None);
-    let last = node
-        .path_table_entries()
-        .iter()
-        .map(|e| e.expires_ms)
-        .max()
-        .expect("a path");
+    let entries = node.path_table_entries();
+    let all: Vec<Hash> = entries.iter().map(|e| e.hash).collect();
+    let last = entries.iter().map(|e| e.expires_ms).max().expect("a path");
     clock_to(&clock, last + 1);
+    assert_paths_expire("expiry_32", &node, &clock, &all);
     tracker_reset();
-    let tick = seq_call(|| node.handle_timeout());
-    assert_eq!(
-        tick.lost.len(),
-        PATH_CAP,
-        "premise expiry_32: every path expired in the tick"
+    let run = tick_until_idle(&mut node, &clock);
+    let tick = run.tick();
+    assert!(
+        !tick.lost.is_empty(),
+        "premise expiry_32: the tick expired no path"
     );
+    assert_each_once("expiry_32: PathLost", &run.lost(), &all);
+    let load = run.load();
     println!(
-        "CALL_TRANSIENT row=expiry_32 peak={} lost={} events={}",
+        "CALL_TRANSIENT row=expiry_32 peak={} calls={} tick_peak={} lost={} events={}",
+        load.peak,
+        load.calls,
         tick.peak,
         tick.lost.len(),
         tick.events
     );
     TableRow {
         id: "expiry_32",
-        peak: tick.peak,
+        load,
         control: None,
     }
 }
 
-/// Row `expiry_beside_owed`: P1 is lost just before the first path would
-/// expire, and the tick in which the 16 serial paths expire still owes its
+/// Rows `expiry_beside_owed` (`n` = 16) and `expiry_4_beside_owed`
+/// (`n` = 4): P1 is lost just before the first path would expire, and the
+/// tick in which the `n` earliest serial paths expire still owes its
 /// reports. The control paid them before the paths expired.
-fn row_expiry_beside_owed() -> TableRow {
-    let run = |owed: bool| -> SeqCall {
+///
+/// The tick pays as many owed `PathLost` reports as the expiries leave
+/// room for under `OWED_CALL_EVENTS`; the row asserts that count apart from
+/// the expiries. For `expiry_beside_owed` it is 0 today: the 16 expiries
+/// take all the room, so that row measures owed work deferred, not paid.
+/// `expiry_4_beside_owed` leaves the room of four, so expiries and owed
+/// losses both fire in its tick.
+fn row_expiry_beside_owed(id: &'static str, n: usize) -> TableRow {
+    let run = |owed: bool| -> Drained {
         let (mut node, clock, via_p1, _) = mixed_board();
         let entries = node.path_table_entries();
         let first = entries.iter().map(|e| e.expires_ms).min().expect("a path");
-        let serial: Vec<Hash> = entries
+        let mut serial: Vec<(u64, Hash)> = entries
             .iter()
             .filter(|e| e.interface_index == SERIAL)
-            .map(|e| e.hash)
+            .map(|e| (e.expires_ms, e.hash))
             .collect();
-        let last_serial = entries
-            .iter()
-            .filter(|e| e.interface_index == SERIAL)
-            .map(|e| e.expires_ms)
-            .max()
-            .expect("a serial path");
+        serial.sort();
+        assert!(serial.len() >= n, "premise {id}: {n} serial paths");
+        let expiring: Vec<Hash> = serial[..n].iter().map(|(_, h)| *h).collect();
+        let tick_at = serial[n - 1].0 + 1;
         clock_to(&clock, first - 1_000);
         tracker_reset();
         let mut before = vec![seq_call(|| {
@@ -1798,44 +2041,91 @@ fn row_expiry_beside_owed() -> TableRow {
         if !owed {
             due_ticks(&mut node, &clock, &mut before);
         }
-        let owed_losses = via_p1.len() - before.iter().map(|c| c.lost.len()).sum::<usize>();
+        let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+        let owed_losses = via_p1.len() - lost_before.len();
         assert_eq!(
             owed_losses > 0,
             owed,
-            "premise expiry_beside_owed owed={owed}: losses owed: {owed_losses}"
+            "premise {id} owed={owed}: losses owed: {owed_losses}"
         );
-        clock_to(&clock, last_serial + 1);
+        clock_to(&clock, tick_at);
+        assert_paths_expire(id, &node, &clock, &expiring);
+        assert!(
+            serial.get(n).is_none_or(|(at, _)| *at >= clock.now_ms()),
+            "premise {id}: only the {n} earliest serial paths are due to expire"
+        );
         tracker_reset();
-        let tick = seq_call(|| node.handle_timeout());
-        let expired = tick.lost.iter().filter(|h| serial.contains(h)).count();
+        let r = tick_until_idle(&mut node, &clock);
+        let tick = r.tick();
+        let expired = tick.lost.iter().filter(|h| expiring.contains(h)).count();
+        let owed_paid = tick.lost.iter().filter(|h| via_p1.contains(h)).count();
+        assert!(
+            expired > 0,
+            "premise {id} owed={owed}: the tick expired no path"
+        );
         assert_eq!(
-            expired,
-            serial.len(),
-            "premise expiry_beside_owed: every serial path expired in the tick"
+            owed_paid,
+            owed_losses.min(OWED_CALL_EVENTS.saturating_sub(expired)),
+            "{id} owed={owed}: the tick pays the owed reports its {expired} expiries leave \
+             room for"
         );
+        if owed && n < OWED_CALL_EVENTS {
+            assert!(
+                owed_paid > 0,
+                "premise {id}: expiries and owed losses fire in the same tick"
+            );
+        }
+        let mut lost = lost_before.clone();
+        lost.extend(r.lost());
+        let mut want = via_p1.clone();
+        want.extend(expiring.iter().copied());
+        assert_each_once(&format!("{id} owed={owed}: PathLost"), &lost, &want);
+        let load = r.load();
         println!(
-            "CALL_TRANSIENT row=expiry_beside_owed owed={owed} owed_losses_at_entry={owed_losses} \
-             peak={} lost={} events={}",
-            tick.peak,
-            tick.lost.len(),
-            tick.events
+            "CALL_TRANSIENT row={id} owed={owed} owed_losses_at_entry={owed_losses} peak={} \
+             calls={} tick_peak={} expired={expired} owed_paid={owed_paid} events={}",
+            load.peak, load.calls, tick.peak, tick.events
         );
-        tick
+        r
     };
     let control = run(false);
     let owed = run(true);
     TableRow {
-        id: "expiry_beside_owed",
-        peak: owed.peak,
-        control: Some(control.peak),
+        id,
+        load: owed.load(),
+        control: Some(control.load()),
     }
 }
 
-/// LV-1006 order A, the heap table: the heap rise of ONE `handle_timeout`
-/// for each mixture of due sources, each row asserting as premises which
-/// sources fired in the measured call. Pure rows are judged against
-/// `CALL_TRANSIENT_BYTES`, mixed rows against the same tick without the
-/// owed work; the failing rows must be exactly the register's.
+/// Row `everything` (the oversight's binding 2 on 2513): the tick of
+/// [`everything_due_at_once`] and the calls after it, judged against
+/// `CALL_TRANSIENT_BYTES`.
+fn row_everything() -> TableRow {
+    let e = everything_due_at_once();
+    let load = Load {
+        peak: e.calls.iter().map(|c| c.peak).max().unwrap_or(0),
+        calls: e.calls.len(),
+    };
+    println!(
+        "CALL_TRANSIENT row=everything peak={} calls={} tick_peak={} events={}",
+        load.peak, load.calls, e.calls[0].peak, e.calls[0].events
+    );
+    TableRow {
+        id: "everything",
+        load,
+        control: None,
+    }
+}
+
+/// LV-1006 order A, the heap table: for each mixture of due sources, the
+/// heap rise of the measured `handle_timeout` and of every call after it
+/// until nothing is due, judged by the largest of them. Each row asserts as
+/// premises that the whole burst is due when the measured call begins and
+/// that each source meant to fire pays in it, and after the drive that
+/// every fed rebroadcast and every expected `PathLost` went out. Pure rows
+/// are judged against `CALL_TRANSIENT_BYTES`, mixed rows against the same
+/// sequence without the owed work; the failing rows must be exactly the
+/// register's.
 #[test]
 fn heap_of_one_tick_per_mixture_of_due_sources() {
     let _instrument = take_instrument();
@@ -1847,7 +2137,9 @@ fn heap_of_one_tick_per_mixture_of_due_sources() {
         row_held_release_owed(),
         row_node_event_owed_4_4(),
         row_expiry_32(),
-        row_expiry_beside_owed(),
+        row_expiry_beside_owed("expiry_beside_owed", 16),
+        row_expiry_beside_owed("expiry_4_beside_owed", 4),
+        row_everything(),
     ];
     let mut failing = Vec::new();
     for row in &rows {
@@ -2080,11 +2372,15 @@ fn pending(e: &Everything, source: &str, calls: &[SeqCall]) -> Vec<Hash> {
             .copied()
             .filter(|h| !others.contains(h))
             .collect(),
+        // The relearned destination stands in `expiring` as well; its one
+        // report is the expiry's, so it is not counted as progress of the
+        // owed losses (audit 2511 finding 3: otherwise its expiry passed
+        // for a paid owed report).
         "owed_losses" => e
             .owed_losses
             .iter()
             .copied()
-            .filter(|h| !lost.contains(h))
+            .filter(|h| *h != e.relearned && !lost.contains(h))
             .collect(),
         _ => e
             .expected_reoffers
@@ -2099,8 +2395,9 @@ fn pending(e: &Everything, source: &str, calls: &[SeqCall]) -> Vec<Hash> {
 /// everything due at once, every source drains within N calls, every
 /// `PathLost` arrives exactly once, the re-offers are exactly the expected
 /// set, and every source makes progress in every window of
-/// `PROGRESS_WINDOW` calls. Each of (a) to (e) that fails is a register
-/// line of its own.
+/// `PROGRESS_WINDOW` calls. Each of (a) to (d) that fails is a register
+/// line of its own; (e), that every source owes work when the tick begins,
+/// is a hard premise and panics instead.
 #[test]
 fn every_source_drains_and_progresses_when_everything_is_due() {
     let _instrument = take_instrument();
@@ -2120,9 +2417,6 @@ fn every_source_drains_and_progresses_when_everything_is_due() {
         e.lost_before.len(),
         e.owed_losses.contains(&e.relearned),
     );
-    if at_entry[3] == 0 {
-        failing.push("progress_e owed_reoffers_at_entry=0".to_owned());
-    }
     assert!(
         at_entry.iter().all(|n| *n > 0),
         "premise: every source owes work when the tick begins: {at_entry:?}"
@@ -2276,13 +2570,29 @@ fn stream_beside_owed_work() -> Vec<String> {
     tracker_reset();
     let before = owe_reoffer_and_losses(&mut node);
     let mut calls: Vec<SeqCall> = Vec::new();
+    let mut fed_all = Vec::new();
     for round in 0..STREAM_ROUNDS {
         let fed = feed_at_one_instant(&mut node, &clock, STREAM_PER_CALL);
         clock.advance(PATHFINDER_RW_MS);
+        let row = format!("stream round {round}");
+        assert_rebroadcasts_due(&row, &node, &clock, &fed);
         let tick = seq_call(|| node.handle_timeout());
-        assert_rebroadcast_in(&format!("stream round {round}"), &tick, &fed);
+        assert!(
+            rebroadcast_of(&tick, &fed) > 0,
+            "premise {row}: the call paid no relay rebroadcast"
+        );
+        fed_all.extend(fed);
         calls.push(tick);
     }
+    // After the stream, the node driven until nothing is due: every fed
+    // rebroadcast and every owed loss went out, each loss once.
+    let mut tail = Vec::new();
+    due_ticks(&mut node, &clock, &mut tail);
+    let all: Vec<SeqCall> = calls.iter().cloned().chain(tail).collect();
+    assert_all_rebroadcast("stream", &all, &fed_all);
+    let mut lost: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+    lost.extend(all.iter().flat_map(|c| c.lost.clone()));
+    assert_each_once("stream: PathLost", &lost, &via_p1);
     let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
     let losses_owed_after = |n: usize| {
         let lost: Vec<Hash> = calls[..n].iter().flat_map(|c| c.lost.clone()).collect();
