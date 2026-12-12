@@ -1196,8 +1196,8 @@ no-printf-grep-pipes:
 # What it buys: on 2026-09-23 commit 82425837 added an #[ignore]d reference arm
 # to rnsd_interop behind a `just fast` gate, which ran no census at all; the
 # land gate found it an hour in, with 30 commits queued behind it, and the
-# author had had no way to see it. The two counts agree unit for unit today,
-# 48 across 9 units.
+# author had had no way to see it. The figures both censuses check are the
+# ones pinned in scripts/ignored-counts.txt.
 #
 # One way it can differ from the binary count, stated here and in the script's
 # header: a cfg-gated test. `#[cfg(feature = "x")] #[test] #[ignore]` is a line
