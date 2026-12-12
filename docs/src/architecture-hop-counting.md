@@ -187,7 +187,7 @@ Recorded 2026-07-10 against `reference/Reticulum` as vendored.
 | Healing, no path | `:737` | `transport.rs:9864` | matches |
 | Healing, local client link (`taken_hops == 0`) | `:744` | `transport.rs:10190` | matches — **fixed 2026-07-10 (D1, commit `74ac655`); was absent** |
 | Healing, destination direct | `:753` | `transport.rs:9872` | matches |
-| Healing, initiator direct (`taken_hops == 1`) | `:775` | `transport.rs:8239` | matches |
+| Healing, initiator direct (`taken_hops == 1`) | `:775` | `transport.rs:14692` | matches |
 
 ### The deliberate deviation, and its cost
 
