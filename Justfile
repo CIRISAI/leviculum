@@ -1202,8 +1202,9 @@ no-printf-grep-pipes:
 # One way it can differ from the binary count, stated here and in the script's
 # header: a cfg-gated test. `#[cfg(feature = "x")] #[test] #[ignore]` is a line
 # of source either way, so this counts it always and the binary census counts
-# it only when that cfg is on. Where they disagree the binary one is right and
-# the pin follows it. Accepted: the case this gate is for is the ordinary one.
+# it only when that cfg is on. No pin resolves that: a pin set to the binary
+# census leaves this recipe red. The remedy for a default-off feature is a file
+# with its own inner `#![cfg(feature = "...")]`, which both censuses leave out.
 # The exception it does follow (order 2500, LV-1517): a FILE whose own inner
 # `#![cfg(feature = "...")]` names a feature the default workspace build
 # leaves off is not counted, since the binary census never sees it either.

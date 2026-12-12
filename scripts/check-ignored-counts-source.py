@@ -39,13 +39,14 @@ THE ONE WAY IT CAN DIFFER FROM THE BINARY COUNT
 A cfg-gated test. `#[cfg(feature = "x")] #[test] #[ignore]` is one line of
 source either way, so this script always counts it; the binary census counts
 it only when the feature is on in the build it inspects. The same holds for
-`#[cfg(target_os = ...)]` and for a whole `#[cfg(...)] mod tests`. When the two
-disagree for that reason the binary census in `just standard` is right and this
-one is not, and the pin file follows the binary census. That is accepted:
-this gate exists to catch the ordinary case -- a test gaining an #[ignore] --
-minutes after it is written rather than an hour into the land gate, and the
-workspace had no cfg-gated ignored test until order 2500 (checked 2026-09-23,
-the two censuses agreed unit for unit).
+`#[cfg(target_os = ...)]` and for a whole `#[cfg(...)] mod tests`. There is
+no pin that resolves such a disagreement: a pin set to the binary census
+leaves this gate (`check-ignored-source`) red, and a pin set to this count
+leaves the binary census in `just standard` red. The remedy for a test behind
+a default-off feature is to move it into a file that carries its own inner
+`#![cfg(feature = "...")]`, which both censuses leave out (next paragraph).
+The workspace had no cfg-gated ignored test until order 2500 (checked
+2026-09-23, the two censuses agreed unit for unit).
 
 One form of it this script does follow: a FILE whose own inner attribute
 `#![cfg(feature = "x")]` stands at the start of a line, for a feature of its
@@ -329,8 +330,11 @@ message, or the #[ignore] comes off and the test rides its suite.
 `python3 scripts/check-ignored-counts.py` in `just standard` asks the built
 test binaries the same question and prints the fuller guidance. This gate is
 that one moved forward to the push, counted from the sources so it needs no
-build; where the two disagree, the binary census is the one the pin follows
-(see this script's header -- a cfg-gated test is the way it can happen).
+build. Where the two disagree over an ignored test behind an OUTER
+`#[cfg(feature = "...")]`, no pin satisfies both: a pin set to the binary
+census leaves this gate red. For a feature the default build leaves off, move
+the test into a file with its own inner `#![cfg(feature = "...")]`, which both
+censuses leave out (see this script's header).
 """
 
 
