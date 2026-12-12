@@ -1,7 +1,7 @@
 //! Opening an admission: one device's single-use token in the mailbox's
 //! store and the join code that carries it. `loquax mailbox admit` on a
 //! computer and "Link a device" on a phone that holds the mailbox (1264)
-//! both call [`open`], so the code a phone shows is the code a computer
+//! both call [`open()`], so the code a phone shows is the code a computer
 //! prints: the same `lqxh1` body, the same token, the same life
 //! (`home_token_hours`, [`super::token_ttl_secs`]), the rendezvous list of
 //! 1196 behind it.

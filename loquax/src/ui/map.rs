@@ -258,7 +258,7 @@ pub const LOW_BATTERY: u8 = 20;
 
 /// The low battery's glyph after a pin's name in the terminal, a battery
 /// on its side's outline; `!` in ASCII. A pixel screen draws a battery
-/// ([`crate::screenmap::draw_pins`]).
+/// (`crate::screenmap::draw_pins`).
 pub const BATTERY_GLYPH: char = '▯';
 
 impl MapPin {

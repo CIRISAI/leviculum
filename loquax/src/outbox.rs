@@ -175,7 +175,7 @@ pub enum Command {
     /// as a hub the client heard itself would be.
     HomeHub { hub: crate::ui::hubs::HeardHub },
     /// On a client: the rooms a hub named when the home asked it (1643,
-    /// [`crate::home::hub_rooms`]), pulled with the hub's entry; reported
+    /// `crate::home::hub_rooms`), pulled with the hub's entry; reported
     /// as [`OutboxEvent::HubRooms`].
     HomeHubRooms { hub: [u8; 16], rooms: Vec<String> },
     /// On a client: a name the home node heard a peer announce, pulled from

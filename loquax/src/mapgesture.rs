@@ -2,7 +2,7 @@
 //! a wheel step or a pinch keeps the ground DRAWN under the pointer,
 //! through the view's own [`Blend`], wherever the view is blended. One
 //! definition for every frontend — the phone and the window through
-//! [`crate::mapframe`], which re-exports it, and the terminal
+//! `crate::mapframe`, which re-exports it, and the terminal
 //! ([`crate::ui::map`]), which carries no `screenmap` (audit of 1818,
 //! condition 8: its wheel zoomed about the Mercator point, 99 px off the
 //! drawn one at 32 N 6 W z4). `no_std` with `alloc`, as the core is.

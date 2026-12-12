@@ -7,7 +7,7 @@
 //! Every rule here is a pure function over a peer's fixes in fix-time
 //! order ([`TrackFix`], the compact copy of a [`Fix`] the model keeps per
 //! peer), the time window the reader chose ([`TrackWindow`]) and the
-//! clock; the drawing is the frontends' ([`crate::screenmap`] for a pixel
+//! clock; the drawing is the frontends' (`crate::screenmap` for a pixel
 //! screen, [`cells`] for the terminal). So the thresholds are tested
 //! here, without a map.
 //!

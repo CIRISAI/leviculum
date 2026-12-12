@@ -7,7 +7,7 @@
 //!
 //! Everything here is a pure function of the view, the regions and the
 //! pins, so the terminal ([`cells`]), the window and the phone
-//! ([`crate::screenmap::draw_radar`]) draw one radar. Without an own
+//! (`crate::screenmap::draw_radar`) draw one radar. Without an own
 //! position the radar centres on the newest peer and says so
 //! ([`Radar::note`]).
 

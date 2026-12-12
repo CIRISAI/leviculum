@@ -25,7 +25,7 @@
 //! (`loquax_m9::glyphs`, ab_glyph's rasteriser), since cosmic-text needs
 //! `std`; everything but the shaping (the runs, the rule, the masks, the
 //! halos and the paint) is this module's, `no_std` with `alloc` under the
-//! `mapnames` feature, the cosmic-text [`Typesetter`] under `screenmap`.
+//! `mapnames` feature, the cosmic-text `Typesetter` under `screenmap`.
 
 use alloc::string::String;
 #[cfg(feature = "screenmap")]
@@ -332,7 +332,7 @@ type SetKey = (String, u32, usize, bool);
 /// What the label pass asks of a font (1565): a name's size shaped and
 /// its coverage drawn, at `size` pixels with `pad` pixels around, slanted
 /// with `italic`. The window and the phone shape with cosmic-text
-/// ([`Typesetter`]); the M9, which has no `std`, lays its glyphs out
+/// (`Typesetter`); the M9, which has no `std`, lays its glyphs out
 /// itself (`loquax_m9::glyphs`). Both set Fira Sans
 /// ([`FIRA_SANS_REGULAR`]), so the picture is one picture.
 pub trait Shaper {

@@ -15,7 +15,7 @@
 //! ([`leviculum_map::outline`]).
 //!
 //! The directory changes while the messenger runs: the autoload
-//! ([`crate::mapload`], 1089) adds regions and evicts old ones. [`Maps`] is
+//! (`crate::mapload`, 1089) adds regions and evicts old ones. [`Maps`] is
 //! the handle every painter and the shell share; a change bumps its epoch,
 //! and a painter that sees a new epoch reads the directory again before its
 //! next paint. Every region that reaches into a view is drawn, each into its
@@ -61,7 +61,7 @@ use leviculum_ui::theme::{Theme, ThemeFlag};
 
 /// The cores this process may run on, read once (1473, 1442 addenda 7
 /// and 8): the map's tile painters ([`crate::tiles::TileCache`]) and the
-/// region loader ([`crate::mapload`]) each run this many threads, without
+/// region loader (`crate::mapload`) each run this many threads, without
 /// a cap of their own and without halving it, so one number says how wide
 /// the map works on every host, and a host with more cores uses them.
 pub fn cores() -> usize {
@@ -750,7 +750,7 @@ impl Painter {
     /// picture and [`labels`](Self::labels) gives each zone's clock in
     /// place of the names. The tile cache's painters never get it: the
     /// window and the phone stroke the borders over the composed frame
-    /// ([`crate::screenmap::draw_time_zones`]), so no cached tile holds
+    /// (`crate::screenmap::draw_time_zones`), so no cached tile holds
     /// them.
     pub fn set_time_zones(&mut self, unix: Option<i64>) {
         self.time_zones = unix;
