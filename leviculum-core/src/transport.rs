@@ -4189,9 +4189,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// the path existed and was removed.
     pub fn expire_path(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
         if self.storage.remove_path(dest_hash).is_some() {
-            self.events.push(TransportEvent::PathLost {
-                destination_hash: *dest_hash,
-            });
+            // The one report of this loss, an owed one goes with it
+            // (LV-1006, `report_path_lost`).
+            self.report_path_lost(*dest_hash);
             true
         } else {
             false
@@ -13532,9 +13532,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     fn expire_paths(&mut self, now: u64) {
         let expired = self.storage.expire_paths(now);
         for hash in expired {
-            self.events.push(TransportEvent::PathLost {
-                destination_hash: hash,
-            });
+            // The one report of this loss, an owed one goes with it
+            // (LV-1006, `report_path_lost`).
+            self.report_path_lost(hash);
         }
     }
 
@@ -14538,7 +14538,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// `later`'s order, after what was owed before, and
     /// [`Self::next_deadline`] asks for those calls at once. `now` are the
     /// paths the caller reports in its own call; an owed report of one of
-    /// them or of `later` is dropped, so each loss is reported once.
+    /// them or of `later` is dropped, so each loss is reported once. Every
+    /// site that reports a loss directly calls it, with an empty `later`
+    /// when it owes nothing, so a destination learned again and lost again
+    /// before its owed report drains is reported once (2518).
     pub fn owe_path_lost(
         &mut self,
         now: &[[u8; TRUNCATED_HASHBYTES]],
@@ -14581,6 +14584,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         if self.rare_tables.as_ref().is_some_and(|r| r.is_empty()) {
             self.rare_tables = None;
         }
+    }
+
+    /// Report the loss of `destination_hash`, whose path is already
+    /// removed, in this call: this report is the one of this loss, so an
+    /// owed report of an earlier loss of the same destination, learned
+    /// again since, is dropped in the same step (LV-1006, 2518). Without
+    /// that, the owed report went out too once the path was gone again
+    /// (`drive_owed_path_lost` skips only while the path stands).
+    fn report_path_lost(&mut self, destination_hash: [u8; TRUNCATED_HASHBYTES]) {
+        self.owe_path_lost(&[destination_hash], Vec::new());
+        self.events
+            .push(TransportEvent::PathLost { destination_hash });
     }
 
     /// Drop the re-offer still owed to `peer` on `interface_index`, whose
@@ -38828,6 +38843,66 @@ mod tests {
             let calls = drain(&mut transport);
             let sizes: Vec<usize> = calls.iter().map(Vec::len).collect();
             assert_eq!(sizes, alloc::vec![PATH_LOST_CHUNK, 2]);
+        }
+
+        /// A path for `n` that expires `expires_ms` from the clock's now.
+        fn path(transport: &mut Transport<MockClock, MemoryStorage>, n: u8, expires_ms: u64) {
+            let now = transport.clock.now_ms();
+            transport.insert_path(
+                h(n),
+                PathEntry {
+                    hops: 2,
+                    expires_ms: now + expires_ms,
+                    interface_index: 0,
+                    random_blobs: Vec::new(),
+                    next_hop: None,
+                    via_peer: None,
+                },
+            );
+        }
+
+        fn reports(transport: &mut Transport<MockClock, MemoryStorage>) -> Vec<u8> {
+            transport
+                .drain_events()
+                .filter_map(|e| match e {
+                    TransportEvent::PathLost { destination_hash } => Some(destination_hash[0]),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// 2518: a destination whose loss is owed is learned again and its
+        /// path is force-expired (`expire_path`) before the debt drains:
+        /// the direct report is the one report, the owed one is dropped.
+        #[test]
+        fn a_forced_expiry_of_a_relearned_owed_loss_reports_it_once() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1), h(2)]);
+            path(&mut transport, 1, 3_600_000);
+            assert!(transport.expire_path(&h(1)));
+            assert_eq!(reports(&mut transport), alloc::vec![1], "the direct report");
+            assert_eq!(
+                drain(&mut transport).concat(),
+                alloc::vec![2],
+                "the owed report of 1 is gone, 2 is still owed"
+            );
+        }
+
+        /// 2518: as above, the relearned path runs out (`expire_paths`)
+        /// before the debt drains: one report.
+        #[test]
+        fn a_path_expiry_of_a_relearned_owed_loss_reports_it_once() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1), h(2)]);
+            path(&mut transport, 1, 1_000);
+            let later = transport.clock.now_ms() + 2_000;
+            transport.expire_paths(later);
+            assert_eq!(reports(&mut transport), alloc::vec![1], "the direct report");
+            assert_eq!(
+                drain(&mut transport).concat(),
+                alloc::vec![2],
+                "the owed report of 1 is gone, 2 is still owed"
+            );
         }
 
         #[test]

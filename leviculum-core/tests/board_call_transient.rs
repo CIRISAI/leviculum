@@ -944,6 +944,134 @@ fn peer_back_up_between_partial_peer_lost_calls() {
     assert_eq!(node.path_count(), 1, "only the re-learned path stands");
 }
 
+/// How a destination whose loss is still owed, learned again, loses its
+/// path a second time and is reported directly (LV-1006, 2518).
+#[derive(Clone, Copy)]
+enum DirectLoss {
+    /// Learned again through `P1`, which is lost again.
+    PeerLost,
+    /// Learned again on the serial port, which goes down.
+    InterfaceDown,
+    /// Learned again on the serial port, whose shared instance goes away.
+    SharedInstanceGone,
+}
+
+/// The reports of `relearned` over a peer loss whose `PathLost` is partly
+/// owed, a relearning of one owed destination, its direct loss by `how`
+/// before the debt drains, and the drain. The direct report is the one
+/// report of `relearned` (its owed one is dropped with it), so each loss
+/// is reported once. Returns (reports of `relearned`, every report, the
+/// first loss's order).
+fn owed_then_relearned_then_lost_directly(how: DirectLoss) -> (usize, Vec<Hash>, Vec<Hash>) {
+    let (mut node, clock) = make_board();
+    let mut dests = Vec::new();
+    for _ in 0..PATH_CAP {
+        let mut dest = fresh_destination();
+        let raw = relayed_announce_of(&mut dest, clock.now_ms());
+        drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+        dests.push(dest);
+        clock.advance(500);
+    }
+    drain_ladders(&mut node, &clock);
+    assert_eq!(node.path_count(), PATH_CAP, "premise: the table is full");
+    clock.advance(1_000);
+    let order: Vec<Hash> = node.path_table_entries().iter().map(|e| e.hash).collect();
+
+    let first = seq_call(|| node.handle_interface_peer_lost(InterfaceId(BLE), P1));
+    assert_eq!(
+        first.lost.len(),
+        PATH_LOST_CHUNK,
+        "premise: the first call is partial"
+    );
+    let relearned = *order.last().expect("a path");
+    assert!(
+        !first.lost.contains(&relearned),
+        "premise: its report is owed"
+    );
+    let dest = dests
+        .iter_mut()
+        .find(|d| *d.hash().as_bytes() == relearned)
+        .expect("the destination of the path");
+    let raw = relayed_announce_of(dest, clock.now_ms());
+    match how {
+        DirectLoss::PeerLost => {
+            drop(node.handle_interface_peer_up(InterfaceId(BLE), P1));
+            drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+        }
+        DirectLoss::InterfaceDown | DirectLoss::SharedInstanceGone => {
+            drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+        }
+    }
+    assert!(
+        node.path_table_entries()
+            .iter()
+            .any(|e| e.hash == relearned),
+        "premise: the path was learned again"
+    );
+
+    let second = seq_call(|| match how {
+        DirectLoss::PeerLost => node.handle_interface_peer_lost(InterfaceId(BLE), P1),
+        DirectLoss::InterfaceDown => node.handle_interface_down(InterfaceId(SERIAL)),
+        DirectLoss::SharedInstanceGone => {
+            node.handle_shared_instance_disconnected(InterfaceId(SERIAL))
+        }
+    });
+    assert_eq!(
+        second.lost,
+        vec![relearned],
+        "premise: the second loss is reported directly, in its own call"
+    );
+    let mut calls = vec![first, second];
+    due_ticks(&mut node, &clock, &mut calls);
+    let lost: Vec<Hash> = calls.iter().flat_map(|c| c.lost.clone()).collect();
+    let reports = lost.iter().filter(|h| **h == relearned).count();
+    (reports, lost, order)
+}
+
+fn assert_each_loss_once(how: DirectLoss, what: &str) {
+    let _instrument = take_instrument();
+    let (reports, lost, order) = owed_then_relearned_then_lost_directly(how);
+    println!(
+        "DIRECT_LOSS via={what} relearned_reports={reports} reported={}",
+        lost.len()
+    );
+    assert_eq!(
+        reports, 1,
+        "{what}: the destination lost twice is reported once, by the direct report; \
+         the owed report of its first loss must not follow it"
+    );
+    for h in &order {
+        assert_eq!(
+            lost.iter().filter(|l| *l == h).count(),
+            1,
+            "{what}: every other loss is reported once"
+        );
+    }
+}
+
+/// LV-1006 (2518): an owed loss, learned again through the same peer, and
+/// that peer lost again before the debt drains. The peer-lost call reports
+/// the second loss directly and drops the owed report in the same step
+/// (`owe_path_lost`'s `now` list): one report.
+#[test]
+fn peer_lost_again_after_relearning_an_owed_loss_reports_it_once() {
+    assert_each_loss_once(DirectLoss::PeerLost, "peer_lost");
+}
+
+/// LV-1006 (2518): as above, the destination learned again on the serial
+/// port, which then goes down: the interface-down report is the one report.
+#[test]
+fn interface_down_after_relearning_an_owed_loss_reports_it_once() {
+    assert_each_loss_once(DirectLoss::InterfaceDown, "interface_down");
+}
+
+/// LV-1006 (2518): as above, the serial port's shared instance goes away:
+/// its report is the one report.
+#[test]
+fn shared_instance_gone_after_relearning_an_owed_loss_reports_it_once() {
+    assert_each_loss_once(DirectLoss::SharedInstanceGone, "shared_instance_gone");
+}
+
 /// Reviewer note on LV-1006 (E121): peer `P2` owes a re-offer of several
 /// chunks, and peer `P1`, through which some of the owed destinations run,
 /// is lost between two of them. Its paths are gone, so the re-offer skips

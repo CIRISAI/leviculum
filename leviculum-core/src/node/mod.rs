@@ -3394,6 +3394,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             targeted = targeted,
         );
 
+        // These reports are the ones of these losses: an owed report of an
+        // earlier loss of one of them goes with them (LV-1006).
+        self.transport.owe_path_lost(&lost_paths, Vec::new());
         for hash in &lost_paths {
             self.events.push(NodeEvent::PathLost {
                 destination_hash: crate::destination::DestinationHash::new(*hash),
@@ -3506,6 +3509,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             self.transport.iface_name(iface_idx),
             lost_paths.len()
         );
+        // As on an interface teardown: these reports are the ones of these
+        // losses, an owed report of an earlier loss goes with them (LV-1006).
+        self.transport.owe_path_lost(&lost_paths, Vec::new());
         for hash in &lost_paths {
             self.events.push(NodeEvent::PathLost {
                 destination_hash: crate::destination::DestinationHash::new(*hash),

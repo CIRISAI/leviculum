@@ -11,4 +11,3 @@ held_release_owed peak=9656 control=2232 LV-1006
 node_event_owed_4_4 peak=8508 control=992 LV-1006
 expiry_32 peak=18560 LV-1006
 everything peak=23920 LV-1006
-progress_b:doubled path_lost=1 relearned_reports=2 LV-1006
