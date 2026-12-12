@@ -69,15 +69,25 @@ struct HomeNode {
 impl HomeNode {
     /// Wait for `needle` in the daemon's log, for at most `secs`.
     async fn wait_for(&self, needle: &str, secs: u64) {
+        assert!(
+            self.seen_within(needle, secs).await,
+            "no {needle:?} in the home node's log within {secs} s:\n{}",
+            self.log()
+        );
+    }
+
+    /// Whether `needle` turns up in the daemon's log within `secs`: the
+    /// wait of [`HomeNode::wait_for`] without its assert, for a caller that
+    /// records the wait before it asserts (LV-1527).
+    async fn seen_within(&self, needle: &str, secs: u64) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
         while !self.log().contains(needle) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "no {needle:?} in the home node's log within {secs} s:\n{}",
-                self.log()
-            );
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        true
     }
 
     /// Wait for the end of `message`'s direct leg to a recipient nobody
@@ -779,6 +789,16 @@ async fn fetch(mesh: &Mesh, node: &HomeNode, client: &std::path::Path) -> Sent {
 
 /// Wait until `peer` received a message with `body`: every copy it holds.
 async fn received_by(peer: &PythonPeer, body: &str, secs: u64, node: &HomeNode) {
+    assert!(
+        received_within(peer, body, secs).await,
+        "the recipient never got {body:?}:\n{}",
+        node.log()
+    );
+}
+
+/// Whether `peer` received a message with `body` within `secs`: the wait of
+/// [`received_by`] without its assert (LV-1527).
+async fn received_within(peer: &PythonPeer, body: &str, secs: u64) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     let content = hex::encode(body);
     while !peer
@@ -786,12 +806,87 @@ async fn received_by(peer: &PythonPeer, body: &str, secs: u64, node: &HomeNode) 
         .iter()
         .any(|m| m.get("content").and_then(|v| v.as_str()) == Some(content.as_str()))
     {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the recipient never got {body:?}:\n{}",
-            node.log()
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    true
+}
+
+/// One line to the process's real standard error. libtest captures what
+/// `print!` and `eprint!` write in a passing test and drops it; a direct
+/// write on the handle is not captured, so the line reaches the land gate's
+/// and the nightly's log also when the test passes (LV-1527).
+fn record(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// `LV1527_LOAD` for `test` at `at`: the host's load averages from
+/// `/proc/loadavg`, `-` where the host has none.
+fn record_load(test: &str, at: &str) {
+    let loadavg = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let mut fields = loadavg.split_whitespace();
+    let mut next = || fields.next().unwrap_or("-").to_string();
+    let (load1, load5, load15) = (next(), next(), next());
+    record(&format!(
+        "LV1527_LOAD test={test} at={at} load1={load1} load5={load5} load15={load15}"
+    ));
+}
+
+/// One timed leg of a wall-clock bound test (LV-1527). It writes its
+/// `LV1527_LEG` line once: at [`Leg::end`] when the leg is done, or at the
+/// first [`Leg::holds`] that is false, before the caller's assert fires,
+/// with the time waited so far.
+struct Leg {
+    test: &'static str,
+    leg: u8,
+    name: &'static str,
+    bound: Duration,
+    started: std::time::Instant,
+    recorded: bool,
+}
+
+impl Leg {
+    fn start(test: &'static str, leg: u8, name: &'static str, bound: Duration) -> Self {
+        Self {
+            test,
+            leg,
+            name,
+            bound,
+            started: std::time::Instant::now(),
+            recorded: false,
+        }
+    }
+
+    fn record(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        record(&format!(
+            "LV1527_LEG test={} leg={} name={} ms={} bound_ms={}",
+            self.test,
+            self.leg,
+            self.name,
+            self.started.elapsed().as_millis(),
+            self.bound.as_millis()
+        ));
+    }
+
+    /// `ok`, with the leg's line and the host's load at the end written
+    /// first when it is false: the test ends at the caller's assert.
+    fn holds(&mut self, ok: bool) -> bool {
+        if !ok {
+            self.record();
+            record_load(self.test, "end");
+        }
+        ok
+    }
+
+    fn end(mut self) {
+        self.record();
     }
 }
 
@@ -1807,6 +1902,11 @@ async fn a_message_to_a_recipient_never_heard_fails_its_propagated_leg_at_once()
 /// recipient, back as a stock Python client, collects the message from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_node() {
+    // LV-1527: the test is bound by the wall clock (about 64 s green); each
+    // leg and the host's load are written to the real standard error, also
+    // when it passes, so a red in a gate's log can be read against them.
+    const TEST: &str = "costly_local_node";
+    record_load(TEST, "start");
     let recipient_peer = PythonPeer::start();
     let mut mesh = Mesh::start(recipient_peer.rns_port).await;
     let pn = lnpnd_node::PropagationNode::start(&mesh.instance, 13).await;
@@ -1860,15 +1960,27 @@ async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_no
 
     // The direct leg finds nobody and is given up within its answer bound
     // (1328: a stock leg ran six minutes and more).
-    node.wait_for(
-        &format!("HOME outbox direct unanswered message={message_id}"),
-        90,
-    )
-    .await;
-    node.wait_for(&format!("HOME outbox propagated message={message_id}"), 10)
-        .await;
+    let direct = format!("HOME outbox direct unanswered message={message_id}");
+    let mut leg = Leg::start(TEST, 1, "direct_given_up", Duration::from_secs(90));
+    let seen = node.seen_within(&direct, 90).await;
+    assert!(
+        leg.holds(seen),
+        "no {direct:?} in the home node's log within 90 s:\n{}",
+        node.log()
+    );
+    leg.end();
+    let propagated = format!("HOME outbox propagated message={message_id}");
+    let mut leg = Leg::start(TEST, 2, "propagated", Duration::from_secs(10));
+    let seen = node.seen_within(&propagated, 10).await;
+    assert!(
+        leg.holds(seen),
+        "no {propagated:?} in the home node's log within 10 s:\n{}",
+        node.log()
+    );
+    leg.end();
     // Positive: the node takes it. Negative: the home never reports the
     // propagated leg failed.
+    let mut leg = Leg::start(TEST, 3, "node_takes_it", Duration::from_secs(120));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let mut seen = Vec::new();
     loop {
@@ -1876,9 +1988,9 @@ async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_no
             seen.push(format!("{event:?}"));
         }
         assert!(
-            !node.log().contains(&format!(
+            leg.holds(!node.log().contains(&format!(
                 "HOME outbox propagated failed message={message_id}"
-            )),
+            ))),
             "the propagated leg failed; node events {seen:?}\nhome node:\n{}",
             node.log()
         );
@@ -1889,12 +2001,13 @@ async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_no
             break;
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
+            leg.holds(tokio::time::Instant::now() < deadline),
             "the node never took the message; node events {seen:?}\nhome node:\n{}",
             node.log()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    leg.end();
     while let Ok(event) = pn.events.try_recv() {
         seen.push(format!("{event:?}"));
     }
@@ -1921,19 +2034,28 @@ async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_no
         started.get("delivery_hash").and_then(|v| v.as_str()),
         Some(recipient_address.as_str())
     );
+    let mut leg = Leg::start(TEST, 4, "recipient_hears_node", Duration::from_secs(30));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while let Err(error) = recipient_peer.try_rpc(
         "lxmf_set_propagation_node",
         serde_json::json!({ "dest_hash": pn_hash }),
     ) {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            leg.holds(tokio::time::Instant::now() < deadline),
             "the recipient never heard the propagation node: {error}"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    leg.end();
     recipient_peer.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
-    received_by(&recipient_peer, body, 60, &node).await;
+    let mut leg = Leg::start(TEST, 5, "recipient_gets_it", Duration::from_secs(60));
+    let got = received_within(&recipient_peer, body, 60).await;
+    assert!(
+        leg.holds(got),
+        "the recipient never got {body:?}:\n{}",
+        node.log()
+    );
+    leg.end();
     let collected: Vec<_> = recipient_peer
         .received()
         .into_iter()
@@ -1945,6 +2067,7 @@ async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_no
     drop(node);
     drop(pn);
     mesh.daemon.stop().await.expect("stop the Rust daemon");
+    record_load(TEST, "end");
 }
 
 /// 1409: the home asks its lnpnd what became of a message it propagated,
