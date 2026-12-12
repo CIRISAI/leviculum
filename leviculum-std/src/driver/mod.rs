@@ -7621,7 +7621,8 @@ mod tests {
 
     /// The core-lock measurement of the loop head (LV-1454); compiled only
     /// with the `lock-probe` feature, so a normal `cargo test` never runs it.
-    #[cfg(feature = "lock-probe")]
+    /// The gate is the file's own `#![cfg]`, which the source census of
+    /// ignored tests reads (scripts/check-ignored-counts-source.py).
     mod lock_probe_bench;
 
     /// The descriptor of a connectable I2P section, at the lowest stamp cost

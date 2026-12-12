@@ -6,8 +6,10 @@
 //! and read the `LOCK_PROBE` lines:
 //!
 //! ```text
-//! cargo test -p leviculum-std --release --features lock-probe --lib \
-//!     lock_probe_bench -- --nocapture --test-threads=1
+//! cargo test -p leviculum-std --release --features lock-probe --lib -- \
+//!     --ignored --exact \
+//!     driver::tests::lock_probe_bench::head_lock_span_under_steady_packet_input \
+//!     --nocapture --test-threads=1
 //! ```
 //!
 //! Each run builds a fresh transport node, fills its announce table with
@@ -17,6 +19,8 @@
 //! `FEED_SECS` seconds through the interface's incoming channel. The DATA
 //! packets go to a destination the node has no path for, so the core drops
 //! each after its checks; the stream is the same on every run.
+
+#![cfg(feature = "lock-probe")]
 
 use super::*;
 use crate::driver::lock_probe;
@@ -81,7 +85,7 @@ fn assert_alone(label: &str, started: usize) {
         live == 1 && now_started == started,
         "{label}: {live} event loops live and {} started during the run; \
          their lock samples mix with this one's. Run the bench alone: \
-         `--lib lock_probe_bench -- --test-threads=1`",
+         `--lib lock_probe_bench -- --ignored --test-threads=1`",
         now_started - started
     );
 }
@@ -203,7 +207,12 @@ async fn run(label: &str, announces: usize, spin_ns: usize) {
 /// The measurement: 1000 and 5000 cached announces, then the positive
 /// control (a busy-wait of `CONTROL_SPIN_NS` inside the head's lock at 1000)
 /// which must move the head's span by about that much.
+///
+/// Ignored: the bench refuses its samples while any other event loop runs in
+/// the process, so a parallel lib run would be red by construction. It is a
+/// measurement run by hand, alone, with the command in the ignore reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measurement, run alone: cargo test -p leviculum-std --release --features lock-probe --lib -- --ignored --exact driver::tests::lock_probe_bench::head_lock_span_under_steady_packet_input --nocapture --test-threads=1"]
 async fn head_lock_span_under_steady_packet_input() {
     run("a1000", 1_000, 0).await;
     run("a5000", 5_000, 0).await;

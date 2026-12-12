@@ -44,8 +44,19 @@ disagree for that reason the binary census in `just standard` is right and this
 one is not, and the pin file follows the binary census. That is accepted:
 this gate exists to catch the ordinary case -- a test gaining an #[ignore] --
 minutes after it is written rather than an hour into the land gate, and the
-workspace has no cfg-gated ignored test today (checked 2026-09-23, the two
-censuses agree unit for unit).
+workspace had no cfg-gated ignored test until order 2500 (checked 2026-09-23,
+the two censuses agreed unit for unit).
+
+One form of it this script does follow: a FILE whose own inner attribute
+`#![cfg(feature = "x")]` stands at the start of a line, for a feature of its
+package that the default-features workspace build does not switch on (the
+same `enabled_features` arithmetic as for targets below). That file is never
+compiled into the unit the binary census inspects, so its ignored tests are
+not counted. Order 2500, LV-1517: the lock-probe bench
+(`leviculum-std/src/driver/tests/lock_probe_bench.rs`) is ignored so a
+parallel `--features lock-probe` lib run stays green, and it lives in such a
+file. A gated test that should count belongs behind an outer `#[cfg]`, which
+this script does not read.
 
 A whole TARGET behind `required-features` is the same disagreement one level
 up, and that one this script does follow: the binary census builds
@@ -93,6 +104,7 @@ selector_for = _BINARY.selector_for
 IGNORE_ATTR = re.compile(r"^\s*#\[\s*ignore\b")
 DOC_LINE = re.compile(r"^\s*//[/!](.*)$")
 FENCE = re.compile(r"^\s*(?P<ticks>`{3,})(?P<info>.*)$")
+FILE_FEATURE_CFG = re.compile(r'^#!\[\s*cfg\(\s*feature\s*=\s*"(?P<feature>[^"]+)"\s*\)\s*\]')
 
 
 def cargo_metadata() -> dict:
@@ -152,16 +164,21 @@ def enabled_features(meta: dict) -> dict[str, set[str]]:
     return enabled
 
 
-def targets() -> tuple[list[tuple[Path, Path, bool, str]], dict[Path, str]]:
-    """(module root, src_path, is-crate-root, selector) per target, and the
-    package directory each doc-test unit belongs to. A target the default
-    workspace build does not link carries the selector SKIPPED."""
+def targets() -> tuple[
+    list[tuple[Path, Path, bool, str]], dict[Path, str], dict[Path, set[str]]
+]:
+    """(module root, src_path, is-crate-root, selector) per target, the
+    package directory each doc-test unit belongs to, and the features the
+    default workspace build switches on per package directory. A target the
+    default workspace build does not link carries the selector SKIPPED."""
     meta = cargo_metadata()
     enabled = enabled_features(meta)
     units: list[tuple[Path, Path, bool, str]] = []
     doc_units: dict[Path, str] = {}
+    pkg_features: dict[Path, set[str]] = {}
     for pkg in meta["packages"]:
         pkg_dir = Path(pkg["manifest_path"]).parent
+        pkg_features[pkg_dir] = enabled[pkg["name"]]
         for target in pkg["targets"]:
             if "custom-build" in target["kind"]:
                 continue
@@ -178,7 +195,24 @@ def targets() -> tuple[list[tuple[Path, Path, bool, str]], dict[Path, str]]:
             is_lib = "lib" in target["kind"] or "proc-macro" in target["kind"]
             if is_lib and target.get("doctest", True):
                 doc_units[pkg_dir] = f"-p {pkg['name']} --doc"
-    return units, doc_units
+    return units, doc_units, pkg_features
+
+
+def file_compiled_out(text: str, path: Path, pkg_features: dict[Path, set[str]]) -> bool:
+    """True if the file's own `#![cfg(feature = "x")]` names a feature of its
+    package that the default workspace build leaves off."""
+    pkg_dir = max(
+        (d for d in pkg_features if d in path.parents),
+        key=lambda d: len(d.parts),
+        default=None,
+    )
+    if pkg_dir is None:
+        return False
+    for line in text.splitlines():
+        m = FILE_FEATURE_CFG.match(line)
+        if m and m.group("feature") not in pkg_features[pkg_dir]:
+            return True
+    return False
 
 
 def owner(path: Path, units: list[tuple[Path, Path, bool, str]]) -> str | None:
@@ -225,7 +259,7 @@ def count_file(text: str) -> tuple[int, int]:
 
 def census() -> tuple[dict[str, int], list[Path]]:
     """The source count per unit, and the ignored tests it could not place."""
-    units, doc_units = targets()
+    units, doc_units, pkg_features = targets()
 
     files: set[Path] = set()
     for root, src, _, _ in units:
@@ -238,8 +272,11 @@ def census() -> tuple[dict[str, int], list[Path]]:
     for path in sorted(files):
         if not path.is_file():
             continue
-        attrs, fences = count_file(path.read_text(errors="replace"))
+        text = path.read_text(errors="replace")
+        attrs, fences = count_file(text)
         if not attrs and not fences:
+            continue
+        if file_compiled_out(text, path, pkg_features):
             continue
         selector = owner(path, units)
         if selector is None:
