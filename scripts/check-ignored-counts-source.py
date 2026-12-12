@@ -55,8 +55,12 @@ compiled into the unit the binary census inspects, so its ignored tests are
 not counted. Order 2500, LV-1517: the lock-probe bench
 (`leviculum-std/src/driver/tests/lock_probe_bench.rs`) is ignored so a
 parallel `--features lock-probe` lib run stays green, and it lives in such a
-file. A gated test that should count belongs behind an outer `#[cfg]`, which
-this script does not read.
+file. An ignored test behind a feature the default workspace build leaves off
+belongs in a file that carries its own inner `#![cfg(feature = "...")]`, as
+that bench does. Behind an OUTER `#[cfg(feature = "...")]`, which this script
+does not read, it is counted here and not by the binary census: the two
+censuses then disagree and no pin satisfies both gates. `--selftest` runs this
+rule over fixtures (LV-1517).
 
 A whole TARGET behind `required-features` is the same disagreement one level
 up, and that one this script does follow: the binary census builds
@@ -76,6 +80,7 @@ unit, sent the land gate on dcb99b75 red on the pin.
 Usage:
     python3 scripts/check-ignored-counts-source.py           # the gate
     python3 scripts/check-ignored-counts-source.py --print   # the census
+    python3 scripts/check-ignored-counts-source.py --selftest  # the positive control
 """
 
 from __future__ import annotations
@@ -83,8 +88,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -257,9 +264,15 @@ def count_file(text: str) -> tuple[int, int]:
     return attrs, fences
 
 
-def census() -> tuple[dict[str, int], list[Path]]:
-    """The source count per unit, and the ignored tests it could not place."""
-    units, doc_units, pkg_features = targets()
+Layout = tuple[
+    list[tuple[Path, Path, bool, str]], dict[Path, str], dict[Path, set[str]]
+]
+
+
+def census(layout: Layout | None = None) -> tuple[dict[str, int], list[Path]]:
+    """The source count per unit, and the ignored tests it could not place.
+    `layout` is what `targets()` returns; the selftest hands in a fixture's."""
+    units, doc_units, pkg_features = layout if layout is not None else targets()
 
     files: set[Path] = set()
     for root, src, _, _ in units:
@@ -321,7 +334,75 @@ build; where the two disagree, the binary census is the one the pin follows
 """
 
 
+# The fixture crate for `--selftest`: one lib, whose default build switches on
+# `on` and leaves `off` off. Each case is one module file with one #[ignore]d
+# test, and whether the census counts it is the verdict under test.
+SELFTEST_TEST = "#[test]\n#[ignore]\nfn t() {}\n"
+SELFTEST_CASES: dict[str, tuple[str, bool]] = {
+    # name: (file text, counted?)
+    "inner cfg on a default-off feature": (
+        '#![cfg(feature = "off")]\n' + SELFTEST_TEST,
+        False,
+    ),
+    "inner cfg on a default-on feature": (
+        '#![cfg(feature = "on")]\n' + SELFTEST_TEST,
+        True,
+    ),
+    "no inner cfg": (SELFTEST_TEST, True),
+    "outer cfg on a default-off feature": (
+        '#[cfg(feature = "off")]\n' + SELFTEST_TEST,
+        True,
+    ),
+    "inner cfg quoted in a //! comment": (
+        '//! #![cfg(feature = "off")]\n//!#![cfg(feature = "off")]\n' + SELFTEST_TEST,
+        True,
+    ),
+}
+
+
+def selftest() -> int:
+    """Run `file_compiled_out` and its use in `census()` over fixtures."""
+    failures: list[str] = []
+    tmp = Path(tempfile.mkdtemp(prefix="ignored-source-selftest-")).resolve()
+    pkg = tmp / "fixture"
+    src = pkg / "src"
+    src.mkdir(parents=True)
+    (src / "lib.rs").write_text("")
+    selector = "-p fixture --lib"
+    layout: Layout = (
+        [(src, src / "lib.rs", True, selector)],
+        {pkg: "-p fixture --doc"},
+        {pkg: {"default", "on"}},
+    )
+    for i, (name, (text, counted)) in enumerate(SELFTEST_CASES.items()):
+        for old in src.glob("case*.rs"):
+            old.unlink()
+        (src / f"case{i}.rs").write_text(text)
+        found = census(layout)[0].get(selector, 0)
+        if found != (1 if counted else 0):
+            want = "counted" if counted else "not counted"
+            failures.append(f"{name}: census found {found}, the test should be {want}")
+
+    outside = tmp / "elsewhere" / "x.rs"
+    if file_compiled_out(SELFTEST_CASES["inner cfg on a default-off feature"][0], outside, layout[2]):
+        failures.append("a path outside every package: file_compiled_out returned True")
+
+    for failure in failures:
+        print(f"[ignored-source] selftest: {failure}", file=sys.stderr)
+    if failures:
+        print(f"[ignored-source] selftest: fixtures kept at {tmp}", file=sys.stderr)
+        return 1
+    shutil.rmtree(tmp)
+    print(
+        f"[ignored-source] selftest: {len(SELFTEST_CASES)} census cases and the "
+        "outside-every-package case behave"
+    )
+    return 0
+
+
 def main() -> int:
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
     counts, unattributed = census()
     pins = read_pins()
 

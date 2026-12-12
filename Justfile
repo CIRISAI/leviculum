@@ -1204,8 +1204,13 @@ no-printf-grep-pipes:
 # of source either way, so this counts it always and the binary census counts
 # it only when that cfg is on. Where they disagree the binary one is right and
 # the pin follows it. Accepted: the case this gate is for is the ordinary one.
+# The exception it does follow (order 2500, LV-1517): a FILE whose own inner
+# `#![cfg(feature = "...")]` names a feature the default workspace build
+# leaves off is not counted, since the binary census never sees it either.
+# `--selftest` runs that rule over fixtures first.
 [doc('Count #[ignore] in the sources against the pinned census')]
 check-ignored-source:
+    @python3 scripts/check-ignored-counts-source.py --selftest
     @python3 scripts/check-ignored-counts-source.py
 
 # Codeberg #301: `just --list` is the first thing a stranger reads, and until
