@@ -37,7 +37,7 @@ use embassy_time::{Duration, Instant, Timer};
 
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::ifac::IfacConfig;
-use leviculum_core::node::{NodeCoreBuilder, NodeEvent};
+use leviculum_core::node::NodeCoreBuilder;
 use leviculum_core::traits::Interface;
 use leviculum_core::transport::dispatch_actions;
 use leviculum_core::InterfaceId;
@@ -1410,14 +1410,14 @@ async fn main(spawner: Spawner) {
                         leviculum_firmware::thread_watch::set_phase(
                             leviculum_firmware::thread_watch::Phase::BlePeerCore,
                         );
+                        // The table shrink, not the PathLost events: one call
+                        // reports at most PATH_LOST_CHUNK losses and owes the
+                        // rest to the timer arm (LV-1006).
+                        let paths_before = node.path_count();
                         let output = node.handle_interface_peer_lost(InterfaceId(2), peer);
                         info!(
                             "BLE peer lost, {} paths culled",
-                            output
-                                .events
-                                .iter()
-                                .filter(|e| matches!(e, NodeEvent::PathLost { .. }))
-                                .count()
+                            paths_before.saturating_sub(node.path_count())
                         );
                         ("ble-peer-lost", output)
                     }
