@@ -41,7 +41,7 @@ use outbound::BuildEpochs;
 pub use outbound::OutboundEntry;
 use propagation_runtime::PropagationRuntime;
 pub use propagation_runtime::{
-    PropagationClientConfig, PropagationClientState, PropagationPathAttempts,
+    PropagationClientConfig, PropagationClientState, PropagationPathAttempts, PropagationStage,
     PropagationSyncResult, PropagationSyncStatus,
 };
 
@@ -381,6 +381,30 @@ pub enum RouterEvent {
     InboundStampPending(InboundStampRequest),
     PropagationStampPending(PropagationStampRequest),
     PropagationSyncState(PropagationSyncStatus),
+    /// One step of a propagation round failed: the cause, as data, where it
+    /// was a `debug!` line before (LV-1412).
+    ///
+    /// The contract: a `PropagationError` is followed in the SAME output by
+    /// the end of the round, `PropagationSyncState` with
+    /// [`PropagationClientState::TransferFailed`]. The error carries the
+    /// cause (the stage), the round end carries the end. An app gives one
+    /// report per round: the end is the report, the cause refines its words.
+    /// A round can also end without an error before it (a link that closes
+    /// under the round), so an app never waits for this event to report.
+    ///
+    /// What bounds the number of these events is the oracle's property (v),
+    /// that under a lasting fault the reporting ends; a step that broke it
+    /// for a stage would fill the callers' unbounded buffers (lntd's note
+    /// channel, lnpnd's event sender, loquax's outbox queue; LV-1069), and
+    /// no buffer bound is built for them here.
+    ///
+    /// `error` is the router's own error rather than its text: an app can
+    /// match on it, and [`RouterError`] is `Display` for the one that only
+    /// shows it.
+    PropagationError {
+        stage: PropagationStage,
+        error: RouterError,
+    },
     PropagationSyncComplete(PropagationSyncResult),
     PersistenceRequested,
 }

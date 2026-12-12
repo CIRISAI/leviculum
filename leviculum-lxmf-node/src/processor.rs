@@ -722,6 +722,15 @@ impl LxmfHelperProcessor {
                 self.emitter
                     .error(&format!("sync_failed_state_{:#x}", status.state as u8));
             }
+            // The cause of a failed round (LV-1412). The router follows it
+            // with the round end in the same output, and that round end is
+            // the step's verdict above (`sync_failed_state_0xf2`), which the
+            // driver retries on; so this arm neither emits `lxmf_error` nor
+            // ends the wait. A diagnostic naming the stage, no event name
+            // (see the comment below).
+            RouterEvent::PropagationError { stage, error } => self.emitter.log(format!(
+                "[lxmf-node] propagation error stage={stage:?}: {error}"
+            )),
             // The rest are diagnostics. Python's helper reports nothing for
             // any of them, and adding events the driver does not know would
             // be a second protocol rather than the same one — a delivery that
@@ -1524,7 +1533,7 @@ mod tests {
 
     use leviculum_core::node::NodeCoreBuilder;
     use leviculum_lxmf::router::{
-        PropagationClientState, PropagationSyncResult, PropagationSyncStatus,
+        PropagationClientState, PropagationStage, PropagationSyncResult, PropagationSyncStatus,
     };
     use leviculum_std::driver::{StdClock, StdStorage};
 
@@ -1876,6 +1885,78 @@ mod tests {
             events[0].starts_with("EVENT lxmf_error detail=sync_timeout t="),
             "{}",
             events[0]
+        );
+    }
+
+    fn drain_all(lines_rx: &std::sync::mpsc::Receiver<Out>) -> (Vec<String>, Vec<String>) {
+        let mut events = Vec::new();
+        let mut logs = Vec::new();
+        for line in std::iter::from_fn(|| lines_rx.try_recv().ok()) {
+            match line {
+                Out::Event(line) => events.push(line),
+                Out::Log(line) => logs.push(line),
+                Out::Telemetry(_) => {}
+            }
+        }
+        (events, logs)
+    }
+
+    /// LV-1412: a propagation error and the round end that follows it (the
+    /// router's contract on `RouterEvent::PropagationError`) give the driver
+    /// ONE verdict, the round end's `sync_failed_state_0xf2` it retries on
+    /// (`periculum/src/executor.rs`, `lxmf_sync_verdict`), and the cause as a
+    /// diagnostic line naming the stage. Once per stage.
+    #[test]
+    fn a_propagation_error_names_its_stage_and_the_round_end_stays_the_verdict() {
+        for stage in [
+            PropagationStage::Connect,
+            PropagationStage::Identify,
+            PropagationStage::GetRequest,
+            PropagationStage::Acknowledge,
+        ] {
+            let (processor, lines_rx) = helper("propagation-error-test");
+            processor.expect_sync(u64::MAX);
+            processor.report(RouterEvent::PropagationError {
+                stage,
+                error: RouterError::PropagationNodeUnavailable,
+            });
+            processor.report(sync_state(PropagationClientState::TransferFailed));
+            let (events, logs) = drain_all(&lines_rx);
+            assert_eq!(events.len(), 1, "{stage:?}: {events:?}");
+            assert!(
+                events[0].starts_with("EVENT lxmf_error detail=sync_failed_state_0xf2 t="),
+                "{stage:?}: {}",
+                events[0]
+            );
+            let cause = format!(
+                "[lxmf-node] propagation error stage={stage:?}: no propagation node selected"
+            );
+            assert_eq!(
+                logs.iter().filter(|line| **line == cause).count(),
+                1,
+                "{logs:?}"
+            );
+        }
+    }
+
+    /// LV-1412 control: a round that ends without an error before it (the
+    /// `LinkClosed` path) is reported exactly as before, and no cause line
+    /// is made up for it.
+    #[test]
+    fn a_round_end_without_a_propagation_error_is_reported_as_before() {
+        let (processor, lines_rx) = helper("round-end-only-test");
+        processor.expect_sync(u64::MAX);
+        processor.report(sync_state(PropagationClientState::TransferFailed));
+        let (events, logs) = drain_all(&lines_rx);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].starts_with("EVENT lxmf_error detail=sync_failed_state_0xf2 t="),
+            "{}",
+            events[0]
+        );
+        assert!(
+            !logs.iter().any(|line| line.contains("propagation error")),
+            "{logs:?}"
         );
     }
 

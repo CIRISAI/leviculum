@@ -1811,6 +1811,22 @@ where
     Ok(false)
 }
 
+/// Where on the propagation client's path an error happened, as
+/// [`RouterEvent::PropagationError`] names it. The stages are the sites the
+/// LV-1412 oracle forces (`propagation_error_oracle.rs`); a later step that
+/// reports an error at another site adds its stage here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropagationStage {
+    /// Opening the link to the propagation node.
+    Connect,
+    /// Identifying ourselves on the link that came up.
+    Identify,
+    /// Asking the node for the messages it holds for us.
+    GetRequest,
+    /// Telling the node which messages we now hold.
+    Acknowledge,
+}
+
 #[cfg(test)]
 #[path = "propagation_runtime_tests.rs"]
 mod tests;
