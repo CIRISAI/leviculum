@@ -22454,51 +22454,183 @@ mod tests {
             }
         }
 
+        /// The announces among `actions` for `dest`, on any interface:
+        /// a dropped announce must leave none behind.
+        fn announce_actions_for(actions: &[Action], dest: &[u8; TRUNCATED_HASHBYTES]) -> usize {
+            actions
+                .iter()
+                .filter(|action| {
+                    let data = match action {
+                        Action::SendPacket { data, .. } | Action::Broadcast { data, .. } => data,
+                    };
+                    Packet::unpack(data).is_ok_and(|p| {
+                        p.flags.packet_type == PacketType::Announce && p.destination_hash == *dest
+                    })
+                })
+                .count()
+        }
+
+        /// The `ANN_TX_SUPPRESSED` line the drop logs for `dest`; the
+        /// reason is a tracing field only, no `TransportEvent` carries it.
+        #[cfg(feature = "tracing")]
+        fn suppressed_line<'a>(logs: &'a str, dest: &[u8; TRUNCATED_HASHBYTES]) -> &'a str {
+            let dst_hex = std::format!("{}", HexShort(dest));
+            logs.lines()
+                .find(|l| l.contains("ANN_TX_SUPPRESSED") && l.contains(&dst_hex))
+                .unwrap_or_else(|| panic!("no ANN_TX_SUPPRESSED for {dst_hex}; logs:\n{logs}"))
+        }
+
+        /// LV-1555: a relayed announce due for rebroadcast meets a capped
+        /// interface in holdoff whose queue is full. The product path
+        /// (`process_incoming` → `poll` → `broadcast_announce_with_caps`)
+        /// drops it there: the queue keeps its length and its
+        /// destinations, the drop logs `reason=queue_full`, and nothing
+        /// goes out for it. The queue is filled by the same path.
         #[test]
-        fn test_announce_queue_max_size() {
-            extern crate alloc;
-            // Exceed max_queued_announces → oldest dropped.
+        fn a_full_cap_queue_drops_a_relayed_announce() {
             let mut transport = make_transport_enabled();
-            let max_queued = transport.config.max_queued_announces;
-            let _idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
-
-            transport.register_interface_bitrate(0, 1000);
-
-            // Set holdoff far in the future so all announces get queued
-            let cap = transport.interface_announce_caps.get_mut(&0).unwrap();
-            cap.allowed_at_ms = transport.clock.now_ms() + 1_000_000;
-
-            // Fill queue to max
-            for i in 0..max_queued {
-                cap.queue.push_back(QueuedAnnounce {
-                    raw: alloc::vec![i as u8; 50],
-                    dst: [0u8; TRUNCATED_HASHBYTES],
-                    hops: 1,
-                    queued_at_ms: transport.clock.now_ms() + i as u64,
-                    emitted: 0,
-                    peer: None,
-                });
+            let idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+            transport.register_interface_bitrate(idx0, 1200);
+            transport.config.max_queued_announces = 3;
+            if let Some(cap) = transport.interface_announce_caps.get_mut(&idx0) {
+                cap.allowed_at_ms = TEST_TIME_MS + 10_000_000;
             }
-            assert_eq!(cap.queue.len(), max_queued);
+            let wait = transport.announce_jitter_max_ms() + 100;
 
-            // One more should not grow the queue (broadcast_announce_with_caps checks len)
-            // We test the queue boundary directly
-            let cap = transport.interface_announce_caps.get_mut(&0).unwrap();
-            if cap.queue.len() < max_queued {
-                cap.queue.push_back(QueuedAnnounce {
-                    raw: alloc::vec![0xFF; 50],
-                    dst: [0u8; TRUNCATED_HASHBYTES],
-                    hops: 1,
-                    queued_at_ms: transport.clock.now_ms(),
-                    emitted: 0,
-                    peer: None,
-                });
+            // Three relayed announces fill the queue through the product path.
+            // A second apart: under the ingress burst threshold, so none
+            // is held back as a burst.
+            let mut queued = Vec::new();
+            for _ in 0..3 {
+                let (raw, dest) = make_announce_raw(1, PacketContext::None);
+                transport.process_incoming(idx0, &raw).unwrap();
+                queued.push(dest);
+                transport.clock.advance(1_000);
             }
-            assert_eq!(
-                cap.queue.len(),
-                max_queued,
-                "queue should not grow beyond max"
+            transport.clock.advance(wait);
+            transport.poll();
+            transport.drain_actions();
+            transport.drain_events();
+            let held: Vec<[u8; TRUNCATED_HASHBYTES]> = transport.interface_announce_caps[&idx0]
+                .queue
+                .iter()
+                .map(|e| e.dst)
+                .collect();
+            assert_eq!(held.len(), 3, "premise: the queue is full");
+            for dest in &queued {
+                assert!(held.contains(dest), "premise: {} queued", HexShort(dest));
+            }
+
+            // The fourth is due for rebroadcast while the queue is full.
+            let (raw, dest) = make_announce_raw(1, PacketContext::None);
+            transport.process_incoming(idx0, &raw).unwrap();
+            transport.clock.advance(wait);
+            #[cfg(feature = "tracing")]
+            let ((), logs) = crate::test_log_capture::with_captured_logs(|| transport.poll());
+            #[cfg(not(feature = "tracing"))]
+            transport.poll();
+            let actions = transport.drain_actions();
+
+            let queue = &transport.interface_announce_caps[&idx0].queue;
+            assert_eq!(queue.len(), 3, "a full queue does not grow");
+            assert!(
+                queue.iter().all(|e| e.dst != dest),
+                "the dropped announce holds no slot"
             );
+            assert_eq!(
+                announce_actions_for(&actions, &dest),
+                0,
+                "nothing is sent for the dropped announce"
+            );
+            #[cfg(feature = "tracing")]
+            {
+                let line = suppressed_line(&logs, &dest);
+                assert!(line.contains("queue_full"), "drop reason: {line}");
+                assert!(line.contains("suppressed=true"), "drop marker: {line}");
+            }
+        }
+
+        /// LV-1555, the twin in `drive_pending_reoffers`: a peer comes up
+        /// on a capped interface in holdoff whose queue is full; the owed
+        /// re-offer of a stored announce is dropped there. The queue keeps
+        /// its length, the drop logs `reason=queue_full`, nothing goes
+        /// out for it, and the call counts it neither sent nor queued.
+        #[test]
+        fn a_full_cap_queue_drops_an_owed_reoffer() {
+            const PEER: [u8; TRUNCATED_HASHBYTES] = [0x22; TRUNCATED_HASHBYTES];
+            let mut transport = make_transport_enabled();
+            let idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+
+            // A stored announce with a live path, learned before the cap.
+            let (raw, dest) = make_announce_raw(1, PacketContext::None);
+            transport.process_incoming(idx0, &raw).unwrap();
+            // Its relay ladder runs out uncapped, so no rebroadcast of it
+            // is pending once the cap is on.
+            for _ in 0..12 {
+                transport.clock.advance(10_000);
+                transport.poll();
+            }
+            transport.drain_actions();
+            transport.drain_events();
+            assert!(
+                transport.storage.get_announce(&dest).is_none(),
+                "premise: the relay ladder has retired"
+            );
+            assert!(
+                transport.storage.get_announce_cache(&dest).is_some(),
+                "premise: the announce is cached"
+            );
+
+            // The cap in holdoff with a full queue of other destinations,
+            // filled through the relay path like the twin above.
+            transport.register_interface_bitrate(idx0, 1200);
+            transport.config.max_queued_announces = 2;
+            if let Some(cap) = transport.interface_announce_caps.get_mut(&idx0) {
+                cap.allowed_at_ms = TEST_TIME_MS + 10_000_000;
+            }
+            for _ in 0..2 {
+                let (raw, _) = make_announce_raw(1, PacketContext::None);
+                transport.process_incoming(idx0, &raw).unwrap();
+                transport.clock.advance(1_000);
+            }
+            transport
+                .clock
+                .advance(transport.announce_jitter_max_ms() + 100);
+            transport.poll();
+            transport.drain_actions();
+            transport.drain_events();
+            let queue = &transport.interface_announce_caps[&idx0].queue;
+            assert_eq!(queue.len(), 2, "premise: the queue is full");
+            assert!(
+                queue.iter().all(|e| e.dst != dest),
+                "premise: the re-offered destination holds no slot"
+            );
+
+            #[cfg(feature = "tracing")]
+            let (sent, logs) = crate::test_log_capture::with_captured_logs(|| {
+                transport.reoffer_stored_announces_to_peer(idx0, &PEER)
+            });
+            #[cfg(not(feature = "tracing"))]
+            let sent = transport.reoffer_stored_announces_to_peer(idx0, &PEER);
+            let actions = transport.drain_actions();
+
+            assert_eq!(sent, 0, "a dropped re-offer is neither sent nor queued");
+            let queue = &transport.interface_announce_caps[&idx0].queue;
+            assert_eq!(queue.len(), 2, "a full queue does not grow");
+            assert!(
+                queue.iter().all(|e| e.dst != dest),
+                "the dropped re-offer holds no slot"
+            );
+            assert_eq!(
+                announce_actions_for(&actions, &dest),
+                0,
+                "nothing is sent for the dropped re-offer"
+            );
+            #[cfg(feature = "tracing")]
+            {
+                let line = suppressed_line(&logs, &dest);
+                assert!(line.contains("queue_full"), "drop reason: {line}");
+            }
         }
 
         #[test]
