@@ -941,7 +941,7 @@ impl PropagationTransport {
     /// The requests in flight on the closed Link are forgotten here, not
     /// when the caller later feeds the core's `LinkClosed`: an answer the
     /// core had already produced before the cancel then matches no pending
-    /// request and is dropped, as after [`Self::release`]. Otherwise it
+    /// request and is dropped, as after `release`. Otherwise it
     /// would reach the router for a round its caller gave up, and a get
     /// request or acknowledgement on the closed Link would fail in `Idle`
     /// (audit 2503). The Link itself stays listed until its `LinkClosed`,
