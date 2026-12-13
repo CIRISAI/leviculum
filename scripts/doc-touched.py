@@ -67,9 +67,14 @@ documentation build, and nothing reads that output (the docs tarball is built
 by its own script into target/docs). Cargo notices the missing output and
 reruns rustdoc for the touched crates, so the gate is not made vacuous.
 
-It also refuses to start when `MemAvailable` is below `NEED_MB`, printing the
-numbers, rather than letting the kernel pick a victim among the processes
-of every lane on the host, and it prints the peak RSS of the whole cargo
+It also waits for memory when `MemAvailable` is below `NEED_MB`: it reads
+it again every `MEM_POLL_S` for up to `MEM_WAIT_S`, printing one line per
+read, starts as soon as there is enough, and only refuses (exit 2, with the
+numbers and the time it waited) when it is still short after the wait,
+rather than letting the kernel pick a victim among the processes of every
+lane on the host. Until LV-1541 it refused on the first short read, and
+that turned the land gate of d1cc1e4a red on 2026-12-12 with no doc wrong,
+because a pass ran beside it on the same VM. It prints the peak RSS of the whole cargo
 process tree at the end, summed over concurrent processes, so the next
 change to `NEED_MB` is a reading and not a guess.
 
@@ -189,6 +194,19 @@ MEASURED_MB = 1855
 MARGIN_MB = 1024
 NEED_MB = MEASURED_MB + MARGIN_MB
 
+# How long the guard waits for memory before it refuses, in seconds. Ten
+# minutes: a pass beside the land gate holds its memory for minutes, not
+# hours (LV-1541: 2547 MB free against 2879 MB needed, refused after 1 s).
+# The environment variable below overrides it. A coder pass runs this recipe
+# under a 600 s command ceiling, so a full wait plus the run would break that
+# ceiling; the default stays ten minutes for the gate, and a pass that sees
+# the wait lines knows the host is short, not its docs.
+MEM_WAIT_S = 600
+MEM_WAIT_ENV = "DOC_TOUCHED_MEM_WAIT_S"
+# How often it reads MemAvailable while it waits: often enough to start
+# within seconds of a neighbour's exit, rarely enough to keep the log short.
+MEM_POLL_S = 15
+
 
 def mem_available_mb():
     """MemAvailable in MB, or None where /proc/meminfo has no such line."""
@@ -200,6 +218,43 @@ def mem_available_mb():
     except OSError:
         return None
     return None
+
+
+def mem_wait_s():
+    """The wait for memory in seconds: `MEM_WAIT_ENV` if set, else `MEM_WAIT_S`.
+
+    None when the variable holds no whole number of seconds >= 0.
+    """
+    raw = os.environ.get(MEM_WAIT_ENV)
+    if raw is None:
+        return MEM_WAIT_S
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def wait_for_memory(need_mb, wait_s, poll_s):
+    """(MemAvailable MB, seconds waited) once there is enough or the wait is over.
+
+    Reads at once, then every poll_s while short and the wait lasts. A None
+    reading (no such line) ends the wait: there is nothing to wait for.
+    """
+    start = time.monotonic()
+    available = mem_available_mb()
+    while available is not None and available < need_mb:
+        waited = time.monotonic() - start
+        if waited >= wait_s:
+            break
+        print(
+            f"doc-touched: waiting for memory: {waited:.0f} s of {wait_s} s, "
+            f"MemAvailable {available} MB, need {need_mb} MB",
+            flush=True,
+        )
+        time.sleep(min(poll_s, wait_s - waited))
+        available = mem_available_mb()
+    return available, time.monotonic() - start
 
 
 def doc_dirs(target_directory):
@@ -284,10 +339,20 @@ def main():
         print("doc-touched: no workspace crate touched; nothing to document.")
         return 0
 
-    available = mem_available_mb()
+    wait_s = mem_wait_s()
+    if wait_s is None:
+        print(
+            f"doc-touched: refusing to start: {MEM_WAIT_ENV}="
+            f"{os.environ.get(MEM_WAIT_ENV)!r} is not a whole number of seconds",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    available, waited = wait_for_memory(NEED_MB, wait_s, MEM_POLL_S)
     if available is not None and available < NEED_MB:
         print(
-            f"doc-touched: refusing to start: MemAvailable is {available} MB, "
+            f"doc-touched: refusing to start: MemAvailable is {available} MB "
+            f"after waiting {waited:.0f} s, "
             f"this recipe needs {NEED_MB} MB ({MEASURED_MB} MB measured peak "
             f"plus {MARGIN_MB} MB margin). Free memory or wait for the other "
             "lanes, rather than let the kernel choose which process dies.",
