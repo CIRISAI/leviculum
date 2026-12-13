@@ -78,11 +78,14 @@ use common::alloc_instrument::{
 };
 
 use leviculum_core::constants::{
-    LINK_REQUEST_MAX_RETRIES, MTU, PATHFINDER_RW_MS, TRUNCATED_HASHBYTES,
+    LINK_REQUEST_MAX_RETRIES, MTU, PATHFINDER_RW_MS, PATH_REQUEST_GRACE_MS, TRUNCATED_HASHBYTES,
 };
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::link::LinkState;
-use leviculum_core::packet::{HeaderType, Packet, TransportType};
+use leviculum_core::memory_storage::MemoryStorage;
+use leviculum_core::packet::{
+    HeaderType, Packet, PacketContext, PacketData, PacketFlags, PacketType, TransportType,
+};
 use leviculum_core::rnode::{
     derive_preamble_symbols, AnnounceCapBitrate, RadioConfigWire, DEFAULT_TX_POWER_DBM,
 };
@@ -541,6 +544,9 @@ struct SeqCall {
     others: Vec<[u8; TRUNCATED_HASHBYTES]>,
     /// `LinkClosed` events of the call (a node-side source).
     links_closed: usize,
+    /// Relayed announces the call put on the LoRa interface alone (the
+    /// capped branch's send, LV-1006 order A2).
+    lora_sends: usize,
     /// Every event of the call's output.
     events: usize,
 }
@@ -600,6 +606,20 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
         .iter()
         .filter(|e| matches!(e, NodeEvent::LinkClosed { .. }))
         .count();
+    let lora_sends = out
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                NodeEvent::AnnounceTransmitted {
+                    interface_out: Some(LORA),
+                    occasion: AnnounceTxOccasion::Transit,
+                    ..
+                }
+            )
+        })
+        .count();
     let events = out.events.len();
     drop(out);
     SeqCall {
@@ -610,6 +630,7 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
         other_announces: others.len(),
         others,
         links_closed,
+        lora_sends,
         events,
     }
 }
@@ -3103,4 +3124,378 @@ fn stream_beside_owed_work() -> Vec<String> {
         ));
     }
     failing
+}
+
+// ---------------------------------------------------------------------------
+// LV-1006 order A2: the cost of one unit of each drawing source
+// ---------------------------------------------------------------------------
+
+/// A drawing source of the per-call cut, and for a relay rebroadcast on the
+/// capped board whether LoRa sends it in the call or holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unit {
+    /// A relay rebroadcast that is due with nothing on LoRa's cap before
+    /// it: on the capped board the first one of the call goes on LoRa.
+    RebroadcastFresh,
+    /// A relay rebroadcast due while LoRa's holdoff runs: the capped board
+    /// holds it on LoRa and only serial and BLE send it.
+    RebroadcastHeld,
+    /// A path that expires in the call.
+    Expiry,
+    /// An owed `PathLost` report of a lost peer, paid in the call.
+    OwedLoss,
+    /// An owed re-offer to a peer that came up, paid in the call.
+    OwedReoffer,
+}
+
+/// The measured call that pays `k` units of `unit` on the board
+/// [`make_board`] builds, after the units' premise is asserted. Returns the
+/// call and how many units it paid.
+fn unit_tick(unit: Unit, k: usize) -> (SeqCall, usize) {
+    let (mut node, clock) = match unit {
+        Unit::Expiry => full_board(None),
+        _ => make_board(),
+    };
+    match unit {
+        Unit::RebroadcastFresh | Unit::RebroadcastHeld => {
+            if unit == Unit::RebroadcastHeld {
+                // A primer takes LoRa's cap; its ladder retires before the
+                // measured announces come, well inside the holdoff.
+                let primer = feed_at_one_instant(&mut node, &clock, 1);
+                clock.advance(PATHFINDER_RW_MS);
+                drop(node.handle_timeout());
+                for _ in 0..40 {
+                    if !node
+                        .announce_table_entries()
+                        .iter()
+                        .any(|e| e.hash == primer[0])
+                    {
+                        break;
+                    }
+                    clock.advance(PATHFINDER_RW_MS);
+                    drop(node.handle_timeout());
+                }
+                assert!(
+                    !node
+                        .announce_table_entries()
+                        .iter()
+                        .any(|e| e.hash == primer[0]),
+                    "premise: the primer's ladder retired"
+                );
+            }
+            let fed = feed_at_one_instant(&mut node, &clock, k);
+            clock.advance(PATHFINDER_RW_MS);
+            assert_rebroadcasts_due("unit cost", &node, &clock, &fed);
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            let paid = fed.iter().filter(|h| tick.others.contains(h)).count();
+            (tick, paid)
+        }
+        Unit::Expiry => {
+            let mut expiries: Vec<u64> = node
+                .path_table_entries()
+                .iter()
+                .map(|e| e.expires_ms)
+                .collect();
+            expiries.sort();
+            clock_to(&clock, expiries[k - 1] + 1);
+            assert!(
+                expiries[k] >= clock.now_ms(),
+                "premise: only the {k} earliest paths expire"
+            );
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            let paid = tick.lost.len();
+            (tick, paid)
+        }
+        Unit::OwedLoss => {
+            // PATH_LOST_CHUNK paths are reported by the peer-lost call, `k`
+            // stay owed to the next.
+            for _ in 0..PATH_LOST_CHUNK + k {
+                let raw = relayed_announce(clock.now_ms());
+                drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+                clock.advance(500);
+            }
+            drain_ladders(&mut node, &clock);
+            drop(node.handle_interface_peer_lost(InterfaceId(BLE), P1));
+            assert!(
+                node.next_deadline().is_some_and(|d| d <= clock.now_ms()),
+                "premise: the owed reports ask for a call at once"
+            );
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            let paid = tick.lost.len();
+            (tick, paid)
+        }
+        Unit::OwedReoffer => {
+            // REOFFER_CHUNK cached announces go to P2 in the peer-up call,
+            // `k` stay owed to the next.
+            for _ in 0..REOFFER_CHUNK + k {
+                let raw = relayed_announce(clock.now_ms());
+                drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+                clock.advance(500);
+            }
+            drain_ladders(&mut node, &clock);
+            drop(node.handle_interface_peer_up(InterfaceId(BLE), P2));
+            assert!(
+                node.next_deadline().is_some_and(|d| d <= clock.now_ms()),
+                "premise: the owed re-offer asks for a call at once"
+            );
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            let paid = tick.reoffered.len();
+            (tick, paid)
+        }
+    }
+}
+
+/// The two sizes each unit is measured at; the slope between them is the
+/// cost of one unit, the call's fixed cost cancelled.
+fn unit_sizes(unit: Unit) -> (usize, usize) {
+    match unit {
+        Unit::OwedReoffer => (REOFFER_CHUNK / 2, REOFFER_CHUNK),
+        _ => (OWED_CALL_EVENTS / 2, OWED_CALL_EVENTS),
+    }
+}
+
+/// Bytes and events of one unit: the slope between the two sizes.
+struct Slope {
+    bytes: f64,
+    events: f64,
+}
+
+/// Measure `unit` at its two sizes on the board [`make_board`] builds and
+/// return the slope and both calls.
+fn unit_slope(unit: Unit) -> (Slope, [(usize, SeqCall); 2]) {
+    let (a, b) = unit_sizes(unit);
+    let (call_a, paid_a) = unit_tick(unit, a);
+    let (call_b, paid_b) = unit_tick(unit, b);
+    assert_eq!(
+        (paid_a, paid_b),
+        (a, b),
+        "premise {unit:?}: the call paid {a} and {b} units"
+    );
+    let n = (b - a) as f64;
+    let slope = Slope {
+        bytes: (call_b.peak as f64 - call_a.peak as f64) / n,
+        events: (call_b.events as f64 - call_a.events as f64) / n,
+    };
+    for (k, c) in [(a, &call_a), (b, &call_b)] {
+        println!(
+            "UNIT_CALL board={} unit={unit:?} k={k} peak={} events={} lora_sends={}",
+            BOARD.with(Cell::get).name(),
+            c.peak,
+            c.events,
+            c.lora_sends
+        );
+    }
+    (slope, [(a, call_a), (b, call_b)])
+}
+
+fn print_unit_cost(board: &str, source: &str, case: &str, bytes: f64, events: f64) {
+    println!(
+        "UNIT_COST board={board} source={source} case={case} bytes_per_unit={bytes:.0} \
+         events_per_unit={events:.1}"
+    );
+}
+
+/// LV-1006 order A2, a measurement: what one unit of each drawing source of
+/// the per-call cut costs in bytes and events, on both boards, as the slope
+/// between two sizes. On the capped board a relay rebroadcast has two
+/// cases: LoRa sends it in the call (the first of a call with LoRa's cap
+/// free), or LoRa holds it and only serial and BLE send. The held unit is
+/// the slope of calls where every unit is held; the sending unit is what a
+/// call with LoRa's cap free costs beyond the same call with every unit
+/// held, plus one held unit, at each size. Green by design: it asserts the
+/// premises (each call paid its units, the capped board's LoRa sent once in
+/// a free call and never in a held one), not a bound.
+///
+/// The M9 (`leviculum-esp/src/handheld.rs`) registers two interfaces,
+/// serial and BLE, and no cap, fewer than the nRF board's three, so no
+/// board of its own is measured: the dearest target is the nRF board.
+#[test]
+fn unit_cost_of_each_source_on_both_boards() {
+    let _instrument = take_instrument();
+    for kind in BOARDS {
+        on_board(kind, || {
+            let board = kind.name();
+            let (fresh, fresh_calls) = unit_slope(Unit::RebroadcastFresh);
+            if kind == BoardKind::Capped {
+                let (held, held_calls) = unit_slope(Unit::RebroadcastHeld);
+                for ((k, f), (_, h)) in fresh_calls.iter().zip(held_calls.iter()) {
+                    assert_eq!(
+                        (f.lora_sends, h.lora_sends),
+                        (1, 0),
+                        "premise k={k}: LoRa sends once in a free call and never in a held one"
+                    );
+                }
+                // The sending unit at each size; the dearer one is printed.
+                let sends: Vec<(f64, f64)> = fresh_calls
+                    .iter()
+                    .zip(held_calls.iter())
+                    .map(|((k, f), (_, h))| {
+                        let bytes = f.peak as f64 - h.peak as f64 + held.bytes;
+                        let events = f.events as f64 - h.events as f64 + held.events;
+                        println!(
+                            "UNIT_SENDS board={board} k={k} bytes_per_unit={bytes:.0} \
+                             events_per_unit={events:.1}"
+                        );
+                        (bytes, events)
+                    })
+                    .collect();
+                let bytes = sends.iter().map(|s| s.0).fold(f64::MIN, f64::max);
+                let events = sends.iter().map(|s| s.1).fold(f64::MIN, f64::max);
+                print_unit_cost(board, "rebroadcast", "sends", bytes, events);
+                print_unit_cost(board, "rebroadcast", "holds", held.bytes, held.events);
+            } else {
+                print_unit_cost(board, "rebroadcast", "-", fresh.bytes, fresh.events);
+            }
+            for (unit, source) in [
+                (Unit::Expiry, "path_expiry"),
+                (Unit::OwedLoss, "owed_path_lost"),
+                (Unit::OwedReoffer, "owed_reoffer"),
+            ] {
+                let (slope, _) = unit_slope(unit);
+                print_unit_cost(board, source, "-", slope.bytes, slope.events);
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LV-1006 order A2: a path response behind a backlog of relay rebroadcasts
+// ---------------------------------------------------------------------------
+
+/// Relay rebroadcasts due beside the path response of
+/// [`path_response_behind_a_backlog_leaves_in_one_call`].
+const BACKLOG: usize = 1000;
+
+/// A host-shaped node: the board's three interfaces on `MemoryStorage`,
+/// since a board's announce table holds 16 entries (`EmbeddedStorage`) and
+/// a backlog of `BACKLOG` exists only on a host.
+type HostNode = NodeCore<OsRng, StepClock, MemoryStorage>;
+
+/// A fresh destination whose hash's first byte is `0xff` or is not, as
+/// `last` asks: a backlog of the second kind sorts before one of the first.
+fn destination_sorting(last: bool) -> Destination {
+    loop {
+        let dest = fresh_destination();
+        if (dest.hash().as_bytes()[0] == 0xff) == last {
+            return dest;
+        }
+    }
+}
+
+/// A relayed announce of `dest` into `node` on the serial port.
+fn host_learn(node: &mut HostNode, dest: &mut Destination, now_ms: u64) {
+    let raw = relayed_announce_of(dest, now_ms);
+    drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+}
+
+/// A path request for `dest` as a neighbour sends it (Header 1, PLAIN, to
+/// `rnstransport.path.request`, data = destination + requester + tag).
+fn path_request_for(dest: &Hash) -> Vec<u8> {
+    let path_request = Destination::new(
+        None,
+        Direction::Out,
+        DestinationType::Plain,
+        "rnstransport",
+        &["path", "request"],
+    )
+    .expect("path request destination");
+    let mut data = Vec::with_capacity(3 * TRUNCATED_HASHBYTES);
+    data.extend_from_slice(dest);
+    data.extend_from_slice(&[0xbb; TRUNCATED_HASHBYTES]);
+    data.extend_from_slice(&[0xa1; TRUNCATED_HASHBYTES]);
+    let packet = Packet {
+        flags: PacketFlags {
+            ifac_flag: false,
+            header_type: HeaderType::Type1,
+            context_flag: false,
+            transport_type: TransportType::Broadcast,
+            dest_type: DestinationType::Plain,
+            packet_type: PacketType::Data,
+        },
+        hops: 0,
+        transport_id: None,
+        destination_hash: *path_request.hash().as_bytes(),
+        context: PacketContext::None,
+        data: PacketData::Owned(data),
+    };
+    let mut buf = [0u8; MTU];
+    let len = packet.pack(&mut buf).expect("pack path request");
+    buf[..len].to_vec()
+}
+
+/// LV-1006 order A2, a measurement: `BACKLOG` relay rebroadcasts and one
+/// path response are due at once, the response's destination hash sorting
+/// after every one of the backlog's, and the calls until the response
+/// leaves are counted. Green by design today: every due entry fires in one
+/// call, so `calls == 1`. A per-call cut that defers part of the backlog
+/// must keep this at a small fixed number; this test only fixes the
+/// measurement.
+#[test]
+fn path_response_behind_a_backlog_leaves_in_one_call() {
+    let clock = StepClock(Rc::new(Cell::new(START_MS)));
+    let mut node: Box<HostNode> = NodeCoreBuilder::new().enable_transport(true).build_boxed(
+        OsRng,
+        clock.clone(),
+        MemoryStorage::with_defaults(),
+    );
+    node.set_interface_name(SERIAL, "serial".into());
+    node.set_interface_name(LORA, "lora_sx1262".into());
+    node.set_interface_name(BLE, "ble_nrf".into());
+    node.set_interface_ingress_control(SERIAL, false);
+    // The answered destination, learned and its ladder retired.
+    let mut target = destination_sorting(true);
+    let target_hash = *target.hash().as_bytes();
+    host_learn(&mut node, &mut target, clock.now_ms());
+    for _ in 0..40 {
+        clock.advance(500);
+        drop(node.handle_timeout());
+    }
+    // The backlog, at one instant, then the path request on LoRa.
+    let mut backlog = Vec::with_capacity(BACKLOG);
+    for _ in 0..BACKLOG {
+        let mut dest = destination_sorting(false);
+        host_learn(&mut node, &mut dest, clock.now_ms());
+        backlog.push(*dest.hash().as_bytes());
+    }
+    drop(node.handle_packet(InterfaceId(LORA), &path_request_for(&target_hash)));
+    clock.advance(PATHFINDER_RW_MS.max(PATH_REQUEST_GRACE_MS) + 1);
+    let now = clock.now_ms();
+    let table = node.announce_table_entries();
+    let due = table
+        .iter()
+        .filter(|e| backlog.contains(&e.hash) && e.retransmit_at_ms.is_some_and(|at| at <= now))
+        .count();
+    let response_due = table.iter().any(|e| {
+        e.hash == target_hash
+            && e.target_interface_index == Some(LORA)
+            && e.retransmit_at_ms.is_some_and(|at| at <= now)
+    });
+    assert!(
+        due >= BACKLOG && response_due,
+        "premise: {due} of {BACKLOG} rebroadcasts and the path response ({response_due}) are due"
+    );
+    assert!(
+        backlog.iter().all(|h| *h < target_hash),
+        "premise: the response's destination sorts last"
+    );
+    let mut calls = 0;
+    let mut left = false;
+    while !left && calls < 64 {
+        let out = node.handle_timeout();
+        calls += 1;
+        left = out.events.iter().any(|e| {
+            matches!(e, NodeEvent::AnnounceTransmitted {
+                destination_hash,
+                occasion: AnnounceTxOccasion::PathResponse,
+                ..
+            } if *destination_hash.as_bytes() == target_hash)
+        });
+    }
+    assert!(left, "the path response never left in {calls} calls");
+    println!("PATH_RESPONSE_BEHIND_BACKLOG calls={calls} backlog={due}");
+    assert_eq!(calls, 1, "the path response left after {calls} calls");
 }
