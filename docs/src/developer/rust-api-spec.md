@@ -187,7 +187,7 @@ caller must dispatch.
 | `fn close_link(&mut self, link_id: &LinkId) -> TickOutput` — `leviculum-core/src/node/link_management.rs#NodeCore::close_link` | Close a link |
 | `fn handle_packet(&mut self, iface: InterfaceId, data: &[u8]) -> TickOutput` — `node/mod.rs:2657` | Feed received bytes from an interface |
 | `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:2930` | Run periodic maintenance (call at the next deadline) |
-| `fn next_deadline(&self) -> Option<u64>` — `leviculum-core/src/node/mod.rs#NodeCore::handle_timeout` | Earliest timer deadline (ms); when to call `handle_timeout` |
+| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:2960` | Earliest timer deadline (ms); when to call `handle_timeout` |
 
 A node is more often built with `NodeCoreBuilder` (`node/builder.rs:40`), whose
 `fn build<R, Clk, S>(self, rng: R, clock: Clk, storage: S) -> NodeCore<R, Clk, S>`

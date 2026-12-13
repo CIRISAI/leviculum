@@ -236,24 +236,7 @@ fn run_mgmt(iters: u64, warmup: u64, drain_serial: bool) -> MgmtOutcome {
         // so advancing one full interval fires exactly one announce per tick.
         clock.advance(MGMT_ANNOUNCE_INTERVAL_MS + 1);
         let out = node.handle_timeout();
-        let mut broadcasts = dispatch(&out, serial);
-        drop(out);
-        // The driver wakes again at the next deadline, the announce's own
-        // retry (`schedule_own_announce_retry`, `PATHFINDER_G_MS` plus
-        // jitter). Since LV-1006 order B a call pays its relay rebroadcasts
-        // after the node's checks, so a driver that slept through the retry
-        // saw it superseded by the next management announce instead of
-        // fired before it.
-        if let Some(due) = node.next_deadline() {
-            let now = clock.now_ms();
-            assert!(
-                due < now + MGMT_ANNOUNCE_INTERVAL_MS,
-                "premise: the retry falls due before the next management announce"
-            );
-            clock.advance(due.saturating_sub(now));
-            let out = node.handle_timeout();
-            broadcasts += dispatch(&out, serial);
-        }
+        let broadcasts = dispatch(&out, serial);
         if drain_serial {
             serial.drain();
         }
@@ -310,7 +293,8 @@ fn mgmt_announce_path_live_bytes_flat() {
     // TWO broadcasts per tick, not one: a management announce is emitted once
     // directly and once more by the announce-retry scheduler
     // (`Transport::schedule_own_announce_retry`, the reference's local-client
-    // shape), in the call the driver makes at the retry's deadline. The leak
+    // shape). Each tick steps a full `MGMT_ANNOUNCE_INTERVAL_MS`, so the
+    // pending retry and the fresh announce both fall inside it. The leak
     // question is unchanged and sharper: the retry parks a copy of the
     // announce in the announce table, so a per-iteration cost here would now
     // catch a retry entry that fails to retire as well.

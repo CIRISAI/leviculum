@@ -287,7 +287,7 @@ rather than broadcast. In our Rust code the answering site stamps
 the requesting interface onto the announce-table entry it inserts —
 `target_interface` (`leviculum-core/src/transport.rs#Transport::handle_path_request`) — and the retry scheduler
 hands an entry carrying one to that interface alone instead of
-broadcasting it: `target_iface` (`leviculum-core/src/transport.rs#Transport::fire_rebroadcast`).
+broadcasting it: `target_iface` (`leviculum-core/src/transport.rs#Transport::check_announce_rebroadcasts`).
 
 (Re-read 2026-09-23. The citation this paragraph carried was
 written backwards, 4336 down to 4286, and pointed at neither site:
@@ -306,7 +306,7 @@ entry fires in the retry loop (`Transport.py:630-633`), so the
 targeted response goes out first and the network-wide
 rebroadcast afterwards. The Rust counterpart is
 `hold_displaced_announce` plus the reinsertion sites in
-`collect_due_rebroadcasts` and `fire_rebroadcast` (Codeberg #170), with one
+`check_announce_rebroadcasts` (Codeberg #170), with one
 declared deviation: a held network-wide rebroadcast is never
 displaced by a later path-response entry, where Python
 overwrites the held slot on every request and can lose the
@@ -478,14 +478,14 @@ structural divergence, ⚠ gap not yet addressed, ✗ does not match.
 | Packet-hash dedup on RX | `Transport.py:1227` | `has_packet_hash` (`leviculum-core/src/transport.rs#Transport::process_incoming_inner`) | ✓ | Identical semantics, rolling window |
 | `PATHFINDER_G` grace | 5 s | 5 000 ms | ✓ | `PATHFINDER_G_MS` (`constants.rs:186`) |
 | `PATHFINDER_RW` jitter | 0.5 s | 500 ms (+ optional airtime factor) | ≈ | Option α permitted timing divergence |
-| `LOCAL_REBROADCASTS_MAX` | 2 | 2 | ✓ | `LOCAL_REBROADCASTS_MAX` (`leviculum-core/src/constants.rs#LOCAL_REBROADCASTS_MAX`); enforced in the retry loop, `local_rebroadcasts` (`leviculum-core/src/transport.rs#Transport::collect_due_rebroadcasts`), and on a duplicate arrival of the same announce, `local_rebroadcasts` (`leviculum-core/src/transport.rs#Transport::handle_announce_inner`) |
+| `LOCAL_REBROADCASTS_MAX` | 2 | 2 | ✓ | `LOCAL_REBROADCASTS_MAX` (`leviculum-core/src/constants.rs#LOCAL_REBROADCASTS_MAX`); enforced in the retry loop, `local_rebroadcasts` (`leviculum-core/src/transport.rs#Transport::check_announce_rebroadcasts`), and on a duplicate arrival of the same announce, `local_rebroadcasts` (`leviculum-core/src/transport.rs#Transport::handle_announce_inner`) |
 | `ANNOUNCE_CAP` | 2 % | 2 % | ✓ | `DEFAULT_ANNOUNCE_CAP_PERCENT` (`leviculum-core/src/constants.rs#DEFAULT_ANNOUNCE_CAP_PERCENT`); state in `InterfaceAnnounceCap` (`leviculum-core/src/transport.rs#InterfaceAnnounceCap`), holdoff at `allowed_at_ms` (`leviculum-core/src/transport.rs#InterfaceAnnounceCap::allowed_at_ms`) |
 | `announce_queue` / deferred-send | `interface.announce_queue` | `InterfaceAnnounceCap.queue` | ✓ | Same intent, Rust-side uses Vec |
 | `mgmt_announce_interval` | 7 200 s | 7 200 000 ms | ✓ | `MGMT_ANNOUNCE_INTERVAL_MS` (`leviculum-core/src/constants.rs#MGMT_ANNOUNCE_INTERVAL_MS`); `check_mgmt_announces` (`leviculum-core/src/node/mod.rs#NodeCore::check_mgmt_announces`) |
 | mgmt-announce initial 15 s trick | `Transport.py:283` | `schedule_initial_mgmt_announce` (`leviculum-core/src/node/mod.rs#NodeCore::schedule_initial_mgmt_announce`) with `MGMT_ANNOUNCE_INITIAL_DELAY_MS` (`leviculum-core/src/node/mod.rs#MGMT_ANNOUNCE_INITIAL_DELAY_MS`) | ≈ | Verified by B4 audit; Rust adds a per-node draw on top, `MGMT_ANNOUNCE_INITIAL_JITTER_MS` (`leviculum-core/src/node/mod.rs#MGMT_ANNOUNCE_INITIAL_JITTER_MS`) |
 | mgmt-announce iterates all dests | Python walks `mgmt_destinations` | `check_mgmt_announces` walks `mgmt_destinations` | ✓ | Verified by B4 audit |
 | Path-request one-shot broadcast | `Transport.py:2771-2809` | `transport.rs` (to verify in B7) | ≈ | B7 audit |
-| Path-response targeted | targeted-transport branch, section 5 | `target_iface` (`leviculum-core/src/transport.rs#Transport::fire_rebroadcast`) | ✓ | Preserved |
+| Path-response targeted | targeted-transport branch, section 5 | `target_iface` (`leviculum-core/src/transport.rs#Transport::check_announce_rebroadcasts`) | ✓ | Preserved |
 | Interface modes (FULL/ROAMING/…) | 5 modes | none (all = FULL) | ⚠ | Documented gap; separate task |
 | `block_rebroadcasts` | per-entry flag | `AnnounceEntry.block_rebroadcasts` | ✓ | Verified by B7 audit |
 
@@ -529,9 +529,9 @@ cite now holds unrelated code. Where the mechanism lives today:
 - the insert picks the start value from the source of the
   announce — `PATHFINDER_RETRIES` for a local client,
   `0` otherwise — at `retries` (`leviculum-core/src/transport.rs#Transport::handle_announce_inner`);
-- the two guards are `PATHFINDER_RETRIES` (`leviculum-core/src/transport.rs#Transport::collect_due_rebroadcasts`)
-  and `local_rebroadcasts` (`leviculum-core/src/transport.rs#Transport::collect_due_rebroadcasts`), in
-  `collect_due_rebroadcasts`;
+- the two guards are `PATHFINDER_RETRIES` (`leviculum-core/src/transport.rs#Transport::check_announce_rebroadcasts`)
+  and `local_rebroadcasts` (`leviculum-core/src/transport.rs#Transport::check_announce_rebroadcasts`), in
+  `check_announce_rebroadcasts`;
 - `PATHFINDER_RETRIES` (`constants.rs:157`) is 1.
 
 ### B1 fanout alignment

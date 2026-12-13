@@ -4,7 +4,10 @@
 # heap table (heap_of_one_tick_per_mixture_of_due_sources) and the progress
 # test (every_source_drains_and_progresses_when_everything_is_due) are green
 # exactly when the ids of their measured failing rows are these ids; the
-# figures are a record, not compared. Order B (2516) emptied it: its five
-# heap rows (rebroadcast_k16, held_release_owed, node_event_owed_4_4,
-# expiry_32, everything) pass since every deferrable source of a call
-# draws from one per-call budget. A row that fails again is written here.
+# figures are a record, not compared. Order B
+# empties this file; a row it heals removes its line.
+rebroadcast_k16 peak=14032 LV-1006
+held_release_owed peak=9656 control=2232 LV-1006
+node_event_owed_4_4 peak=8508 control=992 LV-1006
+expiry_32 peak=18560 LV-1006
+everything peak=23920 LV-1006

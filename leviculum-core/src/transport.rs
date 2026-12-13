@@ -206,30 +206,23 @@ impl RefusalCause {
     }
 }
 
-/// The heap side of [`Transport`]'s four tables that are empty almost
+/// The heap side of [`Transport`]'s three tables that are empty almost
 /// always, sharing one box (see its field `rare_tables`): `.0` the loop
 /// refusals, `.1` the re-offers still owed to new peers (LV-1006), `.2`
 /// the lost paths whose `PathLost` is still owed, the next one last
-/// (LV-1006, [`Transport::owe_path_lost`]), `.3` the expired paths whose
-/// `PathLost` is still owed, the next one last (LV-1006 order B,
-/// `Transport::expire_paths`).
+/// (LV-1006, [`Transport::owe_path_lost`]).
 #[derive(Debug, Default)]
 struct RareTables(
     Vec<LoopRefusal>,
     Vec<PendingReoffer>,
     Vec<[u8; TRUNCATED_HASHBYTES]>,
-    Vec<[u8; TRUNCATED_HASHBYTES]>,
 );
 
 impl RareTables {
     fn is_empty(&self) -> bool {
-        self.0.is_empty() && self.1.is_empty() && self.2.is_empty() && self.3.is_empty()
+        self.0.is_empty() && self.1.is_empty() && self.2.is_empty()
     }
 }
-
-/// The sources that draw from one call's budget [`OWED_CALL_EVENTS`], in
-/// the order of their turns (LV-1006 order B, [`Transport::drive_deferrable`]).
-const DEFERRABLE_SOURCES: u8 = 4;
 
 /// How many stored announces one entry call re-offers to new peers at most
 /// (LV-1006), so one call's event and action lists stay short: the board's
@@ -245,45 +238,16 @@ pub const REOFFER_CHUNK: usize = 4;
 /// from.
 pub const PATH_LOST_CHUNK: usize = 8;
 
-/// The budget of one call's deferrable work, in events (LV-1006 order B,
-/// `Transport::drive_deferrable`). Four sources draw from it, round robin:
-/// the `PathLost` reports of expired paths, the due relay rebroadcasts, the
-/// owed `PathLost` reports of lost paths and the owed re-offers. Every event
-/// the call queued counts against it, in the transport's list and in the
-/// node's, before the deferrable work and during it: the receipt timeouts,
-/// held-announce releases, discovery retries, link-table cleaning,
-/// announce-queue drains and the node-side link checks never wait for it
-/// (they only count), so the bound below holds for a call whose other
-/// sources queue at most eight events; a call where they queue more is
-/// order C of the cut, not bounded here. A unit costs the events it queued,
-/// at least one. What finds no room goes out on the next call, which
-/// [`Transport::next_deadline`] asks for at once. The re-offers that the
-/// peer-up call itself pays share the same limit
-/// ([`Transport::reoffer_stored_announces_to_peer`]).
-///
-/// The value, measured on the 64-bit host with the instrument
-/// (`tests/board_call_transient.rs`, `unit_cost_of_each_drawing_source`), the
-/// heap rise of one call that pays n units of one source alone: relay
-/// rebroadcasts 3164 B at 4 and 7096 B at 8 (983 B a unit), expiries and owed
-/// losses 1856 B at 4 and 4640 B at 8 (696 B a unit), owed re-offers 2574 B at
-/// 2 and 2940 B at 4 (183 B a unit). The dearest unit is a rebroadcast, and
-/// eight of them, 7096 B measured (8 x 983 = 7864 B by the slope), stay
-/// under `CALL_TRANSIENT_BYTES` (8192 B), so one weight serves all four
-/// sources. Eight also keeps both event lists at the eight slots they grow
-/// to; a ninth event would double both to sixteen (the 9280 B of 16 expiries
-/// in one call).
+/// How many events one call's transport event list may hold before owed
+/// work waits for the next call (audit 2423): the owed re-offers and the
+/// owed `PathLost` reports share this limit, and what the same call queued
+/// before them (relay rebroadcasts, expired paths, receipt timeouts) counts
+/// against it. Eight keeps both event lists, the transport's and the
+/// node's built from it, at the eight slots a call without owed work grows
+/// them to; a ninth event would double both to sixteen. Owed work that
+/// finds no room goes out on the next call, which [`Transport::next_deadline`]
+/// asks for at once.
 pub const OWED_CALL_EVENTS: usize = 8;
-
-/// Which owed `PathLost` list a report goes into (LV-1006 order B): the
-/// two are separate sources of one call's budget, so a burst of expiries
-/// does not queue behind a lost peer's reports or the reverse.
-#[derive(Debug, Clone, Copy)]
-enum OwedLoss {
-    /// A path removed with its peer or interface (`RareTables.2`).
-    Lost,
-    /// A path that expired (`RareTables.3`).
-    Expired,
-}
 
 /// One peer's re-offer still owed (LV-1006).
 #[derive(Debug)]
@@ -3533,11 +3497,6 @@ pub struct Transport<C: Clock, S: Storage> {
     /// 8 B of it.
     rare_tables: Option<Box<RareTables>>,
 
-    /// The source whose turn comes first in the next call's budget
-    /// (LV-1006 order B, [`Self::drive_deferrable`]): the round robin goes
-    /// on where the last call left it, so no source is always last.
-    deferrable_turn: u8,
-
     /// Per-interface Reticulum propagation mode (Python `Interface.mode`).
     /// Keyed by interface index. Only non-`Full` interfaces are stored; a
     /// missing entry means `InterfaceMode::Full` (the default). Set from config
@@ -3832,7 +3791,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             discovery_extra_requesters: BTreeSet::new(),
             ingress_peer: None,
             rare_tables: None,
-            deferrable_turn: 0,
             interface_modes: IfaceMap::new(),
             interface_kinds: IfaceMap::new(),
             interface_ingress_control: IfaceMap::new(),
@@ -5456,32 +5414,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// - Packet cache cleanup
     /// - Announce retransmission (if transport node)
     /// - Receipt timeout checking
-    ///
-    /// The deferrable work (relay rebroadcasts, `PathLost` reports of
-    /// expired and of lost paths, owed re-offers) is paid last, under the
-    /// call's budget [`OWED_CALL_EVENTS`] (`Self::drive_deferrable`).
     pub fn poll(&mut self) {
-        let at_entry = self.queued_event_count();
-        self.poll_periodic();
-        self.drive_deferrable(at_entry, 0);
-    }
-
-    /// How many events wait in this transport's list: the caller of
-    /// [`Self::drive_deferrable`] reads it when its call begins.
-    pub(crate) fn queued_event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    /// [`Self::poll`] without its deferrable work, which the caller pays
-    /// with [`Self::drive_deferrable`] once it queued everything else of
-    /// the call (`NodeCore::handle_timeout`, LV-1006 order B).
-    pub(crate) fn poll_periodic(&mut self) {
         let now = self.clock.now_ms();
         self.expire_paths(now);
         self.clean_reverse_table(now);
         self.check_receipt_timeouts(now);
+        self.check_announce_rebroadcasts(now);
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
+        self.drive_owed_work();
         self.clean_link_table(now);
         self.clean_path_states();
         self.expire_pending_local_path_requests(now);
@@ -5704,13 +5645,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
         // A re-offer still owed to a new peer goes on at the next call
         // (LV-1006): its chunks are spread over calls, not over time.
-        // So does a `PathLost` still owed for a lost peer's path or for an
-        // expired one (LV-1006). A relay rebroadcast the budget left due
-        // keeps its past `retransmit_at_ms`, which asks for the call above.
+        // So does a `PathLost` still owed for a lost peer's path (LV-1006).
         if self
             .rare_tables
             .as_ref()
-            .is_some_and(|r| !r.1.is_empty() || !r.2.is_empty() || !r.3.is_empty())
+            .is_some_and(|r| !r.1.is_empty() || !r.2.is_empty())
         {
             update(now);
         }
@@ -5941,7 +5880,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     + hc::vec_bytes(&r.1)
                     + r.1.iter().map(|p| hc::vec_bytes(&p.dests)).sum::<usize>()
                     + hc::vec_bytes(&r.2)
-                    + hc::vec_bytes(&r.3)
             })
             + self.interface_modes.heap_bytes()
             + self.interface_kinds.heap_bytes()
@@ -6756,7 +6694,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// recall source is the cached announce for the destination
     /// (`get_announce_cache`, keyed by destination hash, holding the raw announce
     /// whose payload starts with the 64-byte public key), the same source the
-    /// link-request path uses at transport.rs:4762. A destination with no cached
+    /// link-request path uses at transport.rs:4720. A destination with no cached
     /// announce cannot be associated with an identity, so it is left untouched,
     /// exactly as Python keeps a path whose `Identity.recall` returns `None`.
     ///
@@ -13016,7 +12954,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // Emit the STORED path-table count, matching Python
                 // Transport.py:2956 (`packet.hops = path_table[dst][IDX_PT_HOPS]`).
                 // The cached raw's hop byte is the PRE-increment wire value
-                // (`stored - 1`): the receipt increment (`leviculum-core/src/transport.rs#Transport::incoming_hop_count`) only
+                // (`stored - 1`): the receipt increment (`transport.rs:3020`) only
                 // touches the in-memory packet, never the raw buffer stashed by
                 // `set_announce_cache`. Using it here would put `stored - 1` on the
                 // wire and every peer that learns via this response would be one hop
@@ -13591,16 +13529,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     }
 
     // Internal: Periodic Tasks
-    /// Remove the expired paths and owe their `PathLost` reports to the
-    /// call's budget (LV-1006 order B): [`Self::drive_deferrable`] pays them
-    /// in this call as far as the budget reaches, the rest on the next
-    /// calls. Owed through [`Self::owe_lost_paths`], so a report already
-    /// owed for the same destination (an earlier loss, learned again since)
-    /// is dropped: each loss is reported once (2518).
     fn expire_paths(&mut self, now: u64) {
         let expired = self.storage.expire_paths(now);
-        if !expired.is_empty() {
-            self.owe_lost_paths(&[], expired, OwedLoss::Expired);
+        for hash in expired {
+            // The one report of this loss, an owed one goes with it
+            // (LV-1006, `report_path_lost`).
+            self.report_path_lost(hash);
         }
     }
 
@@ -13617,18 +13551,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
     }
 
-    /// The housekeeping of the relay rebroadcast scheduler (retire, defer)
-    /// over the whole announce table, and the due rebroadcasts it leaves to
-    /// the caller: at most `limit`, in table order, hashes only (LV-1006
-    /// order B: one call's deferrable work shares one budget,
-    /// [`Self::drive_deferrable`]). A due entry beyond `limit` keeps its
-    /// `retransmit_at_ms`, so it stays due and [`Self::next_deadline`] asks
-    /// for the next call at once.
-    fn collect_due_rebroadcasts(
-        &mut self,
-        now: u64,
-        limit: usize,
-    ) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+    fn check_announce_rebroadcasts(&mut self, now: u64) {
         // Note: this scheduler runs even when `enable_transport=false`, because
         // a non-transport node still needs to (re)broadcast announces that
         // originated from its own local clients (handle_announce sets a
@@ -13639,7 +13562,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
         // Collect entries that need action
         let mut to_remove = Vec::new();
-        let mut to_rebroadcast: Vec<[u8; TRUNCATED_HASHBYTES]> = Vec::new();
+        let mut to_rebroadcast = Vec::new();
         // retransmit_at deferrals when the target interface's
         // next_slot_ms is in the future. Applied via set_announce after
         // the read loop, without incrementing retries.
@@ -13730,10 +13653,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
                     if let Some(slot) = defer_to {
                         to_defer.push((dest_hash, slot));
-                    } else if to_rebroadcast.len() < limit {
-                        // The packet is read when the entry fires, one at
-                        // a time (`fire_rebroadcast`), not cloned here.
-                        to_rebroadcast.push(dest_hash);
+                    } else {
+                        to_rebroadcast.push((
+                            dest_hash,
+                            entry.raw_packet.clone(),
+                            entry.receiving_interface_index,
+                            entry.hops,
+                            entry.block_rebroadcasts,
+                            entry.target_interface,
+                        ));
                     }
                 }
             }
@@ -13764,34 +13692,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             }
         }
 
-        to_rebroadcast
-    }
-
-    /// Every due relay rebroadcast at once, outside any budget: the unit
-    /// tests' handle on the scheduler that the budgeted path
-    /// ([`Self::drive_deferrable`]) splits in two.
-    #[cfg(test)]
-    fn check_announce_rebroadcasts(&mut self, now: u64) {
-        for dest_hash in self.collect_due_rebroadcasts(now, usize::MAX) {
-            self.fire_rebroadcast(dest_hash, now);
-        }
-    }
-
-    /// Fire one due relay rebroadcast that [`Self::collect_due_rebroadcasts`]
-    /// left to the budget, and schedule its next retry.
-    fn fire_rebroadcast(&mut self, dest_hash: [u8; TRUNCATED_HASHBYTES], now: u64) {
-        let Some(entry) = self.storage.get_announce(&dest_hash) else {
-            return;
-        };
-        let (raw, except_iface, original_hops, block, target) = (
-            entry.raw_packet.clone(),
-            entry.receiving_interface_index,
-            entry.hops,
-            entry.block_rebroadcasts,
-            entry.target_interface,
-        );
         let transport_id = *self.identity.hash();
-        {
+
+        for (dest_hash, raw, except_iface, original_hops, block, target) in to_rebroadcast {
             let retry_num = self
                 .storage
                 .get_announce(&dest_hash)
@@ -13982,7 +13885,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     if let Some(held) = self.held_announce_entries.remove(&dest_hash) {
                         self.storage.set_announce(dest_hash, held);
                     }
-                    return;
+                    continue;
                 }
             }
 
@@ -13995,7 +13898,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // rebroadcast after (Codeberg #170).
             if let Some(held) = self.held_announce_entries.remove(&dest_hash) {
                 self.storage.set_announce(dest_hash, held);
-                return;
+                continue;
             }
 
             // Update announce table entry, schedule next retransmit with
@@ -14465,68 +14368,20 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.drive_pending_reoffers(room)
     }
 
-    /// Pay the deferrable work of one call under its budget
-    /// [`OWED_CALL_EVENTS`] (LV-1006 order B). `at_entry` is the length of
-    /// this transport's event list when the call began
-    /// ([`Self::queued_event_count`]), `other_events` the events the caller
-    /// queued outside this transport in the same call (the node's own
-    /// list, `NodeCore::handle_timeout`); they and every event this
-    /// transport queued in the call since `at_entry` count against the
-    /// budget, so this runs last in the call.
-    ///
-    /// Four sources draw from it, round robin, one unit each per turn:
-    /// the `PathLost` reports of expired paths (`expire_paths`), the due
-    /// relay rebroadcasts (`collect_due_rebroadcasts`), the owed
-    /// `PathLost` reports of lost paths (`owe_path_lost`) and the owed
-    /// re-offers (at most [`REOFFER_CHUNK`] a call). A unit costs the
-    /// events it queued, at least one. The turn goes on where the last call
-    /// left it ([`Self::deferrable_turn`]), so with less room than sources
-    /// every source still pays within a few calls. What does not fit stays
-    /// owed or due, and [`Self::next_deadline`] asks for the next call at
-    /// once.
-    pub(crate) fn drive_deferrable(&mut self, at_entry: usize, other_events: usize) {
-        let now = self.clock.now_ms();
-        let budget_left = |t: &Self| {
-            let queued = t.events.len().saturating_sub(at_entry);
-            OWED_CALL_EVENTS.saturating_sub(queued.saturating_add(other_events))
-        };
-        let mut room = budget_left(self);
-        // The scheduler's housekeeping runs whatever the room; it hands
-        // back at most `room` due rebroadcasts, the rest stays due.
-        let mut due = self.collect_due_rebroadcasts(now, room);
-        due.reverse();
-        let mut turn = self.deferrable_turn;
-        let mut reoffers = 0usize;
-        let mut idle = 0u8;
-        while room > 0 && idle < DEFERRABLE_SOURCES {
-            let source = turn;
-            turn = (turn + 1) % DEFERRABLE_SOURCES;
-            let before = self.events.len();
-            let paid = match source {
-                0 => self.pay_one_owed_loss(OwedLoss::Expired),
-                1 => match due.pop() {
-                    Some(dest_hash) => {
-                        self.fire_rebroadcast(dest_hash, now);
-                        true
-                    }
-                    None => false,
-                },
-                2 => self.pay_one_owed_loss(OwedLoss::Lost),
-                _ => {
-                    let paid = reoffers < REOFFER_CHUNK && self.pay_one_reoffer();
-                    reoffers += usize::from(paid);
-                    paid
-                }
-            };
-            if paid {
-                idle = 0;
-                let cost = self.events.len().saturating_sub(before).max(1);
-                room = room.saturating_sub(cost).min(budget_left(self));
-            } else {
-                idle += 1;
-            }
-        }
-        self.deferrable_turn = turn;
+    /// Pay owed work of one [`Self::poll`] under the shared limit
+    /// [`OWED_CALL_EVENTS`] (audit 2423): the events this call already
+    /// queued count against it, then the owed re-offers take at most half
+    /// of the room left while `PathLost` reports are owed too (rounded up,
+    /// so a room of one still moves a re-offer), and the reports take what
+    /// the re-offers left. Neither debt starves the other while the room
+    /// is two or more; what does not fit goes out on the next call.
+    fn drive_owed_work(&mut self) {
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        let losses_owed = self.rare_tables.as_ref().is_some_and(|r| !r.2.is_empty());
+        let reoffer_room = if losses_owed { room.div_ceil(2) } else { room };
+        self.drive_pending_reoffers(reoffer_room);
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        self.drive_owed_path_lost(room);
     }
 
     /// Emit the next owed re-offers (LV-1006), at most [`REOFFER_CHUNK`]
@@ -14535,24 +14390,14 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// fills its chunk or empties the list.
     fn drive_pending_reoffers(&mut self, room: usize) -> usize {
         let mut sent = 0usize;
-        while sent < REOFFER_CHUNK.min(room) && self.pay_one_reoffer() {
-            sent += 1;
-        }
-        sent
-    }
-
-    /// Emit or queue the next owed re-offer (LV-1006); `false` when none is
-    /// owed any more. A destination no longer qualified is skipped
-    /// uncounted.
-    fn pay_one_reoffer(&mut self) -> bool {
-        loop {
+        while sent < REOFFER_CHUNK.min(room) {
             let Some(head) = self.rare_tables.as_mut().and_then(|r| r.1.first_mut()) else {
-                return false;
+                break;
             };
             let (interface_index, peer) = (head.interface_index, head.peer);
             let peer = &peer;
             let Some(dest_hash) = head.dests.pop() else {
-                return false;
+                break;
             };
             if head.dests.is_empty() {
                 self.retain_pending_reoffers(|r| !r.dests.is_empty());
@@ -14603,7 +14448,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // The #402 cap, the same arithmetic as
             // `broadcast_announce_with_caps`, release draw included (#560).
             let release_draw = self.cap_release_draw_ms(&dest_hash, &raw);
-            let mut queued = false;
             if let Some(cap) = self.interface_announce_caps.get_mut(&interface_index) {
                 // Queued announces go first here too (631, Python
                 // Transport.py:1256-1257): an elapsed holdoff alone does not
@@ -14628,7 +14472,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             emitted,
                             peer: Some(*peer),
                         });
-                        queued = true;
+                        sent += 1;
                         "airtime_cap"
                     };
                     crate::tracing::debug!(
@@ -14639,9 +14483,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                         suppressed = true,
                         reason = reason,
                     );
-                    if queued {
-                        return true;
-                    }
                     continue;
                 }
                 let tx_bits = raw.len() as u64 * 8;
@@ -14665,13 +14506,14 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 hops: parsed.hops,
                 interface_out: Some(interface_index),
             });
-            return true;
+            sent += 1;
         }
+        sent
     }
 
     /// Keep the owed re-offers `keep` accepts, freeing the shared box only
-    /// when all four of its lists are empty (the loop refusals, the owed
-    /// re-offers and the two lists of owed `PathLost` reports). Returns how many
+    /// when all three of its lists are empty (the loop refusals, the owed
+    /// re-offers and the owed `PathLost` reports). Returns how many
     /// announces the dropped ones still owed.
     fn retain_pending_reoffers(&mut self, keep: impl Fn(&PendingReoffer) -> bool) -> usize {
         let Some(tables) = self.rare_tables.as_mut() else {
@@ -14692,13 +14534,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     }
 
     /// Owe the `PathLost` of `later`, paths already removed, to the
-    /// following calls (LV-1006), in `later`'s order, after what was owed
-    /// before, and [`Self::next_deadline`] asks for those calls at once.
-    /// Each call pays them as one of the four sources of its budget
-    /// [`OWED_CALL_EVENTS`] (`Self::drive_deferrable`): one report per
-    /// turn of its round robin, as many as the call's other events and the
-    /// other sources leave room for, possibly none in a call that queued
-    /// eight events before. `now` are the
+    /// following [`Self::poll`]s (LV-1006): [`PATH_LOST_CHUNK`] a call, in
+    /// `later`'s order, after what was owed before, and
+    /// [`Self::next_deadline`] asks for those calls at once. `now` are the
     /// paths the caller reports in its own call; an owed report of one of
     /// them or of `later` is dropped, so each loss is reported once. Every
     /// site that reports a loss directly calls it, with an empty `later`
@@ -14707,34 +14545,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     pub fn owe_path_lost(
         &mut self,
         now: &[[u8; TRUNCATED_HASHBYTES]],
-        later: Vec<[u8; TRUNCATED_HASHBYTES]>,
-    ) {
-        self.owe_lost_paths(now, later, OwedLoss::Lost);
-    }
-
-    /// [`Self::owe_path_lost`] into the list `into`: an owed report of a
-    /// destination in `now` or `later` is dropped from BOTH owed lists, so
-    /// each loss is reported once whichever source reports it (2518).
-    fn owe_lost_paths(
-        &mut self,
-        now: &[[u8; TRUNCATED_HASHBYTES]],
         mut later: Vec<[u8; TRUNCATED_HASHBYTES]>,
-        into: OwedLoss,
     ) {
-        if let Some(tables) = self.rare_tables.as_mut() {
-            for owed in [&mut tables.2, &mut tables.3] {
-                if !owed.is_empty() {
-                    owed.retain(|h| !now.contains(h) && !later.contains(h));
-                }
+        if let Some(owed) = self.rare_tables.as_mut().map(|r| &mut r.2) {
+            if !owed.is_empty() {
+                owed.retain(|h| !now.contains(h) && !later.contains(h));
             }
         }
         if !later.is_empty() {
             later.reverse();
-            let tables = self.rare_tables.get_or_insert_with(Box::default);
-            let owed = match into {
-                OwedLoss::Lost => &mut tables.2,
-                OwedLoss::Expired => &mut tables.3,
-            };
+            let owed = &mut self.rare_tables.get_or_insert_with(Box::default).2;
             // What was owed before goes out first: it stays at the end.
             later.append(owed);
             *owed = later;
@@ -14744,29 +14564,26 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
     }
 
-    /// Emit the next owed `PathLost` report of the list `from` (LV-1006);
-    /// `false` when that list is empty. A destination whose path was
-    /// learned again since its loss is skipped uncounted: the path stands,
-    /// so its loss is no news.
-    fn pay_one_owed_loss(&mut self, from: OwedLoss) -> bool {
-        let paid = loop {
-            let Some(destination_hash) = self.rare_tables.as_mut().and_then(|r| match from {
-                OwedLoss::Lost => r.2.pop(),
-                OwedLoss::Expired => r.3.pop(),
-            }) else {
-                break false;
+    /// Emit the next owed `PathLost` reports (LV-1006), at most
+    /// [`PATH_LOST_CHUNK`] and at most `room`. A destination whose path
+    /// was learned again since its loss is skipped uncounted: the path
+    /// stands, so its loss is no news.
+    fn drive_owed_path_lost(&mut self, room: usize) {
+        let mut sent = 0usize;
+        while sent < PATH_LOST_CHUNK.min(room) {
+            let Some(destination_hash) = self.rare_tables.as_mut().and_then(|r| r.2.pop()) else {
+                break;
             };
             if self.storage.get_path(&destination_hash).is_some() {
                 continue;
             }
             self.events
                 .push(TransportEvent::PathLost { destination_hash });
-            break true;
-        };
+            sent += 1;
+        }
         if self.rare_tables.as_ref().is_some_and(|r| r.is_empty()) {
             self.rare_tables = None;
         }
-        paid
     }
 
     /// Report the loss of `destination_hash`, whose path is already
@@ -14774,7 +14591,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// owed report of an earlier loss of the same destination, learned
     /// again since, is dropped in the same step (LV-1006, 2518). Without
     /// that, the owed report went out too once the path was gone again
-    /// (`pay_one_owed_loss` skips only while the path stands).
+    /// (`drive_owed_path_lost` skips only while the path stands).
     fn report_path_lost(&mut self, destination_hash: [u8; TRUNCATED_HASHBYTES]) {
         self.owe_path_lost(&[destination_hash], Vec::new());
         self.events
@@ -38963,7 +38780,7 @@ mod tests {
         fn drain(transport: &mut Transport<MockClock, MemoryStorage>) -> Vec<Vec<u8>> {
             let mut calls = Vec::new();
             for _ in 0..16 {
-                transport.drive_deferrable(transport.queued_event_count(), 0);
+                transport.drive_owed_work();
                 let lost: Vec<u8> = transport
                     .drain_events()
                     .filter_map(|e| match e {
@@ -39072,9 +38889,7 @@ mod tests {
         }
 
         /// 2518: as above, the relearned path runs out (`expire_paths`)
-        /// before the debt drains: one report. Since LV-1006 order B the
-        /// expiry's report is owed to the call's budget too, so it comes
-        /// with the drive, not from `expire_paths` itself.
+        /// before the debt drains: one report.
         #[test]
         fn a_path_expiry_of_a_relearned_owed_loss_reports_it_once() {
             let mut transport = transport();
@@ -39082,17 +38897,11 @@ mod tests {
             path(&mut transport, 1, 1_000);
             let later = transport.clock.now_ms() + 2_000;
             transport.expire_paths(later);
+            assert_eq!(reports(&mut transport), alloc::vec![1], "the direct report");
             assert_eq!(
-                reports(&mut transport),
-                Vec::<u8>::new(),
-                "the expiry's report waits for the drive"
-            );
-            let mut reported = drain(&mut transport).concat();
-            reported.sort_unstable();
-            assert_eq!(
-                reported,
-                alloc::vec![1, 2],
-                "1 once (the expiry's report, the owed one is gone), 2 once"
+                drain(&mut transport).concat(),
+                alloc::vec![2],
+                "the owed report of 1 is gone, 2 is still owed"
             );
         }
 

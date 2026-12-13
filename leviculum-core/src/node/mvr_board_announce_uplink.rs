@@ -23,7 +23,7 @@
 //! interfaces" block (`transport.rs`, `if self.has_local_clients()`) does
 //! not run on a board, so the ONLY thing that can put a received announce
 //! on the serial link is the rebroadcast scheduler
-//! (`Transport::collect_due_rebroadcasts` and `Transport::fire_rebroadcast`) or a targeted discovery path
+//! (`Transport::check_announce_rebroadcasts`) or a targeted discovery path
 //! response. Whatever excludes an announce from the announce table also
 //! excludes the daemon from ever hearing about it.
 //!
