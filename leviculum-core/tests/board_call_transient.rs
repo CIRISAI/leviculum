@@ -32,7 +32,13 @@
 //! both on two boards: the board before its radio is configured
 //! (`make_uncapped_board`) and the board as the firmware configures it, its
 //! LoRa announce cap registered (`make_capped_board`); a capped row's
-//! register id ends in `:capped`.
+//! register id ends in `:capped`. Order A3 takes the peaks of the capped
+//! rows apart by allocation (`peak_census_of_the_capped_rows`: the blocks
+//! alive at the peak with size, count and origin), prints the element sizes
+//! and capacities of the containers that grow in the call
+//! (`element_sizes_and_capacities_of_the_action_and_cap_queues`) and runs
+//! the census rows a second time in the same node
+//! (`warm_state_of_the_capped_rows`, register ids ending in `:capped:warm`).
 //!
 //! The ceiling a call may cost is `CALL_TRANSIENT_BYTES`
 //! (`leviculum-heap-budget`, provisional until the bench run at full
@@ -65,7 +71,8 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::backtrace::Backtrace;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -73,8 +80,8 @@ use std::sync::atomic::Ordering;
 use rand_core::OsRng;
 
 use common::alloc_instrument::{
-    armed, live, peak, replay, take_instrument, take_trace, tracker_reset, AttributingAlloc, Op,
-    Replay, PEAK,
+    armed, live, live_blocks, peak, replay, set_site_threshold, site_of, take_instrument,
+    take_sites, take_trace, tracker_reset, AttributingAlloc, Op, Replay, PEAK,
 };
 
 use leviculum_core::constants::{
@@ -559,10 +566,36 @@ struct SeqCall {
 /// the live bytes at its entry, while blocks of earlier calls stay counted,
 /// so `live()` after the sequence is what the whole sequence retained.
 fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
+    // Under a census (LV-1006 order A3) the call's own ops are kept: what
+    // the trace and the origins hold so far is taken away first, and the
+    // blocks live at entry are copied, all outside the window.
+    let recording = CENSUS.with(|c| c.borrow().is_some());
+    let entry_blocks = if recording {
+        drop(take_trace());
+        drop(take_sites());
+        live_blocks()
+    } else {
+        HashMap::new()
+    };
     let entry = live();
     PEAK.store(entry, Ordering::Relaxed);
     let out = armed(call);
     let peak_minus_entry = peak().saturating_sub(entry);
+    if recording {
+        let record = CallRecord {
+            entry_blocks,
+            trace: take_trace(),
+            sites: take_sites(),
+            peak: peak_minus_entry,
+            actions: (out.actions.as_ptr() as usize, out.actions.capacity()),
+            events: (out.events.as_ptr() as usize, out.events.capacity()),
+        };
+        CENSUS.with(|c| {
+            if let Some(calls) = c.borrow_mut().as_mut() {
+                calls.push(record);
+            }
+        });
+    }
     // Read outside the window, so the test's own lists are not counted as
     // the core's.
     let reoffered: Vec<[u8; TRUNCATED_HASHBYTES]> = out
@@ -2626,10 +2659,10 @@ fn heap_of_one_tick_per_mixture_of_due_sources() {
     assert_matches_register("the heap table", is_table_row, &failing);
 }
 
-/// A register id of the heap table (every id neither the progress test nor
-/// audit 2516's test claims).
+/// A register id of the heap table (every id neither the progress test,
+/// audit 2516's test nor the warm-state test claims).
 fn is_table_row(id: &str) -> bool {
-    !is_progress_row(id) && !is_audit_2516_row(id)
+    !is_progress_row(id) && !is_audit_2516_row(id) && !is_warm_row(id)
 }
 
 /// The register id of audit 2516's own test.
@@ -2722,6 +2755,13 @@ struct Everything {
 /// helper: it would need more than 32 paths at once.
 fn everything_due_at_once() -> Everything {
     let (mut node, clock) = make_board();
+    everything_on(&mut node, &clock)
+}
+
+/// [`everything_due_at_once`] on a node of the caller's, its path table
+/// empty and P1 and P2 down: the warm state of LV-1006 order A3 runs it a
+/// second time in the same node.
+fn everything_on(node: &mut Board, clock: &StepClock) -> Everything {
     let mut p1_dests = Vec::new();
     for i in 0..PATH_CAP - 1 {
         let mut dest = fresh_destination();
@@ -2734,7 +2774,7 @@ fn everything_due_at_once() -> Everything {
         }
         clock.advance(500);
     }
-    drain_ladders(&mut node, &clock);
+    drain_ladders(node, clock);
     assert_eq!(node.path_count(), PATH_CAP - 1, "premise: 16 + 15 paths");
     clock.advance(1_000);
     let entries = node.path_table_entries();
@@ -2781,7 +2821,7 @@ fn everything_due_at_once() -> Everything {
     // The fresh announces come 30 s later, so their paths outlive the
     // relearned one by 30 s, then P2 comes up and is offered what is cached.
     clock.advance(30_000);
-    let rebroadcast = feed_at_one_instant(&mut node, &clock, 16);
+    let rebroadcast = feed_at_one_instant(node, clock, 16);
     assert_eq!(
         node.path_count(),
         PATH_CAP,
@@ -2828,14 +2868,14 @@ fn everything_due_at_once() -> Everything {
         .copied()
         .filter(|h| reoffered_before.contains(h) || !expiring.contains(h))
         .collect();
-    clock_to(&clock, tick_at);
+    clock_to(clock, tick_at);
 
     let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
     let mut every_loss = via_p1.clone();
     every_loss.extend(serial.iter().copied());
     tracker_reset();
     let mut calls = vec![seq_call(|| node.handle_timeout())];
-    due_ticks(&mut node, &clock, &mut calls);
+    due_ticks(node, clock, &mut calls);
     Everything {
         calls,
         expiring,
@@ -3716,4 +3756,674 @@ fn audit_held_units_are_all_held_by_lora() {
         "LoRa held {} of {k} units, the rest were dropped",
         after - before
     );
+}
+
+// ---------------------------------------------------------------------------
+// LV-1006 order A3: what forms the peak of a capped row
+// ---------------------------------------------------------------------------
+
+/// One call of a sequence as a census keeps it (see [`seq_call`]).
+struct CallRecord {
+    /// The attributed blocks live when the call was entered: address to size.
+    entry_blocks: HashMap<usize, usize>,
+    /// The call's own ops, in order.
+    trace: Vec<Op>,
+    /// The captured origins, keyed by the index of the block's alloc in
+    /// `trace`.
+    sites: Vec<(usize, Backtrace)>,
+    /// The call's peak over its entry, as [`seq_call`] measured it.
+    peak: usize,
+    /// Address and capacity of the output's action list: the transport's
+    /// `pending_actions` buffer, taken whole (`Transport::drain_actions`).
+    actions: (usize, usize),
+    /// Address and capacity of the output's event list.
+    events: (usize, usize),
+}
+
+thread_local! {
+    /// The calls [`seq_call`] keeps while a census runs on this thread.
+    static CENSUS: RefCell<Option<Vec<CallRecord>>> = const { RefCell::new(None) };
+}
+
+/// The origin threshold of the census (the order: blocks of 128 B or more
+/// get a backtrace, smaller ones are named by size class).
+const SITE_THRESHOLD_BYTES: usize = 128;
+
+/// A `size-class` line above this share of a row's peak takes the
+/// threshold away for that row: every block's origin is captured.
+const SIZE_CLASS_SHARE_LIMIT_PERCENT: usize = 20;
+
+/// The share of a row's peak the listed blocks must explain.
+const EXPLAINED_PERCENT: usize = 90;
+
+/// Run `f` with [`seq_call`] keeping every call, origins captured for
+/// blocks of `threshold` bytes or more. Census and capture end even if `f`
+/// panics.
+fn recorded<T>(threshold: usize, f: impl FnOnce() -> T) -> (T, Vec<CallRecord>) {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            set_site_threshold(None);
+            CENSUS.with(|c| c.borrow_mut().take());
+        }
+    }
+    let _off = Off;
+    CENSUS.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    set_site_threshold(Some(threshold));
+    let out = f();
+    let calls = CENSUS.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    (out, calls)
+}
+
+/// The blocks the call allocated and that are alive at the instant of its
+/// peak (address, size, index of the alloc), and the peak over entry
+/// reconstructed from the trace.
+fn alive_at_peak(rec: &CallRecord) -> (usize, Vec<(usize, usize, usize)>) {
+    let entry_live: usize = rec.entry_blocks.values().sum();
+    // Pass 1: the first op at which the live bytes reach their maximum.
+    let mut entry = rec.entry_blocks.clone();
+    let mut own: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut running = entry_live;
+    let mut max = entry_live;
+    let mut max_at = None;
+    for (i, op) in rec.trace.iter().enumerate() {
+        match *op {
+            Op::Alloc { ptr, size, .. } => {
+                own.insert(ptr, (size, i));
+                running += size;
+                if running > max {
+                    max = running;
+                    max_at = Some(i);
+                }
+            }
+            Op::Dealloc { ptr } => {
+                if let Some((size, _)) = own.remove(&ptr) {
+                    running -= size;
+                } else if let Some(size) = entry.remove(&ptr) {
+                    running -= size;
+                }
+            }
+        }
+    }
+    let Some(max_at) = max_at else {
+        return (0, Vec::new());
+    };
+    // Pass 2: the call's own blocks alive right after that op.
+    let mut own: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (i, op) in rec.trace.iter().enumerate().take(max_at + 1) {
+        match *op {
+            Op::Alloc { ptr, size, .. } => {
+                own.insert(ptr, (size, i));
+            }
+            Op::Dealloc { ptr } => {
+                own.remove(&ptr);
+            }
+        }
+    }
+    let alive = own
+        .into_iter()
+        .map(|(ptr, (size, i))| (ptr, size, i))
+        .collect();
+    (max - entry_live, alive)
+}
+
+/// The origins of a record's captured blocks, resolved: alloc index to site.
+fn resolved_sites(rec: &CallRecord) -> HashMap<usize, String> {
+    rec.sites.iter().map(|(i, bt)| (*i, site_of(bt))).collect()
+}
+
+/// What the census of one row found.
+struct PeakCensus {
+    /// The row's peak (the peak of its dearest call).
+    peak: usize,
+    /// (size of one block, count, origin), largest total first, until the
+    /// listed blocks explain `EXPLAINED_PERCENT` of the peak.
+    lines: Vec<(usize, usize, String)>,
+    /// What the listed blocks sum to.
+    explained: usize,
+    /// The largest share of the peak one `size-class` group carries, in
+    /// percent of the peak.
+    size_class_share: usize,
+}
+
+/// The census of the dearest call in `calls`.
+fn peak_census(calls: &[CallRecord]) -> PeakCensus {
+    let Some(rec) = calls.iter().max_by_key(|c| c.peak) else {
+        return PeakCensus {
+            peak: 0,
+            lines: Vec::new(),
+            explained: 0,
+            size_class_share: 0,
+        };
+    };
+    let (rise, alive) = alive_at_peak(rec);
+    assert_eq!(
+        rise, rec.peak,
+        "the trace rebuilds the peak the instrument measured"
+    );
+    let sites = resolved_sites(rec);
+    let mut groups: HashMap<(usize, String), usize> = HashMap::new();
+    for (_, size, i) in &alive {
+        let site = sites
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| "size-class".to_owned());
+        *groups.entry((*size, site)).or_default() += 1;
+    }
+    let mut groups: Vec<(usize, usize, String)> = groups
+        .into_iter()
+        .map(|((size, site), count)| (size, count, site))
+        .collect();
+    groups.sort_by(|a, b| {
+        (b.0 * b.1)
+            .cmp(&(a.0 * a.1))
+            .then(b.0.cmp(&a.0))
+            .then(a.2.cmp(&b.2))
+    });
+    let size_class_share = groups
+        .iter()
+        .filter(|g| g.2 == "size-class")
+        .map(|g| g.0 * g.1 * 100 / rise.max(1))
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    let mut explained = 0;
+    for g in groups {
+        if explained * 100 >= rise * EXPLAINED_PERCENT {
+            break;
+        }
+        explained += g.0 * g.1;
+        lines.push(g);
+    }
+    PeakCensus {
+        peak: rise,
+        lines,
+        explained,
+        size_class_share,
+    }
+}
+
+/// The rows of the census, by name, each measured on the capped board and
+/// returning the row's peak as the row itself reports it and how many of
+/// the last recorded calls are the row's own.
+const CENSUS_ROWS: [&str; 4] = [
+    "rebroadcast_k16:capped",
+    "everything:capped",
+    "unit_fresh_k7:capped",
+    "unit_fresh_k8:capped",
+];
+
+/// Run the census row `row` on the capped board: the row's peak as the row
+/// measures it, and the records of the calls that form it.
+fn run_census_row(row: &str, threshold: usize) -> (usize, Vec<CallRecord>) {
+    let ((peak, own), mut calls) = recorded(threshold, || {
+        on_board(BoardKind::Capped, || match row {
+            "rebroadcast_k16:capped" => {
+                let r = row_rebroadcast("rebroadcast_k16", 16);
+                (r.load.peak, r.load.calls)
+            }
+            "everything:capped" => {
+                let e = everything_due_at_once();
+                let peak = e.calls.iter().map(|c| c.peak).max().unwrap_or(0);
+                (peak, e.calls.len())
+            }
+            "unit_fresh_k7:capped" | "unit_fresh_k8:capped" => {
+                let k = if row == "unit_fresh_k7:capped" { 7 } else { 8 };
+                let (tick, paid) = unit_tick(Unit::RebroadcastFresh, k);
+                assert_eq!(paid, k, "premise {row}: the call paid {k} units");
+                assert_eq!(tick.lora_sends, 1, "premise {row}: LoRa sent one unit");
+                (tick.peak, 1)
+            }
+            _ => panic!("no census row {row}"),
+        })
+    });
+    // Calls recorded before the row's own sequence (the set-up calls of
+    // `everything`) are not the row's.
+    let calls = calls.split_off(calls.len() - own);
+    let measured = calls.iter().map(|c| c.peak).max().unwrap_or(0);
+    assert_eq!(
+        measured, peak,
+        "{row}: the recorded calls are the row's own"
+    );
+    (peak, calls)
+}
+
+/// The census of `row`, with the threshold taken away when a size class
+/// carries more than `SIZE_CLASS_SHARE_LIMIT_PERCENT` of the peak.
+fn census_of(row: &str) -> (PeakCensus, Vec<CallRecord>, usize) {
+    let (_, calls) = run_census_row(row, SITE_THRESHOLD_BYTES);
+    let census = peak_census(&calls);
+    if census.size_class_share <= SIZE_CLASS_SHARE_LIMIT_PERCENT {
+        return (census, calls, SITE_THRESHOLD_BYTES);
+    }
+    let (_, calls) = run_census_row(row, 0);
+    (peak_census(&calls), calls, 0)
+}
+
+/// LV-1006 order A3, point 1, a measurement: the blocks alive at the peak
+/// of each census row, largest first, with size, count and origin, until
+/// they explain `EXPLAINED_PERCENT` of the peak. Green by design: it
+/// asserts that the trace rebuilds the peak the instrument measured and
+/// that the listed blocks explain the share.
+#[test]
+fn peak_census_of_the_capped_rows() {
+    let _instrument = take_instrument();
+    let bits = usize::BITS;
+    for row in CENSUS_ROWS {
+        let (census, _, threshold) = census_of(row);
+        println!("PEAK_THRESHOLD row={row} site_threshold_bytes={threshold}");
+        for (size, count, site) in &census.lines {
+            println!("PEAK_SITE row={row} bytes={size} count={count} site={site}");
+        }
+        let share = census.explained as f64 * 100.0 / census.peak.max(1) as f64;
+        let bits_key = if bits == 32 { " bits=32" } else { "" };
+        println!(
+            "PEAK_SUM row={row}{bits_key} peak={} explained={} share={share:.1}",
+            census.peak, census.explained
+        );
+        assert!(census.peak > 0, "{row}: the census saw the peak");
+        assert!(
+            census.explained * 100 >= census.peak * EXPLAINED_PERCENT,
+            "{row}: the listed blocks explain {share:.1} % of the peak"
+        );
+    }
+}
+
+/// The source lines of `transport.rs` that contain `needle`, up to the
+/// first `#[cfg(test)]` module (its lines are not in this binary).
+fn transport_lines(needle: &str) -> Vec<usize> {
+    include_str!("../src/transport.rs")
+        .lines()
+        .take_while(|l| *l != "#[cfg(test)]")
+        .enumerate()
+        .filter(|(_, l)| l.contains(needle))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+/// The lines that grow an announce cap queue.
+fn cap_queue_push_lines() -> Vec<usize> {
+    transport_lines("cap.queue.push_back(")
+}
+
+/// The lines that grow the transport's event list.
+fn transport_event_push_lines() -> Vec<usize> {
+    transport_lines("self.events.push(")
+}
+
+/// One buffer of a growing container: its size, and whether the buffer
+/// it replaced was freed only after it was allocated (old and new alive at
+/// once).
+struct Buffer {
+    size: usize,
+    overlaps_old: bool,
+}
+
+/// The size of the block at `ptr` as the call knew it: allocated in the
+/// call before op `before`, or live at the call's entry.
+fn block_size(rec: &CallRecord, ptr: usize, before: usize) -> Option<(usize, Option<usize>)> {
+    let in_call = rec.trace[..before]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, op)| match *op {
+            Op::Alloc { ptr: p, size, .. } if p == ptr => Some((size, Some(i))),
+            _ => None,
+        });
+    in_call.or_else(|| rec.entry_blocks.get(&ptr).map(|s| (*s, None)))
+}
+
+/// The growth chain that ends in the block at `ptr`, oldest first. A
+/// realloc shows as the new block's alloc followed at once by the free of
+/// the old one, which must be a smaller block the call knew whose size
+/// divides the new one's and, with `elem` given, holds whole elements of
+/// that size; anything else ends the chain. Also returns the size of the buffer the chain grew from
+/// when that buffer was live at the call's entry.
+fn growth_chain(rec: &CallRecord, ptr: usize, elem: Option<usize>) -> (Vec<Buffer>, Option<usize>) {
+    let mut chain = Vec::new();
+    let Some((_, Some(mut at))) = block_size(rec, ptr, rec.trace.len()) else {
+        return (chain, None);
+    };
+    loop {
+        let Op::Alloc { size, .. } = rec.trace[at] else {
+            unreachable!("an alloc index");
+        };
+        let old = match rec.trace.get(at + 1) {
+            // The old buffer of a growth is smaller, its size divides the
+            // new one's (a growth multiplies the capacity) and, where the
+            // element size is known, holds whole elements; a free of any
+            // other block right after the alloc is not this container's.
+            Some(Op::Dealloc { ptr }) => block_size(rec, *ptr, at)
+                .filter(|(s, _)| *s < size && size % *s == 0 && elem.is_none_or(|e| *s % e == 0)),
+            _ => None,
+        };
+        chain.push(Buffer {
+            size,
+            overlaps_old: old.is_some(),
+        });
+        match old {
+            Some((_, Some(prev))) => at = prev,
+            Some((entry_size, None)) => {
+                chain.reverse();
+                return (chain, Some(entry_size));
+            }
+            None => {
+                chain.reverse();
+                return (chain, None);
+            }
+        }
+    }
+}
+
+/// The capacity a chain started from: the entry buffer's, 0 when the first
+/// buffer holds [`FIRST_CAPACITY`] elements (a container growing from
+/// empty), else unknown.
+fn capacity_before(chain: &[Buffer], entry_bytes: Option<usize>, elem: usize) -> String {
+    match (chain.first(), entry_bytes) {
+        (None, _) => "unchanged".to_owned(),
+        (Some(_), Some(bytes)) => (bytes / elem).to_string(),
+        (Some(first), None) if first.size == FIRST_CAPACITY * elem => "0".to_owned(),
+        (Some(_), None) => "unknown".to_owned(),
+    }
+}
+
+/// The last block of the call whose innermost origin is one of `lines` of
+/// `transport.rs`: the newest buffer of the container those lines grow.
+fn last_site_block(rec: &CallRecord, lines: &[usize]) -> Option<usize> {
+    let sites = resolved_sites(rec);
+    rec.trace
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, op)| match *op {
+            Op::Alloc { ptr, .. } => {
+                let innermost = sites.get(&i)?.split("<-").next()?;
+                lines
+                    .iter()
+                    .any(|l| innermost.ends_with(&format!("@src/transport.rs:{l}")))
+                    .then_some(ptr)
+            }
+            Op::Dealloc { .. } => None,
+        })
+}
+
+/// `RawVec`'s first capacity for an element of more than one and at most
+/// 1024 bytes (`alloc/src/raw_vec/mod.rs`, `MIN_NON_ZERO_CAP`): a container
+/// that grows from empty allocates room for four.
+const FIRST_CAPACITY: usize = 4;
+
+fn print_growth(row: &str, container: &str, chain: &[Buffer]) {
+    let sizes: Vec<String> = chain.iter().map(|b| b.size.to_string()).collect();
+    let factors: Vec<String> = chain
+        .windows(2)
+        .map(|w| format!("{:.1}", w[1].size as f64 / w[0].size.max(1) as f64))
+        .collect();
+    let overlap: Vec<&str> = chain
+        .iter()
+        .skip(1)
+        .map(|b| if b.overlaps_old { "yes" } else { "no" })
+        .collect();
+    println!(
+        "GROWTH row={row} container={container} blocks={} factors={} old_and_new_alive={}",
+        sizes.join(","),
+        if factors.is_empty() {
+            "-".to_owned()
+        } else {
+            factors.join(",")
+        },
+        if overlap.is_empty() {
+            "-".to_owned()
+        } else {
+            overlap.join(",")
+        },
+    );
+}
+
+/// LV-1006 order A3, point 2, a measurement: the element sizes of
+/// `pending_actions` (`Vec<Action>`, `leviculum-core/src/transport.rs`
+/// field `pending_actions`) and of the LoRa cap queue
+/// (`VecDeque<QueuedAnnounce>`, `InterfaceAnnounceCap::queue`), and the
+/// capacity of both before and after the dearest call of each census row.
+///
+/// `QueuedAnnounce` is `pub(crate)`, so its size is read from the trace:
+/// the first buffer the queue allocates from empty holds
+/// [`FIRST_CAPACITY`] elements. `pending_actions` is taken whole into the
+/// call's output (`Transport::drain_actions`, `mem::take`), so its buffer
+/// is the output's `actions` and its capacity before a call is what the
+/// last call left, which the growth chain shows (0 for a fresh first
+/// buffer). The event list is printed beside them: it is the third
+/// container that grows in the call.
+#[test]
+fn element_sizes_and_capacities_of_the_action_and_cap_queues() {
+    let _instrument = take_instrument();
+    let bits = usize::BITS;
+    let action = std::mem::size_of::<Action>();
+    let event = std::mem::size_of::<NodeEvent>();
+    println!("ELEM_SIZE type=Action bits={bits} bytes={action}");
+    let transport_event = std::mem::size_of::<TransportEvent>();
+    println!("ELEM_SIZE type=NodeEvent bits={bits} bytes={event}");
+    println!("ELEM_SIZE type=TransportEvent bits={bits} bytes={transport_event}");
+    let push_lines: Vec<String> = cap_queue_push_lines()
+        .iter()
+        .map(|l| format!("transport.rs:{l}"))
+        .collect();
+    let mut queued_announce = None;
+    for row in CENSUS_ROWS {
+        let (_, calls) = run_census_row(row, SITE_THRESHOLD_BYTES);
+        let Some(rec) = calls.iter().max_by_key(|c| c.peak) else {
+            panic!("{row}: no call recorded");
+        };
+        for (container, (ptr, cap), elem) in [
+            ("pending_actions", rec.actions, action),
+            ("events", rec.events, event),
+        ] {
+            let (chain, entry_bytes) = growth_chain(rec, ptr, Some(elem));
+            print_growth(row, container, &chain);
+            if let Some(last) = chain.last() {
+                assert_eq!(
+                    last.size,
+                    cap * elem,
+                    "{row}: the chain of {container} ends in the output's buffer"
+                );
+            }
+            let before = if chain.is_empty() {
+                cap.to_string()
+            } else {
+                capacity_before(&chain, entry_bytes, elem)
+            };
+            println!("CAPACITY row={row} container={container} before={before} after={cap}");
+        }
+        // The transport's event list is taken whole and consumed inside
+        // the call (`Transport::take_events`), so it has no pointer in the
+        // output; its newest buffer is found by its origin.
+        let (chain, entry_bytes) = last_site_block(rec, &transport_event_push_lines())
+            .map_or((Vec::new(), None), |p| {
+                growth_chain(rec, p, Some(transport_event))
+            });
+        print_growth(row, "transport_events", &chain);
+        println!(
+            "CAPACITY row={row} container=transport_events before={} after={} \
+             (the largest buffer of the call; the list is dropped inside it)",
+            capacity_before(&chain, entry_bytes, transport_event),
+            chain.last().map_or(0, |b| b.size / transport_event)
+        );
+        let (queue, entry_bytes) = last_site_block(rec, &cap_queue_push_lines())
+            .map_or((Vec::new(), None), |p| growth_chain(rec, p, None));
+        print_growth(row, "cap_queue", &queue);
+        if let Some(first) = queue.first().filter(|_| entry_bytes.is_none()) {
+            let size = first.size / FIRST_CAPACITY;
+            if let Some(seen) = queued_announce {
+                assert_eq!(seen, size, "one element size of the cap queue");
+            }
+            queued_announce = Some(size);
+        }
+        match (queue.last(), queued_announce) {
+            (Some(last), Some(elem)) => println!(
+                "CAPACITY row={row} container=cap_queue before={} after={}",
+                capacity_before(&queue, entry_bytes, elem),
+                last.size / elem
+            ),
+            _ => println!(
+                "CAPACITY row={row} container=cap_queue before=unchanged after=unchanged \
+                 (no queue buffer allocated in the call)"
+            ),
+        }
+    }
+    let Some(queued_announce) = queued_announce else {
+        panic!(
+            "no census row grew a cap queue from empty at {}",
+            push_lines.join(",")
+        );
+    };
+    println!(
+        "ELEM_SIZE type=QueuedAnnounce bits={bits} bytes={queued_announce} \
+         (first cap-queue buffer / {FIRST_CAPACITY}, sites {})",
+        push_lines.join(",")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LV-1006 order A3, point 3: the same rows a second time in the same node
+// ---------------------------------------------------------------------------
+
+/// A register id of the warm-state test.
+fn is_warm_row(id: &str) -> bool {
+    id.ends_with(":warm")
+}
+
+/// Run the clock on until every ladder has retired and every cap queue has
+/// drained: the node is quiet again, its containers keep what they grew to.
+fn drain_until_quiet(row: &str, node: &mut Board, clock: &StepClock) {
+    for _ in 0..240 {
+        clock.advance(5_000);
+        drop(node.handle_timeout());
+    }
+    assert!(
+        node.announce_table_entries().is_empty(),
+        "premise {row}: every relay ladder retired before the second burst"
+    );
+    assert_eq!(
+        node.drop_announce_queues(),
+        0,
+        "premise {row}: the cap queues drained before the second burst"
+    );
+}
+
+/// `rebroadcast_k16` cold and then warm in the same node.
+fn rebroadcast_cold_warm(k: usize) -> (Load, Load) {
+    let row = "rebroadcast_k16:capped:warm";
+    let (mut node, clock) = make_board();
+    let burst = |node: &mut Board| {
+        let fed = feed_at_one_instant(node, &clock, k);
+        clock.advance(PATHFINDER_RW_MS);
+        assert_rebroadcasts_due(row, node, &clock, &fed);
+        tracker_reset();
+        let run = tick_until_idle(node, &clock);
+        assert!(
+            rebroadcast_of(run.tick(), &fed) > 0,
+            "premise {row}: the call paid a relay rebroadcast"
+        );
+        assert_all_rebroadcast(row, &run.calls, &fed);
+        run.load()
+    };
+    let cold = burst(&mut node);
+    drain_until_quiet(row, &mut node, &clock);
+    let warm = burst(&mut node);
+    (cold, warm)
+}
+
+/// The load of an `everything` sequence.
+fn everything_load(e: &Everything) -> Load {
+    Load {
+        peak: e.calls.iter().map(|c| c.peak).max().unwrap_or(0),
+        calls: e.calls.len(),
+        events: e.calls.iter().map(|c| c.events).max().unwrap_or(0),
+    }
+}
+
+/// `everything` cold and then warm in the same node: between the two, P2
+/// is lost and every path expires, so the second run starts from the
+/// tables the first started from, with the containers it left.
+fn everything_cold_warm() -> (Load, Load) {
+    let row = "everything:capped:warm";
+    let (mut node, clock) = make_board();
+    let cold = everything_load(&everything_on(&mut node, &clock));
+    drop(node.handle_interface_peer_lost(InterfaceId(BLE), P2));
+    if let Some(last) = node.path_table_entries().iter().map(|e| e.expires_ms).max() {
+        clock_to(&clock, last + 1);
+    }
+    drain_until_quiet(row, &mut node, &clock);
+    assert_eq!(
+        node.path_count(),
+        0,
+        "premise {row}: every path expired before the second run"
+    );
+    let warm = everything_load(&everything_on(&mut node, &clock));
+    (cold, warm)
+}
+
+/// The free sending call of `k` fresh relay rebroadcasts cold and then
+/// warm in the same node (the set-up of `unit_tick(RebroadcastFresh, k)`).
+fn unit_fresh_cold_warm(k: usize) -> (Load, Load) {
+    let row = format!("unit_fresh_k{k}:capped:warm");
+    let (mut node, clock) = make_board();
+    let burst = |node: &mut Board| {
+        let fed = feed_at_one_instant(node, &clock, k);
+        clock.advance(PATHFINDER_RW_MS);
+        assert_rebroadcasts_due(&row, node, &clock, &fed);
+        tracker_reset();
+        let tick = seq_call(|| node.handle_timeout());
+        let paid = fed.iter().filter(|h| tick.others.contains(h)).count();
+        assert_eq!(paid, k, "premise {row}: the call paid {k} units");
+        assert_eq!(tick.lora_sends, 1, "premise {row}: LoRa's cap was free");
+        Load {
+            peak: tick.peak,
+            calls: 1,
+            events: tick.events,
+        }
+    };
+    let cold = burst(&mut node);
+    drain_until_quiet(&row, &mut node, &clock);
+    let warm = burst(&mut node);
+    (cold, warm)
+}
+
+/// LV-1006 order A3, point 3: each census row a second time in the same
+/// node, after the first burst drained. A warm row is judged against
+/// `CALL_TRANSIENT_BYTES` like the table's pure rows, and the failing warm
+/// rows must be exactly the register's `:capped:warm` lines. A warm peak
+/// below the cold one is growth the first burst paid once.
+#[test]
+fn warm_state_of_the_capped_rows() {
+    let _instrument = take_instrument();
+    let measured: Vec<(&str, (Load, Load))> = on_board(BoardKind::Capped, || {
+        vec![
+            ("rebroadcast_k16:capped", rebroadcast_cold_warm(16)),
+            ("everything:capped", everything_cold_warm()),
+            ("unit_fresh_k7:capped", unit_fresh_cold_warm(7)),
+            ("unit_fresh_k8:capped", unit_fresh_cold_warm(8)),
+        ]
+    });
+    let mut failing = Vec::new();
+    for (row, (cold, warm)) in measured {
+        let warm_row = TableRow {
+            id: format!("{row}:warm"),
+            load: warm,
+            control: None,
+            events_bound: None,
+        };
+        println!(
+            "WARM row={row} cold_peak={} cold_events={} warm_peak={} warm_events={} \
+             bound={CALL_TRANSIENT_BYTES} warm_fails={}",
+            cold.peak,
+            cold.events,
+            warm.peak,
+            warm.events,
+            warm_row.fails()
+        );
+        if warm_row.fails() {
+            failing.push(warm_row.line());
+        }
+    }
+    assert_matches_register("the warm-state test", is_warm_row, &failing);
 }

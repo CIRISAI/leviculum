@@ -29,3 +29,11 @@ progress_d_stream:owed_losses:capped window=2 from_call=0 LV-1006
 # every call's room and the stream's announces evict the owed re-offers
 # from the cache before one is paid.
 progress_d_stream:owed_reoffers:capped window=2 from_call=0 LV-1006
+# LV-1006 order A3: the census rows a second time in the same node, after
+# the first burst drained (warm_state_of_the_capped_rows); the cold peaks
+# were 51311, 49987, 15459 and 26696. The warm peak falls by 400 to 1100 B
+# only: the row peaks are not one-off growth of the node's containers.
+rebroadcast_k16:capped:warm peak=50255 events=33 LV-1006
+everything:capped:warm peak=49475 events=49 LV-1006
+unit_fresh_k7:capped:warm peak=14787 events=15 LV-1006
+unit_fresh_k8:capped:warm peak=26280 events=17 LV-1006
