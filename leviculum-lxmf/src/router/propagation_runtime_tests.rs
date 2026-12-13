@@ -5110,5 +5110,361 @@ fn lv1412_row5_get_answer_behind_a_link_close_is_still_received() {
     assert_eq!(received, vec![pair.message_id], "router errors: {errors:?}");
 }
 
+/// Audit 2503: the core has produced the List answer, the app cancels the
+/// round, then the router handles the queued answer. Secure outcome: no
+/// panic, the state stays Idle, and no failure is reported for the cancelled
+/// round. Helpers: lossy_mailbox_pair, ClientHarness (this file).
+#[test]
+fn audit2503_a_cancelled_round_stays_idle_when_its_held_list_answer_arrives() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let mut to_server = pair.client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut held: Option<TickOutput> = None;
+    'outer: for _ in 0..512 {
+        to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        for packet in core::mem::take(&mut to_client) {
+            let output = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            if output
+                .events
+                .iter()
+                .any(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+            {
+                held = Some(output);
+                break 'outer;
+            }
+            to_server.extend(pair.client.absorb_core(output));
+        }
+    }
+    let held = held.expect("precondition: the List answer is held");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let cancelled = pair
+        .client
+        .router
+        .cancel_propagation_node_requests(&mut pair.client.node)
+        .expect("cancel");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle)
+    );
+
+    let mut after: Vec<RouterEvent> = Vec::new();
+    for output in [held, cancelled.core] {
+        let mut events: VecDeque<NodeEvent> = output.events.into();
+        while let Some(event) = events.pop_front() {
+            if let Ok(follow_up) = pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+            {
+                after.extend(follow_up.events);
+                events.extend(follow_up.core.events);
+            }
+        }
+    }
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "a cancelled round stays cancelled: {after:?}"
+    );
+    assert!(
+        !after.iter().any(
+            |event| matches!(event, RouterEvent::PropagationError { .. })
+                || matches!(
+                    event,
+                    RouterEvent::PropagationSyncState(status)
+                        if status.state == PropagationClientState::TransferFailed
+                )
+        ),
+        "no failure is reported for a cancelled round: {after:?}"
+    );
+}
+
+/// Audit 2503: a Get answer that fits one packet arrives in RequestSent. With
+/// the link closed at the node, the failed acknowledgement is reported as
+/// Acknowledge, the round ends once, and the download reaches the caller.
+/// Helpers: lossy_mailbox_pair, mailbox_source, sync_link, take_packets (this
+/// file).
+#[test]
+fn audit2503_a_single_packet_get_answer_fails_as_acknowledge() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let delivery = *LxmfNode::delivery_destination(identity(1))
+        .expect("delivery")
+        .hash();
+    let (source, source_hash) = mailbox_source();
+    let message = Message::create(
+        delivery.into_bytes(),
+        source_hash.into_bytes(),
+        &source,
+        NOW_UNIX,
+        b"s".to_vec(),
+        b"short".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Direct,
+    )
+    .expect("signed LXMF message");
+    let packed = message.pack();
+    let encrypted = pair
+        .server
+        .node
+        .encrypt_for_destination(&delivery, &packed[16..])
+        .expect("destination encryption");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(delivery.as_bytes());
+    bytes.extend_from_slice(&encrypted);
+    let old = pair.server.fresh;
+    pair.server.mailbox.remove(&old);
+    pair.server.fresh = full_hash(&bytes);
+    let fresh = pair.server.fresh;
+    pair.server.mailbox.insert(fresh);
+    pair.server.fresh_bytes = bytes;
+
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let mut to_server = pair.client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut answers = 0;
+    let mut held: Option<TickOutput> = None;
+    'outer: for _ in 0..512 {
+        to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        for packet in core::mem::take(&mut to_client) {
+            let output = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            answers += output
+                .events
+                .iter()
+                .filter(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+                .count();
+            if answers == 2 {
+                held = Some(output);
+                break 'outer;
+            }
+            to_server.extend(pair.client.absorb_core(output));
+        }
+    }
+    let held = held.expect("precondition: the Get answer is held");
+    assert!(
+        !pair.server.response_used_resource,
+        "precondition: the answer fits one packet"
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let link_id = sync_link(&pair).expect("sync link");
+    let close = pair.server.node.close_link(&link_id);
+    for packet in take_packets(close.actions) {
+        let _unfed = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+
+    let mut after: Vec<RouterEvent> = Vec::new();
+    let mut events: VecDeque<NodeEvent> = held.events.into();
+    while let Some(event) = events.pop_front() {
+        let follow_up = pair
+            .client
+            .router
+            .handle_event(&mut pair.client.node, &event)
+            .expect("the error is an event, not an Err");
+        after.extend(follow_up.events);
+        events.extend(follow_up.core.events);
+    }
+    let stages: Vec<PropagationStage> = after
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationError { stage, .. } => Some(*stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stages, vec![PropagationStage::Acknowledge], "{after:?}");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RouterEvent::PropagationSyncState(status)
+                    if status.state == PropagationClientState::TransferFailed
+            ))
+            .count(),
+        1,
+        "{after:?}"
+    );
+    assert!(
+        after.iter().any(|event| matches!(
+            event,
+            RouterEvent::MessageReceived(received)
+                if received.message_id == message.message_id
+        )),
+        "the download reaches the caller: {after:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit 2503: an answer the core produced for a round the caller gave up
+// (cancelled, or moved to another node and back) is harmless: no panic, no
+// failure report, the state stays Idle, and nothing is booked as delivered
+// that the caller does not hear of.
+// ---------------------------------------------------------------------------
+
+/// Drive the round the caller has just requested until the client core hands
+/// out its `answer`-th `ResponseReceived` (1 = List, 2 = Get) and return that
+/// output unhandled, as a driver holds it between two calls.
+fn hold_nth_answer(pair: &mut MailboxPair, requested: RouterOutput, answer: usize) -> TickOutput {
+    let mut to_server = pair.client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut answers = 0;
+    for _ in 0..512 {
+        to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        for packet in core::mem::take(&mut to_client) {
+            let output = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            answers += output
+                .events
+                .iter()
+                .filter(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+                .count();
+            if answers >= answer {
+                return output;
+            }
+            to_server.extend(pair.client.absorb_core(output));
+        }
+    }
+    panic!("precondition: answer {answer} never reached the client core");
+}
+
+/// Feed every output in order to the router as a driver does, following each
+/// call's own core output, and return the router events. An `Err` fails the
+/// test: the given-up round is not an error either.
+fn feed_router(pair: &mut MailboxPair, outputs: Vec<TickOutput>) -> Vec<RouterEvent> {
+    let mut after: Vec<RouterEvent> = Vec::new();
+    for output in outputs {
+        let mut events: VecDeque<NodeEvent> = output.events.into();
+        while let Some(event) = events.pop_front() {
+            let follow_up = pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+                .expect("an answer of a given-up round is no error");
+            after.extend(follow_up.events);
+            events.extend(follow_up.core.events);
+        }
+    }
+    after
+}
+
+fn assert_given_up_round_stays_quiet(pair: &MailboxPair, after: &[RouterEvent]) {
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "a given-up round stays given up: {after:?}"
+    );
+    assert!(
+        !after.iter().any(
+            |event| matches!(event, RouterEvent::PropagationError { .. })
+                || matches!(
+                    event,
+                    RouterEvent::PropagationSyncState(status)
+                        if status.state == PropagationClientState::TransferFailed
+                )
+        ),
+        "no failure is reported for a given-up round: {after:?}"
+    );
+}
+
+/// Audit 2503: the core has produced the Get answer, the app cancels the
+/// round, then the router handles the queued answer. Besides the quiet end,
+/// a message is booked as delivered only together with its `MessageReceived`.
+#[test]
+fn audit2503_a_cancelled_round_stays_idle_when_its_held_get_answer_arrives() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 2);
+    assert!(
+        matches!(
+            pair.client.router.propagation_client_state(),
+            Some(PropagationClientState::RequestSent | PropagationClientState::Receiving)
+        ),
+        "precondition: the Get round is running"
+    );
+
+    let cancelled = pair
+        .client
+        .router
+        .cancel_propagation_node_requests(&mut pair.client.node)
+        .expect("cancel");
+    let after = feed_router(&mut pair, vec![held, cancelled.core]);
+    assert_given_up_round_stays_quiet(&pair, &after);
+    let booked = pair.client.router.has_message(&pair.server.fresh)
+        || pair
+            .client
+            .router
+            .delivered_ids
+            .contains_key(&pair.message_id);
+    let received = after.iter().any(|event| {
+        matches!(
+            event,
+            RouterEvent::MessageReceived(received) if received.message_id == pair.message_id
+        )
+    });
+    assert!(
+        !booked || received,
+        "booked as delivered without MessageReceived: {after:?}"
+    );
+}
+
+/// Audit 2503: the core has produced the List answer, the caller selects
+/// another node and then this one again before the old link's close is fed;
+/// the queued answer belongs to the round the first switch gave up.
+#[test]
+fn audit2503_a_switch_away_and_back_stays_idle_when_the_held_list_answer_arrives() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let other = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(DestinationHash::new([0x5b; 16])),
+        )
+        .expect("select node B");
+    let back = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select node A again");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle)
+    );
+    let after = feed_router(&mut pair, vec![held, other.core, back.core]);
+    assert_given_up_round_stays_quiet(&pair, &after);
+}
+
 #[path = "propagation_error_oracle.rs"]
 mod propagation_error_oracle;

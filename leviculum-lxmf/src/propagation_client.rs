@@ -937,6 +937,15 @@ impl PropagationTransport {
     }
 
     /// Cancel path discovery or Link establishment for one remote node.
+    ///
+    /// The requests in flight on the closed Link are forgotten here, not
+    /// when the caller later feeds the core's `LinkClosed`: an answer the
+    /// core had already produced before the cancel then matches no pending
+    /// request and is dropped, as after [`Self::release`]. Otherwise it
+    /// would reach the router for a round its caller gave up, and a get
+    /// request or acknowledgement on the closed Link would fail in `Idle`
+    /// (audit 2503). The Link itself stays listed until its `LinkClosed`,
+    /// which still reports a pending upload as failed.
     pub fn cancel<R, C, S>(
         &mut self,
         node: &mut NodeCore<R, C, S>,
@@ -948,11 +957,17 @@ impl PropagationTransport {
         S: Storage,
     {
         self.wanted_links.remove(&destination);
-        self.active_links
+        let Some(link_id) = self
+            .active_links
             .get(&destination)
             .or_else(|| self.pending_links.get(&destination))
             .copied()
-            .map_or_else(TickOutput::default, |link_id| node.close_link(&link_id))
+        else {
+            return TickOutput::default();
+        };
+        self.pending_requests
+            .retain(|_, pending| pending.link_id != link_id);
+        node.close_link(&link_id)
     }
 
     /// Map a NodeCore event into propagation-client state and events.
