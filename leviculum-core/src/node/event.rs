@@ -4,7 +4,6 @@
 //! transport, link management, and channels into a single stream, simplifying
 //! event handling for application developers.
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -48,9 +47,8 @@ pub enum NodeEvent {
     // Path Discovery Events
     /// A new announce was received and validated
     AnnounceReceived {
-        /// Parsed announce data, boxed: inline it would make every event
-        /// slot as large as the announce (LV-1006)
-        announce: Box<ReceivedAnnounce>,
+        /// Parsed announce data, boxed so it does not size every slot
+        announce: alloc::boxed::Box<ReceivedAnnounce>,
         /// Interface it arrived on
         interface_index: usize,
     },

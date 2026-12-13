@@ -2971,8 +2971,7 @@ const fn announce_tx_occasion(hops: u8, capped: bool) -> AnnounceTxOccasion {
 pub enum TransportEvent {
     /// A new announce was received and validated
     AnnounceReceived {
-        /// Parsed announce data, boxed: inline it would make every event
-        /// slot as large as the announce (LV-1006)
+        /// Parsed announce data, boxed so it does not size every slot
         announce: Box<ReceivedAnnounce>,
         /// Interface it arrived on
         interface_index: usize,

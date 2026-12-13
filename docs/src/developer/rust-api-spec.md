@@ -136,14 +136,14 @@ source):
 
 | Variant | Fields | Source |
 |---------|--------|--------|
-| `AnnounceReceived` | `announce: ReceivedAnnounce, interface_index: usize` | `event.rs:24` |
+| `AnnounceReceived` | `announce: Box<ReceivedAnnounce>, interface_index: usize` | `event.rs:24` |
 | `PathFound` | `destination_hash: DestinationHash, hops: u8, interface_index: usize` | `event.rs:32` |
 | `PacketReceived` | `destination: DestinationHash, data: Vec<u8>, interface_index: usize` | `event.rs:59` |
 | `PacketDeliveryConfirmed` | `packet_hash: [u8; TRUNCATED_HASHBYTES]` | `event.rs:69` |
-| `LinkEstablished` | `link_id: LinkId, is_initiator: bool` | `event.rs:84` |
+| `LinkEstablished` | `link_id: LinkId, is_initiator: bool` | `leviculum-core/src/node/event.rs#NodeEvent::LinkEstablished` |
 | `MessageReceived` | `link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8>` | `event.rs:95` |
 | `LinkDataReceived` | `link_id: LinkId, data: Vec<u8>` | `event.rs:111` |
-| `LinkClosed` | (see source) | `event.rs:155` |
+| `LinkClosed` | (see source) | `leviculum-core/src/node/event.rs#NodeEvent::LinkClosed` |
 
 `MessageReceived` is the channel-multiplexed (sequenced) receive path;
 `LinkDataReceived` is the raw-link-packet path. The full variant list (resources,
