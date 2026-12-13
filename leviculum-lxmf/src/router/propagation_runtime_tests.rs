@@ -5468,3 +5468,110 @@ fn audit2503_a_switch_away_and_back_stays_idle_when_the_held_list_answer_arrives
 
 #[path = "propagation_error_oracle.rs"]
 mod propagation_error_oracle;
+
+/// Audit 2541: the core has produced the List answer, the app asks for a new
+/// round over the running one, then the router handles the queued answer.
+/// Secure outcome: the old answer neither fails nor feeds the new round, and
+/// the new round delivers the message once. Helpers: lossy_mailbox_pair,
+/// hold_nth_answer, pump, received_ids (this file).
+#[test]
+fn audit2541_a_new_round_survives_the_held_list_answer_of_the_round_it_replaced() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let restarted = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("second mailbox request");
+    let mut to_server = pair.client.absorb_core(held);
+    to_server.extend(pair.client.absorb_router(restarted));
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !pair.client.events.iter().any(|event| matches!(
+            event,
+            RouterEvent::PropagationError { .. }
+        ) || matches!(
+            event,
+            RouterEvent::PropagationSyncState(status)
+                if matches!(
+                    status.state,
+                    PropagationClientState::TransferFailed | PropagationClientState::LinkFailed
+                )
+        )),
+        "the old answer failed the new round: {:?}",
+        pair.client.events
+    );
+    assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
+}
+
+/// Audit 2541: a List answer is held, the app selects node B, node A again and
+/// asks for a new round on A; only then are the held answer and the old
+/// link's LinkClosed handled. Secure outcome: neither fails the new round,
+/// and it delivers the message once. Helpers: lossy_mailbox_pair,
+/// hold_nth_answer, pump, received_ids (this file).
+#[test]
+fn audit2541_a_new_round_after_a_switch_away_and_back_survives_the_old_round() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 1);
+
+    let other = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(DestinationHash::new([0x5b; 16])),
+        )
+        .expect("select node B");
+    let back = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select node A again");
+    let again = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("new round on node A");
+
+    let mut to_server = pair.client.absorb_core(held);
+    to_server.extend(pair.client.absorb_router(other));
+    to_server.extend(pair.client.absorb_router(back));
+    to_server.extend(pair.client.absorb_router(again));
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !pair.client.events.iter().any(|event| matches!(
+            event,
+            RouterEvent::PropagationError { .. }
+        ) || matches!(
+            event,
+            RouterEvent::PropagationSyncState(status)
+                if matches!(
+                    status.state,
+                    PropagationClientState::TransferFailed | PropagationClientState::LinkFailed
+                )
+        )),
+        "the old round failed the new one: {:?}",
+        pair.client.events
+    );
+    assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
+}
