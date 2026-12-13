@@ -11,3 +11,15 @@ held_release_owed peak=9656 control=2232 LV-1006
 node_event_owed_4_4 peak=8508 control=992 LV-1006
 expiry_32 peak=18560 LV-1006
 everything peak=23920 LV-1006
+# LV-1006 order A2: the same rows on the board as the firmware configures
+# it, LoRa announce cap registered (`make_capped_board`, 2691 bps at the
+# default PHY), ids ending in `:capped`; and audit 2516's own test, its cap
+# 1000 bps by hand.
+rebroadcast_k6:capped peak=14910 events=13 LV-1006
+rebroadcast_k16:capped peak=51311 events=33 LV-1006
+held_release_owed:capped peak=9656 control=2232 LV-1006
+node_event_owed_4_4:capped peak=8508 control=992 LV-1006
+expiry_32:capped peak=19413 LV-1006
+everything:capped peak=49987 events=49 LV-1006
+a_capped_lora_board_keeps_the_rebroadcast_budget peak=53232 events=33 LV-1006
+progress_d_stream:owed_losses:capped window=2 from_call=0 LV-1006

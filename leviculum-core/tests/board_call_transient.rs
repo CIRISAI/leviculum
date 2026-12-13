@@ -28,7 +28,11 @@
 //! LV-1006 order A adds the instrument for one `handle_timeout` with
 //! several sources due at once (`heap_of_one_tick_per_mixture_of_due_sources`,
 //! `every_source_drains_and_progresses_when_everything_is_due`), judged
-//! against the register `board_call_transient_register.txt`.
+//! against the register `board_call_transient_register.txt`. Order A2 runs
+//! both on two boards: the board before its radio is configured
+//! (`make_uncapped_board`) and the board as the firmware configures it, its
+//! LoRa announce cap registered (`make_capped_board`); a capped row's
+//! register id ends in `:capped`.
 //!
 //! The ceiling a call may cost is `CALL_TRANSIENT_BYTES`
 //! (`leviculum-heap-budget`, provisional until the bench run at full
@@ -79,13 +83,16 @@ use leviculum_core::constants::{
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::link::LinkState;
 use leviculum_core::packet::{HeaderType, Packet, TransportType};
+use leviculum_core::rnode::{
+    derive_preamble_symbols, AnnounceCapBitrate, RadioConfigWire, DEFAULT_TX_POWER_DBM,
+};
 use leviculum_core::traits::Clock;
 use leviculum_core::transport::{
     AnnounceTxOccasion, TransportEvent, OWED_CALL_EVENTS, PATH_LOST_CHUNK, REOFFER_CHUNK,
 };
 use leviculum_core::{
     Action, Destination, DestinationHash, DestinationType, Direction, Identity, InterfaceId,
-    LinkId, NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
+    InterfaceMode, LinkId, NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
 };
 use leviculum_heap_budget::CALL_TRANSIENT_BYTES;
 
@@ -159,9 +166,152 @@ impl Clock for StepClock {
 
 type Board = NodeCore<OsRng, StepClock, EmbeddedStorage>;
 
-/// The boards' shape: transport on, `EmbeddedStorage`, serial, LoRa and
-/// BLE named as the firmware names them.
+/// Which board the helpers of this file build (LV-1006 order A2): the
+/// board before its radio is configured, or the board as the firmware
+/// configures it, with the LoRa announce cap registered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoardKind {
+    /// [`make_uncapped_board`].
+    Uncapped,
+    /// [`make_capped_board`].
+    Capped,
+}
+
+impl BoardKind {
+    /// The suffix of a register id measured on this board.
+    fn suffix(self) -> &'static str {
+        match self {
+            BoardKind::Uncapped => "",
+            BoardKind::Capped => ":capped",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            BoardKind::Uncapped => "uncapped",
+            BoardKind::Capped => "capped",
+        }
+    }
+}
+
+/// Both boards, in the order every row runs on them.
+const BOARDS: [BoardKind; 2] = [BoardKind::Uncapped, BoardKind::Capped];
+
+thread_local! {
+    /// The board [`make_board`] builds on this thread; each test runs on
+    /// its own thread, so a row's choice never leaks into another test.
+    static BOARD: Cell<BoardKind> = const { Cell::new(BoardKind::Uncapped) };
+}
+
+/// Run `f` with [`make_board`] building `kind`, and restore the board
+/// before, even if `f` panics.
+fn on_board<T>(kind: BoardKind, f: impl FnOnce() -> T) -> T {
+    struct Restore(BoardKind);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BOARD.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(BOARD.with(|b| b.replace(kind)));
+    f()
+}
+
+/// The board every helper of this file starts from: the uncapped board
+/// unless a row runs under [`on_board`] with the capped one.
 fn make_board() -> (Box<Board>, StepClock) {
+    match BOARD.with(Cell::get) {
+        BoardKind::Uncapped => make_uncapped_board(),
+        BoardKind::Capped => make_capped_board(),
+    }
+}
+
+/// The PHY a board boots on (`leviculum-nrf/src/lora.rs`,
+/// `RadioConfig::eu_medium`, as `RadioConfig::to_wire` hands it to
+/// `running_config`): 869463000 Hz, BW 125000, SF8, CR 4:5, the preamble
+/// derived from them.
+fn firmware_default_phy() -> RadioConfigWire {
+    RadioConfigWire {
+        frequency_hz: 869_463_000,
+        bandwidth_hz: 125_000,
+        sf: 8,
+        cr: 5,
+        tx_power_dbm: DEFAULT_TX_POWER_DBM,
+        preamble_len: derive_preamble_symbols(8, 5, 125_000),
+        csma_enabled: true,
+        radio_silent: false,
+        silence_lease_s: 0,
+        st_alock: 0,
+        lt_alock: 0,
+        lt_alock_present: false,
+    }
+}
+
+/// The announce-cap bitrate the firmware registers for its LoRa interface
+/// at the default PHY, through the step it takes
+/// (`leviculum-nrf/src/lora.rs`, `AnnounceCap::sync`:
+/// `self.tracker.sync_phy(&phy)`, i.e. `AnnounceCapBitrate::sync_phy` and
+/// `announce_cap_bitrate_bps` in `leviculum-core/src/rnode.rs`).
+fn firmware_lora_bitrate() -> u32 {
+    AnnounceCapBitrate::new()
+        .sync_phy(&firmware_default_phy())
+        .expect("premise: the default PHY registers a cap")
+}
+
+/// The board as the firmware configures it (`leviculum-nrf/src/node_loop.rs`,
+/// the builder and the interface setup, the first pass of its loop's
+/// mirrors, and `AnnounceCap::sync` in `leviculum-nrf/src/lora.rs` once the
+/// chip is configured). Each call names the firmware line it mirrors; the
+/// source-invariant test `board_instrument_mirrors_firmware`
+/// (`leviculum-std/tests`) keeps the two lists equal.
+fn make_capped_board() -> (Box<Board>, StepClock) {
+    let clock = StepClock(Rc::new(Cell::new(START_MS)));
+    // node_loop.rs: the builder. `max_links` is left at the core's default:
+    // the firmware derives it from the board's own `NodeCore` size
+    // (`heap_census::max_endpoint_links`), which the host does not have,
+    // and no row of this file opens more than one link.
+    let mut node = NodeCoreBuilder::new()
+        .enable_transport(true)
+        .max_incoming_resource_size(leviculum_heap_budget::MAX_INCOMING_RESOURCE_BYTES)
+        .max_incoming_resources_per_link(leviculum_heap_budget::BOARD_INCOMING_RESOURCES_PER_LINK)
+        .max_queued_announces(8)
+        .max_held_announces(leviculum_heap_budget::BOARD_MAX_HELD_ANNOUNCES)
+        .max_random_blobs(8)
+        .respond_to_probes(true)
+        .build_boxed(OsRng, clock.clone(), EmbeddedStorage::new());
+    // node_loop.rs: "Register all three interfaces".
+    node.set_interface_name(SERIAL, "serial".into());
+    node.set_interface_hw_mtu(SERIAL, 564);
+    node.set_interface_mode(SERIAL, InterfaceMode::Gateway);
+    node.set_interface_name(LORA, "lora_sx1262".into());
+    node.set_interface_hw_mtu(LORA, 508);
+    node.set_interface_mode(LORA, InterfaceMode::Gateway);
+    node.set_interface_name(BLE, "ble_nrf".into());
+    node.set_interface_hw_mtu(BLE, 564);
+    node.set_interface_mode(BLE, InterfaceMode::Gateway);
+    node.set_interface_link_sparing(BLE, true);
+    // node_loop.rs: `iface_bytes::apply_board_ingress_control`.
+    for (iface, enabled) in leviculum_heap_budget::BOARD_INGRESS_CONTROL
+        .iter()
+        .enumerate()
+    {
+        node.set_interface_ingress_control(iface, *enabled);
+    }
+    // node_loop.rs, the loop's mirrors: every interface online, BLE with a
+    // peer (the board every row's BLE peers stand on).
+    node.set_interface_online(SERIAL, true);
+    node.set_interface_online(LORA, true);
+    node.set_interface_online(BLE, true);
+    node.set_interface_peer_count(BLE, 1);
+    // lora.rs, `AnnounceCap::sync`: the duty hold is mirrored only on a
+    // change and starts off, so the first pass sets nothing; then the cap.
+    node.register_interface_bitrate(LORA, firmware_lora_bitrate());
+    (node, clock)
+}
+
+/// The board before its radio is configured: transport on,
+/// `EmbeddedStorage`, serial, LoRa and BLE named as the firmware names
+/// them, and nothing else registered.
+fn make_uncapped_board() -> (Box<Board>, StepClock) {
     let clock = StepClock(Rc::new(Cell::new(START_MS)));
     let mut node = NodeCoreBuilder::new().enable_transport(true).build_boxed(
         OsRng,
@@ -1542,11 +1692,15 @@ fn assert_matches_register(what: &str, mine: fn(&str) -> bool, failing: &[String
 
 /// One row of the heap table.
 struct TableRow {
-    id: &'static str,
+    /// The row's register id; on the capped board it ends in `:capped`.
+    id: String,
     /// The measured tick and the calls after it until nothing was due.
     load: Load,
     /// For a mixed row: the same sequence without the owed work.
     control: Option<Load>,
+    /// A row that also judges events: the most events one call of the
+    /// sequence may emit (the auditors' row of audit 2516 alone).
+    events_bound: Option<usize>,
 }
 
 impl TableRow {
@@ -1556,17 +1710,29 @@ impl TableRow {
     /// peak the largest call until nothing was due.
     fn fails(&self) -> bool {
         self.load.peak > self.control.map_or(0, |c| c.peak).max(CALL_TRANSIENT_BYTES)
+            || self.events_bound.is_some_and(|b| self.load.events > b)
     }
 
     fn line(&self) -> String {
-        let Load { peak, calls } = self.load;
+        let Load {
+            peak,
+            calls,
+            events,
+        } = self.load;
         match self.control {
             Some(c) => format!(
-                "{} peak={peak} calls={calls} control={} control_calls={}",
-                self.id, c.peak, c.calls
+                "{} peak={peak} calls={calls} events={events} control={} control_calls={} \
+                 control_events={}",
+                self.id, c.peak, c.calls, c.events
             ),
-            None => format!("{} peak={peak} calls={calls}", self.id),
+            None => format!("{} peak={peak} calls={calls} events={events}", self.id),
         }
+    }
+
+    /// The row as measured on `kind`: its id carries the board's suffix.
+    fn on(mut self, kind: BoardKind) -> Self {
+        self.id.push_str(kind.suffix());
+        self
     }
 }
 
@@ -1684,6 +1850,8 @@ struct Load {
     peak: usize,
     /// How many calls it took until nothing was due.
     calls: usize,
+    /// The most events one of those calls emitted.
+    events: usize,
 }
 
 /// The measured call first, then the calls the core asked for at once.
@@ -1701,6 +1869,7 @@ impl Drained {
         Load {
             peak: self.calls.iter().map(|c| c.peak).max().unwrap_or(0),
             calls: self.calls.len(),
+            events: self.calls.iter().map(|c| c.events).max().unwrap_or(0),
         }
     }
 
@@ -1763,9 +1932,10 @@ fn row_owed_4_8() -> TableRow {
         tick.lost.len()
     );
     TableRow {
-        id: "owed_4_8",
+        id: "owed_4_8".into(),
         load,
         control: None,
+        events_bound: None,
     }
 }
 
@@ -1795,9 +1965,10 @@ fn row_rebroadcast(id: &'static str, k: usize) -> TableRow {
         run.tick().events
     );
     TableRow {
-        id,
+        id: id.into(),
         load,
         control: None,
+        events_bound: None,
     }
 }
 
@@ -1851,7 +2022,18 @@ fn row_owed_beside_k6() -> TableRow {
             "premise owed_beside_k6 owed={owed}: the tick paid no relay rebroadcast"
         );
         assert_all_rebroadcast("owed_beside_k6", &r.calls, &fed);
-        if owed {
+        // The room the rebroadcasts' events leave the owed work under
+        // `OWED_CALL_EVENTS`: six on the uncapped board (one event each),
+        // none on the capped one (one event per sending interface, LV-1006
+        // order A2), where the row measures owed work deferred, not paid.
+        let paid_owed = tick.reoffered.len() + tick.lost.len();
+        let room = OWED_CALL_EVENTS.saturating_sub(tick.events - paid_owed);
+        if !owed {
+            assert!(
+                paid_owed == 0,
+                "premise owed_beside_k6: the control's tick paid owed work"
+            );
+        } else if room >= 2 {
             assert!(
                 !tick.reoffered.is_empty() && !tick.lost.is_empty(),
                 "premise owed_beside_k6: the tick paid {} owed re-offers and {} owed losses, \
@@ -1861,10 +2043,11 @@ fn row_owed_beside_k6() -> TableRow {
             );
         } else {
             assert!(
-                tick.reoffered.is_empty() && tick.lost.is_empty(),
-                "premise owed_beside_k6: the control's tick paid owed work"
+                paid_owed <= room,
+                "premise owed_beside_k6: the tick paid {paid_owed} owed events in a room of {room}"
             );
         }
+        println!("CALL_TRANSIENT row=owed_beside_k6 owed={owed} room_for_owed={room}");
         let mut lost = lost_before.clone();
         lost.extend(r.lost());
         assert_each_once(
@@ -1901,9 +2084,10 @@ fn row_owed_beside_k6() -> TableRow {
     let control = run(false);
     let owed = run(true);
     TableRow {
-        id: "owed_beside_k6",
+        id: "owed_beside_k6".into(),
         load: owed.load(),
         control: Some(control.load()),
+        events_bound: None,
     }
 }
 
@@ -1975,6 +2159,7 @@ fn row_held_release_owed() -> TableRow {
         let load = Load {
             peak: after.iter().map(|c| c.peak).fold(tick.peak, usize::max),
             calls: 1 + after.len(),
+            events: after.iter().map(|c| c.events).fold(tick.events, usize::max),
         };
         println!(
             "CALL_TRANSIENT row=held_release_owed losses_owed={losses_owed} peak={} calls={} \
@@ -1991,9 +2176,10 @@ fn row_held_release_owed() -> TableRow {
     let (owed, _) = run(true);
     assert_eq!(control_lost, 0, "premise: the control owes nothing");
     TableRow {
-        id: "held_release_owed",
+        id: "held_release_owed".into(),
         load: owed,
         control: Some(control),
+        events_bound: None,
     }
 }
 
@@ -2153,9 +2339,10 @@ fn row_node_event_owed_4_4() -> TableRow {
     let control = run(false);
     let owed = run(true);
     TableRow {
-        id: "node_event_owed_4_4",
+        id: "node_event_owed_4_4".into(),
         load: owed.load(),
         control: Some(control.load()),
+        events_bound: None,
     }
 }
 
@@ -2186,9 +2373,10 @@ fn row_expiry_32() -> TableRow {
         tick.events
     );
     TableRow {
-        id: "expiry_32",
+        id: "expiry_32".into(),
         load,
         control: None,
+        events_bound: None,
     }
 }
 
@@ -2275,9 +2463,10 @@ fn row_expiry_beside_owed(id: &'static str, n: usize) -> TableRow {
     let control = run(false);
     let owed = run(true);
     TableRow {
-        id,
+        id: id.into(),
         load: owed.load(),
         control: Some(control.load()),
+        events_bound: None,
     }
 }
 
@@ -2289,31 +2478,64 @@ fn row_everything() -> TableRow {
     let load = Load {
         peak: e.calls.iter().map(|c| c.peak).max().unwrap_or(0),
         calls: e.calls.len(),
+        events: e.calls.iter().map(|c| c.events).max().unwrap_or(0),
     };
     println!(
         "CALL_TRANSIENT row=everything peak={} calls={} tick_peak={} events={}",
         load.peak, load.calls, e.calls[0].peak, e.calls[0].events
     );
     TableRow {
-        id: "everything",
+        id: "everything".into(),
         load,
         control: None,
+        events_bound: None,
     }
 }
 
-/// LV-1006 order A, the heap table: for each mixture of due sources, the
-/// heap rise of the measured `handle_timeout` and of every call after it
-/// until nothing is due, judged by the largest of them. Each row asserts as
-/// premises that the whole burst is due when the measured call begins and
-/// that each source meant to fire pays in it, and after the drive that
-/// every fed rebroadcast and every expected `PathLost` went out. Pure rows
-/// are judged against `CALL_TRANSIENT_BYTES`, mixed rows against the same
-/// sequence without the owed work; the failing rows must be exactly the
-/// register's.
-#[test]
-fn heap_of_one_tick_per_mixture_of_due_sources() {
-    let _instrument = take_instrument();
-    let rows = [
+/// Row `a_capped_lora_board_keeps_the_rebroadcast_budget`: audit 2516's own
+/// test (its "Tests to run", the board of `make_board` with a LoRa cap of
+/// 1000 bps registered by hand), setup and premises word for word; its
+/// final assert, events and bytes of one call, is the row's criterion, over
+/// the tick and the calls after it until nothing is due. Measured on the
+/// uncapped board, as the audit wrote it: its own cap is the only one.
+fn row_audit_capped_lora_board() -> TableRow {
+    let (mut node, clock) = on_board(BoardKind::Uncapped, make_board);
+    node.register_interface_bitrate(LORA, 1_000);
+    let fed = feed_at_one_instant(&mut node, &clock, 16);
+    clock.advance(PATHFINDER_RW_MS);
+    assert_rebroadcasts_due("capped board", &node, &clock, &fed);
+    tracker_reset();
+    let tick = seq_call(|| node.handle_timeout());
+    println!(
+        "CAPPED_BOARD peak={} events={} rebroadcast_events={}",
+        tick.peak,
+        tick.events,
+        rebroadcast_of(&tick, &fed)
+    );
+    assert!(
+        rebroadcast_of(&tick, &fed) > 0,
+        "premise: the tick paid no rebroadcast"
+    );
+    let mut calls = vec![tick];
+    due_ticks(&mut node, &clock, &mut calls);
+    let run = Drained { calls };
+    let load = run.load();
+    println!(
+        "CALL_TRANSIENT row=a_capped_lora_board_keeps_the_rebroadcast_budget bitrate_bps=1000 \
+         peak={} calls={} events={}",
+        load.peak, load.calls, load.events
+    );
+    TableRow {
+        id: "a_capped_lora_board_keeps_the_rebroadcast_budget".into(),
+        load,
+        control: None,
+        events_bound: Some(OWED_CALL_EVENTS),
+    }
+}
+
+/// The rows of the heap table measured on the board [`make_board`] builds.
+fn table_rows() -> Vec<TableRow> {
+    vec![
         row_owed_4_8(),
         row_rebroadcast("rebroadcast_k6", 6),
         row_rebroadcast("rebroadcast_k16", 16),
@@ -2324,7 +2546,33 @@ fn heap_of_one_tick_per_mixture_of_due_sources() {
         row_expiry_beside_owed("expiry_beside_owed", 16),
         row_expiry_beside_owed("expiry_4_beside_owed", 4),
         row_everything(),
-    ];
+    ]
+}
+
+/// LV-1006 order A, the heap table: for each mixture of due sources, the
+/// heap rise of the measured `handle_timeout` and of every call after it
+/// until nothing is due, judged by the largest of them. Each row asserts as
+/// premises that the whole burst is due when the measured call begins and
+/// that each source meant to fire pays in it, and after the drive that
+/// every fed rebroadcast and every expected `PathLost` went out. Pure rows
+/// are judged against `CALL_TRANSIENT_BYTES`, mixed rows against the same
+/// sequence without the owed work; the failing rows must be exactly the
+/// register's. Every row runs on both boards (LV-1006 order A2), the
+/// capped board's ids ending in `:capped`, and the auditors' row of audit
+/// 2516 runs once beside them.
+#[test]
+fn heap_of_one_tick_per_mixture_of_due_sources() {
+    let _instrument = take_instrument();
+    println!(
+        "BOARD capped bitrate_bps={} (announce_cap_bitrate_bps at the default PHY)",
+        firmware_lora_bitrate()
+    );
+    let mut rows = Vec::new();
+    for kind in BOARDS {
+        println!("ROWS_ON board={}", kind.name());
+        rows.extend(on_board(kind, table_rows).into_iter().map(|r| r.on(kind)));
+    }
+    rows.push(row_audit_capped_lora_board());
     let mut failing = Vec::new();
     for row in &rows {
         println!(
@@ -2336,7 +2584,7 @@ fn heap_of_one_tick_per_mixture_of_due_sources() {
             failing.push(row.line());
         }
     }
-    let ids: Vec<&str> = rows.iter().map(|r| r.id).collect();
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     let mut unique = ids.clone();
     unique.sort();
     unique.dedup();
@@ -2581,10 +2829,35 @@ fn pending(e: &Everything, source: &str, calls: &[SeqCall]) -> Vec<Hash> {
 /// set, and every source makes progress in every window of
 /// `PROGRESS_WINDOW` calls. Each of (a) to (d) that fails is a register
 /// line of its own; (e), that every source owes work when the tick begins,
-/// is a hard premise and panics instead.
+/// is a hard premise and panics instead. Runs on both boards (LV-1006
+/// order A2); a failing line of the capped board carries `:capped` on its
+/// id.
 #[test]
 fn every_source_drains_and_progresses_when_everything_is_due() {
     let _instrument = take_instrument();
+    let mut failing = Vec::new();
+    for kind in BOARDS {
+        println!("PROGRESS board={}", kind.name());
+        failing.extend(
+            on_board(kind, progress_failing)
+                .into_iter()
+                .map(|line| tagged(&line, kind)),
+        );
+    }
+    assert_matches_register("the progress test", is_progress_row, &failing);
+}
+
+/// A failing register line with the board's suffix on its id.
+fn tagged(line: &str, kind: BoardKind) -> String {
+    match line.split_once(' ') {
+        Some((id, rest)) => format!("{id}{} {rest}", kind.suffix()),
+        None => format!("{line}{}", kind.suffix()),
+    }
+}
+
+/// The progress test on the board [`make_board`] builds: its failing
+/// register lines.
+fn progress_failing() -> Vec<String> {
     let e = everything_due_at_once();
     let mut failing = Vec::new();
 
@@ -2713,7 +2986,7 @@ fn every_source_drains_and_progresses_when_everything_is_due() {
         }
     }
     failing.extend(stream_beside_owed_work());
-    assert_matches_register("the progress test", is_progress_row, &failing);
+    failing
 }
 
 /// Rounds of the steady relay stream in [`stream_beside_owed_work`].
@@ -2796,12 +3069,24 @@ fn stream_beside_owed_work() -> Vec<String> {
             losses_owed_after(i)
         );
     }
-    assert!(
-        calls[..PROGRESS_WINDOW]
-            .iter()
-            .all(|c| !c.reoffered.is_empty()),
-        "premise: P2's re-offer was still owed in each call of the first window"
-    );
+    // Where the stream's rebroadcasts leave the owed work room (the
+    // uncapped board: four), P2's re-offer is paid in each call of the
+    // first window; where they take it all (the capped board, one event per
+    // sending interface, LV-1006 order A2), it is still owed after them.
+    let room_of =
+        |c: &SeqCall| OWED_CALL_EVENTS.saturating_sub(c.events - c.reoffered.len() - c.lost.len());
+    let first_window_rooms: Vec<usize> = calls[..PROGRESS_WINDOW].iter().map(room_of).collect();
+    println!("PROGRESS_STREAM first_window_room_for_owed={first_window_rooms:?}");
+    if first_window_rooms.iter().all(|r| *r > 0) {
+        assert!(
+            calls[..PROGRESS_WINDOW]
+                .iter()
+                .all(|c| !c.reoffered.is_empty()),
+            "premise: P2's re-offer was still owed in each call of the first window"
+        );
+    }
+    // Either way the re-offer was owed when the stream began:
+    // `owe_reoffer_and_losses` asserted the peer-up's re-offer partial.
     assert!(
         losses_owed_after(0) > 0,
         "premise: P1's reports were owed when the stream began"
