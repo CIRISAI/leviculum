@@ -4959,5 +4959,156 @@ fn audit_each_round_gets_its_own_single_repeat() {
     let _ = sync_states(&pair.client);
 }
 
+/// Drive a full drain, but hold back the client core output that carries
+/// the answer to the download request. With `close_first`, the node closes
+/// the Link and the client core processes that LINKCLOSE before the router
+/// sees the held output: the Link is still listed in the propagation
+/// transport (its `LinkClosed` has not reached the router yet) but is no
+/// longer active in the node. Only public calls: `NodeCore::handle_packet`,
+/// `NodeCore::close_link` and `LxmfRouter::handle_event`.
+fn drain_with_get_answer_behind_a_link_close(close_first: bool) -> (MailboxPair, Vec<RouterError>) {
+    let mut pair = mailbox_pair();
+    pair.server.reference_node = true;
+    let client = &mut pair.client;
+    let server = &mut pair.server;
+
+    let announce = server
+        .node
+        .announce_destination(
+            &server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    pump(client, server, Vec::new(), take_packets(announce.actions));
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(server.propagation_destination))
+        .expect("select propagation node");
+    let to_server = client.absorb_router(selected);
+    pump(client, server, to_server, Vec::new());
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("request mailbox");
+    let mut to_server = client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+
+    let mut responses = 0;
+    let mut held: Option<TickOutput> = None;
+    'outer: for _ in 0..512 {
+        if !to_server.is_empty() {
+            to_client.extend(server.receive(core::mem::take(&mut to_server)));
+        }
+        let packets = core::mem::take(&mut to_client);
+        for (index, packet) in packets.iter().enumerate() {
+            let core = client.node.handle_packet(InterfaceId(0), packet);
+            let answers = core
+                .events
+                .iter()
+                .filter(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+                .count();
+            responses += answers;
+            // The first answer is the List, the second the download.
+            if answers > 0 && responses == 2 {
+                held = Some(core);
+                to_client.extend(packets[index + 1..].iter().cloned());
+                break 'outer;
+            }
+            to_server.extend(client.absorb_core(core));
+        }
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+    }
+    let held = held.expect("the download answer reached the client core");
+
+    let link_id = client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| {
+            runtime
+                .transport
+                .active_link(&server.propagation_destination)
+        })
+        .expect("sync link listed in the propagation transport");
+
+    let mut errors = Vec::new();
+    let mut later = TickOutput::default();
+    if close_first {
+        let close = server.node.close_link(&link_id);
+        for packet in take_packets(close.actions) {
+            later.merge(client.node.handle_packet(InterfaceId(0), &packet));
+        }
+        assert!(
+            !client
+                .node
+                .link(&link_id)
+                .is_some_and(|link| link.is_active()),
+            "the client node no longer holds the Link as active"
+        );
+        assert!(
+            client
+                .router
+                .propagation
+                .as_ref()
+                .and_then(|runtime| runtime
+                    .transport
+                    .active_link(&server.propagation_destination))
+                == Some(link_id),
+            "the propagation transport still lists the Link"
+        );
+    }
+
+    // Feed the held output, then what came after, event by event, the way a
+    // driver hands NodeCore events to the router; an Err is recorded, not
+    // unwrapped, as the daemon's processor logs it and carries on.
+    for core in [held, later] {
+        let mut events: VecDeque<NodeEvent> = core.events.into();
+        while let Some(event) = events.pop_front() {
+            match client.router.handle_event(&mut client.node, &event) {
+                Ok(follow_up) => {
+                    client.events.extend(follow_up.events);
+                    events.extend(follow_up.core.events);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+    (pair, errors)
+}
+
+/// LV-1412 row 5, positive control: without the close the download answer
+/// reaches the caller as `MessageReceived`.
+#[test]
+fn lv1412_row5_control_get_answer_on_a_live_link_is_received() {
+    let (pair, errors) = drain_with_get_answer_behind_a_link_close(false);
+    assert!(errors.is_empty(), "router errors: {errors:?}");
+    assert!(pair.client.router.has_message(&pair.server.fresh));
+    assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
+}
+
+/// LV-1412 row 5: the download answer is handled while the Link is still
+/// listed in the propagation transport but no longer active in the node.
+/// Nothing may be booked as delivered whose `MessageReceived` the caller
+/// does not get.
+#[test]
+fn lv1412_row5_get_answer_behind_a_link_close_is_still_received() {
+    let (pair, errors) = drain_with_get_answer_behind_a_link_close(true);
+    let booked = pair.client.router.has_message(&pair.server.fresh)
+        && pair
+            .client
+            .router
+            .delivered_ids
+            .contains_key(&pair.message_id);
+    let received = received_ids(&pair.client);
+    assert!(
+        !booked || received == vec![pair.message_id],
+        "booked as delivered: {booked}, MessageReceived for: {received:?}, \
+         router errors: {errors:?}"
+    );
+    assert_eq!(received, vec![pair.message_id], "router errors: {errors:?}");
+}
+
 #[path = "propagation_error_oracle.rs"]
 mod propagation_error_oracle;

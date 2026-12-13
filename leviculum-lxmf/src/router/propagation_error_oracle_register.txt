@@ -4,6 +4,3 @@
 # failing rows equals these lines. A fix that heals a row removes its line.
 connect-after-announce site=PC:985 state=PathRequested fails=i,ii LV-1412
 connect-after-path-found site=PC:993 state=PathRequested fails=i,ii LV-1412
-identify site=PR:656 state=LinkEstablishing fails=i,ii,iii,iv LV-1412
-get-request site=PR:752 state=RequestSent fails=i,ii,iii LV-1412
-acknowledge site=PR:815 state=Receiving fails=i,ii,iii LV-1412

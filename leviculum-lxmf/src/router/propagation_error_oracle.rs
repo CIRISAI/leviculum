@@ -35,10 +35,9 @@
 //!   `PathRequested`, `tick_client` does nothing, PR:937-939). An attempt is
 //!   what [`is_attempt`] counts per row: a core `LinkRefused` for the connect
 //!   rows, a fed row event for the link rows. No counter in the router is
-//!   read or added. Today the reports come from the stand-in
-//!   [`is_error_report_for_stage`], which matches nothing, so (v) counts 0
-//!   reports and checks only that the attempts end; it compares reports with
-//!   attempts once order 1 fills that helper.
+//!   read or added. The reports are the product's `PropagationError` events
+//!   ([`is_error_report_for_stage`], since order 1b); the connect rows send
+//!   none yet, so for them (v) checks only that the attempts end.
 //!
 //! The set of rows today's code fails is checked in beside this file
 //! (`propagation_error_oracle_register.txt`). The test is green exactly when
@@ -144,14 +143,17 @@ impl Property {
     }
 }
 
-/// (ii) is checked here and nowhere else. `RouterEvent` has no variant that
-/// reports a propagation error today (the design's `PropagationError` does
-/// not exist yet), so this body matches nothing, and every reachable row
-/// fails (ii) against today's code. Order 1 may change this body, and
-/// nothing else in the oracle.
+/// (ii) is checked here and nowhere else: the report is the product's
+/// `RouterEvent::PropagationError` with the row's stage (order 1b, the first
+/// sender of that event).
 fn is_error_report_for_stage(output: &RouterEvent, stage: Stage) -> bool {
-    let _ = (output, stage);
-    false
+    let wanted = match stage {
+        Stage::Connect => PropagationStage::Connect,
+        Stage::Identify => PropagationStage::Identify,
+        Stage::GetRequest => PropagationStage::GetRequest,
+        Stage::Acknowledge => PropagationStage::Acknowledge,
+    };
+    matches!(output, RouterEvent::PropagationError { stage: s, .. } if *s == wanted)
 }
 
 /// The event that names the end of a round and says the link was up. Today
@@ -1263,10 +1265,9 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
     }
 }
 
-/// The oracle can be passed: a probe in the shape of the design's fixed
-/// outcome fails only (ii), the one property the stubbed
-/// [`is_error_report_for_stage`] blocks until order 1 gives the product a
-/// `PropagationError` event and fills that helper.
+/// A probe in the shape of the design's fixed outcome without its error
+/// report fails only (ii): every other property is reachable, and (ii) is
+/// decided by the report alone ([`is_error_report_for_stage`]).
 #[test]
 fn lv1412_oracle_a_fixed_outcome_fails_only_the_error_report() {
     let acknowledge = rows()

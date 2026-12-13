@@ -333,8 +333,39 @@ impl PropagationRuntime {
                 self.set_state(PropagationClientState::LinkEstablishing, &mut output);
             }
         }
+        // An error behind the link ends the round instead of leaving
+        // `handle_event` (LV-1412): the output written before it (the
+        // `LinkEstablished` status, a download's `MessageReceived`) reaches
+        // the caller, the error reaches the app as `PropagationError`, and
+        // the round ends in `TransferFailed`, which no other path would set
+        // without a `LinkClosed`. The batch's later events are still
+        // handled: the only batches with more than one event start with
+        // `UploadFailed`, whose arm cannot fail, and a `LinkClosed` after the
+        // round end finds `TransferFailed` and changes nothing.
         for event in transport.events {
-            self.handle_transport_event(router, node, event, now_unix, &mut output)?;
+            let stage = error_stage(&event);
+            if let Err(error) =
+                self.handle_transport_event(router, node, event, now_unix, &mut output)
+            {
+                let stage = stage.unwrap_or_else(|| {
+                    debug_assert!(false, "an arm without a `?` returned {error:?}");
+                    PropagationStage::Identify
+                });
+                debug_assert!(
+                    matches!(
+                        self.client.state,
+                        PropagationClientState::LinkEstablished
+                            | PropagationClientState::RequestSent
+                            | PropagationClientState::Receiving
+                    ),
+                    "{stage:?} failed in {:?}",
+                    self.client.state
+                );
+                output
+                    .events
+                    .push(RouterEvent::PropagationError { stage, error });
+                self.set_state(PropagationClientState::TransferFailed, &mut output);
+            }
         }
         Ok(output)
     }
@@ -1825,6 +1856,27 @@ pub enum PropagationStage {
     GetRequest,
     /// Telling the node which messages we now hold.
     Acknowledge,
+}
+
+/// The stage an `Err` of `handle_transport_event` for `event` happened in.
+/// Read off the arm, not off the client state: a Get answer that fits one
+/// packet arrives in `RequestSent` (`RequestProgress` comes only with a
+/// Resource), the state a failed get request leaves too. Only these arms
+/// have a `?`: the link coming up reaches the identify in
+/// `begin_list_request`, the List answer the get request in
+/// `handle_list_response`, the Get answer the acknowledgement in
+/// `handle_get_response`. `None` for every other arm.
+fn error_stage(event: &PropagationTransportEvent) -> Option<PropagationStage> {
+    match event {
+        PropagationTransportEvent::NodeAnnounced(_)
+        | PropagationTransportEvent::LinkEstablished { .. } => Some(PropagationStage::Identify),
+        PropagationTransportEvent::ResponseReceived { kind, .. } => match kind {
+            PropagationRequestKind::List => Some(PropagationStage::GetRequest),
+            PropagationRequestKind::Get => Some(PropagationStage::Acknowledge),
+            PropagationRequestKind::Acknowledge => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
