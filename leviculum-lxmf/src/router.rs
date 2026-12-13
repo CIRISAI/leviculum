@@ -4545,6 +4545,100 @@ mod persistence_tests {
         );
     }
 
+    /// LV-1546: a candidate stamp carried into the inbound stamp gate,
+    /// returned with the events the gate emitted.
+    #[cfg(feature = "pow")]
+    fn audit1546_gate(
+        stamp: Option<Vec<u8>>,
+        max_outbound: usize,
+    ) -> (LxmfRouter, Vec<RouterEvent>, [u8; 32]) {
+        let mut router = router(RouterConfig {
+            enforce_stamps: true,
+            inbound_stamp_cost: Some(8),
+            max_outbound,
+            ..RouterConfig::default()
+        });
+        let remote = identity_from(46);
+        let mut incoming = Message::create(
+            router.node.delivery_destination_hash().into_bytes(),
+            [0x46; 16],
+            &remote,
+            TEST_WALL_UNIX as f64,
+            b"audit 1546".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            DeliveryMethod::Direct,
+        )
+        .expect("incoming message");
+        incoming.stamp = stamp;
+        let message_id = incoming.message_id;
+        let mut events = Vec::new();
+        router.handle_inbound_message(incoming, wall(1.0), &mut events);
+        (router, events, message_id)
+    }
+
+    #[cfg(feature = "pow")]
+    #[test]
+    fn audit1546_a_stamp_of_the_wrong_length_is_invalid() {
+        for stamp in [
+            None,
+            Some(vec![0x95; STAMP_SIZE - 1]),
+            Some(vec![0x95; STAMP_SIZE + 1]),
+        ] {
+            let (router, events, message_id) = audit1546_gate(stamp, 256);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(
+                events[0],
+                RouterEvent::InvalidStamp(id) if id == message_id
+            ));
+            assert!(router.pending_inbound_stamps.is_empty());
+        }
+    }
+
+    #[cfg(feature = "pow")]
+    #[test]
+    fn audit1546_a_stamp_of_the_right_length_is_pending() {
+        let (router, events, message_id) = audit1546_gate(Some(vec![0x96; STAMP_SIZE]), 256);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let RouterEvent::InboundStampPending(request) = &events[0] else {
+            panic!("expected a pending stamp, got {events:?}");
+        };
+        assert_eq!(request.message_id, message_id);
+        assert_eq!(request.stamp, [0x96; STAMP_SIZE]);
+        assert_eq!(request.target_cost, 8);
+        assert_eq!(router.pending_inbound_stamps.len(), 1);
+        assert_eq!(router.pending_inbound_stamps[0].0.message_id, message_id);
+    }
+
+    #[cfg(feature = "pow")]
+    #[test]
+    fn audit1546_a_full_pending_queue_makes_the_stamp_invalid() {
+        let (mut router, events, _) = audit1546_gate(Some(vec![0x97; STAMP_SIZE]), 1);
+        assert!(matches!(events[..], [RouterEvent::InboundStampPending(_)]));
+        let remote = identity_from(47);
+        let mut second = Message::create(
+            router.node.delivery_destination_hash().into_bytes(),
+            [0x47; 16],
+            &remote,
+            TEST_WALL_UNIX as f64,
+            b"audit 1546 second".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            DeliveryMethod::Direct,
+        )
+        .expect("second message");
+        second.stamp = Some(vec![0x98; STAMP_SIZE]);
+        let second_id = second.message_id;
+        let mut events = Vec::new();
+        router.handle_inbound_message(second, wall(2.0), &mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            events[0],
+            RouterEvent::InvalidStamp(id) if id == second_id
+        ));
+        assert_eq!(router.pending_inbound_stamps.len(), 1);
+    }
+
     #[cfg(feature = "pow")]
     #[test]
     fn detached_inbound_validation_retains_message_and_rejects_stale_cost() {
