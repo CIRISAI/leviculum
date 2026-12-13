@@ -100,6 +100,9 @@ use leviculum_record_log::{
     SECTOR_HEADER_LEN, SECTOR_PAYLOAD, SECTOR_SIZE,
 };
 
+// `scan` copies the key out of a record header by fixed indices 2..2 + KEY_LEN.
+const _: () = assert!(2 + KEY_LEN <= HEADER_LEN);
+
 #[cfg(test)]
 mod tests;
 
@@ -247,11 +250,11 @@ pub fn scan_dyn(region: &[u8], visit: &mut dyn FnMut(&RawRecord<'_>)) {
             let stored = u16::from_le_bytes([head[40], head[41]]);
             let crc = crc16_update(crc16_update(CRC_INIT, &head[0..39]), body);
             if crc == stored {
-                let key: &[u8; KEY_LEN] = region[at + 2..at + 2 + KEY_LEN]
-                    .try_into()
-                    .expect("slice length is KEY_LEN");
+                // Fixed indices into the header, in bounds by the const
+                // assert at the imports: the key follows the length.
+                let key: [u8; KEY_LEN] = core::array::from_fn(|i| head[2 + i]);
                 visit(&RawRecord {
-                    key,
+                    key: &key,
                     time: u32::from_le_bytes([head[34], head[35], head[36], head[37]]),
                     tag: head[38],
                     live: flags == FLAG_LIVE,

@@ -1769,26 +1769,26 @@ impl LxmfRouter {
                 out.push(RouterEvent::InvalidStamp(message.message_id));
             }
             #[cfg(feature = "pow")]
-            if message
-                .stamp
-                .as_ref()
-                .is_none_or(|stamp| stamp.len() != STAMP_SIZE)
-                || self.pending_inbound_stamps.len() >= self.config.max_outbound
             {
-                out.push(RouterEvent::InvalidStamp(message.message_id));
-            } else {
-                let message_id = message.message_id;
-                let stamp: [u8; STAMP_SIZE] = message
+                // The conversion is the length check: a missing stamp or one
+                // of the wrong length yields no array, and only then is the
+                // pending queue's capacity asked.
+                let candidate: Option<[u8; STAMP_SIZE]> = message
                     .stamp
                     .as_deref()
-                    .and_then(|stamp| stamp.try_into().ok())
-                    .expect("stamp length was checked above");
-                self.pending_inbound_stamps.push_back((message, now_unix));
-                out.push(RouterEvent::InboundStampPending(InboundStampRequest {
-                    message_id,
-                    stamp,
-                    target_cost: self.config.inbound_stamp_cost.unwrap_or(0),
-                }));
+                    .and_then(|stamp| stamp.try_into().ok());
+                match candidate {
+                    Some(stamp) if self.pending_inbound_stamps.len() < self.config.max_outbound => {
+                        let message_id = message.message_id;
+                        self.pending_inbound_stamps.push_back((message, now_unix));
+                        out.push(RouterEvent::InboundStampPending(InboundStampRequest {
+                            message_id,
+                            stamp,
+                            target_cost: self.config.inbound_stamp_cost.unwrap_or(0),
+                        }));
+                    }
+                    _ => out.push(RouterEvent::InvalidStamp(message.message_id)),
+                }
             }
         } else {
             self.accept_inbound(message, now_unix, out);
