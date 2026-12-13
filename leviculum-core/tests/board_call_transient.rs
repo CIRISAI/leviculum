@@ -561,6 +561,9 @@ struct SeqCall {
     lora_sends: usize,
     /// Every event of the call's output.
     events: usize,
+    /// The variant name of each event of the call's output, in emission
+    /// order (LV-1006 order A4: events per unit, by variant).
+    variants: Vec<&'static str>,
 }
 
 /// Run one call of a sequence inside the window: its peak is taken from
@@ -570,6 +573,7 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
     // Under a census (LV-1006 order A3) the call's own ops are kept: what
     // the trace and the origins hold so far is taken away first, and the
     // blocks live at entry are copied, all outside the window.
+    whole_mark(Mark::CallStart);
     let recording = CENSUS.with(|c| c.borrow().is_some());
     let entry_blocks = if recording {
         drop(take_trace());
@@ -581,6 +585,7 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
     let entry = live();
     PEAK.store(entry, Ordering::Relaxed);
     let out = armed(call);
+    whole_mark(Mark::CallEnd);
     let peak_minus_entry = peak().saturating_sub(entry);
     if recording {
         let record = CallRecord {
@@ -659,6 +664,7 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
         })
         .count();
     let events = out.events.len();
+    let variants: Vec<&'static str> = out.events.iter().map(NodeEvent::variant_name).collect();
     drop(out);
     SeqCall {
         peak: peak_minus_entry,
@@ -670,6 +676,7 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
         links_closed,
         lora_sends,
         events,
+        variants,
     }
 }
 
@@ -2812,14 +2819,14 @@ fn everything_on(node: &mut Board, clock: &StepClock) -> Everything {
         let mut dest = fresh_destination();
         let raw = relayed_announce_of(&mut dest, clock.now_ms());
         if i % 2 == 0 {
-            drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+            whole_armed(|| drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw)));
             p1_dests.push(dest);
         } else {
-            drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+            whole_armed(|| drop(node.handle_packet(InterfaceId(SERIAL), &raw)));
         }
         clock.advance(500);
     }
-    drain_ladders(node, clock);
+    whole_armed(|| drain_ladders(node, clock));
     assert_eq!(node.path_count(), PATH_CAP - 1, "premise: 16 + 15 paths");
     clock.advance(1_000);
     let entries = node.path_table_entries();
@@ -2835,7 +2842,7 @@ fn everything_on(node: &mut Board, clock: &StepClock) -> Everything {
         .collect();
     assert_eq!((via_p1.len(), serial.len()), (16, 15), "premise: the fill");
 
-    tracker_reset();
+    sequence_reset();
     let mut before = vec![seq_call(|| {
         node.handle_interface_peer_lost(InterfaceId(BLE), P1)
     })];
@@ -2866,7 +2873,7 @@ fn everything_on(node: &mut Board, clock: &StepClock) -> Everything {
     // The fresh announces come 30 s later, so their paths outlive the
     // relearned one by 30 s, then P2 comes up and is offered what is cached.
     clock.advance(30_000);
-    let rebroadcast = feed_at_one_instant(node, clock, 16);
+    let rebroadcast = whole_armed(|| feed_at_one_instant(node, clock, 16));
     assert_eq!(
         node.path_count(),
         PATH_CAP,
@@ -2918,7 +2925,7 @@ fn everything_on(node: &mut Board, clock: &StepClock) -> Everything {
     let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
     let mut every_loss = via_p1.clone();
     every_loss.extend(serial.iter().copied());
-    tracker_reset();
+    sequence_reset();
     let mut calls = vec![seq_call(|| node.handle_timeout())];
     due_ticks(node, clock, &mut calls);
     Everything {
@@ -4479,4 +4486,834 @@ fn warm_state_of_the_capped_rows() {
         }
     }
     assert_matches_register("the warm-state test", is_warm_row, &failing);
+}
+
+// ---------------------------------------------------------------------------
+// LV-1006 order A4: the sizes and event counts B2 computes from
+// ---------------------------------------------------------------------------
+
+/// A variant payload kept inline in a mirror enum.
+type Inline<T> = T;
+/// A variant payload behind a pointer in a mirror enum.
+type Boxed<T> = Box<T>;
+
+/// The payload of every variant of an event enum, written once as its field
+/// list, and two mirror enums built from it: `Plain`, every payload inline
+/// as a tuple, and `OneBoxed`, the one variant marked `Boxed` behind a
+/// pointer. `guard` matches the real enum, every field named and bound to
+/// the listed type, so a new field or a changed field type fails this
+/// file's build until the list moves with it.
+///
+/// A payload's size is `size_of` of the tuple of its fields: the struct the
+/// compiler would lay those fields out as, without the enum's tag.
+macro_rules! payload_table {
+    (
+        $enum:ty, $path:path;
+        $( $wrap:ident $v:ident { $( $f:ident : $t:ty ),* $(,)? } ),* $(,)? ;
+        $( $tv:ident ( $tt:ty ) ),* $(,)?
+    ) => {
+        use $path as E;
+
+        // `NodeEvent` is `#[non_exhaustive]`, so the match needs a
+        // wildcard and a new variant of it is not caught here; the
+        // `Plain`-equals-real premise of the test catches one that changes
+        // the enum's size. Fields and their types are caught for both.
+        #[allow(dead_code, unreachable_patterns)]
+        fn guard(e: $enum) {
+            match e {
+                $( E::$v { $( $f ),* } => {
+                    let _: ( $( $t, )* ) = ( $( $f, )* );
+                } )*
+                $( E::$tv(x) => {
+                    let _: $tt = x;
+                } )*
+                _ => {}
+            }
+        }
+
+        /// Every variant inline: its size is set against the real enum's,
+        /// which shows the mirror lays the enum out as the compiler does.
+        #[allow(dead_code)]
+        pub enum Plain {
+            $( $v(( $( $t, )* )), )*
+            $( $tv($tt), )*
+        }
+
+        /// The marked variant behind a pointer, every other inline.
+        #[allow(dead_code)]
+        pub enum OneBoxed {
+            $( $v($wrap<( $( $t, )* )>), )*
+            $( $tv($tt), )*
+        }
+
+        /// The variant marked `Boxed` in the list.
+        pub fn boxed_variant() -> &'static str {
+            let marked: Vec<&'static str> = [$( (stringify!($wrap), stringify!($v)) ),*]
+                .into_iter()
+                .filter(|(w, _)| *w == "Boxed")
+                .map(|(_, v)| v)
+                .collect();
+            assert_eq!(marked.len(), 1, "one variant is marked Boxed: {marked:?}");
+            marked[0]
+        }
+
+        /// (variant, payload bytes) of every variant, largest first.
+        pub fn payloads() -> Vec<(&'static str, usize)> {
+            let mut all = vec![
+                $( (stringify!($v), std::mem::size_of::<( $( $t, )* )>()), )*
+                $( (stringify!($tv), std::mem::size_of::<$tt>()), )*
+            ];
+            all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            all
+        }
+    };
+}
+
+/// `transport::PKT_PH_BYTES` is crate-private; `guard` checks that the
+/// arrays below are the fields' own type.
+const PKT_PH_BYTES: usize = 8;
+
+mod transport_event_payloads {
+    use super::*;
+    use leviculum_core::transport::{
+        AnnounceTableClosed, DiscoveryWindow, DropReason, RelayOutcome,
+    };
+    use leviculum_core::ReceivedAnnounce;
+    type H = [u8; TRUNCATED_HASHBYTES];
+
+    payload_table! {
+        TransportEvent, leviculum_core::transport::TransportEvent;
+        Boxed AnnounceReceived { announce: ReceivedAnnounce, interface_index: usize },
+        Inline PacketReceived {
+            destination_hash: H,
+            packet: Box<Packet>,
+            interface_index: usize,
+            raw_hash: Option<[u8; 32]>,
+        },
+        Inline PathFound { destination_hash: H, hops: u8, interface_index: usize },
+        Inline PathLost { destination_hash: H },
+        Inline PathRequestReceived { destination_hash: H, requesting_interface: usize },
+        Inline ProofRequested {
+            packet_hash: [u8; 32],
+            destination_hash: H,
+            interface_index: usize,
+            peer: Option<H>,
+        },
+        Inline ProofReceived {
+            packet_hash: H,
+            destination_hash: H,
+            expected_packet_hash: [u8; 32],
+            proof_data: Vec<u8>,
+        },
+        Inline ReceiptTimeout { packet_hash: H },
+        Inline AnnounceLearnedNotRelayed {
+            destination_hash: H,
+            closed: AnnounceTableClosed,
+            discovery: DiscoveryWindow,
+        },
+        Inline RelayDecided {
+            destination_hash: H,
+            packet_hash_prefix: [u8; PKT_PH_BYTES],
+            outcome: RelayOutcome,
+            hops: u8,
+            interface_out: Option<usize>,
+        },
+        Inline PacketDropped {
+            destination_hash: H,
+            reason: DropReason,
+            interface_in: usize,
+            hops: u8,
+            packet_hash_prefix: Option<[u8; PKT_PH_BYTES]>,
+            header_type: HeaderType,
+            transport_id: Option<H>,
+        },
+        Inline AnnounceTransmitted {
+            destination_hash: H,
+            occasion: AnnounceTxOccasion,
+            hops: u8,
+            interface_out: Option<usize>,
+        };
+        InterfaceDown(usize),
+    }
+}
+
+mod node_event_payloads {
+    use super::*;
+    use leviculum_core::node::FrameDropReason;
+    use leviculum_core::transport::{
+        AnnounceTableClosed, DiscoveryWindow, DropReason, RelayOutcome,
+    };
+    use leviculum_core::{DeliveryError, LinkCloseReason, ReceivedAnnounce, ResourceError};
+    type H = [u8; TRUNCATED_HASHBYTES];
+    type D = DestinationHash;
+
+    payload_table! {
+        NodeEvent, leviculum_core::NodeEvent;
+        Boxed AnnounceReceived { announce: ReceivedAnnounce, interface_index: usize },
+        Inline PathFound { destination_hash: D, hops: u8, interface_index: usize },
+        Inline PathRequestReceived { destination_hash: D },
+        Inline PathLost { destination_hash: D },
+        Inline PacketReceived { destination: D, data: Vec<u8>, interface_index: usize },
+        Inline PacketUndecryptable { destination: D, len: usize, interface_index: usize },
+        Inline PacketDeliveryConfirmed { packet_hash: H },
+        Inline DeliveryFailed { packet_hash: H, error: DeliveryError },
+        Inline LinkEstablished { link_id: LinkId, is_initiator: bool, destination_hash: D },
+        Inline MessageReceived { link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8> },
+        Inline LinkDataReceived { link_id: LinkId, data: Vec<u8> },
+        Inline LinkStale { link_id: LinkId },
+        Inline LinkRecovered { link_id: LinkId },
+        Inline ChannelRetransmit { link_id: LinkId, sequence: u16, tries: u8 },
+        Inline LinkIdentified { link_id: LinkId, identity_hash: H },
+        Inline LinkClosed {
+            link_id: LinkId,
+            reason: LinkCloseReason,
+            is_initiator: bool,
+            destination_hash: D,
+        },
+        Inline LinkRefused { destination_hash: D, links: usize, max: usize },
+        Inline AnnounceLearnedNotRelayed {
+            destination_hash: D,
+            closed: AnnounceTableClosed,
+            discovery: DiscoveryWindow,
+        },
+        Inline RelayDecided {
+            destination_hash: D,
+            packet_hash_prefix: [u8; PKT_PH_BYTES],
+            outcome: RelayOutcome,
+            hops: u8,
+            interface_out: Option<usize>,
+        },
+        Inline PacketDropped {
+            destination_hash: D,
+            reason: DropReason,
+            interface_in: usize,
+            hops: u8,
+            packet_hash_prefix: Option<[u8; PKT_PH_BYTES]>,
+            header_type: HeaderType,
+            transport_id: Option<H>,
+        },
+        Inline AnnounceTransmitted {
+            destination_hash: D,
+            occasion: AnnounceTxOccasion,
+            hops: u8,
+            interface_out: Option<usize>,
+        },
+        Inline PacketProofRequested {
+            packet_hash: [u8; 32],
+            destination_hash: D,
+            interface_index: usize,
+            peer: Option<H>,
+        },
+        Inline LinkProofRequested { link_id: LinkId, packet_hash: [u8; 32] },
+        Inline LinkDeliveryConfirmed { link_id: LinkId, packet_hash: [u8; 32] },
+        Inline LinkDeliveryFailed { link_id: LinkId, packet_hash: [u8; 32] },
+        Inline ResourceAdvertised {
+            link_id: LinkId,
+            resource_hash: [u8; 32],
+            transfer_size: u64,
+            data_size: u64,
+        },
+        Inline ResourceTransferStarted { link_id: LinkId, resource_hash: [u8; 32], is_sender: bool },
+        Inline ResourceProgress {
+            link_id: LinkId,
+            resource_hash: [u8; 32],
+            progress: f32,
+            transfer_size: u64,
+            data_size: u64,
+            is_sender: bool,
+        },
+        Inline ResourceCompleted {
+            link_id: LinkId,
+            resource_hash: [u8; 32],
+            data: Vec<u8>,
+            metadata: Option<Vec<u8>>,
+            is_sender: bool,
+            segment_index: u32,
+            total_segments: u32,
+        },
+        Inline ResourceFailed {
+            link_id: LinkId,
+            resource_hash: [u8; 32],
+            error: ResourceError,
+            is_sender: bool,
+        },
+        Inline RequestReceived {
+            link_id: LinkId,
+            destination_hash: D,
+            request_id: H,
+            path: String,
+            path_hash: H,
+            data: Vec<u8>,
+            requested_at: f64,
+        },
+        Inline RequestRefused {
+            link_id: LinkId,
+            destination_hash: D,
+            request_id: H,
+            path: String,
+            requester: Option<H>,
+        },
+        Inline ResponseReceived {
+            link_id: LinkId,
+            request_id: H,
+            response_data: Vec<u8>,
+            metadata: Option<Vec<u8>>,
+        },
+        Inline RequestTimedOut { link_id: LinkId, request_id: H },
+        Inline FramesDropped { iface_id: usize, count: usize, reason: FrameDropReason },
+        Inline ControlPlaneOverflow { dropped_count: u64 },
+        Inline CoreProcessorPanicked { hook: &'static str };
+        InterfaceDown(usize),
+    }
+}
+
+/// How many variants per enum the report names, largest payload first.
+const VARIANTS_REPORTED: usize = 5;
+
+/// Print the largest payloads of one enum and what the enum would weigh
+/// with its largest variant behind a pointer.
+fn report_payloads(
+    name: &str,
+    real: usize,
+    payloads: &[(&'static str, usize)],
+    plain: usize,
+    one_boxed: usize,
+    boxed: &str,
+) {
+    let target = std::env::consts::ARCH;
+    for (variant, bytes) in payloads.iter().take(VARIANTS_REPORTED) {
+        println!("VARIANT_SIZE enum={name} variant={variant} bytes={bytes} target={target}");
+    }
+    println!(
+        "ENUM_SIZE enum={name} target={target} real={real} mirror={plain} \
+         second_largest_payload={}",
+        payloads[1].1
+    );
+    // The figure is the rebuilt enum's `size_of`, not a computation.
+    println!(
+        "SLOT_IF_BOXED enum={name} variant={boxed} bytes={one_boxed} target={target} \
+         (size_of of the mirror enum with that variant boxed)"
+    );
+}
+
+/// LV-1006 order A4, point 2, a measurement: the payload of each variant of
+/// `TransportEvent` and `NodeEvent` on the target the suite runs on, the
+/// five largest named, and the size of each enum if only its largest
+/// variant sat behind a pointer, taken as `size_of` of a mirror enum built
+/// from the same field lists with that variant boxed.
+///
+/// Green by design: it asserts its premises only. The mirror with every
+/// payload inline is as large as the real enum, so the boxed mirror is the
+/// real enum with one change; and the variant the list boxes is the
+/// largest on this target.
+#[test]
+fn variant_payload_sizes_of_the_event_enums() {
+    for (name, real, payloads, plain, one_boxed, boxed) in [
+        (
+            "TransportEvent",
+            std::mem::size_of::<TransportEvent>(),
+            transport_event_payloads::payloads(),
+            std::mem::size_of::<transport_event_payloads::Plain>(),
+            std::mem::size_of::<transport_event_payloads::OneBoxed>(),
+            transport_event_payloads::boxed_variant(),
+        ),
+        (
+            "NodeEvent",
+            std::mem::size_of::<NodeEvent>(),
+            node_event_payloads::payloads(),
+            std::mem::size_of::<node_event_payloads::Plain>(),
+            std::mem::size_of::<node_event_payloads::OneBoxed>(),
+            node_event_payloads::boxed_variant(),
+        ),
+    ] {
+        report_payloads(name, real, &payloads, plain, one_boxed, boxed);
+        assert_eq!(
+            plain, real,
+            "premise {name}: the inline mirror is laid out as the real enum"
+        );
+        assert_eq!(
+            payloads[0].0, boxed,
+            "premise {name}: the boxed variant is the largest payload: {payloads:?}"
+        );
+        assert!(
+            payloads[0].1 > payloads[1].1,
+            "premise {name}: one largest variant"
+        );
+    }
+}
+
+// --- point 3: events per unit, per list -----------------------------------
+
+/// The node events that are the transport's own, passed on one to one by
+/// `NodeCore::handle_transport_event` (`leviculum-core/src/node/mod.rs`):
+/// each of these `TransportEvent` variants becomes exactly one `NodeEvent`
+/// of the same name, and in a `handle_timeout` the node pushes none of them
+/// itself (its own `PathLost` pushes sit in the interface-down, the
+/// shared-instance and the peer-lost handlers).
+const PASSED_ON: [&str; 7] = [
+    "AnnounceReceived",
+    "PathFound",
+    "PathLost",
+    "AnnounceLearnedNotRelayed",
+    "RelayDecided",
+    "PacketDropped",
+    "AnnounceTransmitted",
+];
+
+/// Per-variant counts of `variants`, sorted by name.
+fn variant_counts(variants: &[&'static str]) -> Vec<(&'static str, usize)> {
+    let mut counts: Vec<(&'static str, usize)> = Vec::new();
+    for v in variants {
+        match counts.iter_mut().find(|(n, _)| n == v) {
+            Some((_, c)) => *c += 1,
+            None => counts.push((v, 1)),
+        }
+    }
+    counts.sort();
+    counts
+}
+
+/// One measured call of a unit: the node list's length, the transport
+/// list's length, and the transport list's largest buffer as the
+/// allocation trace shows it (capacity in elements; 0 when the call grew
+/// no transport list).
+struct UnitLists {
+    k: usize,
+    node: usize,
+    transport: usize,
+    transport_capacity: usize,
+    variants: Vec<&'static str>,
+}
+
+/// The lines that grow the transport's event list, a push split over two
+/// lines included (`self.events` above `.push(TransportEvent::PathLost`, in
+/// `drive_owed_path_lost` and `report_path_lost`), whose frame may name
+/// either line. [`transport_event_push_lines`] matches one-line pushes only.
+fn transport_list_push_lines() -> Vec<usize> {
+    let mut lines = transport_event_push_lines();
+    for l in transport_lines(".push(TransportEvent::") {
+        lines.extend([l - 1, l]);
+    }
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
+/// Run `unit_tick(unit, k)` under the census and read both lists.
+fn unit_lists(unit: Unit, k: usize) -> UnitLists {
+    let ((tick, paid), calls) = recorded(SITE_THRESHOLD_BYTES, || unit_tick(unit, k));
+    assert_eq!(paid, k, "premise {unit:?}: the call paid {k} units");
+    let Some(rec) = calls.last() else {
+        panic!("{unit:?}: the measured call was not recorded");
+    };
+    let foreign: Vec<&&str> = tick
+        .variants
+        .iter()
+        .filter(|v| !PASSED_ON.contains(v))
+        .collect();
+    assert!(
+        foreign.is_empty(),
+        "premise {unit:?} k={k}: every node event of the call is one the transport \
+         list carried and the node passed on: {foreign:?}"
+    );
+    let transport = tick.variants.len();
+    let elem = std::mem::size_of::<TransportEvent>();
+    let transport_capacity = last_site_block(rec, &transport_list_push_lines()).map_or(0, |p| {
+        growth_chain(rec, p, Some(elem))
+            .0
+            .last()
+            .map_or(0, |b| b.size / elem)
+    });
+    // The cross-check that the transport list held what the node passed
+    // on: it grew from empty (`Transport::take_events` leaves a fresh list)
+    // to the capacity of that many elements.
+    let expected = if transport == 0 {
+        0
+    } else {
+        event_list_capacity(transport)
+    };
+    assert_eq!(
+        transport_capacity, expected,
+        "premise {unit:?} k={k}: the transport list's buffer holds the {transport} \
+         events the node passed on"
+    );
+    UnitLists {
+        k,
+        node: tick.events,
+        transport,
+        transport_capacity,
+        variants: tick.variants,
+    }
+}
+
+/// The two sizes a unit is measured at for its per-unit count: k and k+1
+/// with both calls' lists inside one capacity (asserted by the test).
+fn unit_pair(unit: Unit) -> (usize, usize) {
+    match unit {
+        Unit::RebroadcastFresh | Unit::RebroadcastHeld => CAPPED_REBROADCAST_SIZES,
+        Unit::Expiry | Unit::OwedLoss | Unit::OwedReoffer => (2, 3),
+    }
+}
+
+/// Events of a call or of a unit, per list and per variant.
+#[derive(Clone, PartialEq, Debug)]
+struct Counts {
+    transport: isize,
+    node: isize,
+    /// (variant, count), sorted by name, zero counts left out.
+    variants: Vec<(&'static str, isize)>,
+}
+
+impl Counts {
+    fn of(l: &UnitLists) -> Counts {
+        Counts {
+            transport: l.transport as isize,
+            node: l.node as isize,
+            variants: variant_counts(&l.variants)
+                .into_iter()
+                .map(|(v, n)| (v, n as isize))
+                .collect(),
+        }
+    }
+
+    /// `self + sign * other`, per list and per variant.
+    fn plus(&self, other: &Counts, sign: isize) -> Counts {
+        let mut variants = self.variants.clone();
+        for (v, n) in &other.variants {
+            match variants.iter_mut().find(|(w, _)| w == v) {
+                Some((_, c)) => *c += sign * n,
+                None => variants.push((v, sign * n)),
+            }
+        }
+        variants.retain(|(_, n)| *n != 0);
+        variants.sort();
+        Counts {
+            transport: self.transport + sign * other.transport,
+            node: self.node + sign * other.node,
+            variants,
+        }
+    }
+
+    fn line(&self, source: &str) -> String {
+        let variants: Vec<String> = self
+            .variants
+            .iter()
+            .map(|(v, n)| format!("{v}:{n}"))
+            .collect();
+        format!(
+            "EVENTS_PER_UNIT source={source} transport={} node={} variants={}",
+            self.transport,
+            self.node,
+            if variants.is_empty() {
+                "-".to_owned()
+            } else {
+                variants.join(",")
+            }
+        )
+    }
+}
+
+/// Measure `unit` at its pair of sizes, print both calls, assert the pair
+/// sits inside one capacity, and return both calls' counts.
+fn unit_pair_counts(unit: Unit, source: &str) -> [(usize, Counts); 2] {
+    let (a, b) = unit_pair(unit);
+    let lists = [unit_lists(unit, a), unit_lists(unit, b)];
+    for l in &lists {
+        println!(
+            "UNIT_LISTS source={source} k={} transport={} node={} \
+             transport_capacity={} node_capacity={} variants={:?}",
+            l.k,
+            l.transport,
+            l.node,
+            l.transport_capacity,
+            event_list_capacity(l.node),
+            variant_counts(&l.variants)
+        );
+    }
+    for (list, lens) in [
+        ("node", [lists[0].node, lists[1].node]),
+        ("transport", [lists[0].transport, lists[1].transport]),
+    ] {
+        assert_eq!(
+            event_list_capacity(lens[0]),
+            event_list_capacity(lens[1]),
+            "premise {source}: the {list} lists of k={a} and k={b} inside one capacity"
+        );
+    }
+    [(a, Counts::of(&lists[0])), (b, Counts::of(&lists[1]))]
+}
+
+/// LV-1006 order A4, point 3, a measurement: on the capped board, how many
+/// `TransportEvent`s and how many `NodeEvent`s one unit of each drawing
+/// source creates, counted per list, with the variants.
+///
+/// - Path expiry, owed loss, owed re-offer, and the rebroadcast LoRa holds:
+///   the difference between a call of k and one of k+1 units whose lists
+///   sit inside one capacity (asserted).
+/// - The rebroadcast LoRa sends: LoRa sends only the first unit of a call
+///   with its cap free, so the slope between two free calls is a held
+///   unit's. The sending unit is, as in order A2's `UNIT_SENDS`, the free
+///   call minus the held call of the same size plus one held unit, taken
+///   at both sizes and asserted equal. The free calls' own slope is printed
+///   as `rebroadcast_free_call_slope`.
+///
+/// The node list is the call's output, counted. The transport list is
+/// consumed inside the call; its count is the node events of the variants
+/// the node passes on one to one ([`PASSED_ON`], a premise asserted per
+/// call: no other variant appears), cross-checked against the transport
+/// list's buffer in the allocation trace, which must be the capacity that
+/// many events grow it to.
+///
+/// Green by design: it asserts premises (units paid, variants passed on,
+/// the trace's buffer, one capacity per pair, one sending unit at both
+/// sizes), not a bound.
+#[test]
+fn events_per_unit_per_list_on_the_capped_board() {
+    let _instrument = take_instrument();
+    on_board(BoardKind::Capped, || {
+        let held = unit_pair_counts(Unit::RebroadcastHeld, "rebroadcast_lora_holds");
+        let held_unit = held[1].1.plus(&held[0].1, -1);
+        let free = unit_pair_counts(Unit::RebroadcastFresh, "rebroadcast_lora_sends");
+        println!(
+            "{}",
+            free[1]
+                .1
+                .plus(&free[0].1, -1)
+                .line("rebroadcast_free_call_slope")
+        );
+        let sends: Vec<Counts> = free
+            .iter()
+            .zip(held.iter())
+            .map(|((k, f), (_, h))| {
+                let unit = f.plus(h, -1).plus(&held_unit, 1);
+                println!(
+                    "UNIT_SENDS_AT k={k} {}",
+                    unit.line("rebroadcast_lora_sends")
+                );
+                unit
+            })
+            .collect();
+        assert_eq!(
+            sends[0], sends[1],
+            "premise: one sending unit at both sizes"
+        );
+        println!("{}", sends[0].line("rebroadcast_lora_sends"));
+        println!("{}", held_unit.line("rebroadcast_lora_holds"));
+        for (unit, source) in [
+            (Unit::Expiry, "path_expiry"),
+            (Unit::OwedLoss, "owed_loss"),
+            (Unit::OwedReoffer, "owed_reoffer"),
+        ] {
+            let pair = unit_pair_counts(unit, source);
+            println!("{}", pair[1].1.plus(&pair[0].1, -1).line(source));
+        }
+    });
+}
+
+// --- point 4: the cap queue's capacity around the dearest call ------------
+
+/// One entry of the whole-sequence trace (LV-1006 order A4, point 4): the
+/// allocator ops of every node call of a sequence, with whether a block
+/// was allocated at a cap-queue push, and where each measured call began
+/// and ended.
+enum Mark {
+    Alloc {
+        ptr: usize,
+        size: usize,
+        cap_queue: bool,
+    },
+    Dealloc {
+        ptr: usize,
+    },
+    CallStart,
+    CallEnd,
+}
+
+thread_local! {
+    /// The whole-sequence trace while one is kept on this thread; `None`
+    /// otherwise, which leaves every helper as it was.
+    static WHOLE: RefCell<Option<Vec<Mark>>> = const { RefCell::new(None) };
+}
+
+fn keeping_whole() -> bool {
+    WHOLE.with(|w| w.borrow().is_some())
+}
+
+/// Move what the instrument traced since the last harvest into the
+/// whole-sequence trace, each alloc tagged by its origin.
+fn whole_harvest() {
+    if !keeping_whole() {
+        return;
+    }
+    let trace = take_trace();
+    let sites: HashMap<usize, String> = take_sites()
+        .iter()
+        .map(|(i, bt)| (*i, site_of(bt)))
+        .collect();
+    let lines = cap_queue_push_lines();
+    WHOLE.with(|w| {
+        if let Some(whole) = w.borrow_mut().as_mut() {
+            for (i, op) in trace.iter().enumerate() {
+                whole.push(match *op {
+                    Op::Alloc { ptr, size, .. } => {
+                        let innermost = sites
+                            .get(&i)
+                            .and_then(|s| s.split("<-").next())
+                            .unwrap_or("");
+                        Mark::Alloc {
+                            ptr,
+                            size,
+                            cap_queue: lines
+                                .iter()
+                                .any(|l| innermost.ends_with(&format!("@src/transport.rs:{l}"))),
+                        }
+                    }
+                    Op::Dealloc { ptr } => Mark::Dealloc { ptr },
+                });
+            }
+        }
+    });
+}
+
+/// Harvest, then mark a call boundary, while a whole-sequence trace is kept.
+fn whole_mark(mark: Mark) {
+    if keeping_whole() {
+        whole_harvest();
+        WHOLE.with(|w| {
+            if let Some(whole) = w.borrow_mut().as_mut() {
+                whole.push(mark);
+            }
+        });
+    }
+}
+
+/// A set-up call of a sequence: traced while a whole-sequence trace is
+/// kept, as it was otherwise.
+fn whole_armed<T>(f: impl FnOnce() -> T) -> T {
+    if keeping_whole() {
+        let out = armed(f);
+        whole_harvest();
+        out
+    } else {
+        f()
+    }
+}
+
+/// `tracker_reset`, except while a whole-sequence trace is kept: then the
+/// blocks stay known, so a buffer allocated in the set-up is still traced
+/// when a later call frees or grows it.
+fn sequence_reset() {
+    if keeping_whole() {
+        whole_harvest();
+        PEAK.store(live(), Ordering::Relaxed);
+    } else {
+        tracker_reset();
+    }
+}
+
+/// The cap-queue buffers live at each call boundary: (start, end) of every
+/// measured call, each a list of buffer sizes in bytes.
+fn cap_queue_buffers_per_call(whole: &[Mark]) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut live_queues: HashMap<usize, usize> = HashMap::new();
+    let mut calls = Vec::new();
+    let mut start = Vec::new();
+    for mark in whole {
+        match *mark {
+            Mark::Alloc {
+                ptr,
+                size,
+                cap_queue,
+            } => {
+                if cap_queue {
+                    live_queues.insert(ptr, size);
+                } else {
+                    live_queues.remove(&ptr);
+                }
+            }
+            Mark::Dealloc { ptr } => {
+                live_queues.remove(&ptr);
+            }
+            Mark::CallStart => {
+                start = live_queues.values().copied().collect();
+                start.sort();
+            }
+            Mark::CallEnd => {
+                let mut end: Vec<usize> = live_queues.values().copied().collect();
+                end.sort();
+                calls.push((std::mem::take(&mut start), end));
+            }
+        }
+    }
+    calls
+}
+
+/// LV-1006 order A4, point 4, a measurement (audit 2530, owed 2): the
+/// capacity of the LoRa cap queue before and after the dearest call of
+/// `everything:capped`. The queue's buffer is grown in the row's set-up
+/// calls, before the measured tick, so the row's own census does not see
+/// it; here every node call of the sequence is traced with origins, the
+/// buffers allocated at a cap-queue push are followed through their
+/// growth and frees, and the live ones are read at the dearest call's
+/// entry and exit. The element size is the queue's first buffer over
+/// [`FIRST_CAPACITY`], as in the A3 test.
+///
+/// Green by design: it asserts that the sequence grew a cap queue and that
+/// one queue buffer is live at the dearest call (the capped board's one
+/// capped interface).
+#[test]
+fn cap_queue_capacity_around_the_dearest_everything_call() {
+    let _instrument = take_instrument();
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            set_site_threshold(None);
+            WHOLE.with(|w| w.borrow_mut().take());
+        }
+    }
+    let _off = Off;
+    tracker_reset();
+    WHOLE.with(|w| *w.borrow_mut() = Some(Vec::new()));
+    set_site_threshold(Some(SITE_THRESHOLD_BYTES));
+    let e = on_board(BoardKind::Capped, everything_due_at_once);
+    whole_harvest();
+    let whole = WHOLE.with(|w| w.borrow_mut().take()).unwrap_or_default();
+    let per_call = cap_queue_buffers_per_call(&whole);
+    let Some(first) = whole.iter().find_map(|m| match *m {
+        Mark::Alloc {
+            size,
+            cap_queue: true,
+            ..
+        } => Some(size),
+        _ => None,
+    }) else {
+        panic!("premise: the sequence grew a cap queue");
+    };
+    let elem = first / FIRST_CAPACITY;
+    let Some((dearest, _)) = e.calls.iter().enumerate().max_by_key(|(_, c)| c.peak) else {
+        panic!("premise: the row made calls");
+    };
+    // The row's calls are the last of the sequence's measured calls.
+    let index = per_call.len() - e.calls.len() + dearest;
+    let (before, after) = &per_call[index];
+    println!(
+        "CAP_QUEUE_BUFFERS row=everything:capped call={dearest} of {} elem={elem} \
+         before_bytes={before:?} after_bytes={after:?}",
+        e.calls.len()
+    );
+    assert_eq!(
+        before.len(),
+        1,
+        "premise: one cap queue buffer is live at the dearest call: {before:?}"
+    );
+    let capacity = |b: &[usize]| {
+        b.iter()
+            .map(|s| (s / elem).to_string())
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    println!(
+        "CAPACITY row=everything:capped container=cap_queue before={} after={}",
+        capacity(before),
+        capacity(after)
+    );
 }
