@@ -275,8 +275,9 @@ fn firmware_lora_bitrate() -> u32 {
 /// (`leviculum-std/tests`) checks that every `node.register_*` and
 /// `node.set_interface_*` call of each nRF board's firmware (`node_loop.rs`
 /// for rak4631 and t114, `solarnode.rs`, `t1000e.rs`, each with `lora.rs`
-/// and `iface_bytes.rs`) is made here at least as often, or is excused
-/// with its reason; it does not compare the builder chain or arguments.
+/// and `iface_bytes.rs`) is made here equally often, unless it is excused
+/// with its reason; a call made here more often than in the firmware is
+/// reported as well. It does not compare the builder chain or arguments.
 fn make_capped_board() -> (Box<Board>, StepClock) {
     let clock = StepClock(Rc::new(Cell::new(START_MS)));
     // node_loop.rs: the builder. `max_links` is left at the core's default:
@@ -1614,12 +1615,18 @@ fn a_tick_of_rebroadcasts_with_owed_work(owed: Owed) -> (SeqCall, Vec<Hash>, Vec
     (tick, lost, reoffered, via_p1)
 }
 
-/// Audit 2423, condition 2 (both auditors): owed `PathLost` reports, and
-/// beside them an owed re-offer, fall into a `handle_timeout` that also
-/// emits six relay rebroadcasts. The owed work adds nothing to that tick's
-/// peak beyond `CALL_TRANSIENT_BYTES` or beyond what the same tick costs
-/// with nothing owed, whichever is larger, and every owed report and
-/// re-offer still goes out exactly once on the later calls.
+/// Audit 2423, condition 2 (both auditors): six relayed announces arrive,
+/// and one `handle_timeout` runs once their relay ladders are due, with
+/// P1's `PathLost` reports owed (`Owed::Losses`) or those and P2's re-offer
+/// (`Owed::LossesAndReoffer`). Asserted: reports are still owed when the
+/// tick begins (that a re-offer is still owed then is not checked); the
+/// tick emits at least five relay announces, as many as the same tick with
+/// nothing owed; it raises the live heap by no more than
+/// `CALL_TRANSIENT_BYTES` or that control tick, whichever is larger, and
+/// every later call by no more than `CALL_TRANSIENT_BYTES`; every
+/// `PathLost` of the paths via P1 goes out exactly once; no re-offer
+/// reaches P2 twice. That every re-offer reaches P2 is not asserted here
+/// (`owed_reoffer_and_owed_losses_share_one_call_bound` asserts it).
 #[test]
 fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
     let _instrument = take_instrument();
@@ -1675,7 +1682,9 @@ fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
 //    `check_timeouts`): `node_event_owed_4_4`;
 //  * path expiry (`expire_paths`, no per-call bound): `expiry_32`,
 //    `expiry_beside_owed`, `expiry_4_beside_owed`;
-//  * all of them at once: `everything` (the tick of the progress test).
+//  * four sources due at once, path expiries, relay rebroadcasts, owed
+//    `PathLost` reports and owed re-offers: `everything` (the tick of the
+//    progress test); the held release and the link timeout are not in it.
 //
 // Every row is judged by the largest call from the measured one until
 // nothing is due, so work a call defers to the next still counts.
@@ -1697,8 +1706,12 @@ fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
 //    `check_request_timeouts`, and `check_mgmt_announces`, each called from
 //    `leviculum-core/src/node/mod.rs#NodeCore::handle_timeout`.
 //
-// Both tests judge their rows against one register,
-// `board_call_transient_register.txt`: a row fails, the register lists it,
+// Four tests judge their rows against one register,
+// `board_call_transient_register.txt`, each on the ids it claims: the heap
+// table (`heap_of_one_tick_per_mixture_of_due_sources`), the progress test
+// (`every_source_drains_and_progresses_when_everything_is_due`),
+// `a_capped_lora_board_keeps_the_rebroadcast_budget` and the warm-state
+// test (`warm_state_of_the_capped_rows`). A row fails, the register lists it,
 // or the test is red; a listed row that passes is red as well. Order B
 // empties the register; it is not a standing state.
 
@@ -2613,13 +2626,43 @@ fn table_rows() -> Vec<TableRow> {
 
 /// LV-1006 order A, the heap table: for each mixture of due sources, the
 /// heap rise of the measured `handle_timeout` and of every call after it
-/// until nothing is due, judged by the largest of them. Each row asserts as
-/// premises that the whole burst is due when the measured call begins and
-/// that each source meant to fire pays in it, and after the drive that
-/// every fed rebroadcast and every expected `PathLost` went out. Pure rows
-/// are judged against `CALL_TRANSIENT_BYTES`, mixed rows against the same
-/// sequence without the owed work; the failing rows must be exactly the
-/// register's. Every row runs on both boards (LV-1006 order A2), the
+/// until nothing is due, judged by the largest of them. What each row
+/// asserts besides its figures:
+///
+///  * `owed_4_8`: the owed work asks for a call at once, both owed sources
+///    pay in the first due tick after the peer-up and the loss, and no call
+///    emits a relay announce; every `PathLost` exactly once, no re-offer
+///    twice.
+///  * `rebroadcast_k6`, `rebroadcast_k16`: the fed rebroadcasts are due at
+///    the tick, it pays at least one, no owed source fires, and every fed
+///    rebroadcast goes out.
+///  * `owed_beside_k6`: the debts are owed at the tick's entry (nothing in
+///    the control), the tick pays at least one relay rebroadcast and, on
+///    the uncapped board, at least one owed re-offer and one owed loss (on
+///    the capped board no more owed events than the room left); every fed
+///    rebroadcast goes out, every `PathLost` exactly once, every owed
+///    re-offer reaches P2 and none twice.
+///  * `held_release_owed`: the tick releases one held announce and every
+///    loss is reported exactly once; that the tick pays owed work is not
+///    asserted.
+///  * `node_event_owed_4_4`: the debts are owed at the tick's entry, the
+///    pending link times out in the tick and the tick pays at least one
+///    owed re-offer and one owed loss (none in the control); every
+///    `PathLost` exactly once, every owed re-offer reaches P2 and none
+///    twice.
+///  * `expiry_32`, `expiry_beside_owed`, `expiry_4_beside_owed`: the paths
+///    are due to expire and the tick expires at least one; every expected
+///    `PathLost` exactly once; the mixed rows also that the tick pays the
+///    owed reports its expiries leave room for, and with fewer expiries
+///    than `OWED_CALL_EVENTS` at least one.
+///  * `everything`: only the premises of its setup
+///    ([`everything_due_at_once`]); what the sources pay is judged by the
+///    progress test.
+///
+/// Rows without a control (`owed_4_8`, the rebroadcast rows, `expiry_32`,
+/// `everything`) are judged against `CALL_TRANSIENT_BYTES`, rows with one
+/// against the larger of that and the same sequence without the owed work;
+/// the failing rows must be exactly the register's. Every row runs on both boards (LV-1006 order A2), the
 /// capped board's ids ending in `:capped`. The auditors' row of audit 2516
 /// is a test of its own, [`a_capped_lora_board_keeps_the_rebroadcast_budget`].
 #[test]
@@ -2747,12 +2790,14 @@ struct Everything {
 /// of them a destination whose report was owed, learned again and then
 /// expired before the owed report drained (audit 2423 finding 4).
 ///
-/// Not 32 expiries: the board's path table holds 32 paths, and the tick's
-/// 16 rebroadcasts need 16 of them learned after P1 was lost, while P1's
-/// paths must stand until it is lost. So 16 paths via P1 (lost, owed), 15
-/// via serial plus the relearned one (expiring), 16 fresh (rebroadcast).
-/// The mixture with 32 expiries, `everything_expiry_32`, is a row without a
-/// helper: it would need more than 32 paths at once.
+/// Not 32 expiries: the board's path table holds 32 paths, and P2's owed
+/// re-offers offer only paths that stand, their announce cached. With all
+/// 32 paths expiring in the tick, no path stands for P2's re-offers, so
+/// the mixture could not owe them; 32 expiries beside the rebroadcasts and
+/// the owed losses alone can be set up. This helper keeps the re-offers and
+/// so splits the table: 16 paths via P1 (lost, owed), 15 via serial plus
+/// the relearned one (expiring), 16 fresh (rebroadcast). The mixture with
+/// 32 expiries, `everything_expiry_32`, is a row without a helper.
 fn everything_due_at_once() -> Everything {
     let (mut node, clock) = make_board();
     everything_on(&mut node, &clock)
@@ -3101,14 +3146,21 @@ const STREAM_PER_CALL: usize = OWED_CALL_EVENTS / 2;
 
 /// The second row of the progress test, `stream`: the owed debts beside a
 /// steady relay stream, `STREAM_PER_CALL` rebroadcasts due in every call
-/// of a driver that ticks every `PATHFINDER_RW_MS`. Every call then leaves
-/// the owed work a room of four, the case in which one debt can take all of
-/// it (audit 2509 finding 2: "everything due at once" leaves the owed work
-/// a room of 0 and then of 8, where no split decides anything). The 16
-/// paths via P1 are learned first, so the 16 cached announces P2 is offered
-/// are the serial ones. Both owed debts, P1's `PathLost` reports and P2's
-/// re-offer, are judged by the progress window. Returns its failing
-/// register lines.
+/// of a driver that ticks every `PATHFINDER_RW_MS`. On the uncapped board
+/// every call then leaves the owed work a room of four, the case in which
+/// one debt can take all of it (audit 2509 finding 2: "everything due at
+/// once" leaves the owed work a room of 0 and then of 8, where no split
+/// decides anything); on the capped board the stream's rebroadcasts leave
+/// it a room of zero. The 16 paths via P1 are learned first, so the 16
+/// cached announces P2 is offered are the serial ones. The row checks (d),
+/// the progress window, for P1's owed `PathLost` reports and, since order
+/// 2531, for P2's owed re-offers on both boards, the capped one included;
+/// on the uncapped board a premise also asserts that a re-offer is paid in
+/// each call of the first window. A re-offer counts as owed only while its
+/// announce is still cached: the fed announces evict cached ones, and the
+/// owed drive skips an evicted destination uncounted, so part of P2's
+/// re-offer is skipped rather than paid, and the row does not judge that
+/// (LV-1554). Returns its failing register lines.
 fn stream_beside_owed_work() -> Vec<String> {
     let (mut node, clock) = make_board();
     for i in 0..PATH_CAP {
@@ -3705,18 +3757,18 @@ fn path_response_behind_a_backlog_leaves_in_one_call() {
     assert_eq!(calls, 1, "the path response left after {calls} calls");
 }
 
-/// The held case of `unit_tick` at k = OWED_CALL_EVENTS: LoRa's cap queue
-/// must grow by every one of the k units. Same setup as `unit_tick`.
-// Order 2531: the body is audit 2526's text word for word. At k = 8 it
-// cannot hold: the primer's retry takes one slot of LoRa's queue of
-// `max_queued_announces(8)` (the firmware's figure), so seven units are
-// held and the eighth is dropped, which is the product's behaviour and the
-// order's own condition 1 ("at most 7 measured units fit beside it").
-// `unit_tick` therefore measures the held case at 6 and 7 with the exact-k
-// premise; this test pins the drop at 8 and turns red should the queue
-// ever hold the eighth.
+/// The held case of `unit_tick` at k = 7: LoRa's cap queue grows by every
+/// one of the k units, so all of them are held and none is dropped. Same
+/// setup as `unit_tick`. Seven is what fits: the primer's retry takes one
+/// slot of LoRa's queue of `max_queued_announces(8)` (the firmware's
+/// figure), which the test asserts as its premise, and an eighth unit
+/// would be dropped (order 2531, condition 1: "at most 7 measured units fit
+/// beside it"). The test checks that exactly k were held, so it cannot pass
+/// with nothing held.
+// Until order 2534 this test fed k = OWED_CALL_EVENTS = 8, audit 2526's
+// text word for word, and stood as `should_panic` on the eighth unit's
+// drop: a test whose name said the opposite of its outcome.
 #[test]
-#[should_panic(expected = "LoRa held 7 of 8 units, the rest were dropped")]
 fn audit_held_units_are_all_held_by_lora() {
     let _instrument = take_instrument();
     let primed = || {
@@ -3741,7 +3793,9 @@ fn audit_held_units_are_all_held_by_lora() {
     let (mut before_node, _) = primed();
     let before = before_node.drop_announce_queues();
 
-    let k = OWED_CALL_EVENTS;
+    assert_eq!(before, 1, "premise: the primer's retry takes one slot");
+
+    let k = 7;
     let (mut node, clock) = primed();
     let fed = feed_at_one_instant(&mut node, &clock, k);
     clock.advance(PATHFINDER_RW_MS);
@@ -3749,12 +3803,11 @@ fn audit_held_units_are_all_held_by_lora() {
     let tick = seq_call(|| node.handle_timeout());
     assert_eq!(tick.lora_sends, 0, "premise: LoRa sends none of them");
     let after = node.drop_announce_queues();
-    println!("AUDIT_HELD k={k} queued_before={before} queued_after={after}");
+    let held = after - before;
+    println!("AUDIT_HELD k={k} queued_before={before} queued_after={after} held={held}");
     assert_eq!(
-        after - before,
-        k,
-        "LoRa held {} of {k} units, the rest were dropped",
-        after - before
+        held, k,
+        "LoRa held {held} of {k} units, the rest were dropped"
     );
 }
 
