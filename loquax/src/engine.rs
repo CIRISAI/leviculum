@@ -764,14 +764,14 @@ impl Engine {
     }
 
     /// Notice messages the router has forgotten. A terminal state removes the
-    /// entry from the outbound map (`leviculum-lxmf/src/router.rs:922-924`),
+    /// entry from the outbound map (`leviculum-lxmf/src/router.rs#LxmfRouter::remove_outbound`),
     /// and the frontend has to be told, because the state event and the
     /// removal can arrive in the same tick.
     ///
     /// The predicate is membership of `outbound()`, deliberately **not**
     /// `LxmfRouter::has_message`: that one asks the delivered-id dedup cache
     /// whether this id has already been *received*
-    /// (`leviculum-lxmf/src/router.rs:810-812`), which is false for every
+    /// (`leviculum-lxmf/src/router.rs#LxmfRouter::has_message`), which is false for every
     /// message we send. Reading it as "is still queued" reported every message
     /// as departed in the tick that queued it, with no state ever seen — see
     /// the regression test below.

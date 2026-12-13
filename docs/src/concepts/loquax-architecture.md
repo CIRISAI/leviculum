@@ -225,15 +225,17 @@ client that forgets this will silently never see incoming messages.
 
 ### `RouterEvent`
 
-Eighteen variants (`leviculum-lxmf/src/router.rs:312-376`):
+Twenty variants (`leviculum-lxmf/src/router.rs#RouterEvent`):
 `MessageQueued`, `MessageState { message_id, state }`,
 `AttemptFailed { message_id, reason }`, `MessageReceived`,
+`PropagationUploaded { message_id, transient_id }`,
 `InboundRejected`, `DirectLinkEstablished`, `Duplicate`,
 `DeliveryMethodFallback`, `PeerAnnounced { destination, announce,
 path_response }`, `InvalidSignature`, `InvalidStamp`,
 `ResourceBuildPending`, `StampPending`, `InboundStampPending`,
 `PropagationStampPending`, `PropagationSyncState`,
-`PropagationSyncComplete`, `PersistenceRequested`.
+`PropagationError { stage, error }`, `PropagationSyncComplete`,
+`PersistenceRequested`.
 
 `MessageState::Failed` carries no reason; `AttemptFailed` is the
 transport's word on each failed attempt before it (a link closed, a
@@ -309,9 +311,11 @@ collected" is the last state a propagated message gets.** The
 and removes the queue entry; no later event says whether the recipient collected it.
 
 Terminal states remove the entry from the outbound map
-(`remove_outbound`, `leviculum-lxmf/src/router.rs:1091-1094`; call sites at
-`:888`, `:1334`, `:1369` and five in the propagation runtime, among them
-`leviculum-lxmf/src/router/propagation_runtime.rs:1121`). If the client does
+(`leviculum-lxmf/src/router.rs#LxmfRouter::remove_outbound`; called once in
+`leviculum-lxmf/src/router.rs#LxmfRouter::cancel`, twice in
+`leviculum-lxmf/src/router.rs#LxmfRouter::handle_node_event` and five times
+in the propagation runtime, among them
+`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::tick_outbound`). If the client does
 not capture the `Message` at `enqueue` time it cannot render its own sent
 message afterwards, and it cannot offer a retry button.
 `MAX_DELIVERY_ATTEMPTS` is 5 (`leviculum-lxmf/src/router.rs:48`).

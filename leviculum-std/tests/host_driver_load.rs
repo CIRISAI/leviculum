@@ -52,8 +52,9 @@
 //! core still owes for the next call (a spread `PathLost` report) counts.
 //!
 //! A control line `HOST_DRIVER_CONTROL case=a1` runs case `a` with one
-//! path, so the wake latency of the loop and the cost of the hook itself
-//! can be told apart from the work of the 10 000.
+//! path. It gives the wake latency of the loop and the hook's fixed cost
+//! only: the hook's scan of the installed hashes grows with the load, and
+//! in the full cases that scan is inside `wall_ms`.
 //!
 //! These are measurements, not bounds: the test asserts only its premises
 //! (the load was installed whole, the cap is registered where it should be,
@@ -191,8 +192,10 @@ impl Probe {
         state.interface_ids = ids.clone();
         let due_ms = now_ms + DUE_AFTER_MS;
         let due_at = Instant::now() + Duration::from_millis(DUE_AFTER_MS);
-        // Arrived on the last interface, so every other one sends, the
-        // capped first one included.
+        // Arrived on the last interface. A relayed announce is offered to
+        // every interface, the arrival one included (`forward_on_all`,
+        // `broadcast_announce_with_caps`): all ten send in case b, the
+        // capped first one and nine uncapped in case c.
         let arrival = ids[INTERFACES - 1];
         let mut armed = Armed {
             due_ms,

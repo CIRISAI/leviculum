@@ -1310,7 +1310,7 @@ impl Painter {
 
     /// Mark the autoloaded region `i` viewed, at most every
     /// [`VIEWED_EVERY`]: its file's modification time is the order the
-    /// cache is evicted in ([`crate::mapload`]).
+    /// cache is evicted in (`crate::mapload`).
     fn viewed(&mut self, i: usize) {
         let Some(name) = self.regions.get(i).map(|r| r.name.clone()) else {
             return;
