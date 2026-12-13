@@ -239,14 +239,14 @@ pub const REOFFER_CHUNK: usize = 4;
 pub const PATH_LOST_CHUNK: usize = 8;
 
 /// How many events one call's transport event list may hold before owed
-/// work waits for the next call (audit 2423): the owed re-offers and the
-/// owed `PathLost` reports share this limit, and what the same call queued
-/// before them (relay rebroadcasts, expired paths, receipt timeouts) counts
-/// against it. Eight keeps both event lists, the transport's and the
-/// node's built from it, at the eight slots a call without owed work grows
-/// them to; a ninth event would double both to sixteen. Owed work that
-/// finds no room goes out on the next call, which [`Transport::next_deadline`]
-/// asks for at once.
+/// work waits for the next call (audit 2423): owed re-offers and owed
+/// `PathLost` reports share it, and what the call queued before them
+/// (relay rebroadcasts, expired paths, receipt timeouts) counts against it.
+/// Each debt is driven with the room left below eight, counted in re-offers
+/// or reports, and neither pays once the list holds eight. What the call
+/// queues later is not counted (in [`Transport::poll`], an announce that
+/// `process_held_announces` releases), so the whole list is not bounded.
+/// The rest goes on the next call, which [`Transport::next_deadline`] asks for at once.
 pub const OWED_CALL_EVENTS: usize = 8;
 
 /// One peer's re-offer still owed (LV-1006).
@@ -12953,9 +12953,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 };
                 // Emit the STORED path-table count, matching Python
                 // Transport.py:2956 (`packet.hops = path_table[dst][IDX_PT_HOPS]`).
-                // The cached raw's hop byte is the PRE-increment wire value
-                // (`stored - 1`): the receipt increment (`transport.rs:3020`) only
-                // touches the in-memory packet, never the raw buffer stashed by
+                // The cached raw's hop byte is the PRE-increment wire value (`stored - 1`): the
+                // receipt increment (`leviculum-core/src/transport.rs#Transport::incoming_hop_count`)
+                // only touches the in-memory packet, never the raw buffer stashed by
                 // `set_announce_cache`. Using it here would put `stored - 1` on the
                 // wire and every peer that learns via this response would be one hop
                 // short, compounding on each re-learn (#38, D3). We reach this arm
