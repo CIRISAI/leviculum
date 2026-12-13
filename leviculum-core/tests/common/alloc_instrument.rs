@@ -66,6 +66,18 @@
 //! reach `alloc`/`dealloc` and a realloc is recorded as an alloc plus a
 //! dealloc, which is also what a first-fit board heap sees.
 //!
+//! # The origin of a block (LV-1006 order A3)
+//!
+//! With `set_site_threshold(Some(n))` the allocator captures a
+//! `std::backtrace::Backtrace` for every attributed block of `n` bytes or
+//! more, keyed by the block's index in the trace (`take_sites`). The capture
+//! runs inside the bookkeeping guard, before `BLOCKS` is taken: its own
+//! allocations reach `alloc` with the guard set, so they are neither
+//! recorded nor recursed into, and the guard is the same one that already
+//! keeps the map's and the trace's allocations out of the books. Frames are
+//! resolved later, outside the allocator, by `site_of`. Off by default
+//! (`None`), so every other test binary pays nothing for it.
+//!
 //! # The replay
 //!
 //! `replay` feeds a trace, in order, to a fresh `LlffHeap` over a pool of
@@ -79,6 +91,7 @@
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::backtrace::Backtrace;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -133,6 +146,12 @@ pub static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub static PEAK: AtomicUsize = AtomicUsize::new(0);
 pub static BLOCKS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static TRACE: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+/// Blocks of at least this many bytes get their origin captured; `usize::MAX`
+/// is off.
+static SITE_THRESHOLD: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The captured origins: (index of the block's `Op::Alloc` in the trace,
+/// the unresolved backtrace of its allocation).
+static SITES: Mutex<Vec<(usize, Backtrace)>> = Mutex::new(Vec::new());
 
 thread_local! {
     // Set while we are inside the bookkeeping, so the map's and the trace's
@@ -184,6 +203,10 @@ unsafe impl GlobalAlloc for AttributingAlloc {
         if !ptr.is_null() && is_armed() {
             let size = layout.size();
             tracked(|| {
+                // Inside the guard and before any lock: what the capture
+                // allocates is not attributed and does not recurse here.
+                let site =
+                    (size >= SITE_THRESHOLD.load(Ordering::Relaxed)).then(Backtrace::force_capture);
                 let Ok(mut guard) = BLOCKS.lock() else {
                     return;
                 };
@@ -194,6 +217,11 @@ unsafe impl GlobalAlloc for AttributingAlloc {
                     notify(BlockEvent::Insert { size }, blocks);
                     drop(guard);
                     if let Ok(mut trace) = TRACE.lock() {
+                        if let Some(site) = site {
+                            if let Ok(mut sites) = SITES.lock() {
+                                sites.push((trace.len(), site));
+                            }
+                        }
                         trace.push(Op::Alloc {
                             ptr: ptr as usize,
                             size,
@@ -250,6 +278,9 @@ pub fn tracker_reset() {
         if let Ok(mut t) = TRACE.lock() {
             t.clear();
         }
+        if let Ok(mut s) = SITES.lock() {
+            s.clear();
+        }
     });
 }
 
@@ -280,6 +311,153 @@ pub fn take_trace() -> Vec<Op> {
             .unwrap_or_default()
     })
     .unwrap_or_default()
+}
+
+/// Capture the origin of every attributed block of at least `bytes` bytes
+/// from now on; `None` turns the capture off.
+pub fn set_site_threshold(bytes: Option<usize>) {
+    SITE_THRESHOLD.store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// Take the captured origins out of the instrument, leaving it empty. Each
+/// is keyed by the index of its `Op::Alloc` in the trace taken by the
+/// `take_trace` that follows the same window, so take both together.
+pub fn take_sites() -> Vec<(usize, Backtrace)> {
+    tracked(|| {
+        SITES
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// A copy of the attributed blocks live now: address to size.
+pub fn live_blocks() -> HashMap<usize, usize> {
+    tracked(|| {
+        BLOCKS
+            .lock()
+            .map(|g| g.clone().unwrap_or_default())
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// How many frames inside `leviculum-core/src` an origin names, innermost
+/// first: the allocating frame and its caller, which tells a closure or a
+/// shared helper apart by who called it.
+const SITE_FRAMES: usize = 2;
+
+/// The origin of a captured block: the innermost frames whose source lies
+/// in `leviculum-core/src`, each `<function>@src/<file>:<line>`, joined by
+/// `<-` (callee first), generic arguments and spaces dropped; or
+/// `outside-core` when no frame does. Chosen by the frame's file, not its
+/// symbol: a frame the debug info knows only as inlined carries a bare
+/// name (`poll<..>`) without the crate path.
+pub fn site_of(bt: &Backtrace) -> String {
+    let text = bt.to_string();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut frames = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        // A frame line is "<n>: <symbol>"; its location follows as "at <path>".
+        let Some((index, symbol)) = line.split_once(": ") else {
+            continue;
+        };
+        if index.parse::<usize>().is_err() {
+            continue;
+        }
+        let Some(path) = lines.get(i + 1).and_then(|l| l.strip_prefix("at ")) else {
+            continue;
+        };
+        let Some(file) = core_source(path) else {
+            continue;
+        };
+        frames.push(format!("{}@{file}", short_name(symbol.trim())));
+        if frames.len() == SITE_FRAMES {
+            break;
+        }
+    }
+    if frames.is_empty() {
+        "outside-core".to_owned()
+    } else {
+        frames.join("<-")
+    }
+}
+
+/// `src/<file>:<line>` when `path` (`<file>:<line>:<column>`) lies in
+/// `leviculum-core/src`, which the debug info names relative to the crate
+/// (`./src/...`) or absolutely.
+fn core_source(path: &str) -> Option<String> {
+    let rel = if let Some(rel) = path.strip_prefix("./src/") {
+        rel
+    } else {
+        path.rsplit_once("leviculum-core/src/")
+            .map(|(_, rel)| rel)?
+    };
+    // Drop the column: file and line are the origin.
+    let rel = match rel.rsplit_once(':') {
+        Some((head, col)) if head.contains(':') && col.parse::<u32>().is_ok() => head,
+        _ => rel,
+    };
+    Some(format!("src/{rel}"))
+}
+
+/// A frame's symbol without its hash, its generic arguments and its path
+/// beyond the type: `<a::B<C> as d::E>::f` becomes `B::f`, `a::b::C::f::<T>`
+/// becomes `C::f`, `poll<X, Y>` becomes `poll`.
+fn short_name(symbol: &str) -> String {
+    let symbol = strip_hash(symbol);
+    // Drop every balanced <...> that is not the leading qualified self.
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut chars = symbol.chars().peekable();
+    if symbol.starts_with('<') {
+        // `<X as Y>::rest` or `<X>::rest`: keep X's last segment.
+        let mut inner = String::new();
+        let mut d = 0usize;
+        for c in chars.by_ref() {
+            match c {
+                '<' => {
+                    d += 1;
+                    if d > 1 {
+                        inner.push(c);
+                    }
+                }
+                '>' => {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                    inner.push(c);
+                }
+                _ => inner.push(c),
+            }
+        }
+        let self_ty = inner.split(" as ").next().unwrap_or(&inner);
+        out.push_str(&short_name(self_ty));
+    }
+    for c in chars {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.replace("::::", "::").replace(' ', "");
+    let segments: Vec<&str> = out.split("::").filter(|s| !s.is_empty()).collect();
+    let keep = segments.len().saturating_sub(2);
+    segments[keep..].join("::")
+}
+
+/// `symbol` without a trailing `::h<16 hex>` hash.
+fn strip_hash(symbol: &str) -> &str {
+    match symbol.rsplit_once("::h") {
+        Some((head, hash)) if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) => {
+            head
+        }
+        _ => symbol,
+    }
 }
 
 // ---------------------------------------------------------------------------
