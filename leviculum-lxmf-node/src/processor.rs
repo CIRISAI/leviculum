@@ -2033,11 +2033,13 @@ mod tests {
     /// helper running the propagation role (`pn_enable`), and the node
     /// closes the sync link before the client's router sees it come up, so
     /// `identify` fails in the client's real router. The driver gets ONE
-    /// verdict, `sync_failed_state_0xf2`, at once and not by
-    /// `sync_timeout`, and the cause as the stage's diagnostic line. Before
-    /// order 1b the router's `Err` dropped the round's output: the only
-    /// line was `router handle_event: …`, and the round hung in
-    /// `LinkEstablished` until the budget ran out.
+    /// verdict, `sync_failed_state_0xf2` and not `sync_timeout`, and the
+    /// cause as the stage's diagnostic line. Before order 1b it got two
+    /// once the link close arrived: `router_handle_event:` with the
+    /// transport's `LinkUnavailable`, then `sync_failed_state_0xf2` from
+    /// the `LinkClosed`. The test feeds that close as well, so it shows one
+    /// verdict with its stage, not that the verdict comes before the close;
+    /// the round end without a `LinkClosed` is the oracle's property (iii).
     #[test]
     fn a_real_identify_error_gives_one_sync_verdict_with_its_stage() {
         let client_dir = tempfile::tempdir().expect("tempdir");

@@ -13,8 +13,8 @@
 //!   `MessageReceived` with nothing booked as delivered that the caller did
 //!   not get, and core packets where a row merges them). For
 //!   connect-after-announce, (i) is only "no `Err`": the transport records
-//!   the announced node (`remember_announce`, PC:976, written at PC:505)
-//!   before the `?` at PC:985, and that record survives the `Err`, so it is
+//!   the announced node (`remember_announce`, PC:991, written at PC:505)
+//!   before the `?` at PC:1000, and that record survives the `Err`, so it is
 //!   no output that has to reach the caller;
 //! - (ii) exactly one error report with the row's stage, decided only by
 //!   [`is_error_report_for_stage`];
@@ -31,8 +31,8 @@
 //!   the error reports for the row's stage, from the probed call and the
 //!   ticks, are at most the attempts at the row's site, and no attempt falls
 //!   in the second half of the window, which starts after every retry
-//!   horizon of the stages (the path deadline, PR:1728-1729; out of
-//!   `PathRequested`, `tick_client` does nothing, PR:937-939). An attempt is
+//!   horizon of the stages (the path deadline, PR:1778-1779; out of
+//!   `PathRequested`, `tick_client` does nothing, PR:987-989). An attempt is
 //!   what [`is_attempt`] counts per row: a core `LinkRefused` for the connect
 //!   rows, a fed row event for the link rows. No counter in the router is
 //!   read or added. The reports are the product's `PropagationError` events
@@ -51,45 +51,47 @@
 //! of the row-5 patch `lv1412-row5-test-92421161.patch`).
 //!
 //! Rows that are not tested, with the line that shows why:
-//! - list request encode/send (PR:674, PR:681): not forceable apart from
+//! - list request encode/send (PR:724, PR:731): not forceable apart from
 //!   identify. `MessageGetRequest::encode` always returns `Ok`
 //!   (`leviculum-lxmf/src/propagation.rs`, inventory "do NOT drop"), and
 //!   `submit_mailbox_request` refuses only on the conditions `identify`
 //!   refuses on first: `link_destinations` (PC:701 vs PC:866) and an active
 //!   initiator link (core `identify_link` vs `send_request`, both
-//!   `leviculum-core/src/node/mod.rs`). Nothing runs between PR:656 and
-//!   PR:674. Forcing it needs a product seam; not worked around.
-//! - get request encode (PR:741) and acknowledge encode (PR:808): not
+//!   `leviculum-core/src/node/mod.rs`). Nothing runs between PR:706 and
+//!   PR:724. Forcing it needs a product seam; not worked around.
+//! - get request encode (PR:791) and acknowledge encode (PR:858): not
 //!   forceable. Both are
 //!   `leviculum-lxmf/src/propagation.rs#MessageGetRequest::encode`, whose
 //!   only return is its final `Ok(output)`, for every value of `wants`,
 //!   `haves` and the transfer limit. The rows
-//!   at PR:752 and PR:815 cover the send half of these two sites.
-//! - identify from `PathRequested` (PR:368, `NodeAnnounced` arm): not
-//!   reachable. It needs `transport.active_link` (PR:366) to name a link
+//!   at PR:802 and PR:865 cover the send half of these two sites.
+//! - identify from `PathRequested` (PR:415, `NodeAnnounced` arm): not
+//!   reachable. It needs `transport.active_link` (PR:413) to name a link
 //!   while the state is `PathRequested`. That state is entered only at
-//!   PR:1735, in `request_messages_from_propagation_node`, whose branch is
-//!   taken only when the node holds no active listed link (PR:1714-1720,
+//!   PR:1785, in `request_messages_from_propagation_node`, whose branch is
+//!   taken only when the node holds no active listed link (PR:1764-1770,
 //!   else `begin_list_request` runs first), and which then calls
-//!   `ensure_link` (PR:1736-1738); `ensure_link` drops a listed link the
+//!   `ensure_link` (PR:1786-1788); `ensure_link` drops a listed link the
 //!   node no longer holds active (PC:555-561). The only insert into the
-//!   listed links is the transport's `LinkEstablished` arm (PC:1008), and
+//!   listed links is the transport's `LinkEstablished` arm (PC:1023), and
 //!   the runtime answers its event in any active state, `PathRequested`
-//!   included (`sync_is_active`, PR:1764-1772), with `begin_list_request` (PR:377-378),
-//!   which sets `LinkEstablished` (PR:655) before its own `?`. So no
+//!   included (`sync_is_active`, PR:1814-1822), with `begin_list_request` (PR:424-425),
+//!   which sets `LinkEstablished` (PR:705) before its own `?`. So no
 //!   `NodeAnnounced` finds the state `PathRequested` with a listed link; the
-//!   identify `?` on a fresh link is the `identify` row (PR:378 -> PR:656).
-//! - PR:1344 (`tick_outbound`) and PR:1367 (`commit_upload`): not reachable.
+//!   identify `?` on a fresh link is the `identify` row (PR:425 -> PR:706).
+//! - PR:1394 (`tick_outbound`) and PR:1417 (`commit_upload`): not reachable.
 //!   The only transport event those outputs carry is `UploadSubmitted`
-//!   (PC:841-845), and its arm (PR:493-511) has no `?`.
+//!   (PC:841-845), and its arm (PR:546-564) has no `?`.
 
 use super::*;
 use alloc::{collections::BTreeMap, format, string::String};
 
 const REGISTER: &str = include_str!("propagation_error_oracle_register.txt");
 
-/// The site of an error, as the design's `PropagationError { stage }` will
-/// name it. Test-only: the product has no such type yet.
+/// The site of an error, the oracle's own name for the product's
+/// [`PropagationStage`], which [`is_error_report_for_stage`] maps it to. The
+/// rows keep this copy so the register's text does not move with the
+/// product type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Connect,
@@ -158,7 +160,7 @@ fn is_error_report_for_stage(output: &RouterEvent, stage: Stage) -> bool {
 
 /// The event that names the end of a round and says the link was up. Today
 /// that is the status `TransferFailed`, which the runtime emits for a round
-/// that ends after the link came up (PR:629-633, `LinkClosed` in
+/// that ends after the link came up (PR:679-683, `LinkClosed` in
 /// LinkEstablished, RequestSent, Receiving or ResponseReceived). If order 1
 /// picks a new event for it, it changes this body, and nothing else.
 fn is_round_end_with_link_up(output: &RouterEvent) -> bool {
@@ -223,32 +225,32 @@ struct Row {
 /// requires the caller to have. Read off the product, per row:
 ///
 /// - connect-after-announce: nothing. The transport records the node
-///   (`remember_announce`, PC:976, written at PC:505) and pushes
-///   `NodeAnnounced` (PC:977-979) before PC:985. The record is transport
+///   (`remember_announce`, PC:991, written at PC:505) and pushes
+///   `NodeAnnounced` (PC:992-994) before PC:1000. The record is transport
 ///   state: it is written before the `?` and survives the `Err`, so it is
 ///   not output that reaches the caller, and (i) is only "no `Err`" for this
 ///   row. The runtime's only use of `NodeAnnounced` is the move to
-///   `LinkEstablishing` (PR:361-366), which the design forbids when no link
+///   `LinkEstablishing` (PR:408-413), which the design forbids when no link
 ///   was started ("same, if step 2 carried the output on naively":
 ///   LinkEstablishing with no deadline is moved on by nothing); the state is
 ///   (iii)'s.
-/// - connect-after-path-found: nothing; `connect_or_ask` (PC:993) is the
-///   first write of the transport arm, and the runtime's arm (PR:324-336)
+/// - connect-after-path-found: nothing; `connect_or_ask` (PC:1008) is the
+///   first write of the transport arm, and the runtime's arm (PR:320-335)
 ///   runs only after the transport returned.
-/// - identify: `PropagationSyncState(LinkEstablished)` (PR:655, before
-///   PR:656).
+/// - identify: `PropagationSyncState(LinkEstablished)` (PR:705, before
+///   PR:706).
 /// - get-request: nothing router-visible; between the list answer and
-///   PR:752 the runtime writes no output (PR:686-745), and the transport's
-///   `ResponseReceived` arm writes only its own event (PC:1028-1040).
+///   PR:802 the runtime writes no output (PR:736-795), and the transport's
+///   `ResponseReceived` arm writes only its own event (PC:1043-1055).
 /// - acknowledge: `MessageReceived` for the download (`deliver_unstamped`,
-///   PR:791, before PR:809-815), booked only with it.
+///   PR:841, before PR:859-865), booked only with it.
 ///
 /// No row merges core packets before its `?`: identify's first core write
-/// is the failing call (PR:656), get-request's and acknowledge's are the
-/// failing `submit_mailbox_request` (PR:746, PR:809), `deliver_unstamped`
-/// holds the node only by shared reference (PR:791) and writes no packet,
-/// and the connect arms' first core write is `connect_or_ask` (PC:985,
-/// PC:993). `packets` is therefore false in every row today; the probe keeps
+/// is the failing call (PR:706), get-request's and acknowledge's are the
+/// failing `submit_mailbox_request` (PR:796, PR:859), `deliver_unstamped`
+/// holds the node only by shared reference (PR:841) and writes no packet,
+/// and the connect arms' first core write is `connect_or_ask` (PC:1000,
+/// PC:1008). `packets` is therefore false in every row today; the probe keeps
 /// the core actions so a row that gains such a write can require them.
 #[derive(Clone, Copy)]
 struct BeforeError {
@@ -289,7 +291,7 @@ fn rows() -> Vec<Row> {
     vec![
         Row {
             id: "connect-after-announce",
-            site: "PC:985",
+            site: "PC:1000",
             entry: PropagationClientState::PathRequested,
             stage: Stage::Connect,
             drive: Drive::AnnounceAtLinkCap,
@@ -299,7 +301,7 @@ fn rows() -> Vec<Row> {
         },
         Row {
             id: "connect-after-path-found",
-            site: "PC:993",
+            site: "PC:1008",
             entry: PropagationClientState::PathRequested,
             stage: Stage::Connect,
             drive: Drive::AnnounceAtLinkCap,
@@ -309,7 +311,7 @@ fn rows() -> Vec<Row> {
         },
         Row {
             id: "identify",
-            site: "PR:656",
+            site: "PR:706",
             entry: PropagationClientState::LinkEstablishing,
             stage: Stage::Identify,
             drive: Drive::DrainWithLinkClosedAtNode { nth: 1 },
@@ -322,7 +324,7 @@ fn rows() -> Vec<Row> {
         },
         Row {
             id: "get-request",
-            site: "PR:752",
+            site: "PR:802",
             entry: PropagationClientState::RequestSent,
             stage: Stage::GetRequest,
             drive: Drive::DrainWithLinkClosedAtNode { nth: 1 },
@@ -338,7 +340,7 @@ fn rows() -> Vec<Row> {
         // `before_error.message_received`).
         Row {
             id: "acknowledge",
-            site: "PR:815",
+            site: "PR:865",
             entry: PropagationClientState::Receiving,
             stage: Stage::Acknowledge,
             drive: Drive::DrainWithLinkClosedAtNode { nth: 2 },
@@ -388,9 +390,9 @@ const TICK_STEP_MS: u64 = 250;
 /// clock. The path wait is the longest horizon any row's attempts have: the
 /// connect rows' client sits in `PathRequested` whose deadline
 /// (`path_deadline_ms`, set by `request_messages_from_propagation_node`,
-/// PR:1728-1729) ends the wait at most 14 s after the probed call, and the
+/// PR:1778-1779) ends the wait at most 14 s after the probed call, and the
 /// link rows' client is out of `PathRequested`, where `tick_client` does
-/// nothing (PR:937-939). So the second half of the window starts after every
+/// nothing (PR:987-989). So the second half of the window starts after every
 /// horizon, and an attempt in it is one no retry or backoff of the stage
 /// bounds. Tick index `t` runs at window start + (t + 1) x [`TICK_STEP_MS`]
 /// and books the dials it made, so a dial at exactly window start + 14 s is
@@ -409,9 +411,9 @@ const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_
 ///   drains the core again at the same clock value; the probed call's own
 ///   dial, made before the window, is counted at the first tick.
 /// - link rows: a fed node event `pick` matches. Each one reaches the row's
-///   site once: the initiator's `LinkEstablished` reaches `identify` (PR:378
-///   -> PR:656), the List answer the get request (PR:400 -> PR:752), the Get
-///   answer the acknowledgement (PR:403 -> PR:815). With the link closed at
+///   site once: the initiator's `LinkEstablished` reaches `identify` (PR:425
+///   -> PR:706), the List answer the get request (PR:447 -> PR:802), the Get
+///   answer the acknowledgement (PR:450 -> PR:865). With the link closed at
 ///   the node, nothing else reaches those sites.
 fn is_attempt(row: &Row, event: &NodeEvent, node: &DestinationHash) -> bool {
     match row.drive {
@@ -1158,15 +1160,15 @@ fn reports_every_tick(probe: &Probe) -> Probe {
 /// (i) checks the output the product writes before the error site, not only
 /// the absence of an `Err`: under "swallow" every row whose product writes
 /// router output before its `?` fails (i). Those are identify (the
-/// `LinkEstablished` status, PR:655 before PR:656) and acknowledge (the
-/// `MessageReceived` of the download, PR:791 before PR:809-815).
+/// `LinkEstablished` status, PR:705 before PR:706) and acknowledge (the
+/// `MessageReceived` of the download, PR:841 before PR:859-865).
 ///
 /// Under "swallow", connect-after-announce, connect-after-path-found and
 /// get-request do NOT fail (i): nothing their product writes before the
 /// error reaches the caller, so for them (i) is only "no `Err`", and
 /// "swallow" removes the `Err`. For connect-after-announce the node record
-/// is transport state written by `remember_announce` (PC:976) before the `?`
-/// at PC:985 and kept across the `Err`, so "swallow" cannot take it away
+/// is transport state written by `remember_announce` (PC:991) before the `?`
+/// at PC:1000 and kept across the `Err`, so "swallow" cannot take it away
 /// (see [`BeforeError`]). The test asserts both halves. Every row still
 /// fails at least one property under "swallow".
 #[test]

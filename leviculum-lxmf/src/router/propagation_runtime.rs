@@ -337,11 +337,27 @@ impl PropagationRuntime {
         // `handle_event` (LV-1412): the output written before it (the
         // `LinkEstablished` status, a download's `MessageReceived`) reaches
         // the caller, the error reaches the app as `PropagationError`, and
-        // the round ends in `TransferFailed`, which no other path would set
-        // without a `LinkClosed`. The batch's later events are still
+        // the round ends in `TransferFailed` at once. Without this the state
+        // would stay where the error left it until a `LinkClosed` came; the
+        // other arms that end a round on their own (a failed List repeat, a
+        // second lost answer, an answer that does not decode) set
+        // `TransferFailed` themselves. The batch's later events are still
         // handled: the only batches with more than one event start with
         // `UploadFailed`, whose arm cannot fail, and a `LinkClosed` after the
         // round end finds `TransferFailed` and changes nothing.
+        //
+        // An `Err` comes only from the three arms with a `?` (see
+        // `error_stage`), and only while a round runs: the identify and the
+        // List request in `LinkEstablished`, which `begin_list_request` sets
+        // before them, the get request and the acknowledgement in
+        // `RequestSent` or `Receiving`, the states a List or Get request is
+        // pending in. Every call that gives a round up while an answer may
+        // be queued (`cancel_propagation_node_requests`, a change of the
+        // outbound node, a new `request_messages_from_propagation_node` over
+        // a running round, and the failure arms) goes through
+        // `cancel_outbound_link`, and `PropagationTransport::cancel` forgets
+        // the requests pending on that link, so their answers no longer
+        // reach this loop (audit 2503).
         for event in transport.events {
             let stage = error_stage(&event);
             if let Err(error) =
@@ -477,10 +493,13 @@ impl PropagationRuntime {
                     // ordinary List request, as a second round sends it, so
                     // the wire does not change. A repeat that cannot be
                     // submitted ends the round like a second failure, and
-                    // like it returns `Ok`: an `Err` here would make the
-                    // callers drop the TransferFailed event and the link's
-                    // close frame written into `output`. The submit error
-                    // goes to the log instead.
+                    // like it returns `Ok`. The output written into
+                    // `output` would survive an `Err` (the loop in
+                    // `handle_event` keeps it), but `error_stage` has no
+                    // stage for this arm: an `Err` would stop a debug build
+                    // at the loop's assert and report a made-up stage in a
+                    // release build. The submit error goes to the log
+                    // instead.
                     let live = self.active_link() == Some(link_id)
                         && node.link(&link_id).is_some_and(|link| link.is_active());
                     if live && !self.client.list_repeated {
