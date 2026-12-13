@@ -77,6 +77,7 @@ use leviculum_core::constants::{
     LINK_REQUEST_MAX_RETRIES, MTU, PATHFINDER_RW_MS, TRUNCATED_HASHBYTES,
 };
 use leviculum_core::embedded_storage::EmbeddedStorage;
+use leviculum_core::link::LinkState;
 use leviculum_core::packet::{HeaderType, Packet, TransportType};
 use leviculum_core::traits::Clock;
 use leviculum_core::transport::{
@@ -84,7 +85,7 @@ use leviculum_core::transport::{
 };
 use leviculum_core::{
     Action, Destination, DestinationHash, DestinationType, Direction, Identity, InterfaceId,
-    NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
+    LinkId, NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
 };
 use leviculum_heap_budget::CALL_TRANSIENT_BYTES;
 
@@ -1999,10 +2000,10 @@ fn row_held_release_owed() -> TableRow {
 /// The smallest link helper of this file: an outgoing link to a
 /// destination nobody answers for, driven through its link-request retries
 /// (`LINK_REQUEST_MAX_RETRIES`, `check_timeouts`) until only its last
-/// attempt is pending. Returns the instant at which that attempt times out,
-/// so a `handle_timeout` there closes the link (`LinkClosed`, a node-side
-/// event after `Transport::poll`).
-fn pend_a_link_to_its_last_timeout(node: &mut Board, clock: &StepClock) -> u64 {
+/// attempt is pending. Returns the link and the instant at which that
+/// attempt times out, so a `handle_timeout` there closes the link
+/// (`LinkClosed`, a node-side event after `Transport::poll`).
+fn pend_a_link_to_its_last_timeout(node: &mut Board, clock: &StepClock) -> (LinkId, u64) {
     let (id, _, out) = node
         .connect(DestinationHash::new([0x6c; 16]), &[0x42; 32])
         .expect("connect");
@@ -2026,26 +2027,71 @@ fn pend_a_link_to_its_last_timeout(node: &mut Board, clock: &StepClock) -> u64 {
         .link_mut(&id)
         .expect("premise: the last attempt is pending")
         .establishment_timeout_ms_with(None);
-    clock.now_ms() + timeout + 1
+    (id, clock.now_ms() + timeout + 1)
 }
 
 /// Row `node_event_owed_4_4`: a link's last establishment timeout in the
 /// same tick as owed re-offers and owed losses (audit 2509 condition 1
 /// computed 8508 B for it; this row measures it). The control paid the
 /// owed work before the tick. Named for its figures at bb96d8db7, 4 owed
-/// re-offers and 4 owed losses beside the link event; the row asks only
-/// that the tick pays at least one of each, and that every owed loss
-/// arrives before nothing is due.
+/// re-offers and 4 owed losses beside the link event. Before the tick the
+/// row asserts what is owed (audit 2513 condition T): in the owed run at
+/// least `OWED_CALL_EVENTS - REOFFER_CHUNK` losses and `REOFFER_CHUNK`
+/// re-offers, in the control none, and the pending link's last timeout
+/// has come. The tick pays at least one of each; after the drive every
+/// owed loss and every owed re-offer has arrived.
 fn row_node_event_owed_4_4() -> TableRow {
     let run = |owed: bool| -> Drained {
-        let (mut node, clock, via_p1, _) = mixed_board();
-        let closes_at = pend_a_link_to_its_last_timeout(&mut node, &clock);
+        let (mut node, clock, via_p1, cached) = mixed_board();
+        let (link, closes_at) = pend_a_link_to_its_last_timeout(&mut node, &clock);
         tracker_reset();
         let mut before = owe_reoffer_and_losses(&mut node);
         if !owed {
             due_ticks(&mut node, &clock, &mut before);
         }
         clock_to(&clock, closes_at);
+        // What is owed when the tick begins (audit 2513 condition T): the
+        // losses are P1's paths not yet reported, the re-offers the cached
+        // serial destinations P2 was not yet offered whose announce is
+        // still cached.
+        let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+        let reoffered_before: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
+        let cached_now: Vec<Hash> = node
+            .announce_cache_entries()
+            .iter()
+            .map(|e| e.hash)
+            .collect();
+        let reoffers_owed: Vec<Hash> = cached
+            .iter()
+            .copied()
+            .filter(|h| {
+                !via_p1.contains(h) && !reoffered_before.contains(h) && cached_now.contains(h)
+            })
+            .collect();
+        let losses_owed = via_p1.len() - lost_before.len();
+        if owed {
+            assert!(
+                losses_owed >= OWED_CALL_EVENTS - REOFFER_CHUNK
+                    && reoffers_owed.len() >= REOFFER_CHUNK,
+                "premise node_event_owed_4_4: owed at the tick's entry {losses_owed} losses \
+                 and {} re-offers, not at least {} and {REOFFER_CHUNK}",
+                reoffers_owed.len(),
+                OWED_CALL_EVENTS - REOFFER_CHUNK
+            );
+        } else {
+            assert_eq!(
+                (losses_owed, reoffers_owed.len()),
+                (0, 0),
+                "premise node_event_owed_4_4: the control owes nothing at the tick's entry"
+            );
+        }
+        assert!(
+            closes_at <= clock.now_ms()
+                && node
+                    .link_mut(&link)
+                    .is_some_and(|l| l.state() == LinkState::Pending),
+            "premise node_event_owed_4_4 owed={owed}: the pending link's last timeout has come"
+        );
         tracker_reset();
         let r = tick_until_idle(&mut node, &clock);
         let tick = r.tick();
@@ -2080,17 +2126,27 @@ fn row_node_event_owed_4_4() -> TableRow {
             &format!("node_event_owed_4_4 owed={owed}: re-offer"),
             &reoffered,
         );
+        let missing = reoffers_owed
+            .iter()
+            .filter(|h| !reoffered.contains(h))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "node_event_owed_4_4 owed={owed}: owed re-offers never reached P2"
+        );
         let load = r.load();
         println!(
             "CALL_TRANSIENT row=node_event_owed_4_4 owed={owed} peak={} calls={} tick_peak={} \
-             links_closed={} reoffered={} lost={} events={}",
+             links_closed={} reoffered={} lost={} events={} reoffers_owed_at_entry={} \
+             losses_owed_at_entry={losses_owed}",
             load.peak,
             load.calls,
             tick.peak,
             tick.links_closed,
             tick.reoffered.len(),
             tick.lost.len(),
-            tick.events
+            tick.events,
+            reoffers_owed.len()
         );
         r
     };
