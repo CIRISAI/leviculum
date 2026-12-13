@@ -1018,7 +1018,7 @@ fn propagation_announces(count: u8) -> Vec<ReceivedAnnounce> {
             let core = receiver.handle_packet(InterfaceId(0), &packet);
             for event in core.events {
                 if let NodeEvent::AnnounceReceived { announce, .. } = event {
-                    announces.push(announce);
+                    announces.push(*announce);
                 }
             }
         }

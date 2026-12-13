@@ -6,10 +6,10 @@
 # 2516's test (a_capped_lora_board_keeps_the_rebroadcast_budget) are green
 # exactly when the ids of their measured failing rows are these ids; the
 # figures are a record, not compared. Order B
-# empties this file; a row it heals removes its line.
+# empties this file; a row it heals removes its line. Order B2a (the
+# announce event boxed, slot 216 -> 76/96 B on the board) healed
+# held_release_owed and node_event_owed_4_4, plain and capped.
 rebroadcast_k16 peak=14032 LV-1006
-held_release_owed peak=9656 control=2232 LV-1006
-node_event_owed_4_4 peak=8508 control=992 LV-1006
 expiry_32 peak=18560 LV-1006
 everything peak=23920 LV-1006
 # LV-1006 order A2: the same rows on the board as the firmware configures
@@ -18,8 +18,6 @@ everything peak=23920 LV-1006
 # 1000 bps by hand.
 rebroadcast_k6:capped peak=14910 events=13 LV-1006
 rebroadcast_k16:capped peak=51311 events=33 LV-1006
-held_release_owed:capped peak=9656 control=2232 LV-1006
-node_event_owed_4_4:capped peak=8508 control=992 LV-1006
 expiry_32:capped peak=19413 LV-1006
 everything:capped peak=49987 events=49 LV-1006
 a_capped_lora_board_keeps_the_rebroadcast_budget peak=53232 events=33 LV-1006

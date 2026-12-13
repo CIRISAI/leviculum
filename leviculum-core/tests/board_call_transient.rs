@@ -4492,32 +4492,26 @@ fn warm_state_of_the_capped_rows() {
 // LV-1006 order A4: the sizes and event counts B2 computes from
 // ---------------------------------------------------------------------------
 
-/// A variant payload kept inline in a mirror enum.
-type Inline<T> = T;
-/// A variant payload behind a pointer in a mirror enum.
-type Boxed<T> = Box<T>;
-
 /// The payload of every variant of an event enum, written once as its field
-/// list, and two mirror enums built from it: `Plain`, every payload inline
-/// as a tuple, and `OneBoxed`, the one variant marked `Boxed` behind a
-/// pointer. `guard` matches the real enum, every field named and bound to
-/// the listed type, so a new field or a changed field type fails this
-/// file's build until the list moves with it.
+/// list, and a mirror enum built from it: `Plain`, every payload a tuple.
+/// `guard` matches the real enum, every field named and bound to the
+/// listed type, so a new field or a changed field type fails this file's
+/// build until the list moves with it.
 ///
 /// A payload's size is `size_of` of the tuple of its fields: the struct the
 /// compiler would lay those fields out as, without the enum's tag.
 macro_rules! payload_table {
     (
         $enum:ty, $path:path;
-        $( $wrap:ident $v:ident { $( $f:ident : $t:ty ),* $(,)? } ),* $(,)? ;
+        $( $v:ident { $( $f:ident : $t:ty ),* $(,)? } ),* $(,)? ;
         $( $tv:ident ( $tt:ty ) ),* $(,)?
     ) => {
         use $path as E;
 
         // `NodeEvent` is `#[non_exhaustive]`, so the match needs a
-        // wildcard and a new variant of it is not caught here; the
-        // `Plain`-equals-real premise of the test catches one that changes
-        // the enum's size. Fields and their types are caught for both.
+        // wildcard and a new variant of it is not caught here; the premise
+        // that `Plain` bounds the real enum catches one that makes the enum
+        // larger. Fields and their types are caught for both.
         #[allow(dead_code, unreachable_patterns)]
         fn guard(e: $enum) {
             match e {
@@ -4531,30 +4525,12 @@ macro_rules! payload_table {
             }
         }
 
-        /// Every variant inline: its size is set against the real enum's,
-        /// which shows the mirror lays the enum out as the compiler does.
+        /// Every payload a tuple beside its own tag: an upper bound of the
+        /// real enum, which may keep its tag in a payload's spare bytes.
         #[allow(dead_code)]
         pub enum Plain {
             $( $v(( $( $t, )* )), )*
             $( $tv($tt), )*
-        }
-
-        /// The marked variant behind a pointer, every other inline.
-        #[allow(dead_code)]
-        pub enum OneBoxed {
-            $( $v($wrap<( $( $t, )* )>), )*
-            $( $tv($tt), )*
-        }
-
-        /// The variant marked `Boxed` in the list.
-        pub fn boxed_variant() -> &'static str {
-            let marked: Vec<&'static str> = [$( (stringify!($wrap), stringify!($v)) ),*]
-                .into_iter()
-                .filter(|(w, _)| *w == "Boxed")
-                .map(|(_, v)| v)
-                .collect();
-            assert_eq!(marked.len(), 1, "one variant is marked Boxed: {marked:?}");
-            marked[0]
         }
 
         /// (variant, payload bytes) of every variant, largest first.
@@ -4583,42 +4559,42 @@ mod transport_event_payloads {
 
     payload_table! {
         TransportEvent, leviculum_core::transport::TransportEvent;
-        Boxed AnnounceReceived { announce: ReceivedAnnounce, interface_index: usize },
-        Inline PacketReceived {
+        AnnounceReceived { announce: Box<ReceivedAnnounce>, interface_index: usize },
+        PacketReceived {
             destination_hash: H,
             packet: Box<Packet>,
             interface_index: usize,
             raw_hash: Option<[u8; 32]>,
         },
-        Inline PathFound { destination_hash: H, hops: u8, interface_index: usize },
-        Inline PathLost { destination_hash: H },
-        Inline PathRequestReceived { destination_hash: H, requesting_interface: usize },
-        Inline ProofRequested {
+        PathFound { destination_hash: H, hops: u8, interface_index: usize },
+        PathLost { destination_hash: H },
+        PathRequestReceived { destination_hash: H, requesting_interface: usize },
+        ProofRequested {
             packet_hash: [u8; 32],
             destination_hash: H,
             interface_index: usize,
             peer: Option<H>,
         },
-        Inline ProofReceived {
+        ProofReceived {
             packet_hash: H,
             destination_hash: H,
             expected_packet_hash: [u8; 32],
             proof_data: Vec<u8>,
         },
-        Inline ReceiptTimeout { packet_hash: H },
-        Inline AnnounceLearnedNotRelayed {
+        ReceiptTimeout { packet_hash: H },
+        AnnounceLearnedNotRelayed {
             destination_hash: H,
             closed: AnnounceTableClosed,
             discovery: DiscoveryWindow,
         },
-        Inline RelayDecided {
+        RelayDecided {
             destination_hash: H,
             packet_hash_prefix: [u8; PKT_PH_BYTES],
             outcome: RelayOutcome,
             hops: u8,
             interface_out: Option<usize>,
         },
-        Inline PacketDropped {
+        PacketDropped {
             destination_hash: H,
             reason: DropReason,
             interface_in: usize,
@@ -4627,7 +4603,7 @@ mod transport_event_payloads {
             header_type: HeaderType,
             transport_id: Option<H>,
         },
-        Inline AnnounceTransmitted {
+        AnnounceTransmitted {
             destination_hash: H,
             occasion: AnnounceTxOccasion,
             hops: u8,
@@ -4649,41 +4625,41 @@ mod node_event_payloads {
 
     payload_table! {
         NodeEvent, leviculum_core::NodeEvent;
-        Boxed AnnounceReceived { announce: ReceivedAnnounce, interface_index: usize },
-        Inline PathFound { destination_hash: D, hops: u8, interface_index: usize },
-        Inline PathRequestReceived { destination_hash: D },
-        Inline PathLost { destination_hash: D },
-        Inline PacketReceived { destination: D, data: Vec<u8>, interface_index: usize },
-        Inline PacketUndecryptable { destination: D, len: usize, interface_index: usize },
-        Inline PacketDeliveryConfirmed { packet_hash: H },
-        Inline DeliveryFailed { packet_hash: H, error: DeliveryError },
-        Inline LinkEstablished { link_id: LinkId, is_initiator: bool, destination_hash: D },
-        Inline MessageReceived { link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8> },
-        Inline LinkDataReceived { link_id: LinkId, data: Vec<u8> },
-        Inline LinkStale { link_id: LinkId },
-        Inline LinkRecovered { link_id: LinkId },
-        Inline ChannelRetransmit { link_id: LinkId, sequence: u16, tries: u8 },
-        Inline LinkIdentified { link_id: LinkId, identity_hash: H },
-        Inline LinkClosed {
+        AnnounceReceived { announce: Box<ReceivedAnnounce>, interface_index: usize },
+        PathFound { destination_hash: D, hops: u8, interface_index: usize },
+        PathRequestReceived { destination_hash: D },
+        PathLost { destination_hash: D },
+        PacketReceived { destination: D, data: Vec<u8>, interface_index: usize },
+        PacketUndecryptable { destination: D, len: usize, interface_index: usize },
+        PacketDeliveryConfirmed { packet_hash: H },
+        DeliveryFailed { packet_hash: H, error: DeliveryError },
+        LinkEstablished { link_id: LinkId, is_initiator: bool, destination_hash: D },
+        MessageReceived { link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8> },
+        LinkDataReceived { link_id: LinkId, data: Vec<u8> },
+        LinkStale { link_id: LinkId },
+        LinkRecovered { link_id: LinkId },
+        ChannelRetransmit { link_id: LinkId, sequence: u16, tries: u8 },
+        LinkIdentified { link_id: LinkId, identity_hash: H },
+        LinkClosed {
             link_id: LinkId,
             reason: LinkCloseReason,
             is_initiator: bool,
             destination_hash: D,
         },
-        Inline LinkRefused { destination_hash: D, links: usize, max: usize },
-        Inline AnnounceLearnedNotRelayed {
+        LinkRefused { destination_hash: D, links: usize, max: usize },
+        AnnounceLearnedNotRelayed {
             destination_hash: D,
             closed: AnnounceTableClosed,
             discovery: DiscoveryWindow,
         },
-        Inline RelayDecided {
+        RelayDecided {
             destination_hash: D,
             packet_hash_prefix: [u8; PKT_PH_BYTES],
             outcome: RelayOutcome,
             hops: u8,
             interface_out: Option<usize>,
         },
-        Inline PacketDropped {
+        PacketDropped {
             destination_hash: D,
             reason: DropReason,
             interface_in: usize,
@@ -4692,29 +4668,29 @@ mod node_event_payloads {
             header_type: HeaderType,
             transport_id: Option<H>,
         },
-        Inline AnnounceTransmitted {
+        AnnounceTransmitted {
             destination_hash: D,
             occasion: AnnounceTxOccasion,
             hops: u8,
             interface_out: Option<usize>,
         },
-        Inline PacketProofRequested {
+        PacketProofRequested {
             packet_hash: [u8; 32],
             destination_hash: D,
             interface_index: usize,
             peer: Option<H>,
         },
-        Inline LinkProofRequested { link_id: LinkId, packet_hash: [u8; 32] },
-        Inline LinkDeliveryConfirmed { link_id: LinkId, packet_hash: [u8; 32] },
-        Inline LinkDeliveryFailed { link_id: LinkId, packet_hash: [u8; 32] },
-        Inline ResourceAdvertised {
+        LinkProofRequested { link_id: LinkId, packet_hash: [u8; 32] },
+        LinkDeliveryConfirmed { link_id: LinkId, packet_hash: [u8; 32] },
+        LinkDeliveryFailed { link_id: LinkId, packet_hash: [u8; 32] },
+        ResourceAdvertised {
             link_id: LinkId,
             resource_hash: [u8; 32],
             transfer_size: u64,
             data_size: u64,
         },
-        Inline ResourceTransferStarted { link_id: LinkId, resource_hash: [u8; 32], is_sender: bool },
-        Inline ResourceProgress {
+        ResourceTransferStarted { link_id: LinkId, resource_hash: [u8; 32], is_sender: bool },
+        ResourceProgress {
             link_id: LinkId,
             resource_hash: [u8; 32],
             progress: f32,
@@ -4722,7 +4698,7 @@ mod node_event_payloads {
             data_size: u64,
             is_sender: bool,
         },
-        Inline ResourceCompleted {
+        ResourceCompleted {
             link_id: LinkId,
             resource_hash: [u8; 32],
             data: Vec<u8>,
@@ -4731,13 +4707,13 @@ mod node_event_payloads {
             segment_index: u32,
             total_segments: u32,
         },
-        Inline ResourceFailed {
+        ResourceFailed {
             link_id: LinkId,
             resource_hash: [u8; 32],
             error: ResourceError,
             is_sender: bool,
         },
-        Inline RequestReceived {
+        RequestReceived {
             link_id: LinkId,
             destination_hash: D,
             request_id: H,
@@ -4746,23 +4722,23 @@ mod node_event_payloads {
             data: Vec<u8>,
             requested_at: f64,
         },
-        Inline RequestRefused {
+        RequestRefused {
             link_id: LinkId,
             destination_hash: D,
             request_id: H,
             path: String,
             requester: Option<H>,
         },
-        Inline ResponseReceived {
+        ResponseReceived {
             link_id: LinkId,
             request_id: H,
             response_data: Vec<u8>,
             metadata: Option<Vec<u8>>,
         },
-        Inline RequestTimedOut { link_id: LinkId, request_id: H },
-        Inline FramesDropped { iface_id: usize, count: usize, reason: FrameDropReason },
-        Inline ControlPlaneOverflow { dropped_count: u64 },
-        Inline CoreProcessorPanicked { hook: &'static str };
+        RequestTimedOut { link_id: LinkId, request_id: H },
+        FramesDropped { iface_id: usize, count: usize, reason: FrameDropReason },
+        ControlPlaneOverflow { dropped_count: u64 },
+        CoreProcessorPanicked { hook: &'static str };
         InterfaceDown(usize),
     }
 }
@@ -4770,74 +4746,54 @@ mod node_event_payloads {
 /// How many variants per enum the report names, largest payload first.
 const VARIANTS_REPORTED: usize = 5;
 
-/// Print the largest payloads of one enum and what the enum would weigh
-/// with its largest variant behind a pointer.
-fn report_payloads(
-    name: &str,
-    real: usize,
-    payloads: &[(&'static str, usize)],
-    plain: usize,
-    one_boxed: usize,
-    boxed: &str,
-) {
+/// Print the largest payloads of one enum and its size beside the mirror's.
+fn report_payloads(name: &str, real: usize, payloads: &[(&'static str, usize)], plain: usize) {
     let target = std::env::consts::ARCH;
     for (variant, bytes) in payloads.iter().take(VARIANTS_REPORTED) {
         println!("VARIANT_SIZE enum={name} variant={variant} bytes={bytes} target={target}");
     }
-    println!(
-        "ENUM_SIZE enum={name} target={target} real={real} mirror={plain} \
-         second_largest_payload={}",
-        payloads[1].1
-    );
-    // The figure is the rebuilt enum's `size_of`, not a computation.
-    println!(
-        "SLOT_IF_BOXED enum={name} variant={boxed} bytes={one_boxed} target={target} \
-         (size_of of the mirror enum with that variant boxed)"
-    );
+    println!("ENUM_SIZE enum={name} target={target} real={real} mirror={plain}");
 }
 
 /// LV-1006 order A4, point 2, a measurement: the payload of each variant of
 /// `TransportEvent` and `NodeEvent` on the target the suite runs on, the
-/// five largest named, and the size of each enum if only its largest
-/// variant sat behind a pointer, taken as `size_of` of a mirror enum built
-/// from the same field lists with that variant boxed.
+/// five largest named. Order B2a boxed `AnnounceReceived`'s announce, the
+/// one payload that set the slot size (212 of 216 B on the board), so the
+/// slot is now set by the transport's own small variants.
 ///
 /// Green by design: it asserts its premises only. The mirror with every
-/// payload inline is as large as the real enum, so the boxed mirror is the
-/// real enum with one change; and the variant the list boxes is the
-/// largest on this target.
+/// payload a tuple is no smaller than the real enum, so the field lists
+/// name every payload that sets the slot; and `AnnounceReceived` carries
+/// two words, a pointer and an interface index, wherever it runs.
 #[test]
 fn variant_payload_sizes_of_the_event_enums() {
-    for (name, real, payloads, plain, one_boxed, boxed) in [
+    for (name, real, payloads, plain) in [
         (
             "TransportEvent",
             std::mem::size_of::<TransportEvent>(),
             transport_event_payloads::payloads(),
             std::mem::size_of::<transport_event_payloads::Plain>(),
-            std::mem::size_of::<transport_event_payloads::OneBoxed>(),
-            transport_event_payloads::boxed_variant(),
         ),
         (
             "NodeEvent",
             std::mem::size_of::<NodeEvent>(),
             node_event_payloads::payloads(),
             std::mem::size_of::<node_event_payloads::Plain>(),
-            std::mem::size_of::<node_event_payloads::OneBoxed>(),
-            node_event_payloads::boxed_variant(),
         ),
     ] {
-        report_payloads(name, real, &payloads, plain, one_boxed, boxed);
-        assert_eq!(
-            plain, real,
-            "premise {name}: the inline mirror is laid out as the real enum"
-        );
-        assert_eq!(
-            payloads[0].0, boxed,
-            "premise {name}: the boxed variant is the largest payload: {payloads:?}"
-        );
+        report_payloads(name, real, &payloads, plain);
         assert!(
-            payloads[0].1 > payloads[1].1,
-            "premise {name}: one largest variant"
+            plain >= real,
+            "premise {name}: the tuple mirror ({plain} B) bounds the real enum ({real} B)"
+        );
+        let announce = payloads
+            .iter()
+            .find(|(v, _)| *v == "AnnounceReceived")
+            .map(|(_, b)| *b);
+        assert_eq!(
+            announce,
+            Some(2 * std::mem::size_of::<usize>()),
+            "premise {name}: AnnounceReceived carries a pointer and an index: {payloads:?}"
         );
     }
 }
