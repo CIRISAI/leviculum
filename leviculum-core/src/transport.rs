@@ -246,7 +246,7 @@ pub const REOFFER_CHUNK: usize = 4;
 pub const PATH_LOST_CHUNK: usize = 8;
 
 /// The budget of one call's deferrable work, in events (LV-1006 order B,
-/// [`Transport::drive_deferrable`]). Four sources draw from it, round robin:
+/// `Transport::drive_deferrable`). Four sources draw from it, round robin:
 /// the `PathLost` reports of expired paths, the due relay rebroadcasts, the
 /// owed `PathLost` reports of lost paths and the owed re-offers. Every event
 /// the call queued counts against it, in the transport's list and in the
@@ -5459,7 +5459,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     ///
     /// The deferrable work (relay rebroadcasts, `PathLost` reports of
     /// expired and of lost paths, owed re-offers) is paid last, under the
-    /// call's budget [`OWED_CALL_EVENTS`] ([`Self::drive_deferrable`]).
+    /// call's budget [`OWED_CALL_EVENTS`] (`Self::drive_deferrable`).
     pub fn poll(&mut self) {
         let at_entry = self.queued_event_count();
         self.poll_periodic();
@@ -14695,7 +14695,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// following calls (LV-1006), in `later`'s order, after what was owed
     /// before, and [`Self::next_deadline`] asks for those calls at once.
     /// Each call pays them as one of the four sources of its budget
-    /// [`OWED_CALL_EVENTS`] ([`Self::drive_deferrable`]): one report per
+    /// [`OWED_CALL_EVENTS`] (`Self::drive_deferrable`): one report per
     /// turn of its round robin, as many as the call's other events and the
     /// other sources leave room for, possibly none in a call that queued
     /// eight events before. `now` are the
