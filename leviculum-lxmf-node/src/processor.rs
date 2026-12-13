@@ -1965,6 +1965,240 @@ mod tests {
         );
     }
 
+    /// A helper as [`helper`] builds it, with the sender of its command
+    /// lines kept, so a test can drive the verbs the cells drive.
+    fn helper_with_inputs(
+        name: &'static str,
+        pn_store_dir: &std::path::Path,
+    ) -> (
+        LxmfHelperProcessor,
+        std::sync::mpsc::Receiver<Out>,
+        Sender<Input>,
+    ) {
+        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<Out>();
+        let (inputs_tx, inputs_rx) = std::sync::mpsc::channel::<Input>();
+        let (builds_tx, _builds_rx) = std::sync::mpsc::channel::<BuildJob>();
+        let (stamps_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let processor = LxmfHelperProcessor::new(
+            HelperConfig {
+                display_name: name.as_bytes().to_vec(),
+                defer_resource_builds: false,
+                pn_store_dir: pn_store_dir.to_path_buf(),
+            },
+            Identity::generate(&mut rand_core::OsRng),
+            Emitter::new(lines_tx, Instant::now()),
+            inputs_rx,
+            stamps_tx,
+            builds_tx,
+            shutdown_tx,
+        );
+        (processor, lines_rx, inputs_tx)
+    }
+
+    fn test_core(dir: &std::path::Path) -> StdNodeCore {
+        NodeCoreBuilder::new().enable_transport(false).build(
+            rand_core::OsRng,
+            StdClock::new(),
+            StdStorage::new(dir).expect("storage under a fresh temp dir"),
+        )
+    }
+
+    /// The wire bytes among `actions`; both nodes sit on one interface.
+    fn wire(actions: Vec<leviculum_core::Action>) -> Vec<Vec<u8>> {
+        actions
+            .into_iter()
+            .map(|action| match action {
+                leviculum_core::Action::SendPacket { data, .. }
+                | leviculum_core::Action::Broadcast { data, .. } => data,
+            })
+            .collect()
+    }
+
+    /// Hand one core output to its helper, event by event, as the driver
+    /// does; returns the bytes the core and the helper put on the wire.
+    fn feed(
+        processor: &mut LxmfHelperProcessor,
+        core: &mut StdNodeCore,
+        output: TickOutput,
+    ) -> Vec<Vec<u8>> {
+        let mut bytes = wire(output.actions);
+        for event in &output.events {
+            bytes.extend(wire(processor.on_event(core, event).actions));
+        }
+        bytes
+    }
+
+    /// LV-1412 order 1b, the real router: a client helper syncs from a
+    /// helper running the propagation role (`pn_enable`), and the node
+    /// closes the sync link before the client's router sees it come up, so
+    /// `identify` fails in the client's real router. The driver gets ONE
+    /// verdict, `sync_failed_state_0xf2`, at once and not by
+    /// `sync_timeout`, and the cause as the stage's diagnostic line. Before
+    /// order 1b the router's `Err` dropped the round's output: the only
+    /// line was `router handle_event: …`, and the round hung in
+    /// `LinkEstablished` until the budget ran out.
+    #[test]
+    fn a_real_identify_error_gives_one_sync_verdict_with_its_stage() {
+        let client_dir = tempfile::tempdir().expect("tempdir");
+        let node_dir = tempfile::tempdir().expect("tempdir");
+        let mut client_core = test_core(client_dir.path());
+        let mut node_core = test_core(node_dir.path());
+        let (mut client, client_lines, client_in) =
+            helper_with_inputs("lv1412-client", &client_dir.path().join("pn"));
+        let (mut node, node_lines, node_in) =
+            helper_with_inputs("lv1412-node", &node_dir.path().join("pn"));
+        node_in
+            .send(Input::Line("pn_enable 0".into()))
+            .expect("node input");
+
+        let mut client_out: Vec<Out> = Vec::new();
+        let mut node_out: Vec<Out> = Vec::new();
+        let mut to_client: Vec<Vec<u8>> = Vec::new();
+        let mut to_node: Vec<Vec<u8>> = Vec::new();
+        let mut pn: Option<[u8; 16]> = None;
+        let mut asked = false;
+        let mut faulted = false;
+        for _ in 0..400 {
+            let now = node_core.now_ms();
+            to_client.extend(wire(node.on_tick(&mut node_core, now).actions));
+            let timeout = node_core.handle_timeout();
+            to_client.extend(feed(&mut node, &mut node_core, timeout));
+            let now = client_core.now_ms();
+            to_node.extend(wire(client.on_tick(&mut client_core, now).actions));
+            let timeout = client_core.handle_timeout();
+            to_node.extend(feed(&mut client, &mut client_core, timeout));
+            for packet in std::mem::take(&mut to_node) {
+                let output = node_core.handle_packet(leviculum_core::InterfaceId(0), &packet);
+                to_client.extend(feed(&mut node, &mut node_core, output));
+            }
+            for packet in std::mem::take(&mut to_client) {
+                let output = client_core.handle_packet(leviculum_core::InterfaceId(0), &packet);
+                let up = output.events.iter().find_map(|event| match event {
+                    NodeEvent::LinkEstablished {
+                        link_id,
+                        is_initiator: true,
+                        ..
+                    } => Some(*link_id),
+                    _ => None,
+                });
+                if let Some(link_id) = up.filter(|_| !faulted) {
+                    // The fault: the node closes the link, and the client
+                    // core takes the close before its router sees the link
+                    // come up. The held output's packets would go out on the
+                    // closed link and are dropped.
+                    faulted = true;
+                    let mut output = output;
+                    // The RTT packet the client core already sent activates
+                    // the node's side of the link; the node's replies are
+                    // lost with the link.
+                    for packet in wire(std::mem::take(&mut output.actions)) {
+                        let reply =
+                            node_core.handle_packet(leviculum_core::InterfaceId(0), &packet);
+                        let _lost = feed(&mut node, &mut node_core, reply);
+                    }
+                    let close = node_core.close_link(&link_id);
+                    let mut later = TickOutput::empty();
+                    for packet in wire(close.actions) {
+                        later.merge(
+                            client_core.handle_packet(leviculum_core::InterfaceId(0), &packet),
+                        );
+                    }
+                    assert!(
+                        !client_core
+                            .link(&link_id)
+                            .is_some_and(|link| link.is_active()),
+                        "the fault took: the client core no longer holds the link as active"
+                    );
+                    for output in [output, later] {
+                        for event in &output.events {
+                            let _ = client.on_event(&mut client_core, event);
+                        }
+                    }
+                    continue;
+                }
+                to_node.extend(feed(&mut client, &mut client_core, output));
+            }
+            client_out.extend(std::iter::from_fn(|| client_lines.try_recv().ok()));
+            node_out.extend(std::iter::from_fn(|| node_lines.try_recv().ok()));
+            if pn.is_none() {
+                pn = node_out.iter().find_map(|line| match line {
+                    Out::Event(line) => line
+                        .strip_prefix("EVENT lxmf_pn_ready hash=")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|hex| {
+                            let bytes: Vec<u8> = (0..hex.len())
+                                .step_by(2)
+                                .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                                .collect();
+                            <[u8; 16]>::try_from(bytes).ok()
+                        }),
+                    _ => None,
+                });
+            }
+            if let Some(hash) = pn.filter(|_| !asked) {
+                if client_core.storage().get_identity(&hash).is_some() {
+                    client_in
+                        .send(Input::Line(format!("set_pn {}", hex_encode(&hash))))
+                        .expect("client input");
+                    client_in
+                        .send(Input::Line("sync 60".into()))
+                        .expect("client input");
+                    asked = true;
+                }
+            }
+            if client_out.iter().any(
+                |line| matches!(line, Out::Event(line) if line.starts_with("EVENT lxmf_error ")),
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // A few more ticks: nothing may report the round a second time.
+        for _ in 0..20 {
+            let now = client_core.now_ms();
+            let _ = client.on_tick(&mut client_core, now);
+        }
+        client_out.extend(std::iter::from_fn(|| client_lines.try_recv().ok()));
+
+        let errors: Vec<&String> = client_out
+            .iter()
+            .filter_map(|line| match line {
+                Out::Event(line) if line.starts_with("EVENT lxmf_error ") => Some(line),
+                _ => None,
+            })
+            .collect();
+        let logs: Vec<&String> = client_out
+            .iter()
+            .filter_map(|line| match line {
+                Out::Log(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        eprintln!("lv1412 real run: verdicts={errors:?}");
+        eprintln!(
+            "lv1412 real run: causes={:?}",
+            logs.iter()
+                .filter(|line| line.contains("propagation error"))
+                .collect::<Vec<_>>()
+        );
+        assert!(asked, "the client heard the node and asked for a sync");
+        assert!(faulted, "the sync link came up and the node closed it");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("EVENT lxmf_error detail=sync_failed_state_0xf2 t="),
+            "{}",
+            errors[0]
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.starts_with("[lxmf-node] propagation error stage=Identify: "))
+                .count(),
+            1,
+            "{logs:?}"
+        );
+    }
+
     /// A completed round ends the wait: no timeout follows the count.
     #[test]
     fn a_completed_sync_round_is_not_timed_out_afterwards() {
