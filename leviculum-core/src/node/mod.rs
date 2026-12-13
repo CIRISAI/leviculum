@@ -2929,9 +2929,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// and channel retransmissions.
     pub fn handle_timeout(&mut self) -> crate::transport::TickOutput {
         let now_ms = self.transport.clock().now_ms();
+        let transport_events_at_entry = self.transport.queued_event_count();
+        let node_events_at_entry = self.events.len();
 
-        // Run transport periodic tasks
-        self.transport.poll();
+        // Run transport periodic tasks, its deferrable work last (below)
+        self.transport.poll_periodic();
         self.transport.retry_pending_discoveries(&mut self.rng);
 
         // Run link-layer periodic tasks
@@ -2945,6 +2947,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Send management announces (probe destination, etc.)
         self.check_mgmt_announces(now_ms);
+
+        // The deferrable work (relay rebroadcasts, owed and expired
+        // `PathLost` reports, owed re-offers) is paid last, so every event
+        // this call queued before it, the node's own included, counts
+        // against the call's budget (LV-1006 order B,
+        // `Transport::drive_deferrable`).
+        self.transport.drive_deferrable(
+            transport_events_at_entry,
+            self.events.len().saturating_sub(node_events_at_entry),
+        );
 
         // Process all resulting events and actions
         self.process_events_and_actions()

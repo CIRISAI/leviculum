@@ -74,7 +74,8 @@ use common::alloc_instrument::{
 };
 
 use leviculum_core::constants::{
-    LINK_REQUEST_MAX_RETRIES, MTU, PATHFINDER_RW_MS, TRUNCATED_HASHBYTES,
+    LINK_REQUEST_MAX_RETRIES, MTU, PATHFINDER_RW_MS, RECEIPT_TIMEOUT_DEFAULT_MS,
+    TRUNCATED_HASHBYTES,
 };
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::link::LinkState;
@@ -84,8 +85,8 @@ use leviculum_core::transport::{
     AnnounceTxOccasion, TransportEvent, OWED_CALL_EVENTS, PATH_LOST_CHUNK, REOFFER_CHUNK,
 };
 use leviculum_core::{
-    Action, Destination, DestinationHash, DestinationType, Direction, Identity, InterfaceId,
-    LinkId, NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
+    Action, DeliveryError, Destination, DestinationHash, DestinationType, Direction, Identity,
+    InterfaceId, LinkId, NodeCore, NodeCoreBuilder, NodeEvent, TickOutput,
 };
 use leviculum_heap_budget::CALL_TRANSIENT_BYTES;
 
@@ -391,6 +392,9 @@ struct SeqCall {
     others: Vec<[u8; TRUNCATED_HASHBYTES]>,
     /// `LinkClosed` events of the call (a node-side source).
     links_closed: usize,
+    /// `DeliveryFailed` events with a timeout: receipts that timed out in
+    /// the call (`check_receipt_timeouts`).
+    delivery_timeouts: usize,
     /// Every event of the call's output.
     events: usize,
 }
@@ -450,6 +454,19 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
         .iter()
         .filter(|e| matches!(e, NodeEvent::LinkClosed { .. }))
         .count();
+    let delivery_timeouts = out
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                NodeEvent::DeliveryFailed {
+                    error: DeliveryError::Timeout,
+                    ..
+                }
+            )
+        })
+        .count();
     let events = out.events.len();
     drop(out);
     SeqCall {
@@ -460,6 +477,7 @@ fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
         other_announces: others.len(),
         others,
         links_closed,
+        delivery_timeouts,
         events,
     }
 }
@@ -1349,16 +1367,27 @@ fn a_tick_of_rebroadcasts_with_owed_work(owed: Owed) -> (SeqCall, Vec<Hash>, Vec
     if owed == Owed::Nothing {
         due_ticks(&mut node, &clock, &mut before);
     }
+    let mut fed = Vec::with_capacity(NEW_ANNOUNCES);
     for _ in 0..NEW_ANNOUNCES {
-        let raw = relayed_announce(clock.now_ms());
+        let mut dest = fresh_destination();
+        let raw = relayed_announce_of(&mut dest, clock.now_ms());
         drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+        fed.push(*dest.hash().as_bytes());
         clock.advance(500);
     }
     clock.advance(2_000);
+    assert_rebroadcasts_due("rebroadcast tick", &node, &clock, &fed);
     tracker_reset();
     let tick = seq_call(|| node.handle_timeout());
     let mut after = Vec::new();
     due_ticks(&mut node, &clock, &mut after);
+    // Since LV-1006 order B the rebroadcasts share the call's budget with
+    // the owed work, so the tick may leave some of them to the calls after
+    // it: every one goes out before nothing is due.
+    let sequence: Vec<SeqCall> = std::iter::once(tick.clone())
+        .chain(after.iter().cloned())
+        .collect();
+    assert_all_rebroadcast(&format!("rebroadcast tick {owed:?}"), &sequence, &fed);
     let lost: Vec<_> = before
         .iter()
         .chain(std::iter::once(&tick))
@@ -1389,10 +1418,18 @@ fn a_tick_of_rebroadcasts_with_owed_work(owed: Owed) -> (SeqCall, Vec<Hash>, Vec
             "premise: losses were still owed when the tick began"
         );
     }
+    // All six fell due in the tick (asserted above); with nothing owed the
+    // tick pays them all, with owed work at least one of them.
+    let least = if owed == Owed::Nothing {
+        NEW_ANNOUNCES
+    } else {
+        1
+    };
     assert!(
-        tick.other_announces >= 5,
-        "premise: at least five relay emissions fell due in the tick, got {}",
-        tick.other_announces
+        rebroadcast_of(&tick, &fed) >= least,
+        "premise {owed:?}: the tick paid {} of the {NEW_ANNOUNCES} due relay rebroadcasts, \
+         not at least {least}",
+        rebroadcast_of(&tick, &fed)
     );
     for (i, c) in after.iter().enumerate() {
         assert!(
@@ -1407,11 +1444,14 @@ fn a_tick_of_rebroadcasts_with_owed_work(owed: Owed) -> (SeqCall, Vec<Hash>, Vec
 }
 
 /// Audit 2423, condition 2 (both auditors): owed `PathLost` reports, and
-/// beside them an owed re-offer, fall into a `handle_timeout` that also
-/// emits six relay rebroadcasts. The owed work adds nothing to that tick's
+/// beside them an owed re-offer, fall into a `handle_timeout` in which six
+/// relay rebroadcasts are due. The owed work adds nothing to that tick's
 /// peak beyond `CALL_TRANSIENT_BYTES` or beyond what the same tick costs
 /// with nothing owed, whichever is larger, and every owed report and
-/// re-offer still goes out exactly once on the later calls.
+/// re-offer still goes out exactly once on the later calls. Since LV-1006
+/// order B the rebroadcasts draw from the same budget as the owed work, so
+/// the tick with owed work pays fewer of them and the calls after it the
+/// rest (asserted in [`a_tick_of_rebroadcasts_with_owed_work`]).
 #[test]
 fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
     let _instrument = take_instrument();
@@ -1425,10 +1465,6 @@ fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
         .map(|owed| (owed, a_tick_of_rebroadcasts_with_owed_work(owed)))
         .collect();
     for (owed, (tick, lost, reoffered, via_p1)) in runs {
-        assert_eq!(
-            tick.other_announces, control.other_announces,
-            "premise {owed:?}: the same rebroadcasts fell due as in the control"
-        );
         assert_each_once(&format!("{owed:?}: PathLost"), &lost, &via_p1);
         let mut once = reoffered.clone();
         once.sort();
@@ -1457,17 +1493,20 @@ fn owed_work_beside_due_rebroadcasts_adds_nothing_to_the_tick() {
 // `Transport::poll`, then the node-side checks), and the rows below that
 // set each of them due, alone and beside the others:
 //
-//  * owed re-offers and owed `PathLost` reports (`drive_owed_work`):
-//    `owed_4_8`, and beside every row marked "owed";
-//  * relay rebroadcasts (`check_announce_rebroadcasts`, no per-call bound):
-//    `rebroadcast_k6`, `rebroadcast_k16`, `owed_beside_k6`;
-//  * a held announce released (`process_held_announces`, after the owed
-//    work): `held_release_owed`, audit 2509's own test;
+//  * owed re-offers and owed `PathLost` reports (`drive_deferrable`, one
+//    per-call budget since order B): `owed_4_8`, and beside every row
+//    marked "owed";
+//  * relay rebroadcasts (`collect_due_rebroadcasts`, the same budget since
+//    order B): `rebroadcast_k6`, `rebroadcast_k16`, `owed_beside_k6`;
+//  * a held announce released (`process_held_announces`, counts against
+//    the budget): `held_release_owed`, audit 2509's own test;
 //  * a node-side event (a link's last establishment timeout,
-//    `check_timeouts`): `node_event_owed_4_4`;
-//  * path expiry (`expire_paths`, no per-call bound): `expiry_32`,
-//    `expiry_beside_owed`, `expiry_4_beside_owed`;
-//  * all of them at once: `everything` (the tick of the progress test).
+//    `check_timeouts`, counts against the budget): `node_event_owed_4_4`;
+//  * path expiry (`expire_paths`, its reports draw from the budget since
+//    order B): `expiry_32`, `expiry_beside_owed`, `expiry_4_beside_owed`;
+//  * four sources at once, path expiries, relay rebroadcasts, owed
+//    `PathLost` reports and owed re-offers: `everything` (the tick of the
+//    progress test); the held release and the link timeout are not in it.
 //
 // Every row is judged by the largest call from the measured one until
 // nothing is due, so work a call defers to the next still counts.
@@ -2197,12 +2236,11 @@ fn row_expiry_32() -> TableRow {
 /// tick in which the `n` earliest serial paths expire still owes its
 /// reports. The control paid them before the paths expired.
 ///
-/// The tick pays as many owed `PathLost` reports as the expiries leave
-/// room for under `OWED_CALL_EVENTS`; the row asserts that count apart from
-/// the expiries. For `expiry_beside_owed` it is 0 today: the 16 expiries
-/// take all the room, so that row measures owed work deferred, not paid.
-/// `expiry_4_beside_owed` leaves the room of four, so expiries and owed
-/// losses both fire in its tick.
+/// The tick shares `OWED_CALL_EVENTS` between the expiries and the owed
+/// `PathLost` reports round robin (LV-1006 order B); the row asserts both
+/// counts. Beside 16 expiries the tick pays four of each, the rest goes out
+/// on the calls after it; `expiry_4_beside_owed` pays its four expiries and
+/// four owed reports.
 fn row_expiry_beside_owed(id: &'static str, n: usize) -> TableRow {
     let run = |owed: bool| -> Drained {
         let (mut node, clock, via_p1, _) = mixed_board();
@@ -2247,11 +2285,21 @@ fn row_expiry_beside_owed(id: &'static str, n: usize) -> TableRow {
             expired > 0,
             "premise {id} owed={owed}: the tick expired no path"
         );
+        // LV-1006 order B: expiries and owed losses draw from one budget
+        // round robin, one unit each per turn, so while both owe each gets
+        // half of it and the other takes what one leaves (the budget is
+        // even, so the turn that starts does not matter). Until order B the
+        // owed reports took only what the expiries left,
+        // `min(owed, OWED_CALL_EVENTS - expired)`: 0 beside 16 expiries.
+        let half = OWED_CALL_EVENTS / 2;
         assert_eq!(
-            owed_paid,
-            owed_losses.min(OWED_CALL_EVENTS.saturating_sub(expired)),
-            "{id} owed={owed}: the tick pays the owed reports its {expired} expiries leave \
-             room for"
+            (expired, owed_paid),
+            (
+                n.min(half.max(OWED_CALL_EVENTS.saturating_sub(owed_losses))),
+                owed_losses.min(half.max(OWED_CALL_EVENTS.saturating_sub(n)))
+            ),
+            "{id} owed={owed}: the tick shares its budget between {n} due expiries and \
+             {owed_losses} owed reports round robin"
         );
         if owed && n < OWED_CALL_EVENTS {
             assert!(
@@ -2713,6 +2761,7 @@ fn every_source_drains_and_progresses_when_everything_is_due() {
         }
     }
     failing.extend(stream_beside_owed_work());
+    failing.extend(narrow_budget_beside_receipt_timeouts());
     assert_matches_register("the progress test", is_progress_row, &failing);
 }
 
@@ -2723,11 +2772,12 @@ const STREAM_ROUNDS: usize = 4;
 const STREAM_PER_CALL: usize = OWED_CALL_EVENTS / 2;
 
 /// The second row of the progress test, `stream`: the owed debts beside a
-/// steady relay stream, `STREAM_PER_CALL` rebroadcasts due in every call
-/// of a driver that ticks every `PATHFINDER_RW_MS`. Every call then leaves
-/// the owed work a room of four, the case in which one debt can take all of
-/// it (audit 2509 finding 2: "everything due at once" leaves the owed work
-/// a room of 0 and then of 8, where no split decides anything). The 16
+/// steady relay stream, `STREAM_PER_CALL` rebroadcasts falling due in every
+/// call of a driver that ticks every `PATHFINDER_RW_MS`. Until LV-1006
+/// order B every call left the owed work a room of four, the case in which
+/// one debt could take all of it (audit 2509 finding 2); since order B the
+/// rebroadcasts draw from the same budget round robin, three sources in
+/// every call. The 16
 /// paths via P1 are learned first, so the 16 cached announces P2 is offered
 /// are the serial ones. Returns its failing register lines.
 fn stream_beside_owed_work() -> Vec<String> {
@@ -2760,12 +2810,14 @@ fn stream_beside_owed_work() -> Vec<String> {
         clock.advance(PATHFINDER_RW_MS);
         let row = format!("stream round {round}");
         assert_rebroadcasts_due(&row, &node, &clock, &fed);
+        fed_all.extend(fed);
         let tick = seq_call(|| node.handle_timeout());
+        // Since LV-1006 order B the stream's rebroadcasts draw from the
+        // budget too, so a call may pay one an earlier round left due.
         assert!(
-            rebroadcast_of(&tick, &fed) > 0,
+            rebroadcast_of(&tick, &fed_all) > 0,
             "premise {row}: the call paid no relay rebroadcast"
         );
-        fed_all.extend(fed);
         calls.push(tick);
     }
     // After the stream, the node driven until nothing is due: every fed
@@ -2816,6 +2868,237 @@ fn stream_beside_owed_work() -> Vec<String> {
         failing.push(format!(
             "progress_d_stream:owed_losses window={PROGRESS_WINDOW} from_call={i}"
         ));
+    }
+    failing
+}
+
+/// The heap rise of one `handle_timeout` that pays `n` units of one
+/// drawing source and nothing else (LV-1006 order B, item 3: the unit cost
+/// of each source, measured at two sizes). Returns the tick's peak and how
+/// many units it paid.
+fn one_source_tick(source: &str, n: usize) -> (usize, usize) {
+    let (mut node, clock) = make_board();
+    match source {
+        "rebroadcast" => {
+            let fed = feed_at_one_instant(&mut node, &clock, n);
+            clock.advance(PATHFINDER_RW_MS);
+            assert_rebroadcasts_due("unit rebroadcast", &node, &clock, &fed);
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            (tick.peak, rebroadcast_of(&tick, &fed))
+        }
+        "expiry" => {
+            let fed = feed_at_one_instant(&mut node, &clock, n);
+            drain_ladders(&mut node, &clock);
+            let entries = node.path_table_entries();
+            let last = entries.iter().map(|e| e.expires_ms).max().expect("a path");
+            clock_to(&clock, last + 1);
+            assert_paths_expire("unit expiry", &node, &clock, &fed);
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            (tick.peak, tick.lost.len())
+        }
+        "owed_losses" => {
+            for _ in 0..PATH_LOST_CHUNK + n {
+                let raw = relayed_announce(clock.now_ms());
+                drop(node.handle_packet_from_peer(InterfaceId(BLE), P1, &raw));
+                clock.advance(500);
+            }
+            drain_ladders(&mut node, &clock);
+            let lost = node.handle_interface_peer_lost(InterfaceId(BLE), P1);
+            drop(lost);
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            (tick.peak, tick.lost.len())
+        }
+        _ => {
+            for _ in 0..REOFFER_CHUNK + n {
+                let raw = relayed_announce(clock.now_ms());
+                drop(node.handle_packet(InterfaceId(SERIAL), &raw));
+                clock.advance(500);
+            }
+            drain_ladders(&mut node, &clock);
+            warm_ble(&mut node, &clock);
+            let up = node.handle_interface_peer_up(InterfaceId(BLE), P2);
+            drop(up);
+            tracker_reset();
+            let tick = seq_call(|| node.handle_timeout());
+            (tick.peak, tick.reoffered.len())
+        }
+    }
+}
+
+/// LV-1006 order B, item 3: the cost per unit of each source that draws
+/// from the per-call budget, measured as the slope between two sizes of a
+/// tick that pays that source alone. Printed for the record and the doc of
+/// the budget.
+#[test]
+fn unit_cost_of_each_drawing_source() {
+    let _instrument = take_instrument();
+    for (source, a, b) in [
+        ("rebroadcast", 4, 8),
+        ("expiry", 4, 8),
+        ("owed_losses", 4, 8),
+        ("owed_reoffers", 2, 4),
+    ] {
+        let (peak_a, paid_a) = one_source_tick(source, a);
+        let (peak_b, paid_b) = one_source_tick(source, b);
+        assert_eq!(
+            (paid_a, paid_b),
+            (a, b),
+            "premise {source}: the tick paid {a} and {b} units"
+        );
+        let slope = (peak_b as f64 - peak_a as f64) / (b - a) as f64;
+        println!(
+            "UNIT_COST source={source} n={a} peak={peak_a} n={b} peak={peak_b} \
+             slope={slope:.0} per unit"
+        );
+    }
+}
+
+/// Receipts that time out in each of the two calls of
+/// [`narrow_budget_beside_receipt_timeouts`]: their events fill six of the
+/// call's `OWED_CALL_EVENTS` = 8, so the deferrable work has a room of two,
+/// fewer than its three sources.
+const NARROW_TIMEOUTS_PER_CALL: usize = 6;
+
+/// Send `n` packets to the local GROUP destination `group`, each with a
+/// receipt that times out `RECEIPT_TIMEOUT_DEFAULT_MS` from now (no path,
+/// so the default). The output of each send is dropped.
+fn send_with_receipts(node: &mut Board, group: &DestinationHash, n: usize) {
+    for i in 0..n {
+        let (_, out) = node
+            .send_single_packet(group, &[i as u8; 8])
+            .expect("send to the group");
+        drop(out);
+    }
+}
+
+/// The third row of the progress test, `narrow` (LV-1006 order B, its
+/// item 4): the deferrable work owes three sources (relay rebroadcasts,
+/// owed `PathLost` reports, owed re-offers) while in two calls in a row
+/// [`NARROW_TIMEOUTS_PER_CALL`] receipts time out (a source that only
+/// counts against the budget), so each of those calls leaves the budget a
+/// room of two. A round robin that starts every call at the same source
+/// pays the same two sources in both and the third in neither; one whose
+/// turn goes on from call to call pays every source within
+/// `PROGRESS_WINDOW` calls. Returns its failing register lines.
+fn narrow_budget_beside_receipt_timeouts() -> Vec<String> {
+    const FED: usize = 8;
+    let (mut node, clock, via_p1, cached) = mixed_board();
+    let mut group = Destination::new(
+        Some(Identity::generate(&mut OsRng)),
+        Direction::In,
+        DestinationType::Group,
+        "lxmf",
+        &["narrow"],
+    )
+    .expect("group destination");
+    group.create_group_key(&mut OsRng).expect("group key");
+    let group_hash = *group.hash();
+    node.register_destination(group);
+    // The debts: P2's re-offer and P1's reports owed, fresh relay ladders
+    // and the first batch of receipts, with no call between them and the
+    // tick.
+    tracker_reset();
+    let before = owe_reoffer_and_losses(&mut node);
+    let fed = feed_at_one_instant(&mut node, &clock, FED);
+    send_with_receipts(&mut node, &group_hash, NARROW_TIMEOUTS_PER_CALL);
+    clock.advance(RECEIPT_TIMEOUT_DEFAULT_MS + 1);
+    assert_rebroadcasts_due("narrow", &node, &clock, &fed);
+    let lost_before: Vec<Hash> = before.iter().flat_map(|c| c.lost.clone()).collect();
+    let reoffered_before: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
+    let cached_now: Vec<Hash> = node
+        .announce_cache_entries()
+        .iter()
+        .map(|e| e.hash)
+        .collect();
+    let reoffers_owed: Vec<Hash> = cached
+        .iter()
+        .copied()
+        .filter(|h| !via_p1.contains(h) && !reoffered_before.contains(h) && cached_now.contains(h))
+        .collect();
+    let losses_owed: Vec<Hash> = via_p1
+        .iter()
+        .copied()
+        .filter(|h| !lost_before.contains(h))
+        .collect();
+    assert!(
+        reoffers_owed.len() >= 2 && losses_owed.len() >= 2,
+        "premise narrow: owed at the tick's entry {} re-offers and {} losses",
+        reoffers_owed.len(),
+        losses_owed.len()
+    );
+    let mut calls = vec![seq_call(|| node.handle_timeout())];
+    // The second batch, sent right after the first call and timed out at
+    // the second.
+    send_with_receipts(&mut node, &group_hash, NARROW_TIMEOUTS_PER_CALL);
+    clock.advance(RECEIPT_TIMEOUT_DEFAULT_MS + 1);
+    calls.push(seq_call(|| node.handle_timeout()));
+    for (i, c) in calls.iter().enumerate() {
+        assert_eq!(
+            c.delivery_timeouts, NARROW_TIMEOUTS_PER_CALL,
+            "premise narrow: call {i} timed out a batch of receipts"
+        );
+    }
+    due_ticks(&mut node, &clock, &mut calls);
+    // Everything arrives: every fed rebroadcast, every loss once, every
+    // owed re-offer.
+    assert_all_rebroadcast("narrow", &calls, &fed);
+    let mut lost = lost_before.clone();
+    lost.extend(calls.iter().flat_map(|c| c.lost.clone()));
+    assert_each_once("narrow: PathLost", &lost, &via_p1);
+    let reoffered: Vec<Hash> = calls.iter().flat_map(|c| c.reoffered.clone()).collect();
+    let missing = reoffers_owed
+        .iter()
+        .filter(|h| !reoffered.contains(h))
+        .count();
+    assert_eq!(missing, 0, "narrow: owed re-offers never reached P2");
+    let pending = |source: &str, n: usize| -> usize {
+        let done = &calls[..n];
+        match source {
+            "rebroadcast" => fed
+                .iter()
+                .filter(|h| !done.iter().any(|c| c.others.contains(h)))
+                .count(),
+            "owed_losses" => losses_owed
+                .iter()
+                .filter(|h| !done.iter().any(|c| c.lost.contains(h)))
+                .count(),
+            _ => reoffers_owed
+                .iter()
+                .filter(|h| !done.iter().any(|c| c.reoffered.contains(h)))
+                .count(),
+        }
+    };
+    for (i, c) in calls.iter().enumerate() {
+        println!(
+            "PROGRESS_NARROW call={i} peak={} receipt_timeouts={} rebroadcast={} lost={} \
+             reoffered={} events={} owed_at_entry=(rebroadcast {}, owed_losses {}, \
+             owed_reoffers {})",
+            c.peak,
+            c.delivery_timeouts,
+            rebroadcast_of(c, &fed),
+            c.lost.len(),
+            c.reoffered.len(),
+            c.events,
+            pending("rebroadcast", i),
+            pending("owed_losses", i),
+            pending("owed_reoffers", i)
+        );
+    }
+    let mut failing = Vec::new();
+    for source in ["rebroadcast", "owed_losses", "owed_reoffers"] {
+        let starved = (0..calls.len()).find(|&i| {
+            let owed = pending(source, i);
+            let end = (i + PROGRESS_WINDOW).min(calls.len());
+            owed > 0 && pending(source, end) == owed
+        });
+        if let Some(i) = starved {
+            failing.push(format!(
+                "progress_d_narrow:{source} window={PROGRESS_WINDOW} from_call={i}"
+            ));
+        }
     }
     failing
 }
