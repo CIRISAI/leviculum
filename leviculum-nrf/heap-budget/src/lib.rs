@@ -966,3 +966,19 @@ const _: () = assert!(
 /// against; it is not part of [`budget_total`] and not of the held-announce
 /// slice assertion.
 pub const CALL_TRANSIENT_BYTES: usize = 8_192;
+
+/// Sizes on `thumbv7em-none-eabihf` of the elements a core entry call
+/// collects (LV-1006, order A4): one `leviculum_core::transport::Action`
+/// in `pending_actions`, one `leviculum_core::NodeEvent` in the node's event
+/// list, one `leviculum_core::transport::TransportEvent` in the transport's,
+/// and one `leviculum_core::ReceivedAnnounce`, which the announce events
+/// carry inline. Pinned like [`LINK_BYTES`] and asserted by the firmware
+/// (`leviculum-nrf/src/heap_census.rs`), so the per-call figures computed
+/// from them are the board's, not a host triple's.
+pub const ACTION_BYTES: usize = 52;
+/// See [`ACTION_BYTES`].
+pub const NODE_EVENT_BYTES: usize = 216;
+/// See [`ACTION_BYTES`].
+pub const TRANSPORT_EVENT_BYTES: usize = 216;
+/// See [`ACTION_BYTES`].
+pub const RECEIVED_ANNOUNCE_BYTES: usize = 212;

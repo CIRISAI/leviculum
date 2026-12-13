@@ -477,3 +477,23 @@ const _: () = assert!(
         >,
     >() == leviculum_heap_budget::NODE_BOX_BYTES
 );
+
+// The elements a core entry call collects, on the target (LV-1006, order
+// A4): asserted like `LINK_BYTES`, so a change to one of them fails this
+// build until the pinned number moves with it. `QueuedAnnounce`, the cap
+// queue's element, is private to the transport and cannot be named here.
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::transport::Action>()
+        == leviculum_heap_budget::ACTION_BYTES
+);
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::NodeEvent>() == leviculum_heap_budget::NODE_EVENT_BYTES
+);
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::transport::TransportEvent>()
+        == leviculum_heap_budget::TRANSPORT_EVENT_BYTES
+);
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::ReceivedAnnounce>()
+        == leviculum_heap_budget::RECEIVED_ANNOUNCE_BYTES
+);

@@ -30,7 +30,7 @@ src/events.rs (261): announce log pn transport_stats
 src/feedback.rs (289): led log
 src/flash.rs (149): log
 src/gnss.rs (598): boards log log_critical vext
-src/heap_census.rs (479): log pn
+src/heap_census.rs (499): log pn
 src/led.rs (52): feedback log
 src/lib.rs (757): log log_critical
 src/lora.rs (2757): announce chtm events log media pn radio radio_store set_irq_priorities
