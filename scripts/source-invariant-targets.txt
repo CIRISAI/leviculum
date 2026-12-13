@@ -74,6 +74,7 @@ run   leviculum-std   nrf_boot_no_spin           # reads leviculum-nrf/src/bin/*
 run   leviculum-std   rak4631_gnss_pulse_pin     # reads the RAK firmware sources; the GNSS task claims no pulse pin and nothing claims P0.17
 run   leviculum-std   t114_boot_lines            # reads the T114 binary, the shared node loop and the board file; the boot lines are the pre-move ones plus D2 and D7
 run   leviculum-std   rak4631_boot_lines         # reads the RAK4631 binary, the shared node loop and the board file; the boot lines are the pre-move ones with D1, D2, D5 to D8 applied
+run   leviculum-std   board_instrument_mirrors_firmware # reads the nRF node setup and the heap instrument; every firmware register_*/set_interface_* call has its counterpart in make_capped_board
 skip  leviculum-ui-iced desktop_theme              # its subject is the code (the desktop tone stream), and it opens a D-Bus connection
 run   lnflash         doc_board_catalogue        # reads catalogue.toml against the board facts the book repeats
 run   lnflash         bootloader_update          # reads memory.x and the RAK4631 pages against the vendored bootloader UF2: a moved page fails on push
