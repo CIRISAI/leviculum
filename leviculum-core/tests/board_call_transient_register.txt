@@ -1,8 +1,9 @@
 # LV-1006 order A register: one line per row of board_call_transient.rs
 # that fails today, its id first, then the figures it failed with (the
 # largest call from the measured one until nothing was due). The
-# heap table (heap_of_one_tick_per_mixture_of_due_sources) and the progress
-# test (every_source_drains_and_progresses_when_everything_is_due) are green
+# heap table (heap_of_one_tick_per_mixture_of_due_sources), the progress
+# test (every_source_drains_and_progresses_when_everything_is_due) and audit
+# 2516's test (a_capped_lora_board_keeps_the_rebroadcast_budget) are green
 # exactly when the ids of their measured failing rows are these ids; the
 # figures are a record, not compared. Order B
 # empties this file; a row it heals removes its line.
@@ -23,3 +24,8 @@ expiry_32:capped peak=19413 LV-1006
 everything:capped peak=49987 events=49 LV-1006
 a_capped_lora_board_keeps_the_rebroadcast_budget peak=53232 events=33 LV-1006
 progress_d_stream:owed_losses:capped window=2 from_call=0 LV-1006
+# Audit 2526 finding 5: P2's re-offer beside the relay stream, judged by
+# the same window as the owed losses; the capped board's rebroadcasts take
+# every call's room and the stream's announces evict the owed re-offers
+# from the cache before one is paid.
+progress_d_stream:owed_reoffers:capped window=2 from_call=0 LV-1006

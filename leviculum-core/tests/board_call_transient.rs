@@ -263,9 +263,13 @@ fn firmware_lora_bitrate() -> u32 {
 /// The board as the firmware configures it (`leviculum-nrf/src/node_loop.rs`,
 /// the builder and the interface setup, the first pass of its loop's
 /// mirrors, and `AnnounceCap::sync` in `leviculum-nrf/src/lora.rs` once the
-/// chip is configured). Each call names the firmware line it mirrors; the
+/// chip is configured). Each call names the firmware line it mirrors. The
 /// source-invariant test `board_instrument_mirrors_firmware`
-/// (`leviculum-std/tests`) keeps the two lists equal.
+/// (`leviculum-std/tests`) checks that every `node.register_*` and
+/// `node.set_interface_*` call of each nRF board's firmware (`node_loop.rs`
+/// for rak4631 and t114, `solarnode.rs`, `t1000e.rs`, each with `lora.rs`
+/// and `iface_bytes.rs`) is made here at least as often, or is excused
+/// with its reason; it does not compare the builder chain or arguments.
 fn make_capped_board() -> (Box<Board>, StepClock) {
     let clock = StepClock(Rc::new(Cell::new(START_MS)));
     // node_loop.rs: the builder. `max_links` is left at the core's default:
@@ -2044,9 +2048,10 @@ fn row_owed_beside_k6() -> TableRow {
         );
         assert_all_rebroadcast("owed_beside_k6", &r.calls, &fed);
         // The room the rebroadcasts' events leave the owed work under
-        // `OWED_CALL_EVENTS`: six on the uncapped board (one event each),
-        // none on the capped one (one event per sending interface, LV-1006
-        // order A2), where the row measures owed work deferred, not paid.
+        // `OWED_CALL_EVENTS`: on the uncapped board the six rebroadcasts
+        // take six events (one each) and leave a room of two; on the capped
+        // one they take it all (one event per sending interface, LV-1006
+        // order A2), and the row measures owed work deferred, not paid.
         let paid_owed = tick.reoffered.len() + tick.lost.len();
         let room = OWED_CALL_EVENTS.saturating_sub(tick.events - paid_owed);
         if !owed {
@@ -2054,7 +2059,10 @@ fn row_owed_beside_k6() -> TableRow {
                 paid_owed == 0,
                 "premise owed_beside_k6: the control's tick paid owed work"
             );
-        } else if room >= 2 {
+        } else if BOARD.with(Cell::get) == BoardKind::Uncapped {
+            // Selected by the board, not by the measured room (audit 2526
+            // finding 6): should the uncapped rebroadcasts come to take
+            // more events, this premise turns red instead of switching off.
             assert!(
                 !tick.reoffered.is_empty() && !tick.lost.is_empty(),
                 "premise owed_beside_k6: the tick paid {} owed re-offers and {} owed losses, \
@@ -2547,7 +2555,7 @@ fn row_audit_capped_lora_board() -> TableRow {
         load.peak, load.calls, load.events
     );
     TableRow {
-        id: "a_capped_lora_board_keeps_the_rebroadcast_budget".into(),
+        id: AUDIT_2516_ID.into(),
         load,
         control: None,
         events_bound: Some(OWED_CALL_EVENTS),
@@ -2579,8 +2587,8 @@ fn table_rows() -> Vec<TableRow> {
 /// are judged against `CALL_TRANSIENT_BYTES`, mixed rows against the same
 /// sequence without the owed work; the failing rows must be exactly the
 /// register's. Every row runs on both boards (LV-1006 order A2), the
-/// capped board's ids ending in `:capped`, and the auditors' row of audit
-/// 2516 runs once beside them.
+/// capped board's ids ending in `:capped`. The auditors' row of audit 2516
+/// is a test of its own, [`a_capped_lora_board_keeps_the_rebroadcast_budget`].
 #[test]
 fn heap_of_one_tick_per_mixture_of_due_sources() {
     let _instrument = take_instrument();
@@ -2593,7 +2601,6 @@ fn heap_of_one_tick_per_mixture_of_due_sources() {
         println!("ROWS_ON board={}", kind.name());
         rows.extend(on_board(kind, table_rows).into_iter().map(|r| r.on(kind)));
     }
-    rows.push(row_audit_capped_lora_board());
     let mut failing = Vec::new();
     for row in &rows {
         println!(
@@ -2619,10 +2626,45 @@ fn heap_of_one_tick_per_mixture_of_due_sources() {
     assert_matches_register("the heap table", is_table_row, &failing);
 }
 
-/// A register id of the heap table (every id the progress test does not
-/// claim).
+/// A register id of the heap table (every id neither the progress test nor
+/// audit 2516's test claims).
 fn is_table_row(id: &str) -> bool {
-    !is_progress_row(id)
+    !is_progress_row(id) && !is_audit_2516_row(id)
+}
+
+/// The register id of audit 2516's own test.
+const AUDIT_2516_ID: &str = "a_capped_lora_board_keeps_the_rebroadcast_budget";
+
+/// The register id of [`a_capped_lora_board_keeps_the_rebroadcast_budget`].
+fn is_audit_2516_row(id: &str) -> bool {
+    id == AUDIT_2516_ID
+}
+
+/// Audit 2516's own test ("Tests to run",
+/// `a_capped_lora_board_keeps_the_rebroadcast_budget`), as a test of its
+/// own: the row [`row_audit_capped_lora_board`] carries its setup and
+/// premises word for word and judges its final assert (events at most
+/// `OWED_CALL_EVENTS`, peak at most `CALL_TRANSIENT_BYTES`) over the tick
+/// and the calls after it until nothing is due. It fails today, so it is
+/// green exactly while the register lists it, and turns red when it heals
+/// without its line being removed.
+#[test]
+fn a_capped_lora_board_keeps_the_rebroadcast_budget() {
+    let _instrument = take_instrument();
+    let row = row_audit_capped_lora_board();
+    println!(
+        "CALL_TRANSIENT_TABLE {} bound={CALL_TRANSIENT_BYTES} events_bound={OWED_CALL_EVENTS} \
+         fails={}",
+        row.line(),
+        row.fails()
+    );
+    assert_eq!(row.id, AUDIT_2516_ID, "the row carries the test's id");
+    let failing: Vec<String> = if row.fails() {
+        vec![row.line()]
+    } else {
+        Vec::new()
+    };
+    assert_matches_register("audit 2516's test", is_audit_2516_row, &failing);
 }
 
 /// A register id of the progress test.
@@ -3013,7 +3055,8 @@ fn progress_failing() -> Vec<String> {
 /// Rounds of the steady relay stream in [`stream_beside_owed_work`].
 const STREAM_ROUNDS: usize = 4;
 /// Relay rebroadcasts due in every call of the stream: half the shared
-/// budget, so the owed work has a room of four in each call.
+/// budget, so on the uncapped board the owed work has a room of four in each
+/// call (the capped board's rebroadcasts take it all).
 const STREAM_PER_CALL: usize = OWED_CALL_EVENTS / 2;
 
 /// The second row of the progress test, `stream`: the owed debts beside a
@@ -3023,7 +3066,9 @@ const STREAM_PER_CALL: usize = OWED_CALL_EVENTS / 2;
 /// it (audit 2509 finding 2: "everything due at once" leaves the owed work
 /// a room of 0 and then of 8, where no split decides anything). The 16
 /// paths via P1 are learned first, so the 16 cached announces P2 is offered
-/// are the serial ones. Returns its failing register lines.
+/// are the serial ones. Both owed debts, P1's `PathLost` reports and P2's
+/// re-offer, are judged by the progress window. Returns its failing
+/// register lines.
 fn stream_beside_owed_work() -> Vec<String> {
     let (mut node, clock) = make_board();
     for i in 0..PATH_CAP {
@@ -3047,13 +3092,32 @@ fn stream_beside_owed_work() -> Vec<String> {
     assert_eq!(via_p1.len(), PATH_CAP / 2, "premise: 16 paths via P1");
     tracker_reset();
     let before = owe_reoffer_and_losses(&mut node);
+    let reoffered_before: Vec<Hash> = before.iter().flat_map(|c| c.reoffered.clone()).collect();
     let mut calls: Vec<SeqCall> = Vec::new();
     let mut fed_all = Vec::new();
+    // P2's re-offers still owed at each call's entry: the serial announces
+    // still cached that neither the peer-up call nor an earlier stream call
+    // re-offered (P1's paths are gone, and the owed drive skips what the
+    // fed announces evicted from the cache).
+    let mut reoffers_owed_at_entry: Vec<usize> = Vec::new();
     for round in 0..STREAM_ROUNDS {
         let fed = feed_at_one_instant(&mut node, &clock, STREAM_PER_CALL);
         clock.advance(PATHFINDER_RW_MS);
         let row = format!("stream round {round}");
         assert_rebroadcasts_due(&row, &node, &clock, &fed);
+        let reoffered: Vec<Hash> = calls.iter().flat_map(|c| c.reoffered.clone()).collect();
+        let owed = node
+            .announce_cache_entries()
+            .iter()
+            .filter(|e| {
+                !via_p1.contains(&e.hash)
+                    && !fed_all.contains(&e.hash)
+                    && !fed.contains(&e.hash)
+                    && !reoffered_before.contains(&e.hash)
+                    && !reoffered.contains(&e.hash)
+            })
+            .count();
+        reoffers_owed_at_entry.push(owed);
         let tick = seq_call(|| node.handle_timeout());
         assert!(
             rebroadcast_of(&tick, &fed) > 0,
@@ -3082,23 +3146,27 @@ fn stream_beside_owed_work() -> Vec<String> {
     for (i, c) in calls.iter().enumerate() {
         println!(
             "PROGRESS_STREAM call={i} peak={} rebroadcast={} reoffered={} lost={} \
-             losses_owed_at_entry={}",
+             losses_owed_at_entry={} reoffers_owed_at_entry={}",
             c.peak,
             c.other_announces,
             c.reoffered.len(),
             c.lost.len(),
-            losses_owed_after(i)
+            losses_owed_after(i),
+            reoffers_owed_at_entry[i]
         );
     }
-    // Where the stream's rebroadcasts leave the owed work room (the
-    // uncapped board: four), P2's re-offer is paid in each call of the
-    // first window; where they take it all (the capped board, one event per
-    // sending interface, LV-1006 order A2), it is still owed after them.
+    // The room the stream's rebroadcasts leave the owed work, printed for
+    // both boards: four on the uncapped board, none on the capped one (one
+    // event per sending interface, LV-1006 order A2).
     let room_of =
         |c: &SeqCall| OWED_CALL_EVENTS.saturating_sub(c.events - c.reoffered.len() - c.lost.len());
     let first_window_rooms: Vec<usize> = calls[..PROGRESS_WINDOW].iter().map(room_of).collect();
     println!("PROGRESS_STREAM first_window_room_for_owed={first_window_rooms:?}");
-    if first_window_rooms.iter().all(|r| *r > 0) {
+    // The uncapped board's premise, selected by the board and not by the
+    // measured room (audit 2526 finding 6): there P2's re-offer is paid in
+    // each call of the first window. On the capped board the progress
+    // window below judges it.
+    if BOARD.with(Cell::get) == BoardKind::Uncapped {
         assert!(
             calls[..PROGRESS_WINDOW]
                 .iter()
@@ -3106,11 +3174,14 @@ fn stream_beside_owed_work() -> Vec<String> {
             "premise: P2's re-offer was still owed in each call of the first window"
         );
     }
-    // Either way the re-offer was owed when the stream began:
-    // `owe_reoffer_and_losses` asserted the peer-up's re-offer partial.
+    // On both boards both debts were owed when the stream began.
     assert!(
         losses_owed_after(0) > 0,
         "premise: P1's reports were owed when the stream began"
+    );
+    assert!(
+        reoffers_owed_at_entry[0] > 0,
+        "premise: P2's re-offer was owed when the stream began"
     );
     let mut failing = Vec::new();
     let starved = (0..calls.len()).find(|&i| {
@@ -3121,6 +3192,18 @@ fn stream_beside_owed_work() -> Vec<String> {
     if let Some(i) = starved {
         failing.push(format!(
             "progress_d_stream:owed_losses window={PROGRESS_WINDOW} from_call={i}"
+        ));
+    }
+    // P2's re-offer, by the same window (audit 2526 finding 5): while a
+    // re-offer is owed at a call's entry, that call or the next
+    // `PROGRESS_WINDOW - 1` pay at least one.
+    let starved = (0..calls.len()).find(|&i| {
+        let end = (i + PROGRESS_WINDOW).min(calls.len());
+        reoffers_owed_at_entry[i] > 0 && calls[i..end].iter().all(|c| c.reoffered.is_empty())
+    });
+    if let Some(i) = starved {
+        failing.push(format!(
+            "progress_d_stream:owed_reoffers window={PROGRESS_WINDOW} from_call={i}"
         ));
     }
     failing
@@ -3158,37 +3241,39 @@ fn unit_tick(unit: Unit, k: usize) -> (SeqCall, usize) {
     };
     match unit {
         Unit::RebroadcastFresh | Unit::RebroadcastHeld => {
-            if unit == Unit::RebroadcastHeld {
-                // A primer takes LoRa's cap; its ladder retires before the
-                // measured announces come, well inside the holdoff.
-                let primer = feed_at_one_instant(&mut node, &clock, 1);
-                clock.advance(PATHFINDER_RW_MS);
-                drop(node.handle_timeout());
-                for _ in 0..40 {
-                    if !node
-                        .announce_table_entries()
-                        .iter()
-                        .any(|e| e.hash == primer[0])
-                    {
-                        break;
-                    }
-                    clock.advance(PATHFINDER_RW_MS);
-                    drop(node.handle_timeout());
-                }
-                assert!(
-                    !node
-                        .announce_table_entries()
-                        .iter()
-                        .any(|e| e.hash == primer[0]),
-                    "premise: the primer's ladder retired"
-                );
-            }
+            // What waits in LoRa's cap queue before the measured announces
+            // come, read on an identically primed node (reading it on the
+            // measured node would empty the queue it measures).
+            let queued_before = if unit == Unit::RebroadcastHeld {
+                prime_lora_holdoff(&mut node, &clock);
+                let (mut twin, twin_clock) = make_board();
+                prime_lora_holdoff(&mut twin, &twin_clock);
+                Some(twin.drop_announce_queues())
+            } else {
+                None
+            };
             let fed = feed_at_one_instant(&mut node, &clock, k);
             clock.advance(PATHFINDER_RW_MS);
             assert_rebroadcasts_due("unit cost", &node, &clock, &fed);
             tracker_reset();
             let tick = seq_call(|| node.handle_timeout());
             let paid = fed.iter().filter(|h| tick.others.contains(h)).count();
+            if let Some(before) = queued_before {
+                // Every unit held, none dropped: LoRa's queue of
+                // `max_queued_announces(8)` grew by exactly k. An announce
+                // that arrives at a full queue is dropped, which
+                // `lora_sends == 0` alone does not tell apart (audit 2526
+                // finding 1).
+                let after = node.drop_announce_queues();
+                println!("UNIT_HELD k={k} queued_before={before} queued_after={after}");
+                assert_eq!(
+                    after.saturating_sub(before),
+                    k,
+                    "premise k={k}: LoRa held {} of {k} units (queued {before} before, \
+                     {after} after), the rest were dropped",
+                    after.saturating_sub(before)
+                );
+            }
             (tick, paid)
         }
         Unit::Expiry => {
@@ -3249,13 +3334,61 @@ fn unit_tick(unit: Unit, k: usize) -> (SeqCall, usize) {
     }
 }
 
-/// The two sizes each unit is measured at; the slope between them is the
-/// cost of one unit, the call's fixed cost cancelled.
+/// The two sizes a relay rebroadcast is measured at on the capped board
+/// (audit 2526 findings 1 and 2): at most seven units fit beside the
+/// primer's retry in LoRa's queue of eight, and at 6 and 7 the four calls
+/// (13 and 15 events free, 12 and 14 held) need the same event-list
+/// capacity, so the slope is not a doubling of that list.
+const CAPPED_REBROADCAST_SIZES: (usize, usize) = (6, 7);
+
+/// The two sizes each unit is measured at on the board [`make_board`]
+/// builds; the slope between them is the cost of one unit, the call's
+/// fixed cost cancelled.
 fn unit_sizes(unit: Unit) -> (usize, usize) {
     match unit {
         Unit::OwedReoffer => (REOFFER_CHUNK / 2, REOFFER_CHUNK),
+        Unit::RebroadcastFresh | Unit::RebroadcastHeld
+            if BOARD.with(Cell::get) == BoardKind::Capped =>
+        {
+            CAPPED_REBROADCAST_SIZES
+        }
         _ => (OWED_CALL_EVENTS / 2, OWED_CALL_EVENTS),
     }
+}
+
+/// The capacity a `Vec` of `events` events grows to by pushing, from its
+/// first allocation of four: the event list a call needs.
+fn event_list_capacity(events: usize) -> usize {
+    events.next_power_of_two().max(4)
+}
+
+/// Prime LoRa's holdoff on the capped board: a primer takes LoRa's cap,
+/// its ladder retires before the measured announces come, well inside the
+/// holdoff. Its retry, about one ladder step after the first firing, then
+/// waits in LoRa's cap queue (audit 2526 finding 1), so one slot of the
+/// queue's eight is taken when the measured announces come.
+fn prime_lora_holdoff(node: &mut Board, clock: &StepClock) {
+    let primer = feed_at_one_instant(node, clock, 1);
+    clock.advance(PATHFINDER_RW_MS);
+    drop(node.handle_timeout());
+    for _ in 0..40 {
+        if !node
+            .announce_table_entries()
+            .iter()
+            .any(|e| e.hash == primer[0])
+        {
+            break;
+        }
+        clock.advance(PATHFINDER_RW_MS);
+        drop(node.handle_timeout());
+    }
+    assert!(
+        !node
+            .announce_table_entries()
+            .iter()
+            .any(|e| e.hash == primer[0]),
+        "premise: the primer's ladder retired"
+    );
 }
 
 /// Bytes and events of one unit: the slope between the two sizes.
@@ -3303,12 +3436,29 @@ fn print_unit_cost(board: &str, source: &str, case: &str, bytes: f64, events: f6
 /// the per-call cut costs in bytes and events, on both boards, as the slope
 /// between two sizes. On the capped board a relay rebroadcast has two
 /// cases: LoRa sends it in the call (the first of a call with LoRa's cap
-/// free), or LoRa holds it and only serial and BLE send. The held unit is
-/// the slope of calls where every unit is held; the sending unit is what a
-/// call with LoRa's cap free costs beyond the same call with every unit
-/// held, plus one held unit, at each size. Green by design: it asserts the
-/// premises (each call paid its units, the capped board's LoRa sent once in
-/// a free call and never in a held one), not a bound.
+/// free), or LoRa holds it in its cap queue and only serial and BLE send.
+///
+/// - `holds` is the slope between 6 and 7 units, each call made while a
+///   primer's holdoff runs on LoRa. The primer's retry already waits in
+///   LoRa's cap queue of `max_queued_announces(8)`, so at most seven units
+///   fit beside it; an announce that arrives at a full queue of 8 is
+///   dropped, not held, and `lora_sends == 0` alone would not tell the two
+///   apart. The premise is that the queue grew by exactly k, read on an
+///   identically primed twin before and on the measured node after.
+/// - `sends` is what a call with LoRa's cap free costs beyond the held call
+///   of the same size, plus one held unit, at 6 and at 7 units; both
+///   estimates are printed (`UNIT_SENDS`), the dearer is the `UNIT_COST`
+///   line.
+/// - At 6 and 7 the four calls emit 13 and 15 (free) and 12 and 14 (held)
+///   events, all within one event-list capacity of 16, which is asserted:
+///   no difference is the list's doubling (audit 2526 finding 2).
+/// - Every other source, and the rebroadcast on the uncapped board, is the
+///   slope between `OWED_CALL_EVENTS / 2` and `OWED_CALL_EVENTS` units (the
+///   owed re-offer: between `REOFFER_CHUNK / 2` and `REOFFER_CHUNK`).
+///
+/// Green by design: it asserts the premises (each call paid its units, the
+/// capped board's LoRa sent once in a free call and never in a held one and
+/// held every unit of a held call, one event-list capacity), not a bound.
 ///
 /// The M9 (`leviculum-esp/src/handheld.rs`) registers two interfaces,
 /// serial and BLE, and no cap, fewer than the nRF board's three, so no
@@ -3329,7 +3479,22 @@ fn unit_cost_of_each_source_on_both_boards() {
                         "premise k={k}: LoRa sends once in a free call and never in a held one"
                     );
                 }
-                // The sending unit at each size; the dearer one is printed.
+                // All four calls need the same event-list capacity, so no
+                // difference below is the list's growth (audit 2526
+                // finding 2).
+                let capacities: Vec<(usize, usize, usize)> = fresh_calls
+                    .iter()
+                    .chain(held_calls.iter())
+                    .map(|(k, c)| (*k, c.events, event_list_capacity(c.events)))
+                    .collect();
+                println!("UNIT_EVENT_LISTS board={board} (k, events, capacity)={capacities:?}");
+                assert!(
+                    capacities.iter().all(|c| c.2 == capacities[0].2),
+                    "premise: the free and the held calls need the same event-list \
+                     capacity: {capacities:?}"
+                );
+                // The sending unit at each size, both printed; the dearer
+                // one is the UNIT_COST line.
                 let sends: Vec<(f64, f64)> = fresh_calls
                     .iter()
                     .zip(held_calls.iter())
@@ -3498,4 +3663,57 @@ fn path_response_behind_a_backlog_leaves_in_one_call() {
     assert!(left, "the path response never left in {calls} calls");
     println!("PATH_RESPONSE_BEHIND_BACKLOG calls={calls} backlog={due}");
     assert_eq!(calls, 1, "the path response left after {calls} calls");
+}
+
+/// The held case of `unit_tick` at k = OWED_CALL_EVENTS: LoRa's cap queue
+/// must grow by every one of the k units. Same setup as `unit_tick`.
+// Order 2531: the body is audit 2526's text word for word. At k = 8 it
+// cannot hold: the primer's retry takes one slot of LoRa's queue of
+// `max_queued_announces(8)` (the firmware's figure), so seven units are
+// held and the eighth is dropped, which is the product's behaviour and the
+// order's own condition 1 ("at most 7 measured units fit beside it").
+// `unit_tick` therefore measures the held case at 6 and 7 with the exact-k
+// premise; this test pins the drop at 8 and turns red should the queue
+// ever hold the eighth.
+#[test]
+#[should_panic(expected = "LoRa held 7 of 8 units, the rest were dropped")]
+fn audit_held_units_are_all_held_by_lora() {
+    let _instrument = take_instrument();
+    let primed = || {
+        let (mut node, clock) = on_board(BoardKind::Capped, make_board);
+        let primer = feed_at_one_instant(&mut node, &clock, 1);
+        clock.advance(PATHFINDER_RW_MS);
+        drop(node.handle_timeout());
+        for _ in 0..40 {
+            if !node
+                .announce_table_entries()
+                .iter()
+                .any(|e| e.hash == primer[0])
+            {
+                break;
+            }
+            clock.advance(PATHFINDER_RW_MS);
+            drop(node.handle_timeout());
+        }
+        (node, clock)
+    };
+    // What waits on LoRa before the measured announces come.
+    let (mut before_node, _) = primed();
+    let before = before_node.drop_announce_queues();
+
+    let k = OWED_CALL_EVENTS;
+    let (mut node, clock) = primed();
+    let fed = feed_at_one_instant(&mut node, &clock, k);
+    clock.advance(PATHFINDER_RW_MS);
+    assert_rebroadcasts_due("audit held", &node, &clock, &fed);
+    let tick = seq_call(|| node.handle_timeout());
+    assert_eq!(tick.lora_sends, 0, "premise: LoRa sends none of them");
+    let after = node.drop_announce_queues();
+    println!("AUDIT_HELD k={k} queued_before={before} queued_after={after}");
+    assert_eq!(
+        after - before,
+        k,
+        "LoRa held {} of {k} units, the rest were dropped",
+        after - before
+    );
 }
