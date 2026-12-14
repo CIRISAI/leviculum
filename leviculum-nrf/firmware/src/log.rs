@@ -421,6 +421,15 @@ pub fn open_runtime_drain() {
     }
 }
 
+impl LogRing {
+    /// How many bytes wait for the reader. A binary that resets itself
+    /// (the LFRC reset probe, #359) waits for zero, so its last line leaves.
+    pub fn pending(&self) -> usize {
+        let wp = self.write_pos.load(Ordering::Acquire);
+        wp.wrapping_sub(self.read_pos.load(Ordering::Acquire))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -472,10 +472,10 @@ fn gap_device_name_cfg() -> raw::ble_gap_cfg_device_name_t {
     }
 }
 
-/// The LF clock configuration. Synthesized LF from the HF crystal;
-/// matches Heltec/RAK/Adafruit factory bootloaders' expectation. RAK4631
-/// and T114 have no dedicated 32.768 kHz LF crystal.
-const CLOCK_CFG: raw::nrf_clock_lf_cfg_t = raw::nrf_clock_lf_cfg_t {
+/// The LF clock configuration: the internal RC oscillator, calibrated by the SoftDevice
+/// against the HF crystal (RAK4631 and T114 have no 32.768 kHz LF crystal). Public for
+/// the LFRC reset probe (#359), which enables the SoftDevice with this same value.
+pub const CLOCK_CFG: raw::nrf_clock_lf_cfg_t = raw::nrf_clock_lf_cfg_t {
     source: raw::NRF_CLOCK_LF_SRC_RC as u8,
     rc_ctiv: 16,
     rc_temp_ctiv: 2,
