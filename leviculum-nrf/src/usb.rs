@@ -103,7 +103,7 @@ const FICR_DEVICEID1_OFFSET: u32 = 0x064;
 
 /// Read the nRF52840 factory-programmed unique device ID from FICR registers
 /// and format as a 16-character uppercase hex string (static lifetime).
-fn serial_number() -> &'static str {
+pub fn serial_number() -> &'static str {
     static SERIAL: StaticCell<[u8; 16]> = StaticCell::new();
     // SAFETY: FICR registers are read-only factory-programmed values, always safe to read
     let id0 =
