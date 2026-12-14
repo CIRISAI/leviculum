@@ -410,9 +410,9 @@ nrf-shellcheck:
 # asserted not to fire.
 #
 # scripts/test-rig-cell.sh joins it for the single-cell bench runner, which
-# brings the same boards' readers back after its cell: a board whose link is
-# late must be waited for and one that never returns must be named, and the
-# runner it replaced skipped both silently.
+# hands the boards back through rig-readers and starts no reader itself: a
+# late link is waited for before `rig-readers start`, one that never returns
+# is named, and the readers inherit none of its locks.
 [doc('Drive the debug-port witness and device watchdog without a rig')]
 hw-witness:
     bash scripts/test-debug-witness.sh
