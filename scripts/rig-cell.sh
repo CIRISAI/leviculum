@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # rig-cell.sh <cell> [cell...] — run single hardware cells on the bench with
-# the discipline of the full tier-3 runner: the bench lock, the standing debug
-# readers stopped for the run and brought back after it, the pinned periculum
-# snapshot as executor, the rig worktree as the tree under test, and the
-# airtime lock waived (the bench is a shielded room; a cell that is ABOUT duty
-# is run by other means).
+# the discipline of the full tier-3 runner: the bench lock, the boards' debug
+# readers handed over to the cell and back through the one reader system
+# (rig-readers), the pinned periculum snapshot as executor, the rig worktree
+# as the tree under test, and the airtime lock waived (the bench is a shielded
+# room; a cell that is ABOUT duty is run by other means).
 #
 # It replaces a reviewer helper that lived in the bench directory and knew its
 # host by literal paths and its boards by three literal serials. Here every
@@ -15,6 +15,7 @@
 #   LEV_RIG_RUN               bench directory [$HOME/rig-run]
 #   LEV_RIG_TOML              board inventory [$LEV_RIG_RUN/rig.toml]
 #   LEV_RIG_PROOF             proved firmware sha file [$LEV_RIG_RUN/proof/lnode]
+#   LEV_RIG_READERS           the reader system [$LEV_RIG_RUN/rig-readers]
 #   PERICULUM_REFERENCE_ROOT  periculum checkout with the reference submodules
 #                             [$HOME/coding/periculum]
 #   PERICULUM_REGISTER_REF    known-reds register
@@ -29,37 +30,42 @@
 #   LEV_RIG_STATE             bench lock directory
 #                             [${XDG_STATE_HOME:-$HOME/.local/state}/leviculum-ci]
 #   LEV_RIG_BY_ID             serial by-id directory [/dev/serial/by-id]
-#   LEV_RIG_READER            reader program [scripts/debug-witness-reader.py]
-#   LEV_RIG_READER_WAIT       seconds to wait for a board's link after the run [30]
 #
 # THE READERS
 #
-# Every `firmware = "lnode"` device in rig.toml gets one reader on its if00
-# debug port, found by serial alone (`usb-*_<serial>-if00`: the product part
-# of the name differs per board, the serial does not). The reader is
-# scripts/debug-witness-reader.py with --attach-now: it attaches at once,
-# timestamps every line, and re-attaches across every reset. Its default mode
-# waits for a vanish before attaching, which is right during a run and would
-# record nothing between runs. Logs go to $LEV_RIG_RUN/readers/<board>.log.
+# Every `firmware = "lnode"` device in rig.toml has one standing reader on its
+# if00 debug port, found by serial alone (`usb-*_<serial>-if00`: the product
+# part of the name differs per board, the serial does not). The readers are
+# not this script's: rig-readers (LV-1421; it lives on the bench, outside the
+# tree) starts and stops them, and nothing else does. rig-cell
 #
-# The cell resets every board it binds, so right after the run a board's link
-# is often missing for a few seconds. readers_back waits for it, per board, and
-# says either way; a board that is not back is named, never skipped silently.
+#   1. refuses the cell if rig-readers is missing, or if a board's by-id link
+#      does not resolve to a ttyACM/ttyUSB character device;
+#   2. takes the bench lock and calls `rig-readers stop --by rig-cell <pid>`,
+#      and refuses the cell if that fails;
+#   3. looks for any process still holding a debug port, names each with pid
+#      and command line, and refuses the cell if there is one;
+#   4. runs the cells;
+#   5. on every exit after the bench lock, an abort by SIGTERM, SIGINT or
+#      SIGHUP included, ends the cell's executor if it still runs and calls
+#      `rig-readers start`.
+#
+# rig-cell signals no process except the executor it started itself. Until
+# 2026-12-09 it started its own readers and, before a cell, sent SIGTERM to
+# every pid `lsof -t` named for a debug link; a test link to /dev/null made
+# that a SIGTERM to every process holding /dev/null (LV-1483). Now a holder
+# is only named, and only on a link that step 1 has proved to be a port.
 
 set -uo pipefail
-
-RIG_CELL_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 LEV_RIG_RUN="${LEV_RIG_RUN:-$HOME/rig-run}"
 LEV_RIG_TOML="${LEV_RIG_TOML:-$LEV_RIG_RUN/rig.toml}"
 LEV_RIG_PROOF="${LEV_RIG_PROOF:-$LEV_RIG_RUN/proof/lnode}"
+LEV_RIG_READERS="${LEV_RIG_READERS:-$LEV_RIG_RUN/rig-readers}"
 LEV_RIG_LOG_DIR="${LEV_RIG_LOG_DIR:-$HOME/ci}"
 LEV_RIG_RUNLOG="${LEV_RIG_RUNLOG:-$LEV_RIG_LOG_DIR/rig-cell.log}"
 LEV_RIG_STATE="${LEV_RIG_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/leviculum-ci}"
 LEV_RIG_BY_ID="${LEV_RIG_BY_ID:-/dev/serial/by-id}"
-LEV_RIG_READER="${LEV_RIG_READER:-$RIG_CELL_REPO/scripts/debug-witness-reader.py}"
-LEV_RIG_READER_WAIT="${LEV_RIG_READER_WAIT:-30}"
-RIG_READERS_DIR="$LEV_RIG_RUN/readers"
 
 say() {
     local line
@@ -95,102 +101,95 @@ rig_debug_link() {
     return 1
 }
 
-rig_reader_pidfile() { printf '%s/%s.pid' "$RIG_READERS_DIR" "$1"; }
-
-# True if this board's reader from an earlier start is still alive.
-# Args: $1 = board
-rig_reader_alive() {
-    local pid
-    pid="$(cat "$(rig_reader_pidfile "$1")" 2>/dev/null)" || return 1
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+# Every LNode's debug link that is present, as `<board>\t<link>`.
+rig_present_links() {
+    local board serial link
+    while IFS=$'\t' read -r board serial; do
+        [ -n "$board" ] || continue
+        link="$(rig_debug_link "$serial")" || continue
+        printf '%s\t%s\n' "$board" "$link"
+    done < <(rig_lnode_boards)
 }
 
-# Close every open fd above 2 in the calling (sub)shell. For a child that
-# outlives its caller, before it execs: whatever the caller holds open, a flock
-# above all, would otherwise be held by the child for as long as it runs. Not
-# only our own bench lock on fd 7: rig-cell is run from tools that hold their
-# own locks on other fds, and on 2026-11-08 a reader kept erase.sh's fd 9 lock
-# for 42 minutes, so lander and cadence read the rig as held. Closing a list
-# of known fds would miss the next caller's; this closes whatever is there.
-rig_close_inherited_fds() {
-    local fd n
-    for fd in /proc/self/fd/*; do
-        n="${fd##*/}"
-        [[ "$n" =~ ^[0-9]+$ ]] || continue
-        [ "$n" -gt 2 ] || continue
-        { eval "exec $n>&-"; } 2>/dev/null
+# True if <path> is a character device. The one predicate the fixture test
+# replaces: its ports are regular files in its own directory.
+# Args: $1 = path
+rig_is_chardev() { [ -c "$1" ]; }
+
+# A debug link is a port only if it resolves to a character device named
+# ttyACM<n> or ttyUSB<n>. Says why not. Opens and signals nothing.
+# Args: $1 = board, $2 = link
+rig_port_ok() {
+    local target name
+    target="$(readlink -f -- "$2")"
+    name="${target##*/}"
+    if [[ "$name" =~ ^tty(ACM|USB)[0-9]+$ ]] && rig_is_chardev "$target"; then
+        return 0
+    fi
+    say "STOP: $1 link $2 -> ${target:-?} is not a ttyACM/ttyUSB character device"
+    return 1
+}
+
+# Every process holding <path> open, as `<pid>\t<command line>`.
+# Args: $1 = path
+rig_port_holders() {
+    local pid
+    for pid in $(lsof -w -t -- "$1" 2>/dev/null | sort -un); do
+        printf '%s\t%s\n' "$pid" "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
     done
 }
 
-# Start one reader, detached from this shell so it outlives the run.
-# Args: $1 = board, $2 = serial, $3 = link
-rig_reader_start() {
-    local board="$1" serial="$2" link="$3"
-    # The subshell closes every inherited fd above 2 (rig_close_inherited_fds)
-    # and then execs, so $! is the reader's own pid. --capture is a year: the
-    # reader's default window is 90 s, sized for one post-mortem, and a standing
-    # reader that went deaf 90 s after the cell would record nothing until the
-    # next reset.
-    (
-        rig_close_inherited_fds
-        exec setsid python3 "$LEV_RIG_READER" --port "$link" \
-            --out "$RIG_READERS_DIR/$board.log" --label "$board/$serial" \
-            --attach-now --capture 31536000
-    ) </dev/null >>"$RIG_READERS_DIR/$board.err" 2>&1 &
-    printf '%s\n' "$!" >"$(rig_reader_pidfile "$board")"
+# Before the bench is taken: rig-readers is there, and every present debug
+# link is a port. Says why not.
+rig_preflight() {
+    local board link bad=0
+    if [ ! -x "$LEV_RIG_READERS" ]; then
+        say "STOP: rig-readers missing: $LEV_RIG_READERS (set LEV_RIG_READERS)"
+        return 1
+    fi
+    while IFS=$'\t' read -r board link; do
+        rig_port_ok "$board" "$link" || bad=1
+    done < <(rig_present_links)
+    return "$bad"
 }
 
-# Bring every board's reader back. Idempotent: a live reader is left alone.
-readers_back() {
-    local board serial link waited
-    mkdir -p "$RIG_READERS_DIR"
-    while IFS=$'\t' read -r board serial; do
-        [ -n "$board" ] || continue
-        if rig_reader_alive "$board"; then
-            say "reader $board still running"
-            continue
-        fi
-        waited=0
-        while ! link="$(rig_debug_link "$serial")"; do
-            if [ "$waited" -ge "$LEV_RIG_READER_WAIT" ]; then
-                link=""
-                break
-            fi
-            sleep 1
-            waited=$((waited + 1))
-        done
-        if [ -z "$link" ]; then
-            say "reader $board NOT back: link missing after $waited s"
-            continue
-        fi
-        rig_reader_start "$board" "$serial" "$link"
-        say "reader $board back after $waited s"
-    done < <(rig_lnode_boards)
+# After `rig-readers stop`: no process may hold a debug port. Names every
+# holder with pid and command line; signals none.
+rig_ports_free() {
+    local board link pid cmd busy=0
+    while IFS=$'\t' read -r board link; do
+        while IFS=$'\t' read -r pid cmd; do
+            [ -n "$pid" ] || continue
+            say "STOP: $board port $link held by pid $pid: $cmd"
+            busy=1
+        done < <(rig_port_holders "$link")
+    done < <(rig_present_links)
+    return "$busy"
 }
 
-# Stop every board's reader, and anything else holding a board's debug port:
-# the cell needs the ports, and with the bench lock held nothing else may.
-readers_stop() {
-    local board serial pid link i holders
-    while IFS=$'\t' read -r board serial; do
-        [ -n "$board" ] || continue
-        if rig_reader_alive "$board"; then
-            pid="$(cat "$(rig_reader_pidfile "$board")")"
-            kill -TERM "$pid" 2>/dev/null
-            for ((i = 0; i < 50; i++)); do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 0.1
-            done
-        fi
-        rm -f "$(rig_reader_pidfile "$board")"
-        link="$(rig_debug_link "$serial")" || continue
-        holders="$(lsof -t "$link" 2>/dev/null | tr '\n' ' ')"
-        for pid in $holders; do
-            say "stopping pid $pid holding $board: $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
-            kill -TERM "$pid" 2>/dev/null
+# The executor of the running cell: the one process rig-cell may signal.
+RIG_CELL_PID=""
+
+# The EXIT trap once the bench is ours: end the cell's executor if it still
+# runs, then hand the boards back to rig-readers.
+rig_cell_exit() {
+    local i out rc
+    if [ -n "$RIG_CELL_PID" ] && kill -0 "$RIG_CELL_PID" 2>/dev/null; then
+        say "ending the cell's executor pid $RIG_CELL_PID"
+        kill -TERM "$RIG_CELL_PID" 2>/dev/null
+        for ((i = 0; i < 100; i++)); do
+            kill -0 "$RIG_CELL_PID" 2>/dev/null || break
+            sleep 0.1
         done
-    done < <(rig_lnode_boards)
-    say "readers stopped"
+    fi
+    out="$("$LEV_RIG_READERS" start 2>&1)"
+    rc=$?
+    [ -n "$out" ] && say "rig-readers start: $out"
+    if [ "$rc" -eq 0 ]; then
+        say "readers started"
+    else
+        say "readers NOT all back: rig-readers start rc=$rc"
+    fi
 }
 
 rig_cell_main() {
@@ -203,7 +202,7 @@ rig_cell_main() {
     export PERICULUM_REGISTER_REF="${PERICULUM_REGISTER_REF:-$PERICULUM_REFERENCE_ROOT/hardware/KNOWN-REDS.toml}"
     export PERICULUM_LEVICULUM_ROOT="${PERICULUM_LEVICULUM_ROOT:-$HOME/coding/libreticulum-rig}"
     unset CARGO_TARGET_DIR
-    local psha snap sha cell log rc worst=0
+    local psha snap sha cell log rc out worst=0
     psha="${LEV_RIG_PERICULUM_SHA:-$(git -C "$PERICULUM_REFERENCE_ROOT" rev-parse --short origin/master)}"
     snap="${LEV_RIG_SNAPSHOT:-$LEV_RIG_RUN/snap-periculum-$psha}"
     sha="$(tr -dc 0-9a-f <"$LEV_RIG_PROOF" 2>/dev/null)"
@@ -215,6 +214,7 @@ rig_cell_main() {
         say "STOP: cannot read the boards from $LEV_RIG_TOML"
         return 1
     fi
+    rig_preflight || return 1
     mkdir -p "$LEV_RIG_STATE" "$LEV_RIG_LOG_DIR"
     exec 7>"$LEV_RIG_STATE/bench.lock"
     if ! flock -n 7; then
@@ -222,15 +222,34 @@ rig_cell_main() {
         return 1
     fi
     # Only once the bench is ours: a refused run must not restart readers
-    # that the holder of the bench stopped for its own run.
-    trap readers_back EXIT
-    readers_stop
+    # that the holder of the bench stopped for its own run. A signal becomes
+    # an exit, so that the EXIT trap runs; the cell runs in the background and
+    # is waited for, so that a signal is taken at once, not after the cell.
+    trap rig_cell_exit EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    out="$("$LEV_RIG_READERS" stop --by rig-cell "$$" 2>&1)"
+    rc=$?
+    [ -n "$out" ] && say "rig-readers stop: $out"
+    if [ "$rc" -ne 0 ]; then
+        say "STOP: rig-readers stop rc=$rc; the cell does not run"
+        return 1
+    fi
+    say "readers stopped"
+    if ! rig_ports_free; then
+        say "STOP: a debug port is held; the cell does not run"
+        return 1
+    fi
     for cell in "$@"; do
         log="$LEV_RIG_LOG_DIR/hw-cell-$cell-${sha:-unproved}-$(date -u +%H%M%S).log"
         say "cell=$cell firmware=${sha:-unproved} executor=periculum@$psha log=$log"
-        (cd "$snap" && ./periculum-bin run --no-duty-wait-even-when-required \
-            "$snap/hardware/$cell.toml") >"$log" 2>&1
+        (cd "$snap" && exec ./periculum-bin run --no-duty-wait-even-when-required \
+            "$snap/hardware/$cell.toml") </dev/null >"$log" 2>&1 &
+        RIG_CELL_PID=$!
+        wait "$RIG_CELL_PID"
         rc=$?
+        RIG_CELL_PID=""
         [ "$rc" -ne 0 ] && worst=$rc
         say "rc=$rc $(grep -hoE 'VERDICT [a-z0-9_]+ [A-Z_]+.*' "$log" | tail -1 | cut -c1-300)"
     done
