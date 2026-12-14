@@ -350,7 +350,7 @@ nrf-shellcheck:
         scripts/lnode-bootloader.sh \
         scripts/debug-witness.sh scripts/test-debug-witness.sh \
         scripts/rig-cell.sh scripts/test-rig-cell.sh \
-        scripts/device-watchdog.sh scripts/test-device-watchdog.sh \
+        scripts/device-watchdog.sh scripts/test-device-watchdog.sh scripts/test-lfrc-probe-source.sh \
         scripts/run-tier3-hw.sh scripts/tier3-hw-selftest.sh \
         scripts/run-tier2.sh scripts/run-tier3.sh \
         scripts/lock-contention.sh scripts/test-lock-contention.sh \
@@ -417,7 +417,7 @@ nrf-shellcheck:
 hw-witness:
     bash scripts/test-debug-witness.sh
     bash scripts/test-rig-cell.sh
-    bash scripts/test-device-watchdog.sh
+    bash scripts/test-device-watchdog.sh && bash scripts/test-lfrc-probe-source.sh
     bash scripts/tier3-hw-selftest.sh
 
 # Run the checked-in cargo-fuzz targets over the parsers that eat untrusted
@@ -3487,3 +3487,12 @@ nessa-check-selftest script="scripts/nessa-render.py":
     run "$scratch/bin"
     [ "$status" -ne 0 ] || fail "a source moved since the last render passed without resvg"
     echo "nessa-check-selftest: ok, without resvg the untouched copy passes in the sha256-list mode, a tampered head-256.png fails without resvg $withresvg, and a moved source fails"
+
+# A measurement instrument for #359, not firmware: one T114, by port, gets
+# the LFRC reset probe (leviculum-nrf/src/bin/lfrc-reset-probe.rs, whose
+# header names its commands and lines). In no bundle and no nightly. It
+# keeps the firmware's USB ports and 1200-baud touch, so the runner confirms
+# it as usual and `just flash-one <port>` puts the firmware back.
+[doc('Measurement tool: one T114 resets during LFRC calibration (#359)')]
+flash-t114-lfrc-reset-probe PORT:
+    LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh lfrc-reset-probe bsp-t114
