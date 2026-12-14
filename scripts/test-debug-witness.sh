@@ -375,9 +375,8 @@ check_contains "...and it says so in the file" "witness stopped" "$(cat "$WLOG")
 
 # --- 3. --attach-now: the standing reader between runs ----------------------
 #
-# A standing reader between runs (scripts/rig-cell.sh started one per board
-# after its cell until 2026-12-09; rig-readers owns them since) sees a port
-# that no scenario owns and that is not going to vanish. A reader that waited
+# scripts/rig-cell.sh restarts the bench's readers after its cell, when no
+# scenario owns the port and nothing is going to vanish. A reader that waited
 # for a vanish there would record nothing until the board's next reset.
 SLOG="$WORK/standing.log"
 PATH="$WORK/bin:$PATH" python3 "$READER" \

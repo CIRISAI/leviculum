@@ -67,10 +67,8 @@ Usage:
 
 --attach-now makes it a standing reader for the time BETWEEN runs: it
 attaches at once to a port that is there, and after that behaves as above,
-re-attaching across every reset. No script in this tree starts it that way
-any more: until 2026-12-09 scripts/rig-cell.sh did after its cell, and since
-then the bench's standing readers belong to rig-readers (LV-1421), which
-runs its own reader.
+re-attaching across every reset. scripts/rig-cell.sh starts it that way after
+its cell, when periculum no longer owns the port.
 
 Runs until SIGTERM/SIGINT. Exits 0. Never exits because a port went away:
 that is the event, not an error.
@@ -372,7 +370,8 @@ def main(argv=None):
         "--attach-now",
         action="store_true",
         help="attach at start if the port is there, not only after a vanish; "
-        "for a standing reader between runs, never during a scenario",
+        "for a standing reader between runs (scripts/rig-cell.sh), never "
+        "during a scenario",
     )
     args = parser.parse_args(argv)
 
