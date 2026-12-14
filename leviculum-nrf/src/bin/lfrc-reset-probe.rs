@@ -29,13 +29,10 @@
 //! 3. With the SoftDevice disabled, the clocks by hand: start the HFXO
 //!    (the calibration's reference, see below) and the LFCLK from the RC
 //!    oscillator, `stage=clocks`. Then USB comes up, and the board waits
-//!    for a go byte on the debug CDC: [`GO_PIN_A`] (0x01) or [`GO_PIN_B`]
-//!    (0x02) pins the arm (kept across resets), [`GO_UNPIN`] (0x05) unpins
-//!    it; each is also the go. They are control bytes the probe never
-//!    prints, so a host tty that echoes the probe's own output back (a
-//!    reader that has not set its port raw yet) cannot start a reset, and
-//!    neither can a flash runner's read-back, which sends `b`. Without a go
-//!    byte the board never resets.
+//!    for a go byte on the debug CDC: `A` or `B` pins the arm (kept across
+//!    resets), `U` unpins it; each is also the go. Without one the board
+//!    never resets, so a flash runner's read-back or a host that is not
+//!    the driver cannot cycle it.
 //!    - Arm A, the trigger: `stage=reset arm=A`, flushed, then interrupts
 //!      off, `TASKS_CAL`, and `sys_reset` at once, before `EVENTS_DONE`.
 //!    - Arm B, the control: `TASKS_CAL`, wait for `EVENTS_DONE` (bounded,
@@ -226,15 +223,7 @@ const HFXO_LIMIT_US: u32 = 50_000;
 const LFCLK_LIMIT_US: u32 = 50_000;
 const CAL_LIMIT_US: u32 = 1_000_000;
 
-/// The go bytes, the same as `scripts/lfrc-reset-probe.sh` sends: pin arm
-/// A, pin arm B, unpin. Control bytes, so that no line the probe prints
-/// can carry one (`scripts/test-lfrc-reset-probe.sh` checks this source
-/// for it).
-const GO_PIN_A: u8 = 0x01;
-const GO_PIN_B: u8 = 0x02;
-const GO_UNPIN: u8 = 0x05;
-
-/// The go byte last received: 0 none yet, else one of the three above.
+/// The go byte last received: 0 none yet, else `A`, `B` or `U`.
 static GO: AtomicU8 = AtomicU8::new(0);
 /// Flush handshake: the main task asks for generation N, the writer
 /// reports the last generation whose pass drained the ring to empty.
@@ -522,10 +511,10 @@ async fn writer_task(mut cdc: cdc_acm::Sender<'static, UsbDriver>) {
     }
 }
 
-/// The go byte: [`GO_PIN_A`] or [`GO_PIN_B`] pins the arm in the retained
-/// record, [`GO_UNPIN`] unpins it; any of the three lets the probe go on to
-/// step 3. `b` prints the build stamp again, as the firmware's debug port
-/// does, for the flash runner's read-back.
+/// The go byte: `A` or `B` pins the arm in the retained record, `U`
+/// unpins it; any of the three lets the probe go on to step 3. `b` prints
+/// the build stamp again, as the firmware's debug port does, for the flash
+/// runner's read-back.
 #[embassy_executor::task]
 async fn reader_task(mut cdc: cdc_acm::Receiver<'static, UsbDriver>) {
     let mut buf = [0u8; 64];
@@ -534,9 +523,8 @@ async fn reader_task(mut cdc: cdc_acm::Receiver<'static, UsbDriver>) {
         while let Ok(n) = cdc.read_packet(&mut buf).await {
             for &b in &buf[..n] {
                 let pin = match b {
-                    GO_PIN_A => u32::from(b'A'),
-                    GO_PIN_B => u32::from(b'B'),
-                    GO_UNPIN => 0,
+                    b'A' | b'B' => u32::from(b),
+                    b'U' => 0,
                     b'b' => {
                         log_critical!("[FW_BUILD] {}", leviculum_nrf::FW_BUILD_STAMP);
                         continue;

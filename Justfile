@@ -3496,8 +3496,7 @@ nessa-check-selftest script="scripts/nessa-render.py":
 # the 1200-baud touch, so `just flash-one <port>` puts the firmware back.
 # The host half's stub test, scripts/test-lfrc-reset-probe.sh, runs in
 # `hw-witness`: its verdicts on recorded debug-port sessions, a hang after
-# a trigger reset among them, and its live path against a fake board on a
-# pty (python3), without the board.
+# a trigger reset among them, without the board.
 [doc('Measurement tool: one T114 resets during LFRC calibration (#359)')]
 flash-t114-lfrc-reset-probe PORT:
     LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh lfrc-reset-probe bsp-t114
