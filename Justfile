@@ -350,7 +350,7 @@ nrf-shellcheck:
         scripts/lnode-bootloader.sh \
         scripts/debug-witness.sh scripts/test-debug-witness.sh \
         scripts/rig-cell.sh scripts/test-rig-cell.sh \
-        scripts/device-watchdog.sh scripts/test-device-watchdog.sh \
+        scripts/device-watchdog.sh scripts/test-device-watchdog.sh scripts/lfrc-reset-probe.sh scripts/test-lfrc-reset-probe.sh \
         scripts/run-tier3-hw.sh scripts/tier3-hw-selftest.sh \
         scripts/run-tier2.sh scripts/run-tier3.sh \
         scripts/lock-contention.sh scripts/test-lock-contention.sh \
@@ -417,7 +417,7 @@ nrf-shellcheck:
 hw-witness:
     bash scripts/test-debug-witness.sh
     bash scripts/test-rig-cell.sh
-    bash scripts/test-device-watchdog.sh
+    bash scripts/test-device-watchdog.sh && bash scripts/test-lfrc-reset-probe.sh
     bash scripts/tier3-hw-selftest.sh
 
 # Run the checked-in cargo-fuzz targets over the parsers that eat untrusted
@@ -3487,3 +3487,16 @@ nessa-check-selftest script="scripts/nessa-render.py":
     run "$scratch/bin"
     [ "$status" -ne 0 ] || fail "a source moved since the last render passed without resvg"
     echo "nessa-check-selftest: ok, without resvg the untouched copy passes in the sha256-list mode, a tampered head-256.png fails without resvg $withresvg, and a moved source fails"
+
+# A measurement instrument for #359, not firmware. Every boot it runs the
+# firmware's SoftDevice probe, then waits for scripts/lfrc-reset-probe.sh and
+# resets itself during an LFRC calibration (arm A) or after one (arm B);
+# `leviculum-nrf/src/bin/lfrc-reset-probe.rs` says what it prints. One board
+# by port, never every attached T114; in no bundle and no nightly. It keeps
+# the 1200-baud touch, so `just flash-one <port>` puts the firmware back.
+# The host half's stub test, scripts/test-lfrc-reset-probe.sh, runs in
+# `hw-witness`: its verdicts on recorded debug-port sessions, a hang after
+# a trigger reset among them, without the board.
+[doc('Measurement tool: one T114 resets during LFRC calibration (#359)')]
+flash-t114-lfrc-reset-probe PORT:
+    LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh lfrc-reset-probe bsp-t114
