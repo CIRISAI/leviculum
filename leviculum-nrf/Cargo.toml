@@ -522,15 +522,6 @@ required-features = ["bsp-t1000e"]
 name = "sd-ram-probe"
 path = "src/bin/sd-ram-probe.rs"
 
-# Measurement instrument, not firmware (#359): resets the board during an
-# LFRC calibration (arm A) or after it (arm B) and shows whether the next
-# boot's SoftDevice probe hangs. Its own USB device, driven by
-# scripts/lfrc-reset-probe.sh. Flashed only by
-# `just flash-t114-lfrc-reset-probe <port>`; in no bundle.
-[[bin]]
-name = "lfrc-reset-probe"
-path = "src/bin/lfrc-reset-probe.rs"
-
 # Measurement instrument, not firmware, and a destructive one: ERASES the
 # whole external flash of a SolarNode, programs two patterns over it, reads
 # them back and leaves the part erased (OTA stage 2). Flashed only by

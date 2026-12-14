@@ -507,7 +507,7 @@ impl LinkTable {
     }
 
     /// Whether an outgoing slot is free, the scan path's and the dial
-    /// pump's gate (`leviculum-std/src/interfaces/ble/mod.rs#BleTask::handle_event`, `leviculum-std/src/interfaces/ble/mod.rs#BleTask::pump_dials`).
+    /// pump's gate (`ble/mod.rs:1152`, `:867`).
     ///
     /// Half of what was one occupancy predicate before #432. It reads
     /// the CENTRAL links only, so a node with a lively GATT server
@@ -5649,8 +5649,8 @@ mod tests {
     }
 
     /// One dial in the room, gated exactly as the driver gates it: the
-    /// dialler needs an outgoing slot (`may_dial`, `leviculum-std/src/interfaces/ble/mod.rs#BleTask::handle_event` and
-    /// the pump `leviculum-std/src/interfaces/ble/mod.rs#BleTask::pump_dials`) and the target must be on the air
+    /// dialler needs an outgoing slot (`may_dial`, `ble/mod.rs:1152` and
+    /// the pump at `:856`) and the target must be on the air
     /// (`should_advertise` — a dark peer sends no connectable PDU, so a
     /// dial at it can only run out `bluez.rs`'s 20 s setup budget).
     /// A landed dial is admitted on both sides, which is where the role
