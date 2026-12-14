@@ -389,16 +389,13 @@ async fn flush() {
     Timer::after_millis(50).await;
 }
 
-// --- USB: the firmware's two CDC-ACMs --------------------------------------
+// --- USB: one CDC-ACM, the debug port ------------------------------------
 //
 // The probe's own, because the firmware's `usb::init` reads the debug port
 // for its four fixed commands and nothing else, and the probe needs the go
-// byte. Same VID/PID, strings and serial as the firmware, and the same two
-// CDCs as `usb::init`: the debug port at interfaces 00+01, so it keeps its
-// by-id name (`…-if00`), and a second one at 02+03, which carries nothing
-// here but is the port the flash runner waits for after a copy and touches
-// at 1200 baud (`tools/uf2-runner.sh`, `find_all_t114_transport_ports`).
-// The touch stays, so `just flash-one` brings the firmware back.
+// byte. Same VID/PID, strings and serial as the firmware, and one CDC at
+// interfaces 00+01, so the debug port keeps its by-id name (`…-if00`); the
+// 1200-baud touch stays, so `just flash-one` brings the firmware back.
 //
 // `usb::serial_number` and `ble::CLOCK_CFG` are public for this binary
 // alone, so it carries the firmware's own serial and clock config and not
@@ -412,7 +409,6 @@ static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
 static MSOS_DESC: StaticCell<[u8; 0]> = StaticCell::new();
 static CONTROL_BUF: StaticCell<[u8; 128]> = StaticCell::new();
 static CDC_STATE: StaticCell<State<'static>> = StaticCell::new();
-static CDC2_STATE: StaticCell<State<'static>> = StaticCell::new();
 static TOUCH: StaticCell<Touch> = StaticCell::new();
 
 fn usb_init(
@@ -437,23 +433,11 @@ fn usb_init(
     );
     builder.handler(TOUCH.init(Touch));
     let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64);
-    let cdc2 = CdcAcmClass::new(&mut builder, CDC2_STATE.init(State::new()), 64);
     let usb = builder.build();
     let (tx, rx) = cdc.split();
     spawner.must_spawn(usb_task(usb));
     spawner.must_spawn(writer_task(tx));
     spawner.must_spawn(reader_task(rx));
-    spawner.must_spawn(sink_task(cdc2));
-}
-
-/// The second CDC: whatever a host writes there is read and dropped.
-#[embassy_executor::task]
-async fn sink_task(mut cdc: CdcAcmClass<'static, UsbDriver>) {
-    let mut buf = [0u8; 64];
-    loop {
-        cdc.wait_connection().await;
-        while cdc.read_packet(&mut buf).await.is_ok() {}
-    }
 }
 
 /// The 1200-baud touch into the UF2 bootloader, as in the firmware's
@@ -512,9 +496,7 @@ async fn writer_task(mut cdc: cdc_acm::Sender<'static, UsbDriver>) {
 }
 
 /// The go byte: `A` or `B` pins the arm in the retained record, `U`
-/// unpins it; any of the three lets the probe go on to step 3. `b` prints
-/// the build stamp again, as the firmware's debug port does, for the flash
-/// runner's read-back.
+/// unpins it; any of the three lets the probe go on to step 3.
 #[embassy_executor::task]
 async fn reader_task(mut cdc: cdc_acm::Receiver<'static, UsbDriver>) {
     let mut buf = [0u8; 64];
@@ -525,10 +507,6 @@ async fn reader_task(mut cdc: cdc_acm::Receiver<'static, UsbDriver>) {
                 let pin = match b {
                     b'A' | b'B' => u32::from(b),
                     b'U' => 0,
-                    b'b' => {
-                        log_critical!("[FW_BUILD] {}", leviculum_nrf::FW_BUILD_STAMP);
-                        continue;
-                    }
                     _ => continue,
                 };
                 rec_write(R_PIN, pin);
