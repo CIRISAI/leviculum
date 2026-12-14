@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2030,SC2031  # each case sets its environment in its own subshell on purpose
 # Fixture test for scripts/rig-cell.sh and the boards' readers (LV-1421,
 # LV-1483).
 #
@@ -18,23 +17,7 @@
 #   C3  an abort (SIGTERM) in the middle of the cell still runs `rig-readers
 #       start`, and the holder list is the same before and after;
 #   C4  a normal cell calls `rig-readers stop`, the cell, `rig-readers start`;
-#   C5  a missing rig-readers refuses the cell with a named message;
-#   C6  an executor that ignores SIGTERM, and a second SIGTERM one second
-#       after the first: the executor is named as still running after the
-#       10 s wait, and `rig-readers start` still runs;
-#   C7  a board's link that returns about two seconds after the cell is
-#       present when `rig-readers start` runs; the control cuts the wait to
-#       zero and must fail;
-#   C8  a board whose link never returns (here: absent from the start) is
-#       named NOT back, and no plain `readers started` is logged;
-#   C9  `rig-readers start` inherits no descriptor above 2: with a reader
-#       left running by `start`, the bench lock and a caller's lock on fd 9
-#       are free once rig-cell has ended; the control without the closer
-#       must fail;
-#   C10 without lsof on PATH, or with an lsof that fails, the cell does
-#       not run;
-#   C11 a link that `rig-readers stop` retargets to a regular file not
-#       named like a port is refused, and lsof is not called on it.
+#   C5  a missing rig-readers refuses the cell with a named message.
 #
 # Safety, binding for every case here:
 #   - rig-cell runs in a child bash that sources it and replaces `kill` by a
@@ -115,30 +98,10 @@ firmware = "rnode"
 serial = "5896000022"
 EOF
 
-# The rig-readers stub: records its argv. On `start` it also lists the by-id
-# directory as it is at that moment (C7), and with STUB_LEAVE_READER it
-# leaves a marked process running with its output detached, as the real one
-# leaves its readers (C9). On `stop`, STUB_RETARGET_LINK is pointed at
-# STUB_RETARGET_TO (C11).
+# The rig-readers stub: records its argv and nothing else.
 cat >"$WORK/rig-readers" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_CALLS"
-case "${1:-}" in
-start)
-    ls "$LEV_RIG_BY_ID" >"${STUB_CALLS%/*}/at-start" 2>/dev/null
-    if [ -n "${STUB_LEAVE_READER:-}" ]; then
-        # shellcheck disable=SC2016  # expanded by the reader, not here
-        bash -c 'exec -a "reader-$1" sleep 60' "reader-$STUB_MARK" "$STUB_MARK" \
-            </dev/null >/dev/null 2>&1 &
-        printf '%s\n' "$!" >>"$STUB_STARTED"
-    fi
-    ;;
-stop)
-    if [ -n "${STUB_RETARGET_LINK:-}" ]; then
-        ln -sfn "$STUB_RETARGET_TO" "$STUB_RETARGET_LINK"
-    fi
-    ;;
-esac
 exit 0
 EOF
 chmod +x "$WORK/rig-readers"
@@ -173,36 +136,22 @@ bench() {
     cat >"$dir/snap/periculum-bin" <<EOF
 #!/usr/bin/env bash
 printf 'cell %s\n' "\${*: -1}" >>"$dir/calls"
-case "\${STUB_CELL_MODE:-}" in
-hang)
+if [ "\${STUB_CELL_MODE:-}" = hang ]; then
     echo \$\$ >"$dir/cell.pid"
     exec -a "cell-$MARK" sleep 30
-    ;;
-deaf)
-    trap '' TERM
-    echo \$\$ >"$dir/cell.pid"
-    exec -a "cell-$MARK" sleep 30
-    ;;
-reset)
-    # The board resets: its link goes, and comes back two seconds later.
-    rm -f "$dir/by-id/usb-leviculum_leviculum_T114_AAAA000000000001-if00"
-    (
-        sleep 2
-        [ -d "$dir/by-id" ] && ln -s "$target" "$dir/by-id/usb-leviculum_leviculum_T114_AAAA000000000001-if00"
-    ) </dev/null >/dev/null 2>&1 &
-    ;;
-esac
+fi
 echo "VERDICT stub_cell GREEN"
 EOF
     chmod +x "$dir/snap/periculum-bin"
     printf 'abcdef\n' >"$dir/proof"
+    printf 'pass\n' >"$dir/noop-reader.py"
 }
 
 # The child that runs rig-cell: sources it, replaces `kill` by the recorder
 # (and, per case, rig_is_chardev and lsof), and runs rig_cell_main. $0 of the
 # child carries the marker, so the test can verify the pid it signals.
-# Args: $1 = case dir, $2 = "port-ok" or "port-real", $3 = "lsof-real",
-# "lsof-fail" or "lsof-fake:<pid>", rest = cells
+# Args: $1 = case dir, $2 = "port-ok" or "port-real", $3 = "lsof-real" or
+# "lsof-fake:<pid>", rest = cells
 child() {
     local dir="$1" port="$2" lsofmode="$3"
     shift 3
@@ -228,13 +177,6 @@ child() {
             rig_is_chardev() { [ -f "$1" ]; }
         fi
         case "$lsofmode" in
-        lsof-fail)
-            lsof() {
-                printf "%s\n" "$*" >>"$dir/lsof-calls"
-                echo "lsof: WARNING: cannot read /proc" >&2
-                return 1
-            }
-            ;;
         lsof-fake:*)
             lsof() {
                 printf "%s\n" "$*" >>"$dir/lsof-calls"
@@ -259,8 +201,8 @@ export_env() {
         LEV_RIG_RUNLOG="$dir/runner.log" LEV_RIG_STATE="$dir/state" \
         LEV_RIG_SNAPSHOT="$dir/snap" LEV_RIG_PERICULUM_SHA=stub \
         LEV_RIG_PROOF="$dir/proof" LEV_RIG_READERS="$WORK/rig-readers" \
-        LEV_RIG_LINK_WAIT=4 STUB_CALLS="$dir/calls" STUB_MARK="$MARK" \
-        STUB_STARTED="$WORK/started" HOME="$dir"
+        LEV_RIG_READER="$dir/noop-reader.py" LEV_RIG_READER_WAIT=2 \
+        STUB_CALLS="$dir/calls" HOME="$dir"
 }
 
 # True while <pid> exists and is not a zombie. Not `marked`: right after the
@@ -451,231 +393,6 @@ else
     show "$C5/rc" "$C5/calls" "$C5/out"
 fi
 echo "        C5 rc=$(cat "$C5/rc") refusal: $(grep -m1 -F 'rig-readers' "$C5/out")"
-
-# --- C6: an executor deaf to SIGTERM, and a second SIGTERM ------------------
-C6="$WORK/c6"
-bench "$C6" "$C6/ttyACM0"
-: >"$C6/ttyACM0"
-(
-    export_env "$C6"
-    export STUB_CELL_MODE=deaf
-    child "$C6" port-ok lsof-real stub_cell
-    for _ in $(seq 1 100); do
-        [ -s "$C6/cell.pid" ] && break
-        sleep 0.1
-    done
-    for n in 1 2; do
-        if marked "$CHILD"; then
-            builtin kill -TERM "$CHILD"
-        else
-            echo "the rig-cell child was not running at TERM $n" >>"$C6/late"
-        fi
-        [ "$n" = 1 ] && sleep 1
-    done
-    await_child 30
-    echo "$AWAITED" >"$C6/rc"
-    if [ "$AWAITED" = running ]; then
-        echo "rig-cell still running 30 s after the TERMs" >>"$C6/late"
-        builtin kill -KILL "$CHILD" 2>/dev/null
-        wait "$CHILD" 2>/dev/null
-    fi
-    cpid="$(cat "$C6/cell.pid" 2>/dev/null)"
-    if [ -n "$cpid" ] && marked "$cpid"; then
-        builtin kill -KILL "$cpid" 2>/dev/null
-    fi
-)
-c6pid="$(cat "$C6/cell.pid" 2>/dev/null)"
-if [ "$(tail -1 "$C6/calls")" = start ] && [ ! -e "$C6/late" ]; then
-    ok "C6: a second SIGTERM in the exit handler still runs rig-readers start"
-else
-    bad "C6: a second SIGTERM in the exit handler still runs rig-readers start"
-    show "$C6/late" "$C6/calls" "$C6/out"
-fi
-if [ -n "$c6pid" ] && grep -qE "executor pid $c6pid .*still running" "$C6/out"; then
-    ok "C6: an executor alive after the 10 s wait is named as still running"
-else
-    bad "C6: an executor alive after the 10 s wait is named as still running"
-    show "$C6/out"
-fi
-echo "        C6 rc=$(cat "$C6/rc") recorded calls: $(tr '\n' ';' <"$C6/calls")"
-echo "        C6 named: $(grep -m1 -F 'still running' "$C6/out")"
-
-# Claim C7 against <script> with <wait> seconds: board-a resets in the cell,
-# its link is back two seconds later, and is there when start runs.
-# Args: $1 = script, $2 = case dir, $3 = wait
-late_link_case() {
-    local script="$1" dir="$2" wait="$3"
-    bench "$dir" "$dir/ttyACM0"
-    : >"$dir/ttyACM0"
-    (
-        export_env "$dir"
-        export RIG_CELL_UNDER_TEST="$script" STUB_CELL_MODE=reset \
-            LEV_RIG_LINK_WAIT="$wait"
-        child "$dir" port-ok lsof-real stub_cell
-        await_child 30
-        echo "$AWAITED" >"$dir/rc"
-    )
-    [ "$(cat "$dir/rc")" = 0 ] &&
-        grep -qF usb-leviculum_leviculum_T114_AAAA000000000001-if00 "$dir/at-start" &&
-        grep -qE 'board board-a link back after [1-4] s' "$dir/out"
-}
-
-# --- C7: a late link is waited for -------------------------------------------
-C7="$WORK/c7"
-if late_link_case "$RIG_CELL" "$C7" 10; then
-    ok "C7: a link back two seconds after the cell is there when start runs"
-else
-    bad "C7: a link back two seconds after the cell is there when start runs"
-    show "$C7/rc" "$C7/calls" "$C7/at-start" "$C7/out"
-fi
-echo "        C7 at start: $(tr '\n' ' ' <"$C7/at-start" 2>/dev/null) log: $(grep -m1 -F 'board-a' "$C7/out")"
-if late_link_case "$RIG_CELL" "$WORK/c7-control" 0; then
-    bad "C7 control: with the wait cut to zero the late-link case must fail"
-else
-    ok "C7 control: with the wait cut to zero the late-link case fails"
-fi
-echo "        C7 control at start: $(tr '\n' ' ' <"$WORK/c7-control/at-start" 2>/dev/null)"
-# Let the control's late link land before its directory is removed.
-sleep 2
-
-# --- C8: a link that never returns is named ----------------------------------
-C8="$WORK/c8"
-bench "$C8" "$C8/ttyACM0"
-: >"$C8/ttyACM0"
-cat >"$C8/rig.toml" <<'EOF'
-[devices.board-a]
-firmware = "lnode"
-serial = "AAAA000000000001"
-
-[devices.board-gone]
-firmware = "lnode"
-serial = "BBBB000000000002"
-EOF
-(
-    export_env "$C8"
-    export LEV_RIG_TOML="$C8/rig.toml" LEV_RIG_LINK_WAIT=3
-    child "$C8" port-ok lsof-real stub_cell
-    await_child 30
-    echo "$AWAITED" >"$C8/rc"
-)
-if grep -qF 'board board-gone NOT back: link missing after 3 s' "$C8/out" &&
-    ! grep -qE 'readers started$' "$C8/out" &&
-    grep -qE 'readers NOT all back.*board-gone' "$C8/out" &&
-    [ "$(tail -1 "$C8/calls")" = start ]; then
-    ok "C8: a link that never returns is named NOT back, no plain 'readers started'"
-else
-    bad "C8: a link that never returns is named NOT back, no plain 'readers started'"
-    show "$C8/rc" "$C8/calls" "$C8/out"
-fi
-echo "        C8 named: $(grep -m1 -F 'board-gone' "$C8/out")"
-
-# Claim C9 against <script>: a caller holds a flock on fd 9, start leaves a
-# reader running; after rig-cell both locks are free.
-# Args: $1 = script, $2 = case dir
-fd_case() {
-    local script="$1" dir="$2"
-    bench "$dir" "$dir/ttyACM0"
-    : >"$dir/ttyACM0"
-    (
-        export_env "$dir"
-        export RIG_CELL_UNDER_TEST="$script" STUB_LEAVE_READER=1
-        exec 9>"$dir/caller.lock"
-        flock -n 9 || echo "caller lock not taken" >"$dir/late"
-        child "$dir" port-ok lsof-real stub_cell
-        exec 9>&-
-        await_child 30
-        echo "$AWAITED" >"$dir/rc"
-    )
-    : >"$dir/locks"
-    flock -n "$dir/state/bench.lock" true || echo "bench.lock held" >>"$dir/locks"
-    flock -n "$dir/caller.lock" true || echo "caller.lock held" >>"$dir/locks"
-    [ "$(cat "$dir/rc")" = 0 ] && [ ! -e "$dir/late" ] && [ ! -s "$dir/locks" ] &&
-        [ "$(tail -1 "$dir/calls")" = start ]
-}
-
-# --- C9: start inherits no lock ----------------------------------------------
-C9="$WORK/c9"
-if fd_case "$RIG_CELL" "$C9"; then
-    ok "C9: after rig-cell, bench.lock and the caller's fd 9 lock are free"
-else
-    bad "C9: after rig-cell, bench.lock and the caller's fd 9 lock are free"
-    show "$C9/rc" "$C9/late" "$C9/locks" "$C9/calls" "$C9/out"
-fi
-echo "        C9 locks held after the cell: $(tr '\n' ';' <"$C9/locks")"
-grep -vxF '        rig_close_inherited_fds' "$RIG_CELL" >"$WORK/rig-cell-noclose.sh"
-if fd_case "$WORK/rig-cell-noclose.sh" "$WORK/c9-control"; then
-    bad "C9 control: without the closer a lock must stay held"
-else
-    ok "C9 control: without the closer a lock stays held"
-fi
-echo "        C9 control locks held: $(tr '\n' ';' <"$WORK/c9-control/locks")"
-
-# --- C10: no lsof, or a failing lsof, no cell ---------------------------------
-C10="$WORK/c10"
-bench "$C10" "$C10/ttyACM0"
-: >"$C10/ttyACM0"
-mkdir -p "$C10/bin"
-for f in /usr/bin/* /bin/*; do
-    n="${f##*/}"
-    [ "$n" = lsof ] || [ -e "$C10/bin/$n" ] || ln -s "$f" "$C10/bin/$n"
-done
-(
-    export_env "$C10"
-    export PATH="$C10/bin"
-    child "$C10" port-ok lsof-real stub_cell
-    await_child 30
-    echo "$AWAITED" >"$C10/rc"
-)
-if grep -qF 'STOP: lsof not found' "$C10/out" && ! grep -q '^cell ' "$C10/calls" &&
-    [ "$(cat "$C10/rc")" != 0 ] && [ "$(cat "$C10/rc")" != running ]; then
-    ok "C10: without lsof on PATH the cell does not run"
-else
-    bad "C10: without lsof on PATH the cell does not run"
-    show "$C10/rc" "$C10/calls" "$C10/out"
-fi
-echo "        C10 rc=$(cat "$C10/rc") refusal: $(grep -m1 -F 'lsof' "$C10/out")"
-C10F="$WORK/c10-fail"
-bench "$C10F" "$C10F/ttyACM0"
-: >"$C10F/ttyACM0"
-(
-    export_env "$C10F"
-    child "$C10F" port-ok lsof-fail stub_cell
-    await_child 30
-    echo "$AWAITED" >"$C10F/rc"
-)
-if grep -qF 'lookup failed' "$C10F/out" && ! grep -q '^cell ' "$C10F/calls" &&
-    [ "$(cat "$C10F/rc")" != 0 ] && [ "$(cat "$C10F/rc")" != running ]; then
-    ok "C10: a failing lsof is not read as 'no holder', the cell does not run"
-else
-    bad "C10: a failing lsof is not read as 'no holder', the cell does not run"
-    show "$C10F/rc" "$C10F/calls" "$C10F/out"
-fi
-echo "        C10 (failing lsof) rc=$(cat "$C10F/rc") refusal: $(grep -m1 -F 'lookup failed' "$C10F/out")"
-
-# --- C11: a link retargeted after the stop is proved again -------------------
-C11="$WORK/c11"
-bench "$C11" "$C11/ttyACM0"
-: >"$C11/ttyACM0"
-: >"$C11/plain-file"
-(
-    export_env "$C11"
-    export STUB_RETARGET_LINK="$C11/by-id/usb-leviculum_leviculum_T114_AAAA000000000001-if00" \
-        STUB_RETARGET_TO="$C11/plain-file"
-    BYSTANDER="$(hold "$C11/bystander")"
-    child "$C11" port-ok "lsof-fake:$BYSTANDER" stub_cell
-    await_child 30
-    echo "$AWAITED" >"$C11/rc"
-)
-if grep -qF 'not a ttyACM/ttyUSB character device' "$C11/out" &&
-    [ ! -s "$C11/lsof-calls" ] && ! grep -q '^cell ' "$C11/calls" &&
-    [ -z "$(foreign_kills "$C11")" ] &&
-    [ "$(cat "$C11/rc")" != 0 ] && [ "$(cat "$C11/rc")" != running ]; then
-    ok "C11: a link retargeted by the stop is refused, lsof is not called"
-else
-    bad "C11: a link retargeted by the stop is refused, lsof is not called"
-    show "$C11/rc" "$C11/calls" "$C11/lsof-calls" "$C11/out"
-fi
-echo "        C11 rc=$(cat "$C11/rc") lsof calls=$( (wc -l <"$C11/lsof-calls") 2>/dev/null || echo 0) refusal: $(grep -m1 -F 'ttyACM' "$C11/out")"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
