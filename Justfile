@@ -257,7 +257,7 @@ nrf-evt-max-size:
 # address); carries its own positive control.
 [doc('Check the GAP device name is a flash pointer, not a RAM one')]
 nrf-gap-device-name:
-    bash scripts/check-nrf-gap-device-name.sh
+    bash scripts/check-nrf-gap-device-name.sh && bash scripts/test-sd-ram-probe-source.sh
 
 # Board pin-map gate. The two pin greps that existed before it were both
 # internal-consistency checks, and `e5d62b95` passed them with the T114's QSPI
@@ -350,7 +350,7 @@ nrf-shellcheck:
         scripts/lnode-bootloader.sh \
         scripts/debug-witness.sh scripts/test-debug-witness.sh \
         scripts/rig-cell.sh scripts/test-rig-cell.sh \
-        scripts/device-watchdog.sh scripts/test-device-watchdog.sh scripts/test-lfrc-probe-source.sh \
+        scripts/device-watchdog.sh scripts/test-device-watchdog.sh scripts/test-lfrc-probe-source.sh scripts/test-sd-ram-probe-source.sh \
         scripts/run-tier3-hw.sh scripts/tier3-hw-selftest.sh \
         scripts/run-tier2.sh scripts/run-tier3.sh \
         scripts/lock-contention.sh scripts/test-lock-contention.sh \
