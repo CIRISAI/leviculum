@@ -27,7 +27,13 @@
 #   link_retargeted_to_file_refused `stop` points the link at a regular file:
 #                                   refused, lsof never called
 #   nested_hold_kept                a STOP file of another living holder stays
-#                                   and that holder is named
+#                                   unchanged (the stub's `stop --by` writes
+#                                   over it as the real tool does), nothing
+#                                   is lifted, and that holder is named
+#   start_silent_names_every_board  `start` prints nothing, rc 0: every board
+#                                   is named not started, no "readers started"
+#   lsof_fail_realistic_stays_refused  lsof prints its real status error,
+#                                   rc 1: refused, no cell
 #   c1_foreign_holder_refused       a foreign holder is named and lives
 #   c2_link_to_devnull_refused      /dev/null or a regular file is refused,
 #                                   nothing is signalled, nothing looked up
@@ -52,10 +58,13 @@
 # need a refusal.
 #
 # The rig-readers stub records its argv. `start` lists the by-id directory as
-# it is at that moment, records the time and its own open descriptors, and
+# it is at that moment, records the time and its own open descriptors,
 # refuses a board whose STOP file names another living holder with the real
-# rig-readers' line (/home/lew/rig-run/rig-readers, may_lift). `stop` can
-# remove rig.toml or retarget a link, per case.
+# rig-readers' line (/home/lew/rig-run/rig-readers, may_lift), and names
+# each present board it started (unless STUB_START_SILENT). `stop --by`
+# writes its holder over STOP-board-a as the real tool does, and can remove
+# rig.toml or retarget a link, per case. `status` reports a living holder of
+# STOP-board-a with the real tool's line.
 #
 # Usage: bash scripts/test-rig-cell.sh
 
@@ -129,26 +138,65 @@ chmod +x "$WORK/kill-bin/kill"
 cat >"$WORK/rig-readers" <<'EOF'
 #!/usr/bin/env bash
 dir="${STUB_CALLS%/*}"
-printf '%s\n' "$*" >>"$STUB_CALLS"
+# `status` only reads; it goes to its own record, the call order stays.
+if [ "${1:-}" = status ]; then
+    printf '%s\n' "$*" >>"$dir/status-calls"
+else
+    printf '%s\n' "$*" >>"$STUB_CALLS"
+fi
+# The living holder named by STOP-board-a, as `<name> <pid>`, or nothing.
+live_holder() {
+    local hn hp
+    [ -s "$dir/STOP-board-a" ] || return 1
+    read -r hn hp < <(sed -n 's/^by=\([^ ]*\) pid=\([0-9]*\)$/\1 \2/p' "$dir/STOP-board-a")
+    [ -n "${hp:-}" ] && grep -qF "$hn" "/proc/$hp/cmdline" 2>/dev/null || return 1
+    printf '%s %s\n' "$hn" "$hp"
+}
 case "${1:-}" in
 start)
     date +%s.%N >"$dir/start-time"
     ls "$LEV_RIG_BY_ID" >"$dir/at-start" 2>/dev/null
     ls -l "/proc/$$/fd/" >"$dir/start-fds" 2>&1
     rc=0
-    if [ -s "$dir/STOP-board-a" ]; then
-        read -r hn hp < <(sed -n 's/^by=\([^ ]*\) pid=\([0-9]*\)$/\1 \2/p' "$dir/STOP-board-a")
-        if [ -n "${hp:-}" ] && grep -qF "$hn" "/proc/$hp/cmdline" 2>/dev/null &&
-            ! { [ "${2:-}" = --by ] && [ "${3:-}" = "$hn" ] && [ "${4:-}" = "$hp" ]; }; then
-            echo "board-a: NOT STARTED, STOP-board-a belongs to $hn pid=$hp, which still runs"
-            rc=1
-        fi
+    refused=""
+    if read -r hn hp < <(live_holder) &&
+        ! { [ "${2:-}" = --by ] && [ "${3:-}" = "$hn" ] && [ "${4:-}" = "$hp" ]; }; then
+        echo "board-a: NOT STARTED, STOP-board-a belongs to $hn pid=$hp, which still runs"
+        refused=1
+        rc=1
+    else
+        rm -f "$dir/STOP-board-a"
+    fi
+    # The real tool says per present board that its reader started, unless
+    # the case wants it silent (as the real tool is when rig.toml is gone).
+    if [ -z "${STUB_START_SILENT:-}" ]; then
+        for link in "$LEV_RIG_BY_ID"/*; do
+            [ -e "$link" ] || continue
+            case "$link" in *_AAAA000000000001-if00) [ -n "$refused" ] && continue; n=board-a ;; *) n=board-b ;; esac
+            echo "$n: started pid=$$ holding $link -> $(readlink -f "$link")"
+        done
     fi
     exit "$rc"
     ;;
 stop)
+    # As the real tool (/home/lew/rig-run/rig-readers, stop): `--by` writes
+    # its holder over the STOP file, whoever held it before.
+    if [ "${2:-}" = --by ]; then
+        printf 'by=%s pid=%s\n' "$3" "$4" >"$dir/STOP-board-a"
+    else
+        : >"$dir/STOP-board-a"
+    fi
     [ -n "${STUB_STOP_RM_TOML:-}" ] && rm -f "$LEV_RIG_TOML"
     [ -n "${STUB_RETARGET_LINK:-}" ] && ln -sfn "$STUB_RETARGET_TO" "$STUB_RETARGET_LINK"
+    ;;
+status)
+    # The real tool's line for a board held by a living holder.
+    if read -r hn hp < <(live_holder); then
+        echo "board-a: stopped by $hn pid=$hp 3 s ago (STOP-board-a, the holder runs)"
+    else
+        echo "board-a: ok pid=1 holding $LEV_RIG_BY_ID"
+    fi
+    echo "rig-readers status: 0 ok, 0 failing, 0 stopped, 0 absent"
     ;;
 esac
 exit 0
@@ -267,7 +315,7 @@ child() {
             }
         elif [ "$lsofmode" = lsof-fail ]; then
             lsof() {
-                echo "lsof: WARNING: cannot read /proc" >&2
+                echo "lsof: status error on ${!#}: No such file or directory" >&2
                 return 1
             }
         fi
@@ -533,6 +581,10 @@ fi
 echo "        lsof calls: $( (wc -l <"$D/lsof-calls") 2>/dev/null || echo 0) $(grep -m1 -F 'character device' "$D/out")"
 
 # --- nested_hold_kept ---------------------------------------------------------
+# A caller (tier3-run.sh, a multi-cell window) holds the readers: STOP-board-a
+# names it and it lives. rig-cell must leave that STOP file as it is (the
+# real `stop --by` would write rig-cell over it), lift nothing after the
+# cell, and name the outer holder.
 D="$WORK/nested"
 bench "$D" "$D/ttyACM0"
 (
@@ -543,15 +595,35 @@ bench "$D" "$D/ttyACM0"
     run_case "$D" 30 port-ok lsof-real
 )
 h="$(cat "$D/holder.pid")"
-if grep -qE "^start --by rig-cell [0-9]+$" "$D/calls" && [ -s "$D/STOP-board-a" ] &&
-    grep -qF "holder-$MARK pid=$h" "$D/out" && ! plain_started "$D" &&
-    grep -qE 'kept stopped' "$D/out" && marked "$h"; then
+if [ "$(cat "$D/STOP-board-a" 2>/dev/null)" = "by=holder-$MARK pid=$h" ] &&
+    ! grep -qE '^stop --by rig-cell ' "$D/calls" && ! grep -qE '^start ' "$D/calls" &&
+    grep -qF "holder-$MARK pid=$h" "$D/out" && ! grep -qF 'readers started' "$D/out" &&
+    marked "$h"; then
     ok "nested_hold_kept: another holder's STOP stays, the log names that holder"
 else
     bad "nested_hold_kept: another holder's STOP stays, the log names that holder"
+    show "$D/rc" "$D/calls" "$D/STOP-board-a" "$D/out"
+fi
+echo "        calls: $(tr '\n' ';' <"$D/calls") STOP: $(cat "$D/STOP-board-a" 2>/dev/null) log: $(grep -m1 -F "holder-$MARK" "$D/out")"
+
+# --- start_silent_names_every_board -------------------------------------------
+# `start` prints nothing and returns 0 while every link is there, as the real
+# tool does when rig.toml is gone: no board is known to have a reader.
+D="$WORK/silent"
+bench "$D" "$D/ttyACM0" two
+(
+    export_env "$D"
+    export STUB_START_SILENT=1
+    run_case "$D" 30 port-ok lsof-real
+)
+if start_last "$D" && ! plain_started "$D" &&
+    grep -qF 'board board-a NOT started' "$D/out" && grep -qF 'board board-b NOT started' "$D/out"; then
+    ok "start_silent_names_every_board: a silent start names each board as not started"
+else
+    bad "start_silent_names_every_board: a silent start names each board as not started"
     show "$D/rc" "$D/calls" "$D/out"
 fi
-echo "        calls: $(tr '\n' ';' <"$D/calls") log: $(grep -m1 -F 'kept stopped' "$D/out")"
+echo "        log: $(grep -F 'NOT started' "$D/out" | tr '\n' ';')"
 
 # --- a failing lookup and a missing rig-readers (beyond the order's list) ----
 D="$WORK/lsoffail"
@@ -561,9 +633,9 @@ bench "$D" "$D/ttyACM0"
     run_case "$D" 30 port-ok lsof-fail
 )
 if no_cell "$D" && refused "$D" && start_last "$D" && grep -qF 'holder lookup failed' "$D/out"; then
-    ok "a failing lsof lookup is not read as 'no holder': no cell, start recorded"
+    ok "lsof_fail_realistic_stays_refused: a failing lsof lookup is not read as 'no holder': no cell, start recorded"
 else
-    bad "a failing lsof lookup is not read as 'no holder': no cell, start recorded"
+    bad "lsof_fail_realistic_stays_refused: a failing lsof lookup is not read as 'no holder': no cell, start recorded"
     show "$D/rc" "$D/calls" "$D/out"
 fi
 D="$WORK/noreaders"
