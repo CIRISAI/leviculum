@@ -2072,6 +2072,108 @@ fn no_mem_boot_continues_without_ble() {
         "the NoMem arm of ble::init spawns columba on a SoftDevice whose BLE \
          stack is not enabled (#359)"
     );
+    assert!(
+        !strip_comments(arm).contains("log_carrier_held_down("),
+        "the NoMem arm of ble::init says BLE is down `reason=profile`; the profile \
+         wanted BLE, the SoftDevice's RAM refused it (#359)"
+    );
+}
+
+/// The `columba_enabled == false` branch of the `Ok` arm and the NoMem arm both
+/// hold BLE down, for different reasons: a reader of the `[MEDIA]` line must
+/// tell "the profile switched BLE off" from "the SoftDevice could not have its
+/// RAM".
+#[test]
+fn no_mem_boot_says_why_ble_is_off() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    let ok = strip_comments(try_enable_arm(
+        init,
+        "Ok(Enabled {",
+        Some("Err(EnableError::NoMem"),
+    ));
+    let no_mem = strip_comments(try_enable_arm(
+        init,
+        "Err(EnableError::NoMem",
+        Some("Err(EnableError::Raw"),
+    ));
+    assert!(
+        ok.contains("log_carrier_held_down(\"ble\")"),
+        "the `columba_enabled == false` branch of ble::init no longer logs BLE held \
+         down by the profile (#359)"
+    );
+    assert!(
+        no_mem.contains("log_carrier_down(\"ble\", \"sd-ram\")"),
+        "the NoMem arm of ble::init does not log `carrier=ble state=down reason=sd-ram` (#359)"
+    );
+    assert!(
+        !no_mem.contains("log_carrier_held_down("),
+        "the NoMem arm of ble::init still logs `reason=profile` (#359)"
+    );
+    let media = firmware_source("media.rs");
+    let held = strip_comments(body_after(
+        &media,
+        "media.rs",
+        "pub fn log_carrier_held_down(",
+        "log_carrier_held_down",
+    ));
+    assert!(
+        held.contains("log_carrier_down(carrier, \"profile\")"),
+        "media::log_carrier_held_down no longer says `reason=profile`"
+    );
+    let down = body_after(
+        &media,
+        "media.rs",
+        "pub fn log_carrier_down(",
+        "log_carrier_down",
+    );
+    assert!(
+        down.contains("\"carrier={} state=down reason={}\""),
+        "media::log_carrier_down no longer prints `carrier=<c> state=down reason=<r>`"
+    );
+}
+
+/// NO_MEM with `wanted` at or below the ceiling is not a RAM floor that is
+/// too low: the configuration exceeds the SoftDevice's own dynamic-RAM
+/// limit, and moving `memory.x` would not help. Only `wanted > floor` is a
+/// shortfall `memory.x` can close.
+#[test]
+fn no_mem_tells_config_too_large_from_ceiling_too_low() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    let arm = strip_comments(try_enable_arm(
+        init,
+        "Err(EnableError::NoMem",
+        Some("Err(EnableError::Raw"),
+    ));
+    let split = arm.find("if wanted <= floor {").unwrap_or_else(|| {
+        panic!("the NoMem arm of ble::init does not branch on `wanted <= floor` (#359)")
+    });
+    let rest = &arm[split..];
+    let else_at = rest
+        .find("} else {")
+        .unwrap_or_else(|| panic!("the `wanted <= floor` branch of the NoMem arm has no else"));
+    let (too_large, too_low) = rest.split_at(else_at);
+    assert!(
+        too_large.contains("\"SD_CONFIG_TOO_LARGE wanted=0x{:08x} floor=0x{:08x}\""),
+        "the `wanted <= floor` branch of the NoMem arm does not log SD_CONFIG_TOO_LARGE (#359)"
+    );
+    for wrong in ["SD_RAM_TOO_LOW", "shortfall", "memory.x"] {
+        assert!(
+            !too_large.contains(wrong),
+            "the `wanted <= floor` branch of the NoMem arm says `{wrong}`: the ceiling is \
+             not too low there, the configuration is too large for the SoftDevice (#359)"
+        );
+    }
+    assert!(
+        too_low.contains("\"SD_RAM_TOO_LOW wanted=0x{:08x} floor=0x{:08x} shortfall={}\""),
+        "the `wanted > floor` branch of the NoMem arm no longer logs SD_RAM_TOO_LOW \
+         with its shortfall (#359)"
+    );
+    assert!(
+        !too_low.contains("SD_CONFIG_TOO_LARGE"),
+        "the `wanted > floor` branch of the NoMem arm logs SD_CONFIG_TOO_LARGE (#359)"
+    );
 }
 
 #[test]

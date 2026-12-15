@@ -769,23 +769,37 @@ pub fn init(
         // path below the BLE stack; the board keeps LoRa, USB and its
         // stores.
         Err(EnableError::NoMem { wanted, soc }) => {
-            // `sd_ble_enable` wants its RAM to end at `wanted`, `shortfall=`
-            // bytes above the ceiling. The fix is in `memory.x`: raise
-            // ORIGIN(RETAINED) and ORIGIN(RAM) by the shortfall and shrink
-            // LENGTH(RAM) by the same amount. The post-mortem module holds
-            // panic and hard-fault records only, so this line is the one
-            // record of it.
+            // The post-mortem module holds panic and hard-fault records
+            // only, so these lines are the one record of it.
             let floor = sd_ceiling();
-            crate::log::log_fmt_critical(
-                "[BLE ] ",
-                format_args!(
-                    "SD_RAM_TOO_LOW wanted=0x{:08x} floor=0x{:08x} shortfall={}",
-                    wanted,
-                    floor,
-                    i64::from(wanted) - i64::from(floor),
-                ),
-            );
-            leviculum_firmware::media::log_carrier_held_down("ble");
+            if wanted <= floor {
+                // NO_MEM although the requirement fits under the ceiling:
+                // the configuration exceeds the SoftDevice's own limit on
+                // its dynamic RAM, and moving the RAM boundary would not
+                // help. The configuration has to shrink.
+                crate::log::log_fmt_critical(
+                    "[BLE ] ",
+                    format_args!(
+                        "SD_CONFIG_TOO_LARGE wanted=0x{:08x} floor=0x{:08x}",
+                        wanted, floor,
+                    ),
+                );
+            } else {
+                // `sd_ble_enable` wants its RAM to end at `wanted`,
+                // `shortfall=` bytes above the ceiling. The fix is in
+                // `memory.x`: raise ORIGIN(RETAINED) and ORIGIN(RAM) by the
+                // shortfall and shrink LENGTH(RAM) by the same amount.
+                crate::log::log_fmt_critical(
+                    "[BLE ] ",
+                    format_args!(
+                        "SD_RAM_TOO_LOW wanted=0x{:08x} floor=0x{:08x} shortfall={}",
+                        wanted,
+                        floor,
+                        i64::from(wanted) - i64::from(floor),
+                    ),
+                );
+            }
+            leviculum_firmware::media::log_carrier_down("ble", "sd-ram");
             soc
         }
         // A SoftDevice that refuses to enable for any other reason is
