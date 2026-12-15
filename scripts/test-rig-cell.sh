@@ -29,7 +29,12 @@
 #   nested_hold_kept                a STOP file of another living holder stays
 #                                   unchanged (the stub's `stop --by` writes
 #                                   over it as the real tool does), nothing
-#                                   is lifted, and that holder is named
+#                                   is lifted, that holder is named, and
+#                                   the holder check still runs (lsof)
+#   dead_holder_is_not_foreign      STOP-board-a names a pid that is gone:
+#                                   stop --by rig-cell, cell, start (2563)
+#   no_holder_is_not_foreign        STOP-board-a names no holder: the same
+#   status_failure_refuses          `status` rc 64: nothing stopped, no cell
 #   start_silent_names_every_board  `start` prints nothing, rc 0: every board
 #                                   is named not started, no "readers started"
 #   lsof_fail_realistic_stays_refused  lsof prints its real status error,
@@ -63,8 +68,9 @@
 # rig-readers' line (/home/lew/rig-run/rig-readers, may_lift), and names
 # each present board it started (unless STUB_START_SILENT). `stop --by`
 # writes its holder over STOP-board-a as the real tool does, and can remove
-# rig.toml or retarget a link, per case. `status` reports a living holder of
-# STOP-board-a with the real tool's line.
+# rig.toml or retarget a link, per case. `status` reports STOP-board-a with
+# the real tool's lines: a living holder, a holder that is gone (rc 1), no
+# holder; or refuses with rc STUB_STATUS_RC and a usage line.
 #
 # Usage: bash scripts/test-rig-cell.sh
 
@@ -190,9 +196,22 @@ stop)
     [ -n "${STUB_RETARGET_LINK:-}" ] && ln -sfn "$STUB_RETARGET_TO" "$STUB_RETARGET_LINK"
     ;;
 status)
-    # The real tool's line for a board held by a living holder.
+    # As the real tool's usage refusal, when the case asks for it.
+    if [ -n "${STUB_STATUS_RC:-}" ]; then
+        echo "usage: rig-readers start|stop|status|restart [--by <name> <pid>]" >&2
+        exit "$STUB_STATUS_RC"
+    fi
+    # The real tool's lines (/home/lew/rig-run/rig-readers, status) for
+    # STOP-board-a: a living holder, a holder that is gone, no holder.
     if read -r hn hp < <(live_holder); then
         echo "board-a: stopped by $hn pid=$hp 3 s ago (STOP-board-a, the holder runs)"
+    elif read -r hn hp < <(sed -n 's/^by=\([^ ]*\) pid=\([0-9]*\)$/\1 \2/p' "$dir/STOP-board-a" 2>/dev/null) &&
+        [ -n "${hp:-}" ]; then
+        echo "board-a: STOPPED: its holder $hn pid=$hp is gone, no restart came (STOP-board-a 3 s old)"
+        echo "rig-readers status: 0 ok, 1 failing, 0 stopped, 0 absent"
+        exit 1
+    elif [ -e "$dir/STOP-board-a" ]; then
+        echo "board-a: stopped by STOP-board-a 3 s ago"
     else
         echo "board-a: ok pid=1 holding $LEV_RIG_BY_ID"
     fi
@@ -281,7 +300,8 @@ EOF
 # $0 of the child carries the marker, so the test can verify the pid it
 # signals. A caller lock on fd 9 is taken first, as erase.sh does.
 # Args: $1 = case dir, $2 = "port-ok" or "port-real", $3 = "lsof-real",
-# "lsof-record" (records, finds nothing) or "lsof-fail", rest = cells
+# "lsof-record" (records, finds nothing), "lsof-trace" (records, then runs
+# the real lsof) or "lsof-fail", rest = cells
 child() {
     local dir="$1" port="$2" lsofmode="$3"
     shift 3
@@ -312,6 +332,11 @@ child() {
             lsof() {
                 printf "%s\n" "$*" >>"$dir/lsof-calls"
                 return 1
+            }
+        elif [ "$lsofmode" = lsof-trace ]; then
+            lsof() {
+                printf "%s\n" "$*" >>"$dir/lsof-calls"
+                command lsof "$@"
             }
         elif [ "$lsofmode" = lsof-fail ]; then
             lsof() {
@@ -592,7 +617,7 @@ bench "$D" "$D/ttyACM0"
     h="$(hold "")"
     echo "$h" >"$D/holder.pid"
     printf 'by=holder-%s pid=%s\n' "$MARK" "$h" >"$D/STOP-board-a"
-    run_case "$D" 30 port-ok lsof-real
+    run_case "$D" 30 port-ok lsof-trace
 )
 h="$(cat "$D/holder.pid")"
 if [ "$(cat "$D/STOP-board-a" 2>/dev/null)" = "by=holder-$MARK pid=$h" ] &&
@@ -604,7 +629,82 @@ else
     bad "nested_hold_kept: another holder's STOP stays, the log names that holder"
     show "$D/rc" "$D/calls" "$D/STOP-board-a" "$D/out"
 fi
-echo "        calls: $(tr '\n' ';' <"$D/calls") STOP: $(cat "$D/STOP-board-a" 2>/dev/null) log: $(grep -m1 -F "holder-$MARK" "$D/out")"
+# Under the foreign hold the holder check still runs before the cell: lsof
+# was asked about board-a's link, and the cell is recorded.
+if grep -qF -- "-- $D/by-id/$LINK_NAME_A" "$D/lsof-calls" 2>/dev/null &&
+    grep -qx "cell $D/snap/hardware/stub_cell.toml" "$D/calls"; then
+    ok "nested_hold_kept: the holder check runs under the foreign hold, then the cell"
+else
+    bad "nested_hold_kept: the holder check runs under the foreign hold, then the cell"
+    show "$D/rc" "$D/calls" "$D/lsof-calls" "$D/out"
+fi
+echo "        calls: $(tr '\n' ';' <"$D/calls") STOP: $(cat "$D/STOP-board-a" 2>/dev/null) lsof: $(tr '\n' ';' <"$D/lsof-calls" 2>/dev/null) log: $(grep -m1 -F "holder-$MARK" "$D/out")"
+
+# --- dead_holder_is_not_foreign, no_holder_is_not_foreign ---------------------
+# STOP-board-a is left behind by a holder that is gone, or names no holder.
+# `status` says so in the real tool's words; neither is a living holder, so
+# rig-cell takes the readers itself: stop --by rig-cell, the cell, start
+# --by rig-cell, and a plain "readers started".
+# Args: $1 = case name, $2 = case dir
+not_foreign_case() {
+    local name="$1" d="$2"
+    if [ "$(calls_of "$d")" = "stop cell start " ] &&
+        grep -qE '^stop --by rig-cell [0-9]+$' "$d/calls" && grep -qE '^start --by rig-cell [0-9]+$' "$d/calls" &&
+        [ "$(rc_of "$d")" = 0 ] && plain_started "$d" &&
+        ! grep -qF 'readers held by another holder' "$d/out"; then
+        ok "$name: stop --by rig-cell, the cell, start --by rig-cell, readers started"
+    else
+        bad "$name: stop --by rig-cell, the cell, start --by rig-cell, readers started"
+        show "$d/rc" "$d/calls" "$d/status-calls" "$d/out"
+    fi
+    echo "        calls: $(tr '\n' ';' <"$d/calls") log: $(grep -m1 -E 'held by|readers (stopped|started)' "$d/out")"
+}
+D="$WORK/deadholder"
+bench "$D" "$D/ttyACM0"
+(
+    export_env "$D"
+    # A pid that has exited: the child is reaped before the STOP file names it.
+    bash -c 'exit 0' &
+    gone=$!
+    wait "$gone"
+    printf 'by=holder-%s pid=%s\n' "$MARK" "$gone" >"$D/STOP-board-a"
+    "$LEV_RIG_READERS" status >"$D/status-seen" 2>&1
+    run_case "$D" 30 port-ok lsof-real
+)
+grep -qF 'STOPPED: its holder' "$D/status-seen" ||
+    bad "dead_holder_is_not_foreign: the stub's status must print the gone-holder line"
+not_foreign_case dead_holder_is_not_foreign "$D"
+echo "        status: $(head -1 "$D/status-seen")"
+D="$WORK/noholder"
+bench "$D" "$D/ttyACM0"
+(
+    export_env "$D"
+    : >"$D/STOP-board-a"
+    "$LEV_RIG_READERS" status >"$D/status-seen" 2>&1
+    run_case "$D" 30 port-ok lsof-real
+)
+grep -qxF 'board-a: stopped by STOP-board-a 3 s ago' "$D/status-seen" ||
+    bad "no_holder_is_not_foreign: the stub's status must print the holderless line"
+not_foreign_case no_holder_is_not_foreign "$D"
+echo "        status: $(head -1 "$D/status-seen")"
+
+# --- status_failure_refuses ---------------------------------------------------
+# `status` cannot be read (rc 64, a usage line): rig-cell has stopped nothing
+# yet and must stop nothing, run no cell and start nothing.
+D="$WORK/statusfail"
+bench "$D" "$D/ttyACM0"
+(
+    export_env "$D"
+    export STUB_STATUS_RC=64
+    run_case "$D" 30 port-ok lsof-real
+)
+if refused "$D" && [ ! -s "$D/calls" ] && grep -qF 'STOP: rig-readers status rc=64' "$D/out"; then
+    ok "status_failure_refuses: status rc 64 refuses, no stop, no cell, no start"
+else
+    bad "status_failure_refuses: status rc 64 refuses, no stop, no cell, no start"
+    show "$D/rc" "$D/calls" "$D/out"
+fi
+echo "        rc=$(rc_of "$D") $(grep -m1 -F 'rig-readers status rc' "$D/out")"
 
 # --- start_silent_names_every_board -------------------------------------------
 # `start` prints nothing and returns 0 while every link is there, as the real
