@@ -641,7 +641,7 @@ mod panic_handler {
 /// In order: the boot stack watermark, the panic count, how far the
 /// previous boot got and what reset it (both from
 /// [`boot_trace::capture`] at the top of `main`, where POWER was still
-/// ours; after `Softdevice::enable` it belongs to the SD), the boot count
+/// ours; after `Softdevice::try_enable` it belongs to the SD), the boot count
 /// (the half of that question retained RAM cannot answer across a power
 /// loss, #380), the IRQ priorities, the post-mortem block, and last
 /// boot's persistent tail as `[PERSISTENT_LOG]` lines.

@@ -38,7 +38,7 @@ pub const MAGIC: u32 = 0xB007_7ACF;
 /// Named boot milestones, in the order both bins pass them.
 ///
 /// The byte value stored in the record is the last milestone COMPLETED:
-/// `sd-enabled` is written after `Softdevice::enable` returns, so a boot
+/// `sd-enabled` is written after `Softdevice::try_enable` returns, so a boot
 /// that hangs inside the enable still reads the milestone before it.
 /// Zero is deliberately unassigned — freshly powered RAM that happens to
 /// hold the magic must not decode to a plausible first phase.
@@ -126,7 +126,7 @@ impl Phase {
 ///
 /// A byte of its own beside [`Phase`] because since leviculum#850 the
 /// task runs on an interrupt executor: its bring-up overlaps `main`'s
-/// SoftDevice probe and enable, and two writers of one byte would leave
+/// SoftDevice enable, and two writers of one byte would leave
 /// whichever wrote last, not whichever hung. Unlike [`Phase`], each step
 /// is written BEFORE it is taken, so a task that hangs leaves the step it
 /// hangs in. Zero is [`LoraPhase::None`]: [`capture`](crate) arms it, and
@@ -590,7 +590,7 @@ mod tests {
     }
 
     /// The line the button-press recovery prints after a boot that hung
-    /// between `Softdevice::enable` returning and the SD task spawn.
+    /// between `Softdevice::try_enable` returning and the SD task spawn.
     #[test]
     fn trace_line_hang_at_phase() {
         let line = TraceLine {
