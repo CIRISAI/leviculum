@@ -11,9 +11,11 @@
 #   new ` t=`, and only 0x05 does; `[BOOT_TRACE]` is not reprinted;
 # - CMD holds one byte and is polled every 20 ms, so a later byte inside one
 #   poll replaces an earlier one, as on the board;
-# - 0x01 or 0x02 writes the arm's lines and resets: the by-id link goes, and
+# - 0x01 to 0x04 write the arm's lines and reset: the by-id link goes, and
 #   after the driver lets go the next boot of the plan enumerates on a new
-#   pty. A plan without a next boot is a board that never comes back.
+#   pty. A plan without a next boot is a board that never comes back;
+# - a boot after an arm D reset skips the SoftDevice probe and gives
+#   `stage=sd_up` in its place, unless its kind is `dprobe`.
 #
 # Cases, by these names (each prints PASS or FAIL with its name):
 #  1 flash_drained_first_run              6 verdict_needs_boot_after_last_reset
@@ -28,6 +30,10 @@
 #                                         20 branch_hang_after_clocks
 # 15 branch_sd_enable_ret                 21 final_session_truncated_then_clocks_after
 # 16 branch_sd_disable_ret
+# Arms C and D (go bytes 0x03, 0x04), the two fix directions of #359:
+# 22 arm_c_good_runs                      25 arm_d_good_runs
+# 23 arm_c_disable_failed                 26 arm_d_hang_after_reset
+# 24 arm_c_hang_in_disable                27 arm_d_probe_stage_present
 # Case 10 runs last: it reads the lines every case before it made the board
 # give out.
 #
@@ -103,6 +109,9 @@ def stages(kind, boot, prev):
         return s[:1]
     if kind == "clocks_vanish":
         return s
+    if prev == "D" and kind != "dprobe":
+        return s + [p + "sd_up ret=0",
+                    p + "clocks_after hfxo_ok=1 hfxo_us=0 lfrc_ok=1 lfrc_us=0"]
     if kind == "sd_enable_failed":
         return s + [p + "sd_enable_failed ret=4097",
                     p + "clocks_after hfxo_ok=1 hfxo_us=0 lfrc_ok=1 lfrc_us=0"]
@@ -186,7 +195,7 @@ for kind in plan:
         except OSError:
             rx = b""
         for c in rx:
-            if c in (1, 2, 5):
+            if c in (1, 2, 3, 4, 5):
                 cmd = c
             elif c == ord("b"):
                 banner = True
@@ -225,10 +234,21 @@ for kind in plan:
             raw = not (termios.tcgetattr(m)[3] & (termios.ICANON | termios.ECHO))
             out.write("boot=%d opens=%d raw=%d cmd=05\n" % (boot, opens, raw))
             ring += give(["FW"] + body)
-        elif cmd in (1, 2):
-            arm = "A" if cmd == 1 else "B"
+        elif cmd in (1, 2, 3, 4):
+            arm = "-ABCD"[cmd]
             out.write("boot=%d arm=%s\n" % (boot, arm))
             tail = []
+            if arm == "C" and kind == "c_hang":
+                # Wedged inside sd_softdevice_disable: no line, the port goes
+                # and the board never comes back.
+                os.unlink(link)
+                vanished, arm = True, None
+                cmd = 0
+                time.sleep(0.02)
+                continue
+            if arm == "C":
+                tail.append("LFRC_PROBE boot=%d stage=c_disable ret=%d us=1830 wait_ms=4711"
+                            % (boot, 8 if kind == "c_ret8" else 0))
             if arm == "B":
                 cal = "cal_timeout" if kind == "cal_timeout" else "cal_done"
                 tail.append("LFRC_PROBE boot=%d stage=%s us=%d"
@@ -493,6 +513,54 @@ expect_anomaly 1 incomplete-boot
 expect_line "COUNT arm=A resets=0 good_boots=1"
 end
 
+# Arm C, direction (a): the firmware disables the SoftDevice before its
+# reset. A good C session shows `c_disable ret=0` and a normal good boot after.
+begin arm_c_good_runs
+run c-good 2 C good good good
+expect_rc 0
+expect_line "RESULT session=2 boot=2 arm=C next_boot=3 outcome=good"
+expect_line "COUNT arm=C resets=2 good_boots=3"
+expect_line "VERDICT good"
+end
+
+begin arm_c_disable_failed
+run c-ret 1 C c_ret8 good
+expect_anomaly 1 c-disable-ret
+expect_line "COUNT arm=C resets=0 good_boots=1"
+end
+
+# The disable never returns: no c_disable line, the port goes and stays gone.
+# The hang is in the boot that ran the arm, and the RESULT names the arm.
+begin arm_c_hang_in_disable
+run c-hang 1 C c_hang
+expect_rc 3
+expect_line "RESULT session=1 boot=1 arm=C outcome=hang"
+expect_line "HANG session=1 boot=1"
+expect_none '^(VERDICT|ANOMALY)'
+end
+
+# Arm D, direction (b): after a reset during a calibration the next boot
+# skips the probe and enables the SoftDevice once.
+begin arm_d_good_runs
+run d-good 2 D good good good
+expect_rc 0
+expect_line "RESULT session=2 boot=2 arm=D next_boot=3 outcome=good"
+expect_line "COUNT arm=D resets=2 good_boots=3"
+expect_line "VERDICT good"
+end
+
+begin arm_d_hang_after_reset
+run d-hang 1 D good clocks_vanish
+expect_rc 3
+expect_line "HANG session=1 boot=2"
+expect_none '^(VERDICT|ANOMALY)'
+end
+
+begin arm_d_probe_stage_present
+run d-probe 1 D good dprobe
+expect_anomaly 1 probe-not-skipped
+end
+
 # Every stage line the fake board gave out in the cases above carries exactly
 # the fields the header table of the probe source lists for its stage, and
 # every stage of the table was given out at least once.
@@ -504,7 +572,7 @@ while IFS= read -r row; do
     TABLE[$stage]="$(awk -F'|' '{print $3}' <<<"$row" | grep -oE "${bt}[a-z_]+=${bt}" |
         tr -d "${bt}=" | sort | tr '\n' ' ')"
 done < <(grep -E "^//! \\| ${bt}stage=[a-z_]+${bt}" "$PROBE")
-[ "${#TABLE[@]}" -ge 9 ] || fail "read ${#TABLE[@]} stage rows from $PROBE, want 9"
+[ "${#TABLE[@]}" -ge 11 ] || fail "read ${#TABLE[@]} stage rows from $PROBE, want 11"
 # The fields of one given line, sorted, without stage= and t=.
 fields_of() {
     sed -E 's/^.*LFRC_PROBE //; s/ t=[0-9]+$//' <<<"$1" | tr ' ' '\n' |
