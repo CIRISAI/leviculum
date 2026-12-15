@@ -21,6 +21,19 @@
 #  3 final_session_start_only             8 bad_boot_states_refused
 #  4 final_session_truncated_sd_disable   9 one_open_raw_on_held_fd
 #  5 final_session_sd_enable_ok_last     10 stub_fields_match_firmware
+# 11 return_s_fraction_good               17 branch_bad_arm
+# 12 boot_field_not_numeric               18 branch_no_reset
+# 13 port_gone_eof_flash_drained          19 branch_port_stayed
+# 14 port_gone_eof_no_boot_after_last_reset
+#                                         20 branch_hang_after_clocks
+# 15 branch_sd_enable_ret                 21 final_session_truncated_then_clocks_after
+# 16 branch_sd_disable_ret
+# Case 10 runs last: it reads the lines every case before it made the board
+# give out.
+#
+# With LFRC_FAKE_EOF=1 the board ends a reset the way a cdc-acm port does:
+# once the driver has read the arm's lines, it closes the pty master, so the
+# held descriptor gives end of file and the device node goes with it.
 #
 # Usage: bash scripts/test-lfrc-reset-probe.sh [driver]
 # Needs python3 (the fake board).
@@ -63,11 +76,13 @@ end() {
 }
 
 cat >"$WORK/fakeboard.py" <<'PY'
-import ctypes, os, select, struct, sys, termios, time
+import ctypes, fcntl, os, select, struct, sys, termios, time
 libc = ctypes.CDLL(None, use_errno=True)
 IN_OPEN = 0x20
 byid, serial, log, given = sys.argv[1:5]
 plan = sys.argv[5:]
+EOF_MODE = os.environ.get("LFRC_FAKE_EOF") == "1"
+FIONREAD = 0x541B
 link = os.path.join(byid, "usb-Heltec_T114_%s-if00" % serial)
 out = open(log, "a", buffering=1)
 gv = open(given, "a", buffering=1)
@@ -81,19 +96,27 @@ def stages(kind, boot, prev):
     p = "LFRC_PROBE boot=%d stage=" % boot
     hf = 0 if kind == "hfxo0" else 1
     lf = 0 if kind == "lfrc0" else 1
-    s = [p + "start resetreas=0x%08x prev=%s" % (1 if prev == "-" else 4, prev),
+    sp = p if kind != "badboot" else "LFRC_PROBE boot=%dx stage=" % boot
+    s = [sp + "start resetreas=0x%08x prev=%s" % (1 if prev == "-" else 4, prev),
          p + "clocks hfxo_ok=%d hfxo_us=210 lfrc_ok=%d lfrc_us=280" % (hf, lf)]
     if kind == "start_only":
         return s[:1]
+    if kind == "clocks_vanish":
+        return s
     if kind == "sd_enable_failed":
         return s + [p + "sd_enable_failed ret=4097",
                     p + "clocks_after hfxo_ok=1 hfxo_us=0 lfrc_ok=1 lfrc_us=0"]
-    s.append(p + "sd_enable_ok ret=0")
+    s.append(p + "sd_enable_ok ret=%d" % (8 if kind == "sd_enable_ret" else 0))
     if kind == "enable_ok_vanish":
         return s
     if kind == "trunc_disable":
         return s + ["CUT[INFO!] " + p + "sd_disable_ok re"]
-    s.append(p + "sd_disable_ok ret=0")
+    if kind == "trunc_then_after":
+        s.append("CUT[INFO!] " + p + "sd_disable_ok re")
+    elif kind == "trunc_joined":
+        s.append("CUTJ[INFO!] " + p + "sd_disable_ok re")
+    else:
+        s.append(p + "sd_disable_ok ret=%d" % (8 if kind == "sd_disable_ret" else 0))
     s.append(p + "clocks_after hfxo_ok=1 hfxo_us=0 lfrc_ok=%d lfrc_us=0"
              % (0 if kind == "after0" else 1))
     return s
@@ -105,6 +128,12 @@ def give(bodies):
             b = "[FW_BUILD] git_sha=0123abcd board=t114"
         elif b == "TRACE":
             b = "[BOOT_TRACE] stage=usb_up"
+        if b.startswith("CUTJ"):
+            # Cut together with its line end: the next line joins it.
+            line = b[4:]
+            gv.write("CUT %s\n" % line)
+            text += line
+            continue
         if b.startswith("CUT"):
             line = b[3:]
             gv.write("CUT %s\n" % line)
@@ -140,6 +169,7 @@ for kind in plan:
         ring = b""
     os.symlink(name, link)
     opens, cmd, banner, arm, vanished, held = 0, 0, False, None, False, False
+    closed = False
     while time.monotonic() < END:
         held = not any(ev & select.POLLHUP for _, ev in p.poll(0))
         try:
@@ -164,12 +194,30 @@ for kind in plan:
             n = os.write(m, ring)
             ring = ring[n:]
         if vanished or arm:
-            if not ring and not vanished:
+            if EOF_MODE and arm and not ring:
+                # Close the master only once the driver has read every
+                # byte: a pty drops what is unread when its master goes.
+                sl = os.open(name, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+                left = 5.0
+                while left > 0:
+                    q = struct.unpack("i", fcntl.ioctl(sl, FIONREAD, b"\0" * 4))[0]
+                    if q == 0:
+                        break
+                    time.sleep(0.02)
+                    left -= 0.02
+                time.sleep(0.1)
+                os.close(m)
+                os.close(sl)
+                closed = True
+                out.write("boot=%d master closed\n" % boot)
+                time.sleep(0.5)
+                break
+            if not ring and not vanished and kind != "stay":
                 os.unlink(link)
                 vanished = True
             if not held:
                 break
-        elif kind == "enable_ok_vanish" and held and not ring:
+        elif kind in ("enable_ok_vanish", "clocks_vanish") and held and not ring:
             os.unlink(link)
             vanished = True
             out.write("boot=%d vanished\n" % boot)
@@ -185,18 +233,24 @@ for kind in plan:
                 cal = "cal_timeout" if kind == "cal_timeout" else "cal_done"
                 tail.append("LFRC_PROBE boot=%d stage=%s us=%d"
                             % (boot, cal, 1000000 if cal == "cal_timeout" else 7900))
+            said = arm if kind != "bad_arm" else ("B" if arm == "A" else "A")
             tail.append("LFRC_PROBE boot=%d stage=reset arm=%s hfxo_ok=%d lfrc_ok=1"
-                        % (boot, arm, 0 if kind == "reset0" else 1))
-            ring += give(tail)
+                        % (boot, said, 0 if kind == "reset0" else 1))
+            if kind == "no_reset":
+                # The arm is answered with silence; the board stays.
+                arm = None
+            else:
+                ring += give(tail)
         if banner and not arm:
             ring += give(["FW"])
         cmd, banner = 0, False
         time.sleep(0.02)
     os.close(ino)
-    os.close(m)
+    if not closed:
+        os.close(m)
     if os.path.lexists(link):
         os.unlink(link)
-    if not arm or kind == "enable_ok_vanish":
+    if not arm or kind in ("enable_ok_vanish", "clocks_vanish"):
         while time.monotonic() < END:
             time.sleep(0.1)
         sys.exit(0)
@@ -204,6 +258,13 @@ for kind in plan:
     time.sleep(0.3)
 PY
 
+stop_board() {
+    kill "$BPID" 2>/dev/null
+    wait "$BPID" 2>/dev/null
+    BPID=""
+}
+
+FAKE_EOF=0
 start_board() { # <tag> <plan...>
     local tag="$1"
     shift
@@ -211,18 +272,14 @@ start_board() { # <tag> <plan...>
     BLOG="$WORK/$tag-board.log"
     mkdir -p "$BYID"
     : >"$BLOG"
-    python3 -I "$WORK/fakeboard.py" "$BYID" "$SERIAL" "$BLOG" "$GIVEN" "$@" &
+    LFRC_FAKE_EOF="$FAKE_EOF" python3 -I "$WORK/fakeboard.py" "$BYID" "$SERIAL" "$BLOG" \
+        "$GIVEN" "$@" &
     BPID=$!
 }
 
-stop_board() {
-    kill "$BPID" 2>/dev/null
-    wait "$BPID" 2>/dev/null
-    BPID=""
-}
-
+RETURN_S=2
 drive() { # <boots> <arm>; sets OUT and RC
-    OUT="$(LFRC_PROBE_BYID="$BYID" LFRC_PROBE_SILENCE_S=1 LFRC_PROBE_RETURN_S=2 \
+    OUT="$(LFRC_PROBE_BYID="$BYID" LFRC_PROBE_SILENCE_S=1 LFRC_PROBE_RETURN_S="$RETURN_S" \
         LFRC_PROBE_QUIET_S=0.3 timeout 60 bash "$DRIVER" "$SERIAL" "$1" "$2" 2>&1)"
     RC=$?
 }
@@ -340,6 +397,92 @@ expect_rc 0
 expect_board "boot=1 opens=1 raw=1 cmd=05"
 expect_board "boot=1 arm=A"
 expect_board "boot=2 opens=1 raw=1 cmd=05"
+end
+
+begin return_s_fraction_good
+RETURN_S=2.5
+run fraction 1 A good good
+RETURN_S=2
+expect_rc 0
+expect_line "VERDICT good"
+end
+
+# A boot= that is not all digits is refused by name, whether the first boot
+# or the boot after the reset carries it; it is never counted or computed on.
+begin boot_field_not_numeric
+run badboot1 1 A badboot good
+expect_anomaly 1 bad-boot-field
+run badboot2 1 A good badboot
+expect_anomaly 1 bad-boot-field
+end
+
+begin port_gone_eof_flash_drained
+FAKE_EOF=1
+run eofdrained 1 A drained good
+FAKE_EOF=0
+expect_rc 0
+expect_line "COUNT arm=A resets=1 good_boots=2"
+expect_line "VERDICT good"
+expect_board "boot=1 master closed"
+end
+
+begin port_gone_eof_no_boot_after_last_reset
+FAKE_EOF=1
+run eofnolast1 1 A good
+expect_rc 3
+expect_line "HANG session=1 boot=2"
+expect_none '^(VERDICT|ANOMALY)'
+expect_board "boot=1 master closed"
+run eofnolast2 2 B good good
+FAKE_EOF=0
+expect_rc 3
+expect_line "HANG session=2 boot=3"
+expect_line "COUNT arm=B resets=1 good_boots=2"
+expect_none '^(VERDICT|ANOMALY)'
+end
+
+begin branch_sd_enable_ret
+run br-enret 1 A sd_enable_ret good
+expect_anomaly 1 sd-enable-ret
+end
+
+begin branch_sd_disable_ret
+run br-disret 1 A sd_disable_ret good
+expect_anomaly 1 sd-disable-ret
+end
+
+begin branch_bad_arm
+run br-badarm 1 A bad_arm good
+expect_anomaly 1 bad-arm
+end
+
+begin branch_no_reset
+run br-noreset 1 B no_reset good
+expect_anomaly 1 no-reset
+end
+
+begin branch_port_stayed
+run br-stayed 1 A stay good
+expect_anomaly 1 port-stayed
+end
+
+begin branch_hang_after_clocks
+run br-clocks 1 A good clocks_vanish
+expect_rc 3
+expect_line "HANG session=1 boot=2"
+expect_none '^(VERDICT|ANOMALY)'
+end
+
+# A cut sd_disable_ok line is no sd_disable_ok, also when a complete
+# clocks_after follows it: on its own line, or joined to it because the cut
+# took the line end too.
+begin final_session_truncated_then_clocks_after
+run truncafter 1 A good trunc_then_after
+expect_anomaly 1 incomplete-boot
+expect_line "COUNT arm=A resets=0 good_boots=1"
+run truncjoined 1 A good trunc_joined
+expect_anomaly 1 incomplete-boot
+expect_line "COUNT arm=A resets=0 good_boots=1"
 end
 
 # Every stage line the fake board gave out in the cases above carries exactly
