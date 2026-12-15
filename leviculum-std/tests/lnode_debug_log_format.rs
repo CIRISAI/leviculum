@@ -1993,3 +1993,180 @@ fn no_firmware_log_body_carries_its_own_stamp() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// #359: the boot enables the SoftDevice once, through `try_enable`.
+//
+// The boot used to measure the SoftDevice's RAM requirement with a probe that
+// enabled it, read the requirement off a NO_MEM answer and disabled it again
+// before the real enable. After a reset during an LFRC calibration that
+// `sd_softdevice_disable` hung the next boot (5 of 5 on the bench; 20 of 20
+// clean without the probe). The fork's `Softdevice::try_enable` judges the
+// requirement against a ceiling the caller passes and hands it back either
+// way, so the one enable both enables and measures.
+// ---------------------------------------------------------------------------
+
+/// The text of `ble::init`, signature to closing brace.
+fn ble_init_body(ble: &str) -> &str {
+    body_after(ble, "ble/mod.rs", "pub fn init(", "ble::init")
+}
+
+/// The text of one arm of `init`'s `try_enable` match: from its pattern to
+/// the next arm's pattern, or to the end of `init`.
+fn try_enable_arm<'a>(init: &'a str, pattern: &str, next: Option<&str>) -> &'a str {
+    let start = init.find(pattern).unwrap_or_else(|| {
+        panic!("ble::init in leviculum-nrf/src/ble/mod.rs has no `{pattern}` arm")
+    });
+    let rest = &init[start..];
+    let end = next
+        .and_then(|n| rest[pattern.len()..].find(n).map(|i| i + pattern.len()))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+#[test]
+fn boot_enables_once_through_try_enable() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    assert!(
+        init.contains("Softdevice::try_enable(&sd_config(), sd_ceiling())"),
+        "ble::init no longer enables the SoftDevice through \
+         `Softdevice::try_enable(&sd_config(), sd_ceiling())` (#359)"
+    );
+    assert_eq!(
+        init.matches("try_enable(").count(),
+        1,
+        "ble::init enables the SoftDevice more than once (#359)"
+    );
+    for gone in [
+        "required_app_ram_base",
+        "sd_softdevice_disable",
+        "Softdevice::enable(",
+    ] {
+        assert!(
+            !init.contains(gone),
+            "ble::init calls `{gone}` again: the enable/disable RAM probe hung the next \
+             boot after a reset during an LFRC calibration (#359)"
+        );
+    }
+}
+
+#[test]
+fn no_mem_boot_continues_without_ble() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    let arm = try_enable_arm(init, "Err(EnableError::NoMem", Some("Err(EnableError::Raw"));
+    assert!(
+        arm.contains("SD_RAM_TOO_LOW"),
+        "the NoMem arm of ble::init no longer logs SD_RAM_TOO_LOW (#359)"
+    );
+    for fatal in ["panic!", "assert!", "unwrap", "expect("] {
+        assert!(
+            !arm.contains(fatal),
+            "the NoMem arm of ble::init contains `{fatal}`: a configuration the RAM \
+             ceiling cannot hold must cost the board its BLE, not its boot (#359)"
+        );
+    }
+    assert!(
+        !arm.contains("columba::spawn"),
+        "the NoMem arm of ble::init spawns columba on a SoftDevice whose BLE \
+         stack is not enabled (#359)"
+    );
+}
+
+#[test]
+fn sd_ram_floor_line_names_its_source() {
+    let ble = nrf_source("ble/mod.rs");
+    assert!(
+        ble.contains(
+            "SD_RAM_FLOOR wanted=0x{:08x} floor=0x{:08x} margin={} fits=1 source=try_enable"
+        ),
+        "the SD_RAM_FLOOR line no longer says the requirement came from try_enable (#359)"
+    );
+}
+
+/// Board-specific branches in `sd_config` and the items it is built from:
+/// an attribute or expression `cfg`, a BSP feature or a board name. Empty
+/// when the configuration is one and the same on every board.
+fn board_branches_in_sd_config(ble: &str) -> Vec<String> {
+    const ITEMS: [&str; 10] = [
+        "fn sd_config(",
+        "const CONN_GAP:",
+        "const CONN_GATT:",
+        "const ATTR_TAB_SIZE:",
+        "fn role_count_cfg(",
+        "fn gap_device_name_cfg(",
+        "const CONN_COUNT:",
+        "const PERIPH_LINKS:",
+        "const CENTRAL_LINKS:",
+        "const CLOCK_CFG:",
+    ];
+    const BRANCHES: [&str; 10] = [
+        "#[cfg", "cfg!(", "bsp-", "bsp_", "t114", "rak4631", "pocket", "t1000", "solar", "heltec",
+    ];
+    let mut found = Vec::new();
+    for item in ITEMS {
+        let at = ble
+            .find(item)
+            .unwrap_or_else(|| panic!("leviculum-nrf/src/ble/mod.rs has no `{item}`"));
+        // The attribute lines directly above the item, then the item to the
+        // `;` or `}` that ends it at brace depth 0.
+        let line_start = ble[..at].rfind('\n').map_or(0, |i| i + 1);
+        let mut attr_start = line_start;
+        for line in ble[..line_start].lines().rev() {
+            if line.trim_start().starts_with("#[") {
+                attr_start -= line.len() + 1;
+            } else {
+                break;
+            }
+        }
+        let mut depth = 0i32;
+        let mut end = ble.len();
+        for (i, c) in ble[at..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 && item.starts_with("fn ") {
+                        end = at + i + 1;
+                        break;
+                    }
+                }
+                ';' if depth == 0 => {
+                    end = at + i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let text = ble[attr_start..end].to_ascii_lowercase();
+        for branch in BRANCHES {
+            if text.contains(branch) {
+                found.push(format!("`{item}` carries `{branch}`"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn sd_config_is_the_same_on_every_board() {
+    let ble = nrf_source("ble/mod.rs");
+    let found = board_branches_in_sd_config(&ble);
+    assert!(
+        found.is_empty(),
+        "the SoftDevice configuration branches per board, so one board can end in \
+         NoMem and ship without BLE while the others pass (#359): {found:?}"
+    );
+    // Positive control: the same check on a copy with a BSP gate on one of
+    // the five configs must see it, or the check above proves nothing.
+    let mutated = ble.replacen(
+        "const CONN_GATT:",
+        "#[cfg(feature = \"bsp-t114\")]\nconst CONN_GATT:",
+        1,
+    );
+    assert!(
+        !board_branches_in_sd_config(&mutated).is_empty(),
+        "the board-branch check does not see a `#[cfg(feature = \"bsp-t114\")]` on CONN_GATT"
+    );
+}
