@@ -124,8 +124,7 @@ app RAM base of `0x20005DA0` (23 968 B), 928 B under the linked
 ceiling in `leviculum-nrf/memory.x` (rig T114 `SD_RAM_FLOOR`,
 2026-09-08). The margin is deliberately small — the requirement is a
 fixed, deterministic property of this exact configuration and the
-boot's `Softdevice::try_enable` judges it against `__sretained`: a config
-that outgrows it boots without BLE and logs `SD_RAM_TOO_LOW`.
+boot-time `SD_RAM_FLOOR` assert refuses any config that outgrows it.
 
 There is deliberately NO preference of a phone over a board for the
 last free slot. With more slots than nearby peers the policy would

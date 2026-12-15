@@ -60,8 +60,7 @@ pub enum Phase {
     /// LoRa held down by the media profile (`lora=off`), task not spawned.
     LoraSkipped = 5,
     /// `Softdevice::try_enable` returned, with BLE or (NO_MEM) at SoC
-    /// level only (#359). Also written when it returned any other error,
-    /// right before `ble::init` panics on it.
+    /// level only (#359).
     SdEnabled = 6,
     /// SoftDevice event task spawned (`ble::init` about to return).
     BleTask = 7,

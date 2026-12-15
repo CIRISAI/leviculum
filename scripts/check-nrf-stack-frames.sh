@@ -159,9 +159,8 @@ check() {
 #
 # Three consequences ride on the layout and are what this asserts:
 #   * the frame limit above is a margin against `_stack_end` as a FLOOR;
-#   * `ble::init` (src/ble/mod.rs) passes `__sretained` to
-#     `Softdevice::try_enable` as the ceiling only because nrf-softdevice's
-#     own check compares against `__sdata`, the stack's TOP;
+#   * `assert_sd_fits_below_retained` (src/ble/mod.rs) exists only because
+#     nrf-softdevice's own check compares against `__sdata`, the stack's TOP;
 #   * ORIGIN(RAM) in memory.x does NOT set the SoftDevice's `app_ram_base`,
 #     which is why the old "stay below 0x20010000" note there is retired
 #     (#46). All three are false under the inverted layout.
