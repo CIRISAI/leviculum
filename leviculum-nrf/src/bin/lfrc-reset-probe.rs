@@ -2,7 +2,9 @@
 //! calibration hang the next boot's SoftDevice probe?
 //!
 //! An SWD read of a hung T114 found it in `sd_softdevice_disable`, inside
-//! the firmware's RAM probe (`ble::required_app_ram_base`), interrupts
+//! the firmware's former RAM probe (`ble::required_app_ram_base`, gone
+//! since `ble::init` enables once through `Softdevice::try_enable` against
+//! `__sretained` and panics on NoMem), interrupts
 //! masked, waiting for an LFRC calibration DONE that never came. This
 //! image makes such a reset on purpose (arm A) and a control reset after
 //! the calibration ended (arm B), and it measures the two fix directions:
