@@ -49,19 +49,8 @@ pub fn log_tx_resumed(iface: &str, run: leviculum_media_state::Swallowed) {
 /// `[LORA]` or `[BLE ]` and finds nothing has the reason on the line
 /// where the bring-up would have been, not only in the `[MEDIA]` banner.
 pub fn log_carrier_held_down(carrier: &str) {
-    log_carrier_down(carrier, "profile");
-}
-
-/// Say that a carrier is down at boot, and why: `profile` when the profile
-/// switched it off, `sd-ram` when the profile wanted BLE and the SoftDevice
-/// refused to enable its BLE stack in the RAM the board gives it.
-///
-/// ```text
-/// [MEDIA] carrier=ble state=down reason=sd-ram
-/// ```
-pub fn log_carrier_down(carrier: &str, reason: &str) {
     crate::log::log_fmt_critical(
         "[MEDIA] ",
-        format_args!("carrier={} state=down reason={}", carrier, reason),
+        format_args!("carrier={} state=down reason=profile", carrier),
     );
 }
