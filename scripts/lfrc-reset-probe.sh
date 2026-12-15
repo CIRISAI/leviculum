@@ -2,13 +2,15 @@
 # Drive the LFRC reset probe (#359, leviculum-nrf/src/bin/lfrc-reset-probe.rs)
 # through <boots> commanded resets and judge each one by the boot after it.
 #
-# Usage: scripts/lfrc-reset-probe.sh <serial> <boots> <A|B>
+# Usage: scripts/lfrc-reset-probe.sh <serial> <boots> <A|B|C|D>
 #
 #   <serial>  the board's USB serial; the debug port is
 #             /dev/serial/by-id/*_<serial>-if00
 #   <boots>   how many resets to command (1 or more)
-#   <A|B>     arm A (0x01, reset during a calibration, the trigger) or arm B
-#             (0x02, reset after it, the control)
+#   <A|B|C|D> arm A (0x01, reset during a calibration, the trigger), arm B
+#             (0x02, reset after it, the control), arm C (0x03, SoftDevice
+#             disable before the reset, fix direction a) or arm D (0x04, as
+#             A, and the next boot skips the probe, fix direction b)
 #
 # The port is opened once per boot and raw mode is set on that held
 # descriptor; no other open comes before it. One session:
@@ -26,7 +28,11 @@
 # A good boot has `stage=start`, `stage=clocks` with `hfxo_ok=1 lfrc_ok=1`,
 # `stage=sd_enable_ok ret=0`, `stage=sd_disable_ok ret=0` and
 # `stage=clocks_after` with both flags at 1. After a reset, its `boot=` is one
-# more than before and its `prev=` is the arm sent.
+# more than before and its `prev=` is the arm sent. A boot whose `prev=` is D
+# is good with `stage=start`, `stage=clocks`, `stage=sd_up ret=0` and
+# `stage=clocks_after`, and no probe stage (`sd_enable_ok`, `sd_disable_ok`,
+# `sd_enable_failed`). Arm C's session must show `stage=c_disable ret=0`
+# before its reset line.
 #
 # A line counts only when it carries `LFRC_PROBE ` and ends in ` t=<ms>`;
 # fields are read by name. `[FW_BUILD]` and `[BOOT_TRACE]` lines are ignored.
@@ -36,13 +42,18 @@
 #   VERDICT good                       exit 0
 #   HANG session=<k> boot=<n>          exit 3: after the reset of session <k>,
 #       boot <n> did not come back within LFRC_PROBE_RETURN_S, or it showed
-#       `stage=clocks` or `stage=sd_enable_ok` last and its port went for good.
-#       The driver never power-cycles the board.
+#       `stage=clocks` or `stage=sd_enable_ok` last and its port went for good
+#       (a `prev=D` boot: `start`, `clocks` or `sd_up` last). With arm C,
+#       also HANG session=<k> boot=<this boot> when the port went after the
+#       arm with no `stage=c_disable` and did not come back: the disable
+#       never returned. The driver never power-cycles the board.
 #   ANOMALY session=<k> reason=<why>   exit 4, with <why> one of
 #       no-port, open-failed (the port is there and no open succeeded),
 #       raw-mode, incomplete-boot (a required line missing or cut off),
 #       sd-enable-failed, sd-enable-ret, sd-disable-ret, hfxo-failed,
 #       lfrc-failed, clocks-after-failed, cal-timeout, no-reset, bad-arm,
+#       probe-not-skipped (a `prev=D` boot ran the probe), sd-up-ret,
+#       c-disable-ret, c-disable-missing (arm C's reset line without it),
 #       reset-clocks (`hfxo_ok=0` or `lfrc_ok=0` on the reset line: that reset
 #       did not calibrate), port-stayed (no reset seen on the port),
 #       boot-sequence (the boot after the reset is not the next boot or not
@@ -59,7 +70,7 @@
 set -uo pipefail
 
 usage() {
-    echo "usage: $0 <serial> <boots> <A|B>" >&2
+    echo "usage: $0 <serial> <boots> <A|B|C|D>" >&2
     exit 2
 }
 [ $# -eq 3 ] || usage
@@ -70,6 +81,8 @@ case "$N" in '' | *[!0-9]* | 0) usage ;; esac
 case "$ARM" in
     A) GO='\x01' ;;
     B) GO='\x02' ;;
+    C) GO='\x03' ;;
+    D) GO='\x04' ;;
     *) usage ;;
 esac
 REPRINT='\x05'
@@ -202,7 +215,7 @@ read_until() { # <until> [silence_ms]
 # Read the boot on fd 3 and judge it into WHY (empty: a good boot) and GONE
 # (1 when its port went before the boot was complete).
 judge_boot() {
-    local st flag
+    local st flag need="sd_enable_ok sd_disable_ok"
     B=()
     LAST=""
     WHY=""
@@ -215,8 +228,14 @@ judge_boot() {
         read_until clocks_after
         [ $? -eq 2 ] && GONE=1
     fi
+    DBOOT=0
+    [ "$(field "${B[start]:-}" prev)" = D ] && DBOOT=1 && need=sd_up
     if [ -n "${B[start]+set}" ] && ! [[ "$(field "${B[start]}" boot)" =~ ^[0-9]+$ ]]; then
         WHY=bad-boot-field
+    elif [ "$DBOOT" = 1 ] && [ -n "${B[sd_enable_ok]+set}${B[sd_disable_ok]+set}${B[sd_enable_failed]+set}" ]; then
+        WHY=probe-not-skipped
+    elif [ -n "${B[sd_up]+set}" ] && [ "$(field "${B[sd_up]}" ret)" != 0 ]; then
+        WHY=sd-up-ret
     elif [ -n "${B[sd_enable_failed]+set}" ]; then
         WHY=sd-enable-failed
     elif [ -n "${B[clocks]+set}" ] && [ "$(field "${B[clocks]}" hfxo_ok)" != 1 ]; then
@@ -234,7 +253,7 @@ judge_boot() {
         done
     fi
     [ -n "$WHY" ] && return 0
-    for st in start clocks sd_enable_ok sd_disable_ok clocks_after; do
+    for st in start clocks $need clocks_after; do
         [ -n "${B[$st]+set}" ] || WHY=incomplete-boot
     done
 }
@@ -253,8 +272,20 @@ boot="$(field "${B[start]}" boot)"
 for ((k = 1; k <= N; k++)); do
     B=()
     printf '%b' "$GO" >&3
-    read_until reset || anomaly "$k" "$boot" no-reset
+    read_until reset
+    r=$?
+    if [ "$r" -ne 0 ] && [ "$ARM" = C ] && [ "$r" -eq 2 ] && [ -z "${B[c_disable]+set}" ]; then
+        exec 3<&-
+        open_port
+        [ $? -eq 1 ] && finish "$k" "$boot" hang "HANG session=$k boot=$boot" 3
+    fi
+    [ "$r" -eq 0 ] || anomaly "$k" "$boot" no-reset
     [ -z "${B[cal_timeout]+set}" ] || anomaly "$k" "$boot" cal-timeout
+    if [ "$ARM" = C ]; then
+        [ -z "${B[sd_enable_failed]+set}" ] || anomaly "$k" "$boot" sd-enable-failed
+        [ -n "${B[c_disable]+set}" ] || anomaly "$k" "$boot" c-disable-missing
+        [ "$(field "${B[c_disable]}" ret)" = 0 ] || anomaly "$k" "$boot" c-disable-ret
+    fi
     [ "$(field "$BODY" arm)" = "$ARM" ] || anomaly "$k" "$boot" bad-arm
     if [ "$(field "$BODY" hfxo_ok)" != 1 ] || [ "$(field "$BODY" lfrc_ok)" != 1 ]; then
         anomaly "$k" "$boot" reset-clocks
@@ -278,7 +309,7 @@ for ((k = 1; k <= N; k++)); do
     if [ -n "$WHY" ] && [ "$GONE" = 1 ]; then
         exec 3<&-
         open_port
-        if [ $? -eq 1 ] && { [ "$LAST" = clocks ] || [ "$LAST" = sd_enable_ok ]; }; then
+        if [ $? -eq 1 ] && case "$DBOOT:$LAST" in 0:clocks | 0:sd_enable_ok | 1:start | 1:clocks | 1:sd_up) true ;; *) false ;; esac; then
             finish "$k" "$boot" hang "HANG session=$k boot=$next" 3
         fi
     fi

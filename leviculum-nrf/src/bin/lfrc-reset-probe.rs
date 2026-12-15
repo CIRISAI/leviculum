@@ -5,7 +5,9 @@
 //! the firmware's RAM probe (`ble::required_app_ram_base`), interrupts
 //! masked, waiting for an LFRC calibration DONE that never came. This
 //! image makes such a reset on purpose (arm A) and a control reset after
-//! the calibration ended (arm B). It is a measurement instrument, not
+//! the calibration ended (arm B), and it measures the two fix directions:
+//! a SoftDevice disable before the reset (arm C) and a boot that skips the
+//! probe after a reset during a calibration (arm D). It is a measurement instrument, not
 //! firmware: no bundle carries it, and the one recipe that flashes it is
 //! `just flash-t114-lfrc-reset-probe <port>`.
 //!
@@ -20,11 +22,13 @@
 //! |---|---|
 //! | 0x01 | arm A: start a calibration (`TASKS_CAL`) and reset at once, before `EVENTS_DONE` |
 //! | 0x02 | arm B: start a calibration, wait for `EVENTS_DONE` (bounded), then reset |
+//! | 0x03 | arm C: enable the SoftDevice with `CLOCK_CFG` (it calibrates every 4 s), wait a pseudo-random 0 to 8000 ms, `sd_softdevice_disable`, then reset |
+//! | 0x04 | arm D: as arm A; the record names D, so the next boot skips the probe and enables the SoftDevice once, as `Softdevice::enable` does |
 //! | 0x05 | print this boot's stage lines again, unchanged and in order |
 //! | `b` | print the `[FW_BUILD]` line again, for the flash runner's read-back |
 //!
 //! Without a command the board never resets. No text the probe prints
-//! contains 0x01, 0x02 or 0x05, so a tty that echoes cannot arm it
+//! contains a byte from 0x01 to 0x05, so a tty that echoes cannot arm it
 //! (`scripts/test-lfrc-probe-source.sh` checks the literals).
 //!
 //! # Lines
@@ -35,16 +39,28 @@
 //! A boot that hangs in the SoftDevice probe stops after `stage=clocks` or
 //! `stage=sd_enable_ok` and never enumerates on USB: the host sees no port.
 //!
+//! A boot after an arm D reset prints `stage=sd_up` in place of the two
+//! probe lines and keeps the SoftDevice enabled. Its clocks are then only
+//! read: CLOCK and POWER share the block the SoftDevice guards, and a write
+//! is an MWU fault (`usb.rs`, `write_gpregret`). So an arm A, B or D
+//! command in such a boot relays: it prints its `stage=reset` line with the
+//! clocks as read, resets, and the next boot, before USB and before it
+//! counts itself in `boot`, starts the clocks and runs the arm's calibration
+//! and reset without a line (a relayed B prints no `cal_done`). Arm C there
+//! skips its enable, the SoftDevice already runs.
+//!
 //! | line | fields | when |
 //! |---|---|---|
-//! | `stage=start` | `boot=` `resetreas=` `prev=` | first; `resetreas` the POWER RESETREAS word (bit 2 SREQ is a soft reset), `prev` the arm of the reset that led here (`A`, `B`, `-` none) |
+//! | `stage=start` | `boot=` `resetreas=` `prev=` | first; `resetreas` the POWER RESETREAS word (bit 2 SREQ is a soft reset), `prev` the arm of the reset that led here (`A` to `D`, `-` none) |
 //! | `stage=clocks` | `boot=` `hfxo_ok=` `hfxo_us=` `lfrc_ok=` `lfrc_us=` | the clocks as the HAL started them, before the SoftDevice probe; `_ok` 1 when running from the HF crystal and the LFRC, `_us` the wait |
 //! | `stage=sd_enable_ok` | `boot=` `ret=` | `sd_softdevice_enable` with the firmware's `CLOCK_CFG` returned 0 |
 //! | `stage=sd_enable_failed` | `boot=` `ret=` | it returned `ret`; no disable line follows |
 //! | `stage=sd_disable_ok` | `boot=` `ret=` | `sd_softdevice_disable` returned `ret` (the hang of #359 sits inside this call) |
+//! | `stage=sd_up` | `boot=` `ret=` | only after an arm D reset, in place of the probe lines: `sd_softdevice_enable` with `CLOCK_CFG` returned `ret`; the SoftDevice stays enabled |
 //! | `stage=clocks_after` | `boot=` `hfxo_ok=` `hfxo_us=` `lfrc_ok=` `lfrc_us=` | after the probe, the clocks started again where the teardown stopped them; USB and the timers need both, so a 0 here explains a board that never enumerates |
 //! | `stage=cal_done` | `boot=` `us=` | arm B: `EVENTS_DONE` came after `us` |
 //! | `stage=cal_timeout` | `boot=` `us=` | arm B: no `EVENTS_DONE` within `us` |
+//! | `stage=c_disable` | `boot=` `ret=` `us=` `wait_ms=` | arm C: after `wait_ms` with the SoftDevice enabled, `sd_softdevice_disable` returned `ret` after `us`; then the clocks are started again for the reset line |
 //! | `stage=reset` | `boot=` `arm=` `hfxo_ok=` `lfrc_ok=` | last line before `sys_reset`; the clock flags as they stood when the calibration started |
 //!
 //! The build stamp `[FW_BUILD] ...` precedes `stage=start`. The shared USB
@@ -93,6 +109,8 @@ use leviculum_nrf::boards::t114 as board;
 /// The command bytes of the module doc's table.
 const CMD_ARM_A: u8 = 0x01;
 const CMD_ARM_B: u8 = 0x02;
+const CMD_ARM_C: u8 = 0x03;
+const CMD_ARM_D: u8 = 0x04;
 const CMD_REPRINT: u8 = 0x05;
 
 /// The last command byte the tap saw, 0 when none waits.
@@ -104,7 +122,9 @@ static BANNER: AtomicBool = AtomicBool::new(false);
 fn tap(bytes: &[u8]) {
     for &b in bytes {
         match b {
-            CMD_ARM_A | CMD_ARM_B | CMD_REPRINT => CMD.store(b, Ordering::Relaxed),
+            CMD_ARM_A | CMD_ARM_B | CMD_ARM_C | CMD_ARM_D | CMD_REPRINT => {
+                CMD.store(b, Ordering::Relaxed)
+            }
             b'b' => BANNER.store(true, Ordering::Relaxed),
             _ => {}
         }
@@ -113,16 +133,19 @@ fn tap(bytes: &[u8]) {
 
 // --- Retained record --------------------------------------------------------
 //
-// magic, boot counter, arm of the last reset (0 none, else 'A' or 'B').
+// magic, boot counter, arm of the last reset (0 none, else 'A' to 'D'; 'D'
+// is the flag that makes the next boot skip the probe), arm a relay boot
+// runs (0 none).
 #[link_section = ".retained"]
-static mut RECORD: MaybeUninit<[u32; 3]> = MaybeUninit::uninit();
+static mut RECORD: MaybeUninit<[u32; 4]> = MaybeUninit::uninit();
 const R_MAGIC: usize = 0;
 const R_BOOT: usize = 1;
 const R_LAST: usize = 2;
+const R_RELAY: usize = 3;
 const MAGIC: u32 = 0x4C46_5243;
 
 fn rec_read(i: usize) -> u32 {
-    // SAFETY: `i` < 3 (the constants above); NOLOAD memory holds some bit
+    // SAFETY: `i` < 4 (the constants above); NOLOAD memory holds some bit
     // pattern and every u32 pattern is valid; single core, volatile.
     unsafe { read_volatile(addr_of_mut!(RECORD).cast::<u32>().add(i)) }
 }
@@ -193,12 +216,18 @@ fn wait_until(limit_us: u32, mut done: impl FnMut() -> bool) -> (u32, bool) {
 /// Start the HFXO and the LFCLK from the LFRC where they do not run, and
 /// wait for each (bounded). Returns `(hfxo_ok, hfxo_us, lfrc_ok, lfrc_us)`.
 fn clocks_up() -> (bool, u32, bool, u32) {
-    if !hfxo_running() {
+    clocks(true)
+}
+
+/// As [`clocks_up`]; with `start` false it only waits and reads, for a
+/// boot whose SoftDevice is enabled and guards the CLOCK block.
+fn clocks(start: bool) -> (bool, u32, bool, u32) {
+    if start && !hfxo_running() {
         reg_write(EVENTS_HFCLKSTARTED, 0);
         reg_write(TASKS_HFCLKSTART, 1);
     }
     let (hf_us, hf_ok) = wait_until(CLOCK_LIMIT_US, hfxo_running);
-    if reg_read(LFCLKSTAT) & STAT_STATE == 0 {
+    if start && reg_read(LFCLKSTAT) & STAT_STATE == 0 {
         // LFCLKSRC may be written only while the LFCLK is stopped.
         reg_write(LFCLKSRC, 0);
         reg_write(EVENTS_LFCLKSTARTED, 0);
@@ -280,19 +309,97 @@ async fn flush() {
 
 fn arm_char(b: u32) -> char {
     match b {
-        0x41 => 'A',
-        0x42 => 'B',
+        0x41..=0x44 => char::from(b as u8),
         _ => '-',
     }
 }
 
+/// Start a calibration and reset at once, interrupts masked, before
+/// `EVENTS_DONE`: arms A and D.
+fn cal_reset() -> ! {
+    cortex_m::interrupt::disable();
+    reg_write(TASKS_CAL, 1);
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+/// A relay boot (module doc): run arm `arm`'s calibration and reset with
+/// the SoftDevice never enabled, before USB, without a line.
+fn relay(arm: u32) -> ! {
+    rec_write(R_RELAY, 0);
+    // SAFETY: nothing else in this boot uses the DCB or the DWT.
+    let mut cp = unsafe { cortex_m::Peripherals::steal() };
+    cp.DCB.enable_trace();
+    cp.DWT.enable_cycle_counter();
+    clocks_up();
+    reg_write(EVENTS_DONE, 0);
+    rec_write(R_LAST, arm);
+    if arm == u32::from(b'B') {
+        reg_write(TASKS_CAL, 1);
+        wait_until(CAL_LIMIT_US, || reg_read(EVENTS_DONE) != 0);
+        cortex_m::peripheral::SCB::sys_reset();
+    }
+    cal_reset()
+}
+
+/// The longest wait of arm C: two calibration intervals of `CLOCK_CFG`
+/// (`rc_ctiv` 16 = 4 s), so the disable falls at every phase of one.
+const C_WAIT_MAX_MS: u32 = 8000;
+
+/// A pseudo-random wait for arm C, from the cycle counter at the command
+/// (the host's timing moves it by many cycles) and the boot number.
+fn c_wait_ms(boot: u32) -> u32 {
+    let mut x = (cortex_m::peripheral::DWT::cycle_count() ^ boot.wrapping_mul(0x9E37_79B9)) | 1;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    x % (C_WAIT_MAX_MS + 1)
+}
+
+/// Arm C: direction (a) of #359 as the firmware would run it, a
+/// SoftDevice disable before the reset.
+async fn arm_c(lines: &mut Boot, boot: u32, sd_on: bool) -> ! {
+    if !sd_on {
+        // SAFETY: the SoftDevice is disabled in this boot (`sd_on` false);
+        // `CLOCK_CFG` is a const that outlives the call.
+        let ret = unsafe { raw::sd_softdevice_enable(&CLOCK_CFG, Some(fault_handler)) };
+        if ret != raw::NRF_SUCCESS {
+            lines.line(format_args!(
+                "LFRC_PROBE boot={boot} stage=sd_enable_failed ret={ret}"
+            ));
+        }
+    }
+    let wait_ms = c_wait_ms(boot);
+    Timer::after_millis(u64::from(wait_ms)).await;
+    let start = cortex_m::peripheral::DWT::cycle_count();
+    // SAFETY: enabled above or since boot; no BLE stack was initialised.
+    let ret = unsafe { raw::sd_softdevice_disable() };
+    let us = cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) / CYCLES_PER_US;
+    // The teardown may have stopped the HFXO, which the lines need on USB.
+    let (hf_ok, _, lf_ok, _) = clocks_up();
+    rec_write(R_LAST, u32::from(b'C'));
+    lines.line(format_args!(
+        "LFRC_PROBE boot={boot} stage=c_disable ret={ret} us={us} wait_ms={wait_ms}"
+    ));
+    lines.line(format_args!(
+        "LFRC_PROBE boot={boot} stage=reset arm=C hfxo_ok={} lfrc_ok={}",
+        u8::from(hf_ok),
+        u8::from(lf_ok)
+    ));
+    flush().await;
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    if rec_read(R_MAGIC) == MAGIC && rec_read(R_RELAY) != 0 {
+        relay(rec_read(R_RELAY));
+    }
     let resetreas = reg_read(RESETREAS);
     reg_write(RESETREAS, resetreas);
     if rec_read(R_MAGIC) != MAGIC {
         rec_write(R_BOOT, 0);
         rec_write(R_LAST, 0);
+        rec_write(R_RELAY, 0);
         rec_write(R_MAGIC, MAGIC);
     }
     let boot = rec_read(R_BOOT).wrapping_add(1);
@@ -332,11 +439,15 @@ async fn main(spawner: Spawner) {
     ));
 
     // The firmware's probe, before the first await, so before USB
-    // enumerates, as on the boards.
+    // enumerates, as on the boards. After an arm D reset the probe is
+    // skipped and the SoftDevice enabled once, as `Softdevice::enable` does.
     // SAFETY: nothing enabled the SoftDevice in this boot; `CLOCK_CFG` is
     // a const that outlives the call.
     let ret = unsafe { raw::sd_softdevice_enable(&CLOCK_CFG, Some(fault_handler)) };
-    if ret == raw::NRF_SUCCESS {
+    let sd_on = prev == 'D' && ret == raw::NRF_SUCCESS;
+    if prev == 'D' {
+        lines.line(format_args!("LFRC_PROBE boot={boot} stage=sd_up ret={ret}"));
+    } else if ret == raw::NRF_SUCCESS {
         lines.line(format_args!(
             "LFRC_PROBE boot={boot} stage=sd_enable_ok ret={ret}"
         ));
@@ -353,8 +464,9 @@ async fn main(spawner: Spawner) {
 
     // The SoftDevice's teardown may have stopped the HFXO, which USB needs,
     // or the LFCLK, which runs every timer below; a board without them
-    // would look hung to the host, so this says so first.
-    let (hf_ok, hf_us, lf_ok, lf_us) = clocks_up();
+    // would look hung to the host, so this says so first. An enabled
+    // SoftDevice guards CLOCK: then only read.
+    let (hf_ok, hf_us, lf_ok, lf_us) = clocks(!sd_on);
     lines.line(format_args!(
         "LFRC_PROBE boot={boot} stage=clocks_after hfxo_ok={} hfxo_us={hf_us} lfrc_ok={} lfrc_us={lf_us}",
         u8::from(hf_ok),
@@ -369,23 +481,34 @@ async fn main(spawner: Spawner) {
         match CMD.swap(0, Ordering::Relaxed) {
             CMD_ARM_A => break 'A',
             CMD_ARM_B => break 'B',
+            CMD_ARM_C => break 'C',
+            CMD_ARM_D => break 'D',
             CMD_REPRINT => lines.reprint(),
             _ => Timer::after_millis(20).await,
         }
     };
 
-    let (hf_ok, _, lf_ok, _) = clocks_up();
+    if arm == 'C' {
+        arm_c(&mut lines, boot, sd_on).await;
+    }
+    let (hf_ok, _, lf_ok, _) = clocks(!sd_on);
     let (hf_ok, lf_ok) = (u8::from(hf_ok), u8::from(lf_ok));
-    reg_write(EVENTS_DONE, 0);
-    rec_write(R_LAST, u32::from(arm as u8));
-    if arm == 'A' {
+    if sd_on {
         lines.line(format_args!(
             "LFRC_PROBE boot={boot} stage=reset arm={arm} hfxo_ok={hf_ok} lfrc_ok={lf_ok}"
         ));
         flush().await;
-        cortex_m::interrupt::disable();
-        reg_write(TASKS_CAL, 1);
+        rec_write(R_RELAY, u32::from(arm as u8));
         cortex_m::peripheral::SCB::sys_reset();
+    }
+    reg_write(EVENTS_DONE, 0);
+    rec_write(R_LAST, u32::from(arm as u8));
+    if arm == 'A' || arm == 'D' {
+        lines.line(format_args!(
+            "LFRC_PROBE boot={boot} stage=reset arm={arm} hfxo_ok={hf_ok} lfrc_ok={lf_ok}"
+        ));
+        flush().await;
+        cal_reset();
     }
     reg_write(TASKS_CAL, 1);
     let (us, done) = wait_until(CAL_LIMIT_US, || reg_read(EVENTS_DONE) != 0);
