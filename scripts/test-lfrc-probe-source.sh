@@ -17,7 +17,7 @@
 #   4. The header's command table has a row for each go byte 0x01 to 0x05,
 #      the code defines each of them, and the line table has a row for every
 #      stage the driver (scripts/lfrc-reset-probe.sh) reads, arm C's
-#      `c_disable` and arm D's `sd_up` among them.
+#      `c_disable`, arm D's `sd_up` and the refusal `refused` among them.
 #
 # Usage: bash scripts/test-lfrc-probe-source.sh [probe.rs] [Justfile]
 # The two arguments let a case run against other files; the defaults are
@@ -82,7 +82,7 @@ if [ -f "$probe" ]; then
         grep -qE "^const CMD_[A-Z_]+: u8 = 0x0$n;" "$probe" || fail "no command constant = 0x0$n"
     done
     for st in start clocks sd_enable_ok sd_enable_failed sd_disable_ok clocks_after \
-        cal_done cal_timeout reset c_disable sd_up; do
+        cal_done cal_timeout reset c_disable sd_up refused; do
         grep -qE "^//! \\| \`stage=$st\` \\|" "$probe" || fail "the line table has no row stage=$st"
     done
 fi

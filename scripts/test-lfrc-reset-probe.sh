@@ -15,7 +15,11 @@
 #   after the driver lets go the next boot of the plan enumerates on a new
 #   pty. A plan without a next boot is a board that never comes back;
 # - a boot after an arm D reset skips the SoftDevice probe and gives
-#   `stage=sd_up` in its place, unless its kind is `dprobe`.
+#   `stage=sd_up` in its place, unless its kind is `dprobe`; kind `sdup`
+#   is such a boot as the first of a plan (the board was not power-cycled
+#   after an earlier D run), kind `sdup_ret8` one whose enable failed;
+# - a boot whose SoftDevice is up answers every arm byte with
+#   `stage=refused` and does not reset.
 #
 # Cases, by these names (each prints PASS or FAIL with its name):
 #  1 flash_drained_first_run              6 verdict_needs_boot_after_last_reset
@@ -34,6 +38,11 @@
 # 22 arm_c_good_runs                      25 arm_d_good_runs
 # 23 arm_c_disable_failed                 26 arm_d_hang_after_reset
 # 24 arm_c_hang_in_disable                27 arm_d_probe_stage_present
+# Arm D runs one session per driver call, and a boot with the SoftDevice up
+# refuses every arm (audit 2560, the relay removed):
+# 28 arm_d_boots_not_one_refused          31 arm_c_disable_line_missing
+# 29 arm_in_sd_up_boot_refused            32 arm_c_sd_enable_failed
+# 30 arm_d_sd_up_ret                      33 arm_c_disable_silent_port_stays
 # Case 10 runs last: it reads the lines every case before it made the board
 # give out.
 #
@@ -110,7 +119,7 @@ def stages(kind, boot, prev):
     if kind == "clocks_vanish":
         return s
     if prev == "D" and kind != "dprobe":
-        return s + [p + "sd_up ret=0",
+        return s + [p + "sd_up ret=%d" % (8 if kind == "sdup_ret8" else 0),
                     p + "clocks_after hfxo_ok=1 hfxo_us=0 lfrc_ok=1 lfrc_us=0"]
     if kind == "sd_enable_failed":
         return s + [p + "sd_enable_failed ret=4097",
@@ -164,6 +173,9 @@ for kind in plan:
     boot += 1
     if kind == "poweron":
         boot, prev = 1, "-"
+    if kind == "sdup":
+        prev = "D"
+    sd_up = prev == "D" and kind not in ("dprobe", "sdup_ret8")
     body = stages(kind, boot, prev)
     m, s = os.openpty()
     name = os.ttyname(s)
@@ -238,6 +250,14 @@ for kind in plan:
             arm = "-ABCD"[cmd]
             out.write("boot=%d arm=%s\n" % (boot, arm))
             tail = []
+            if sd_up:
+                # The SoftDevice is up: no arm runs here, the board stays.
+                ring += give(["LFRC_PROBE boot=%d stage=refused arm=%s reason=sd-up"
+                              % (boot, arm)])
+                arm = None
+                cmd = 0
+                time.sleep(0.02)
+                continue
             if arm == "C" and kind == "c_hang":
                 # Wedged inside sd_softdevice_disable: no line, the port goes
                 # and the board never comes back.
@@ -246,7 +266,9 @@ for kind in plan:
                 cmd = 0
                 time.sleep(0.02)
                 continue
-            if arm == "C":
+            if arm == "C" and kind == "c_enfail":
+                tail.append("LFRC_PROBE boot=%d stage=sd_enable_failed ret=4097" % boot)
+            if arm == "C" and kind != "c_noline":
                 tail.append("LFRC_PROBE boot=%d stage=c_disable ret=%d us=1830 wait_ms=4711"
                             % (boot, 8 if kind == "c_ret8" else 0))
             if arm == "B":
@@ -542,10 +564,10 @@ end
 # Arm D, direction (b): after a reset during a calibration the next boot
 # skips the probe and enables the SoftDevice once.
 begin arm_d_good_runs
-run d-good 2 D good good good
+run d-good 1 D good good
 expect_rc 0
-expect_line "RESULT session=2 boot=2 arm=D next_boot=3 outcome=good"
-expect_line "COUNT arm=D resets=2 good_boots=3"
+expect_line "RESULT session=1 boot=1 arm=D next_boot=2 outcome=good"
+expect_line "COUNT arm=D resets=1 good_boots=2"
 expect_line "VERDICT good"
 end
 
@@ -561,6 +583,53 @@ run d-probe 1 D good dprobe
 expect_anomaly 1 probe-not-skipped
 end
 
+# Arm D is one session per driver call: the boot after a D reset has the
+# SoftDevice up and takes no arm, so a second session needs a power cycle,
+# which is the bench's, not the driver's.
+begin arm_d_boots_not_one_refused
+for n in 2 3; do
+    OUT="$(LFRC_PROBE_BYID="$WORK/none" timeout 10 bash "$DRIVER" "$SERIAL" "$n" D 2>&1)"
+    RC=$?
+    expect_rc 2
+    expect_none '^(VERDICT|HANG|ANOMALY|RESULT)'
+done
+end
+
+# A boot with the SoftDevice up (here the first boot is one after a D reset)
+# answers any arm byte with `stage=refused` and stays; the driver names it.
+begin arm_in_sd_up_boot_refused
+for arm in A B C D; do
+    run "sdup-$arm" 1 "$arm" sdup good
+    expect_anomaly 1 arm-in-sd-up-boot
+    expect_line "COUNT arm=$arm resets=0 good_boots=1"
+done
+end
+
+begin arm_d_sd_up_ret
+run d-upret 1 D good sdup_ret8
+expect_anomaly 1 sd-up-ret
+expect_line "COUNT arm=D resets=0 good_boots=1"
+end
+
+begin arm_c_disable_line_missing
+run c-noline 1 C c_noline good
+expect_anomaly 1 c-disable-missing
+end
+
+begin arm_c_sd_enable_failed
+run c-enfail 1 C c_enfail good
+expect_anomaly 1 sd-enable-failed
+end
+
+# The C byte went out, no c_disable line came within the silence window and
+# the port stayed: the board may hang inside sd_softdevice_disable with USB
+# still enumerated. That is its own outcome, not no-reset.
+begin arm_c_disable_silent_port_stays
+run c-silent 1 C no_reset good
+expect_anomaly 1 c-disable-silent
+expect_none 'reason=no-reset'
+end
+
 # Every stage line the fake board gave out in the cases above carries exactly
 # the fields the header table of the probe source lists for its stage, and
 # every stage of the table was given out at least once.
@@ -572,7 +641,7 @@ while IFS= read -r row; do
     TABLE[$stage]="$(awk -F'|' '{print $3}' <<<"$row" | grep -oE "${bt}[a-z_]+=${bt}" |
         tr -d "${bt}=" | sort | tr '\n' ' ')"
 done < <(grep -E "^//! \\| ${bt}stage=[a-z_]+${bt}" "$PROBE")
-[ "${#TABLE[@]}" -ge 11 ] || fail "read ${#TABLE[@]} stage rows from $PROBE, want 11"
+[ "${#TABLE[@]}" -ge 12 ] || fail "read ${#TABLE[@]} stage rows from $PROBE, want 12"
 # The fields of one given line, sorted, without stage= and t=.
 fields_of() {
     sed -E 's/^.*LFRC_PROBE //; s/ t=[0-9]+$//' <<<"$1" | tr ' ' '\n' |
