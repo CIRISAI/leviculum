@@ -47,7 +47,9 @@
 #   2. refuses the cell if LEV_RIG_LINK_WAIT is not a whole number up to 600,
 #      if rig-readers or lsof is missing, or if a present debug link does not
 #      resolve to a /dev/ttyACM<n> or /dev/ttyUSB<n> character device;
-#   3. takes the bench lock and calls `rig-readers stop --by rig-cell <pid>`;
+#   3. takes the bench lock and asks `rig-readers status` whether another
+#      living holder already holds the readers; if not, it calls
+#      `rig-readers stop --by rig-cell <pid>`;
 #   4. proves every link a port again (the stop may have moved one), then
 #      looks up every process still holding a debug port with lsof, names
 #      each with pid and command line, and refuses the cell if there is one
@@ -56,14 +58,18 @@
 #   6. on exit after the bench lock (EXIT trap; one SIGTERM ends here too):
 #      waits until every board's link is there or LEV_RIG_LINK_WAIT has
 #      passed, then calls `rig-readers start --by rig-cell <pid>` with no
-#      descriptor above 2, and names every board whose link is still missing
-#      as NOT back.
+#      descriptor above 2, names every board whose link is still missing as
+#      NOT back, and every board for which `start` printed no `started pid=`
+#      or `already runs` line as NOT started.
 #
 # A caller may hold the readers itself (`rig-readers stop --by <name> <pid>`:
-# a multi-cell window, tier3-run.sh). rig-readers lifts a STOP file only for
-# its holder, so such a board stays stopped after step 6 and rig-readers
-# names it "NOT STARTED, STOP-<log> belongs to <name> pid=<pid>, which still
-# runs", rc 1; rig-cell logs that holder, not "readers started".
+# a multi-cell window, tier3-run.sh); `rig-readers status` then says
+# "<log>: stopped by <name> pid=<pid> ... (STOP-<log>, the holder runs)".
+# In that case rig-cell does not call `stop` (it would write itself over that
+# holder's STOP file) and does not call `start` after the cell: the readers
+# stay that holder's to give back. It logs the holder's name and pid instead
+# of "readers stopped" and "readers started"; the port proof and the holder
+# check of step 4 still run before the cell.
 #
 # The cell resets every board it binds, so right after the run a board's link
 # is often missing for a few seconds; `rig-readers start` acts only on boards
@@ -92,6 +98,10 @@ RIG_LINK_WAIT_MAX=600
 
 # The board list, `<board>\t<serial>` per LNode, read once by rig_cell_main.
 RIG_BOARDS=()
+# The living holders that already hold the readers, from `rig-readers
+# status` before the cell, as " <log> (<name> pid=<pid>)" each. Not empty:
+# rig-cell neither stops nor starts the readers.
+RIG_HELD_BY=""
 
 say() {
     local line
@@ -244,7 +254,11 @@ rig_readers_start() {
 # The EXIT trap once the bench is ours: wait for the boards' links, one
 # deadline for all, then hand the boards back to rig-readers and say how.
 rig_cell_exit() {
-    local entry end out rc line kept="" failed="" pending=() next=()
+    local entry end out rc line kept="" failed="" missing=0 pending=() next=()
+    if [ -n "$RIG_HELD_BY" ]; then
+        say "readers left to their holder:$RIG_HELD_BY; rig-cell did not stop them and does not start them"
+        return
+    fi
     # Milliseconds: a deadline in whole seconds would cut up to one short.
     end=$(($(date +%s%3N) + 1000 * 10#$LEV_RIG_LINK_WAIT))
     pending=("${RIG_BOARDS[@]}")
@@ -273,14 +287,23 @@ rig_cell_exit() {
             failed=1
         fi
     done <<<"$out"
+    # A board counts as started only if `start` said so for its port, whose
+    # by-id name carries the serial. rc 0 with no such line (rig.toml gone
+    # on the bench) is not a started reader.
+    for entry in "${RIG_BOARDS[@]}"; do
+        if ! grep -E 'started pid=|already runs' <<<"$out" | grep -qF -- "_${entry#*$'\t'}-if00"; then
+            say "board ${entry%%$'\t'*} NOT started: rig-readers start named no reader for it"
+            missing=$((missing + 1))
+        fi
+    done
     if [ "${#pending[@]}" -gt 0 ]; then
         say "readers NOT all back: ${#pending[@]} link(s) missing (rig-readers start rc=$rc)"
-    elif [ "$rc" -eq 0 ]; then
+    elif [ "$rc" -eq 0 ] && [ "$missing" -eq 0 ]; then
         say "readers started"
     elif [ "$rc" -eq 1 ] && [ -n "$kept" ] && [ -z "$failed" ]; then
         say "readers kept stopped by another holder:$kept"
     else
-        say "readers NOT all back: rig-readers start rc=$rc"
+        say "readers NOT all back: rig-readers start rc=$rc, $missing board(s) not started"
     fi
 }
 
@@ -294,7 +317,7 @@ rig_cell_main() {
     export PERICULUM_REGISTER_REF="${PERICULUM_REGISTER_REF:-$PERICULUM_REFERENCE_ROOT/hardware/KNOWN-REDS.toml}"
     export PERICULUM_LEVICULUM_ROOT="${PERICULUM_LEVICULUM_ROOT:-$HOME/coding/libreticulum-rig}"
     unset CARGO_TARGET_DIR
-    local psha snap sha cell log rc out worst=0
+    local psha snap sha cell log rc out line worst=0
     RIG_CELL_SELF=$$
     if ! rig_link_wait_ok; then
         say "STOP: LEV_RIG_LINK_WAIT=$LEV_RIG_LINK_WAIT is not a whole number of seconds from 0 to $RIG_LINK_WAIT_MAX"
@@ -326,17 +349,35 @@ rig_cell_main() {
         say "STOP: bench held"
         return 1
     fi
+    # Who holds the readers now. rc 1 only means a board is failing; above
+    # that the answer cannot be read, and nothing has been stopped yet.
+    out="$("$LEV_RIG_READERS" status 2>&1)"
+    rc=$?
+    if [ "$rc" -gt 1 ]; then
+        say "STOP: rig-readers status rc=$rc: $(printf '%s' "$out" | tr '\n' ' ')"
+        return 1
+    fi
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^([^:]+):\ stopped\ by\ ([A-Za-z0-9._-]+)\ pid=([0-9]+)\ .*\(STOP-[^,]*,\ the\ holder\ runs\)$ ]] &&
+            [ "${BASH_REMATCH[3]}" != "$RIG_CELL_SELF" ]; then
+            RIG_HELD_BY="$RIG_HELD_BY ${BASH_REMATCH[1]} (${BASH_REMATCH[2]} pid=${BASH_REMATCH[3]})"
+        fi
+    done <<<"$out"
     # Only once the bench is ours: a refused run must not hand back readers
     # that the holder of the bench stopped for its own run.
     trap rig_cell_exit EXIT
-    out="$("$LEV_RIG_READERS" stop --by rig-cell "$RIG_CELL_SELF" 2>&1)"
-    rc=$?
-    [ -n "$out" ] && say "rig-readers stop: $out"
-    if [ "$rc" -ne 0 ]; then
-        say "STOP: rig-readers stop rc=$rc; the cell does not run"
-        return 1
+    if [ -n "$RIG_HELD_BY" ]; then
+        say "readers held by another holder:$RIG_HELD_BY; rig-cell does not stop them"
+    else
+        out="$("$LEV_RIG_READERS" stop --by rig-cell "$RIG_CELL_SELF" 2>&1)"
+        rc=$?
+        [ -n "$out" ] && say "rig-readers stop: $out"
+        if [ "$rc" -ne 0 ]; then
+            say "STOP: rig-readers stop rc=$rc; the cell does not run"
+            return 1
+        fi
+        say "readers stopped"
     fi
-    say "readers stopped"
     if ! rig_ports_free; then
         say "STOP: a debug port is held or not a port; the cell does not run"
         return 1
