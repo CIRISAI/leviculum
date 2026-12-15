@@ -1,7 +1,7 @@
 # Contributing
 
 For a contributor about to open a PR: the one rule, what a change must
-pass, and how commits are attributed.
+pass, and how commits are attributed. How code in this project is written and checked: see "About AI in this project" in the [README](README.md#about-ai-in-this-project).
 
 ## A check is not implemented until it has been observed failing
 
