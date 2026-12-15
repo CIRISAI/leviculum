@@ -1371,7 +1371,7 @@ dependencies = [
 [[package]]
 name = "nrf-softdevice"
 version = "0.1.0"
-source = "git+https://github.com/reallew/nrf-softdevice?rev=1d813cb#1d813cb2a5cc4e479c6ff75dcfd9bf7e17c8d05c"
+source = "git+https://github.com/reallew/nrf-softdevice?rev=1d998aa#1d998aae10a5c1bed27c3da2c4af7ff0823f46f2"
 dependencies = [
  "cortex-m",
  "critical-section",
@@ -1390,7 +1390,7 @@ dependencies = [
 [[package]]
 name = "nrf-softdevice-macro"
 version = "0.1.0"
-source = "git+https://github.com/reallew/nrf-softdevice?rev=1d813cb#1d813cb2a5cc4e479c6ff75dcfd9bf7e17c8d05c"
+source = "git+https://github.com/reallew/nrf-softdevice?rev=1d998aa#1d998aae10a5c1bed27c3da2c4af7ff0823f46f2"
 dependencies = [
  "Inflector",
  "darling 0.13.4",
@@ -1403,7 +1403,7 @@ dependencies = [
 [[package]]
 name = "nrf-softdevice-s140"
 version = "0.1.2"
-source = "git+https://github.com/reallew/nrf-softdevice?rev=1d813cb#1d813cb2a5cc4e479c6ff75dcfd9bf7e17c8d05c"
+source = "git+https://github.com/reallew/nrf-softdevice?rev=1d998aa#1d998aae10a5c1bed27c3da2c4af7ff0823f46f2"
 
 [[package]]
 name = "num-traits"

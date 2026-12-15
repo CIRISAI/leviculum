@@ -61,8 +61,10 @@ the one standing exception, and it is not a patch.
 
 The exception points at our fork, not upstream (Codeberg #472):
 `nrf-softdevice` and `nrf-softdevice-s140` both come from
-`https://github.com/reallew/nrf-softdevice` at commit `1d813cb`, on the
-branch `leviculum-5949a5b-drop-fix`. That commit is upstream `5949a5b`
+`https://github.com/reallew/nrf-softdevice` at commit `1d998aa`, on the
+branch `leviculum-try-enable`: `1d813cb` (branch
+`leviculum-5949a5b-drop-fix`) plus `Softdevice::try_enable` (#359), with
+`enable` keeping its base behaviour. `1d813cb` is upstream `5949a5b`
 plus one fix, seven lines in `nrf-softdevice/src/ble/connection.rs`:
 upstream's `Drop for Connection` unwraps `state.disconnect()`, which
 returns an error while the SoftDevice is already tearing the link down,
