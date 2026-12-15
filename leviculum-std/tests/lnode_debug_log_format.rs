@@ -2119,6 +2119,50 @@ fn sd_ram_floor_line_names_its_source() {
     );
 }
 
+#[test]
+fn raw_enable_error_panics_and_floor_lines_order_their_numbers() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    assert!(
+        init.contains("let floor = sd_ceiling();"),
+        "ble::init no longer binds `floor` to `sd_ceiling()` (#359)"
+    );
+
+    // The `Raw` arm runs to the end of the match, not of `init`: the
+    // `must_spawn(softdevice_task(..))` after the match is not its own.
+    let raw = try_enable_arm(init, "Err(EnableError::Raw(e))", Some("};"));
+    assert!(
+        raw.contains("panic!(\"sd_softdevice_enable or sd_ble_enable err {:?}\", e)"),
+        "the Raw arm of ble::init no longer panics with the enable error (#359)"
+    );
+    for spawned in ["columba::spawn", "must_spawn", "softdevice_task"] {
+        assert!(
+            !raw.contains(spawned),
+            "the Raw arm of ble::init reaches `{spawned}`: a failed enable must not \
+             come up as a BLE node (#359)"
+        );
+    }
+
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    for (pattern, next, fits) in [
+        ("Ok(Enabled {", Some("Err(EnableError::NoMem"), "fits=1"),
+        (
+            "Err(EnableError::NoMem",
+            Some("Err(EnableError::Raw"),
+            "fits=0",
+        ),
+    ] {
+        let arm = squeeze(try_enable_arm(init, pattern, next));
+        let args =
+            format!("{fits}source=try_enable\",wanted,floor,i64::from(floor)-i64::from(wanted),");
+        assert!(
+            arm.contains(&args),
+            "the SD_RAM_FLOOR {fits} line of ble::init no longer prints wanted, floor and \
+             floor - wanted in the order its keys name them (#359)"
+        );
+    }
+}
+
 /// Board-specific branches in `sd_config` and the items it is built from:
 /// an attribute or expression `cfg`, a BSP feature or a board name. Empty
 /// when the configuration is one and the same on every board.
