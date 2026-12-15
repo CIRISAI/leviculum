@@ -6,7 +6,7 @@
 #
 #   <serial>  the board's USB serial; the debug port is
 #             /dev/serial/by-id/*_<serial>-if00
-#   <boots>   how many resets to command (1 or more)
+#   <boots>   how many resets to command (1 or more; exactly 1 for arm D)
 #   <A|B|C|D> arm A (0x01, reset during a calibration, the trigger), arm B
 #             (0x02, reset after it, the control), arm C (0x03, SoftDevice
 #             disable before the reset, fix direction a) or arm D (0x04, as
@@ -24,6 +24,11 @@
 #      boot after the reset in the same way. Only then the reset counts.
 # A boot's lines are given out once; 0x05 is how a run gets them after a flash
 # read-back or an earlier run took them.
+#
+# The boot after an arm D reset keeps the SoftDevice up, and the probe runs
+# no arm in such a boot: it answers the arm byte with `stage=refused`. So arm
+# D is one session per call, and the bench power-cycles the board between D
+# calls (the driver never does). Any other <boots> with D is a usage error.
 #
 # A good boot has `stage=start`, `stage=clocks` with `hfxo_ok=1 lfrc_ok=1`,
 # `stage=sd_enable_ok ret=0`, `stage=sd_disable_ok ret=0` and
@@ -47,6 +52,7 @@
 #       also HANG session=<k> boot=<this boot> when the port went after the
 #       arm with no `stage=c_disable` and did not come back: the disable
 #       never returned. The driver never power-cycles the board.
+#       A wedged disable may keep USB up instead: see c-disable-silent.
 #   ANOMALY session=<k> reason=<why>   exit 4, with <why> one of
 #       no-port, open-failed (the port is there and no open succeeded),
 #       raw-mode, incomplete-boot (a required line missing or cut off),
@@ -54,6 +60,12 @@
 #       lfrc-failed, clocks-after-failed, cal-timeout, no-reset, bad-arm,
 #       probe-not-skipped (a `prev=D` boot ran the probe), sd-up-ret,
 #       c-disable-ret, c-disable-missing (arm C's reset line without it),
+#       c-disable-silent (arm C: no `stage=c_disable` line came, then
+#       LFRC_PROBE_SILENCE_S of silence, and the port stayed; this may be
+#       the hang in `sd_softdevice_disable` with USB still enumerated, and
+#       counts as a possible hang, not as a board that ignored the byte),
+#       arm-in-sd-up-boot (the probe refused the arm: this boot has the
+#       SoftDevice up, the board was not power-cycled after a D reset),
 #       reset-clocks (`hfxo_ok=0` or `lfrc_ok=0` on the reset line: that reset
 #       did not calibrate), port-stayed (no reset seen on the port),
 #       boot-sequence (the boot after the reset is not the next boot or not
@@ -62,7 +74,9 @@
 #       driver left its loop without counting every reset).
 #
 # Environment: LFRC_PROBE_BYID (default /dev/serial/by-id),
-# LFRC_PROBE_SILENCE_S (10), LFRC_PROBE_RETURN_S (20), LFRC_PROBE_QUIET_S
+# LFRC_PROBE_SILENCE_S (20: arm C's longest wait, C_WAIT_MAX_MS 8 s in the
+# probe, plus up to 2 s for the disable and the lines, plus a 10 s margin),
+# LFRC_PROBE_RETURN_S (20), LFRC_PROBE_QUIET_S
 # (0.5, the silence that ends the read of what came before 0x05). Each
 # *_S value is seconds, a fraction allowed; anything else is a usage error.
 # Tested by scripts/test-lfrc-reset-probe.sh against a fake board.
@@ -85,9 +99,10 @@ case "$ARM" in
     D) GO='\x04' ;;
     *) usage ;;
 esac
+[ "$ARM" != D ] || [ "$((10#$N))" -eq 1 ] || usage
 REPRINT='\x05'
 BYID="${LFRC_PROBE_BYID:-/dev/serial/by-id}"
-SILENCE_S="${LFRC_PROBE_SILENCE_S:-10}"
+SILENCE_S="${LFRC_PROBE_SILENCE_S:-20}"
 RETURN_S="${LFRC_PROBE_RETURN_S:-20}"
 QUIET_S="${LFRC_PROBE_QUIET_S:-0.5}"
 for v in "$SILENCE_S" "$RETURN_S" "$QUIET_S"; do
@@ -278,6 +293,10 @@ for ((k = 1; k <= N; k++)); do
         exec 3<&-
         open_port
         [ $? -eq 1 ] && finish "$k" "$boot" hang "HANG session=$k boot=$boot" 3
+    fi
+    [ -z "${B[refused]+set}" ] || anomaly "$k" "$boot" arm-in-sd-up-boot
+    if [ "$r" -eq 1 ] && [ "$ARM" = C ] && [ -z "${B[c_disable]+set}" ]; then
+        anomaly "$k" "$boot" c-disable-silent
     fi
     [ "$r" -eq 0 ] || anomaly "$k" "$boot" no-reset
     [ -z "${B[cal_timeout]+set}" ] || anomaly "$k" "$boot" cal-timeout

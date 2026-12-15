@@ -41,13 +41,11 @@
 //!
 //! A boot after an arm D reset prints `stage=sd_up` in place of the two
 //! probe lines and keeps the SoftDevice enabled. Its clocks are then only
-//! read: CLOCK and POWER share the block the SoftDevice guards, and a write
-//! is an MWU fault (`usb.rs`, `write_gpregret`). So an arm A, B or D
-//! command in such a boot relays: it prints its `stage=reset` line with the
-//! clocks as read, resets, and the next boot, before USB and before it
-//! counts itself in `boot`, starts the clocks and runs the arm's calibration
-//! and reset without a line (a relayed B prints no `cal_done`). Arm C there
-//! skips its enable, the SoftDevice already runs.
+//! read, never written, as the SoftDevice guards the CLOCK block. Such a
+//! boot runs no arm: it answers every arm byte with `stage=refused` and
+//! does not reset, so every arm's calibration runs with the SoftDevice
+//! disabled and reports its own clock flags. Arm D is therefore one reset
+//! per power cycle; the bench power-cycles the board between D sessions.
 //!
 //! | line | fields | when |
 //! |---|---|---|
@@ -62,6 +60,7 @@
 //! | `stage=cal_timeout` | `boot=` `us=` | arm B: no `EVENTS_DONE` within `us` |
 //! | `stage=c_disable` | `boot=` `ret=` `us=` `wait_ms=` | arm C: after `wait_ms` with the SoftDevice enabled, `sd_softdevice_disable` returned `ret` after `us`; then the clocks are started again for the reset line |
 //! | `stage=reset` | `boot=` `arm=` `hfxo_ok=` `lfrc_ok=` | last line before `sys_reset`; the clock flags as they stood when the calibration started |
+//! | `stage=refused` | `boot=` `arm=` `reason=` | an arm byte in a boot whose SoftDevice is up (`reason=sd-up`); no reset follows, and the line is not kept for the reprint |
 //!
 //! The build stamp `[FW_BUILD] ...` precedes `stage=start`. The shared USB
 //! code adds `[BOOT_TRACE] stage=usb_enabled` and `stage=usb_up` lines,
@@ -134,18 +133,16 @@ fn tap(bytes: &[u8]) {
 // --- Retained record --------------------------------------------------------
 //
 // magic, boot counter, arm of the last reset (0 none, else 'A' to 'D'; 'D'
-// is the flag that makes the next boot skip the probe), arm a relay boot
-// runs (0 none).
+// is the flag that makes the next boot skip the probe).
 #[link_section = ".retained"]
-static mut RECORD: MaybeUninit<[u32; 4]> = MaybeUninit::uninit();
+static mut RECORD: MaybeUninit<[u32; 3]> = MaybeUninit::uninit();
 const R_MAGIC: usize = 0;
 const R_BOOT: usize = 1;
 const R_LAST: usize = 2;
-const R_RELAY: usize = 3;
 const MAGIC: u32 = 0x4C46_5243;
 
 fn rec_read(i: usize) -> u32 {
-    // SAFETY: `i` < 4 (the constants above); NOLOAD memory holds some bit
+    // SAFETY: `i` < 3 (the constants above); NOLOAD memory holds some bit
     // pattern and every u32 pattern is valid; single core, volatile.
     unsafe { read_volatile(addr_of_mut!(RECORD).cast::<u32>().add(i)) }
 }
@@ -322,25 +319,6 @@ fn cal_reset() -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
-/// A relay boot (module doc): run arm `arm`'s calibration and reset with
-/// the SoftDevice never enabled, before USB, without a line.
-fn relay(arm: u32) -> ! {
-    rec_write(R_RELAY, 0);
-    // SAFETY: nothing else in this boot uses the DCB or the DWT.
-    let mut cp = unsafe { cortex_m::Peripherals::steal() };
-    cp.DCB.enable_trace();
-    cp.DWT.enable_cycle_counter();
-    clocks_up();
-    reg_write(EVENTS_DONE, 0);
-    rec_write(R_LAST, arm);
-    if arm == u32::from(b'B') {
-        reg_write(TASKS_CAL, 1);
-        wait_until(CAL_LIMIT_US, || reg_read(EVENTS_DONE) != 0);
-        cortex_m::peripheral::SCB::sys_reset();
-    }
-    cal_reset()
-}
-
 /// The longest wait of arm C: two calibration intervals of `CLOCK_CFG`
 /// (`rc_ctiv` 16 = 4 s), so the disable falls at every phase of one.
 const C_WAIT_MAX_MS: u32 = 8000;
@@ -357,21 +335,19 @@ fn c_wait_ms(boot: u32) -> u32 {
 
 /// Arm C: direction (a) of #359 as the firmware would run it, a
 /// SoftDevice disable before the reset.
-async fn arm_c(lines: &mut Boot, boot: u32, sd_on: bool) -> ! {
-    if !sd_on {
-        // SAFETY: the SoftDevice is disabled in this boot (`sd_on` false);
-        // `CLOCK_CFG` is a const that outlives the call.
-        let ret = unsafe { raw::sd_softdevice_enable(&CLOCK_CFG, Some(fault_handler)) };
-        if ret != raw::NRF_SUCCESS {
-            lines.line(format_args!(
-                "LFRC_PROBE boot={boot} stage=sd_enable_failed ret={ret}"
-            ));
-        }
+async fn arm_c(lines: &mut Boot, boot: u32) -> ! {
+    // SAFETY: an arm runs only in a boot whose SoftDevice is disabled (the
+    // refusal in `main`); `CLOCK_CFG` is a const that outlives the call.
+    let ret = unsafe { raw::sd_softdevice_enable(&CLOCK_CFG, Some(fault_handler)) };
+    if ret != raw::NRF_SUCCESS {
+        lines.line(format_args!(
+            "LFRC_PROBE boot={boot} stage=sd_enable_failed ret={ret}"
+        ));
     }
     let wait_ms = c_wait_ms(boot);
     Timer::after_millis(u64::from(wait_ms)).await;
     let start = cortex_m::peripheral::DWT::cycle_count();
-    // SAFETY: enabled above or since boot; no BLE stack was initialised.
+    // SAFETY: enabled above; no BLE stack was initialised.
     let ret = unsafe { raw::sd_softdevice_disable() };
     let us = cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) / CYCLES_PER_US;
     // The teardown may have stopped the HFXO, which the lines need on USB.
@@ -391,15 +367,11 @@ async fn arm_c(lines: &mut Boot, boot: u32, sd_on: bool) -> ! {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    if rec_read(R_MAGIC) == MAGIC && rec_read(R_RELAY) != 0 {
-        relay(rec_read(R_RELAY));
-    }
     let resetreas = reg_read(RESETREAS);
     reg_write(RESETREAS, resetreas);
     if rec_read(R_MAGIC) != MAGIC {
         rec_write(R_BOOT, 0);
         rec_write(R_LAST, 0);
-        rec_write(R_RELAY, 0);
         rec_write(R_MAGIC, MAGIC);
     }
     let boot = rec_read(R_BOOT).wrapping_add(1);
@@ -478,29 +450,33 @@ async fn main(spawner: Spawner) {
         if BANNER.swap(false, Ordering::Relaxed) {
             log_critical!("[FW_BUILD] {}", leviculum_nrf::FW_BUILD_STAMP);
         }
-        match CMD.swap(0, Ordering::Relaxed) {
-            CMD_ARM_A => break 'A',
-            CMD_ARM_B => break 'B',
-            CMD_ARM_C => break 'C',
-            CMD_ARM_D => break 'D',
-            CMD_REPRINT => lines.reprint(),
-            _ => Timer::after_millis(20).await,
+        let arm = match CMD.swap(0, Ordering::Relaxed) {
+            CMD_ARM_A => 'A',
+            CMD_ARM_B => 'B',
+            CMD_ARM_C => 'C',
+            CMD_ARM_D => 'D',
+            CMD_REPRINT => {
+                lines.reprint();
+                continue;
+            }
+            _ => {
+                Timer::after_millis(20).await;
+                continue;
+            }
+        };
+        if !sd_on {
+            break arm;
         }
+        // The SoftDevice is up and guards CLOCK: no arm runs here (module
+        // doc). An answer to a command, not a boot stage, so not kept.
+        log_critical!("LFRC_PROBE boot={boot} stage=refused arm={arm} reason=sd-up");
     };
 
     if arm == 'C' {
-        arm_c(&mut lines, boot, sd_on).await;
+        arm_c(&mut lines, boot).await;
     }
-    let (hf_ok, _, lf_ok, _) = clocks(!sd_on);
+    let (hf_ok, _, lf_ok, _) = clocks_up();
     let (hf_ok, lf_ok) = (u8::from(hf_ok), u8::from(lf_ok));
-    if sd_on {
-        lines.line(format_args!(
-            "LFRC_PROBE boot={boot} stage=reset arm={arm} hfxo_ok={hf_ok} lfrc_ok={lf_ok}"
-        ));
-        flush().await;
-        rec_write(R_RELAY, u32::from(arm as u8));
-        cortex_m::peripheral::SCB::sys_reset();
-    }
     reg_write(EVENTS_DONE, 0);
     rec_write(R_LAST, u32::from(arm as u8));
     if arm == 'A' || arm == 'D' {
