@@ -405,6 +405,14 @@ run fraction 1 A good good
 RETURN_S=2
 expect_rc 0
 expect_line "VERDICT good"
+# A seconds value that is no number is a usage error, not a verdict.
+for bad in RETURN_S=2,5 SILENCE_S=x QUIET_S=0.5s; do
+    OUT="$(env "LFRC_PROBE_$bad" LFRC_PROBE_BYID="$WORK/none" \
+        timeout 10 bash "$DRIVER" "$SERIAL" 1 A 2>&1)"
+    RC=$?
+    expect_rc 2
+    expect_none '^(VERDICT|HANG|ANOMALY)'
+done
 end
 
 # A boot= that is not all digits is refused by name, whether the first boot

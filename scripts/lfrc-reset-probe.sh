@@ -46,12 +46,14 @@
 #       reset-clocks (`hfxo_ok=0` or `lfrc_ok=0` on the reset line: that reset
 #       did not calibrate), port-stayed (no reset seen on the port),
 #       boot-sequence (the boot after the reset is not the next boot or not
-#       of this arm, a power cycle in between), internal (the driver left its
-#       loop without counting every reset).
+#       of this arm, a power cycle in between), bad-boot-field (a
+#       `stage=start` line whose `boot=` is not all digits), internal (the
+#       driver left its loop without counting every reset).
 #
 # Environment: LFRC_PROBE_BYID (default /dev/serial/by-id),
 # LFRC_PROBE_SILENCE_S (10), LFRC_PROBE_RETURN_S (20), LFRC_PROBE_QUIET_S
-# (0.5, the silence that ends the read of what came before 0x05).
+# (0.5, the silence that ends the read of what came before 0x05). Each
+# *_S value is seconds, a fraction allowed; anything else is a usage error.
 # Tested by scripts/test-lfrc-reset-probe.sh against a fake board.
 
 set -uo pipefail
@@ -75,6 +77,9 @@ BYID="${LFRC_PROBE_BYID:-/dev/serial/by-id}"
 SILENCE_S="${LFRC_PROBE_SILENCE_S:-10}"
 RETURN_S="${LFRC_PROBE_RETURN_S:-20}"
 QUIET_S="${LFRC_PROBE_QUIET_S:-0.5}"
+for v in "$SILENCE_S" "$RETURN_S" "$QUIET_S"; do
+    [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]] || usage
+done
 
 RESETS=0
 GOOD=0
@@ -120,21 +125,24 @@ find_port() {
 # that descriptor. 0 open, 1 never came, 2 there but no open succeeded, 3 raw
 # mode refused.
 open_port() {
-    local deadline=$((SECONDS + RETURN_S))
+    local deadline
+    now
+    deadline=$((NOW + $(ms "$RETURN_S")))
     while :; do
         PORT="$(find_port)"
-        if [ -n "$PORT" ] && exec 3<>"$PORT"; then
+        if [ -n "$PORT" ] && { exec 3<>"$PORT"; } 2>/dev/null; then
             stty raw -echo <&3 || return 3
             PART=""
             return 0
         fi
-        if [ "$SECONDS" -ge "$deadline" ]; then
+        now
+        if [ "$NOW" -ge "$deadline" ]; then
             [ -n "$(find_port)" ] && return 2
             return 1
         fi
         sleep 0.2
     done
-} 2>/dev/null
+}
 
 # Read one line within 0.2 s into LINE. 0 a line, 1 nothing yet, 2 the port
 # went (end of file, an error, or its by-id link is gone).
@@ -153,11 +161,14 @@ read_line() {
 }
 
 # Take LINE when it is a complete stage line: STAGE, BODY and B[stage].
+# Text before the last `LFRC_PROBE ` of a line is a line cut together with
+# its line end, and only the last one can be whole.
 take() {
     local raw="${LINE%$'\r'}"
     STAGE=""
     case "$raw" in *"LFRC_PROBE "*) ;; *) return 1 ;; esac
-    BODY="${raw#*LFRC_PROBE }"
+    BODY="${raw##*LFRC_PROBE }"
+    [ "${raw#*LFRC_PROBE }" = "$BODY" ] || echo "TRUNCATED ${raw%LFRC_PROBE *}"
     if ! [[ "$BODY" =~ \ t=[0-9]+$ ]]; then
         echo "TRUNCATED $raw"
         return 1
@@ -204,7 +215,9 @@ judge_boot() {
         read_until clocks_after
         [ $? -eq 2 ] && GONE=1
     fi
-    if [ -n "${B[sd_enable_failed]+set}" ]; then
+    if [ -n "${B[start]+set}" ] && ! [[ "$(field "${B[start]}" boot)" =~ ^[0-9]+$ ]]; then
+        WHY=bad-boot-field
+    elif [ -n "${B[sd_enable_failed]+set}" ]; then
         WHY=sd-enable-failed
     elif [ -n "${B[clocks]+set}" ] && [ "$(field "${B[clocks]}" hfxo_ok)" != 1 ]; then
         WHY=hfxo-failed
@@ -254,7 +267,7 @@ for ((k = 1; k <= N; k++)); do
         [ "$NOW" -lt "$deadline" ] || anomaly "$k" "$boot" port-stayed
     done
     exec 3<&-
-    next=$((boot + 1))
+    next=$((10#$boot + 1))
     open_port
     case $? in
         1) finish "$k" "$boot" hang "HANG session=$k boot=$next" 3 ;;
