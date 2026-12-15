@@ -90,7 +90,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use leviculum_ble_tx::{Enqueue, Fill, DEVICE_NAME_LEN};
 use leviculum_core::node_name::NodeName;
-use nrf_softdevice::{raw, SocEvent, Softdevice};
+use nrf_softdevice::{raw, EnableError, Enabled, SocEvent, Softdevice};
 
 pub use notify::{BLE_TX_DRAIN_UNROUTED, BLE_TX_DRAIN_WAITS, BLE_TX_DROPPED, BLE_TX_PACKETS};
 
@@ -121,9 +121,9 @@ pub(crate) const PERIPH_LINKS: usize = 3;
 const CENTRAL_LINKS: usize = 1;
 
 /// Concurrent BLE connections the SoftDevice is configured for:
-/// every incoming slot plus the initiated one. The boot-time
-/// `SD_RAM_FLOOR` check judges this configuration against the linked
-/// ceiling on every boot.
+/// every incoming slot plus the initiated one. The boot's one
+/// `try_enable` judges this configuration against the linked ceiling on
+/// every boot (`SD_RAM_FLOOR`, or a loud panic when it does not fit).
 const CONN_COUNT: u8 = (PERIPH_LINKS + CENTRAL_LINKS) as u8;
 
 // Slots in the per-connection HVN drain table ([`HVN_DRAIN`]). A term of
@@ -378,7 +378,7 @@ async fn softdevice_task(sd: &'static Softdevice, vbus: &'static SoftwareVbusDet
 }
 
 /// The GAP connection configuration, as one value so [`sd_config`] and
-/// [`required_app_ram_base`] cannot drift apart.
+/// [`shipped_ble_cfgs`] cannot drift apart.
 const CONN_GAP: raw::ble_gap_conn_cfg_t = raw::ble_gap_conn_cfg_t {
     conn_count: CONN_COUNT,
     event_length: 24,
@@ -451,7 +451,7 @@ fn role_count_cfg() -> raw::ble_gap_cfg_role_count_t {
 /// that RAM is — handing `sd_ble_cfg_set` one earns
 /// NRF_ERROR_INVALID_ADDR, which nrf-softdevice turns into an outright
 /// panic (`softdevice.rs`, `cfg_set`). That panic sits inside
-/// `Softdevice::enable` below, i.e. inside `main` before its first
+/// `Softdevice::try_enable` in [`init`], i.e. inside `main` before its first
 /// await, so the USB task never gets polled: the board dies
 /// pre-enumeration and boot-loops (fixed in `e4d7ef7`; regression
 /// `e52dba1`).
@@ -495,13 +495,38 @@ fn sd_config() -> nrf_softdevice::Config {
     }
 }
 
-/// The SoftDevice's RAM ceiling: `__sretained` = `ORIGIN(RETAINED)` from
+/// The SoftDevice's RAM ceiling, the base the boot hands
+/// `Softdevice::try_enable`: `__sretained` = `ORIGIN(RETAINED)` from
 /// `memory.x`. Above it sit first the cross-boot records (`.retained`),
 /// then the flip-link stack floor `ORIGIN(RAM)` — so an SD that stays
 /// below this line touches neither the records nor the stack. Comparing
 /// against `_stack_end` instead would be lenient by exactly the retained
 /// region: an SD landing inside it would pass and silently eat the
 /// post-mortems and boot breadcrumbs.
+///
+/// nrf-softdevice's own `Softdevice::enable` is a whole stack region too
+/// lenient under flip-link: it judges the requirement against `__sdata`,
+/// the *top* of the stack region, not the bottom. The layout is
+///
+/// ```text
+///   __sretained = ORIGIN(RETAINED) <- the real ceiling; below it is
+///        .retained (cross-boot records)      the SD's
+///   _stack_end = ORIGIN(RAM)
+///        |  stack, grows DOWN
+///   __sdata = _stack_start     <- what Softdevice::enable compares against
+///        .data / .bss
+/// ```
+///
+/// so a configuration whose requirement lands inside the retained region
+/// or the stack would pass that check, the SoftDevice would take it, and
+/// the symptom would not be a refusal at boot but an SD internal
+/// assertion under load, once the stack happens to get that deep — or,
+/// for the retained region, silently corrupted post-mortems. Raising
+/// `conn_count` is exactly the change that moves the requirement.
+/// `try_enable` against this ceiling refuses such a configuration at
+/// `sd_ble_enable` (NO_MEM) and names the base it wanted, and [`init`]
+/// panics with both numbers: the post-mortem survives the reset and
+/// `scripts/lnode-panic-query.sh` reads it back.
 fn sd_ceiling() -> u32 {
     extern "C" {
         static __sretained: u32;
@@ -509,178 +534,10 @@ fn sd_ceiling() -> u32 {
     ptr::addr_of!(__sretained) as u32
 }
 
-/// The SoftDevice's own assertion callback, used only for the RAM probe
-/// below. The probe never starts BLE activity, so reaching this means
-/// the enable/disable cycle itself faulted — worth a loud panic, which
-/// the lib panic handler persists as a post-mortem.
-unsafe extern "C" fn probe_fault_handler(id: u32, pc: u32, info: u32) {
-    panic!("SD fault during RAM probe id={id} pc={pc:#x} info={info:#x}");
-}
-
-/// Ask the S140 what application RAM base [`sd_config`] requires,
-/// without letting it initialise the BLE stack.
-///
-/// `sd_ble_enable` against a deliberately undersized base answers
-/// `NRF_ERROR_NO_MEM` and writes the exact required base into the in-out
-/// parameter, and on that path it never begins initialisation — the
-/// measurement is free of side effects. The SoftDevice is disabled again
-/// before returning, so `Softdevice::enable` afterwards sees a clean
-/// slate. `src/bin/sd-ram-probe.rs` runs this same cycle seven times in
-/// one boot; this is one instance of it, on the real config.
-///
-/// Returns 0 if any call failed for a reason other than the expected
-/// `NO_MEM` — an inconclusive probe must not be read as "it fits".
-fn required_app_ram_base() -> u32 {
-    /// Below the S140's own 8 KiB MBR reservation floor, so the answer is
-    /// always NO_MEM and never a success write-back.
-    const UNDERSIZED_BASE: u32 = 0x2000_2000;
-
-    // SAFETY: nothing has enabled the SoftDevice yet (this runs at the
-    // top of `init`, which each binary calls once), and every pointer
-    // handed over lives for the duration of its call.
-    let ret = unsafe { raw::sd_softdevice_enable(&CLOCK_CFG, Some(probe_fault_handler)) };
-    if ret != raw::NRF_SUCCESS {
-        crate::warn!("BLE: RAM probe could not enable the SD, err={}", ret);
-        return 0;
-    }
-
-    let conn_gap = raw::ble_cfg_t {
-        conn_cfg: raw::ble_conn_cfg_t {
-            conn_cfg_tag: APP_CONN_CFG_TAG,
-            params: raw::ble_conn_cfg_t__bindgen_ty_1 {
-                gap_conn_cfg: CONN_GAP,
-            },
-        },
-    };
-    let conn_gatt = raw::ble_cfg_t {
-        conn_cfg: raw::ble_conn_cfg_t {
-            conn_cfg_tag: APP_CONN_CFG_TAG,
-            params: raw::ble_conn_cfg_t__bindgen_ty_1 {
-                gatt_conn_cfg: CONN_GATT,
-            },
-        },
-    };
-    let role_count = raw::ble_cfg_t {
-        gap_cfg: raw::ble_gap_cfg_t {
-            role_count_cfg: role_count_cfg(),
-        },
-    };
-    let device_name = raw::ble_cfg_t {
-        gap_cfg: raw::ble_gap_cfg_t {
-            device_name_cfg: gap_device_name_cfg(),
-        },
-    };
-    let attr_tab = raw::ble_cfg_t {
-        gatts_cfg: raw::ble_gatts_cfg_t {
-            attr_tab_size: ATTR_TAB_SIZE,
-        },
-    };
-
-    // Same five configs `Softdevice::enable` sets for `sd_config()`, in
-    // the same order and under the same tag. `sd_ble_cfg_set` may itself
-    // answer NO_MEM against the undersized base; like nrf-softdevice we
-    // let `sd_ble_enable` deliver the verdict and only bail on errors
-    // that mean the config never registered at all.
-    for (id, cfg) in [
-        (raw::BLE_CONN_CFGS_BLE_CONN_CFG_GAP, &conn_gap),
-        (raw::BLE_CONN_CFGS_BLE_CONN_CFG_GATT, &conn_gatt),
-        (raw::BLE_GAP_CFGS_BLE_GAP_CFG_ROLE_COUNT, &role_count),
-        (raw::BLE_GAP_CFGS_BLE_GAP_CFG_DEVICE_NAME, &device_name),
-        (raw::BLE_GATTS_CFGS_BLE_GATTS_CFG_ATTR_TAB_SIZE, &attr_tab),
-    ] {
-        // SAFETY: the SoftDevice is enabled and `cfg` outlives the call.
-        let ret = unsafe { raw::sd_ble_cfg_set(id, cfg, UNDERSIZED_BASE) };
-        if ret != raw::NRF_SUCCESS && ret != raw::NRF_ERROR_NO_MEM {
-            crate::warn!("BLE: RAM probe cfg_set id={} err={}", id, ret);
-            // SAFETY: enabled just above.
-            let _ = unsafe { raw::sd_softdevice_disable() };
-            return 0;
-        }
-    }
-
-    let mut wanted: u32 = UNDERSIZED_BASE;
-    // SAFETY: enabled, `wanted` is a live in-out parameter.
-    let ret = unsafe { raw::sd_ble_enable(&mut wanted) };
-    // SAFETY: enabled; the BLE stack was never initialised on the NO_MEM
-    // path, so this is a plain teardown of the SoC-level enable.
-    let _ = unsafe { raw::sd_softdevice_disable() };
-
-    if ret != raw::NRF_ERROR_NO_MEM {
-        crate::warn!("BLE: RAM probe expected NO_MEM, got err={}", ret);
-        return 0;
-    }
-    wanted
-}
-
 /// `APP_CONN_CFG_TAG` — the tag nrf-softdevice opens every connection on
-/// (`softdevice.rs:68`) and advertises with (`peripheral.rs:277`).
+/// (its own `APP_CONN_CFG_TAG` in `softdevice.rs`) and advertises with
+/// (the advertising start in `peripheral.rs`).
 const APP_CONN_CFG_TAG: u8 = 1;
-
-/// Cycles of blocking delay after the probe's `sd_softdevice_disable`,
-/// before the real enable. 64 MHz core, so ~100 ms — the same settling
-/// time `src/bin/sd-ram-probe.rs` leaves between its seven cycles, which
-/// is the only enable/disable/enable sequence measured on a board.
-const PROBE_SETTLE_CYCLES: u32 = 6_400_000;
-
-/// Refuse to enable the SoftDevice if it would take RAM out from under
-/// the retained records or our stack.
-///
-/// nrf-softdevice performs its own version of this check inside
-/// `Softdevice::enable`, and under flip-link that check is a whole stack
-/// region too lenient: it compares the SoftDevice's requirement against
-/// `get_app_ram_base()`, which is `__sdata` — the *top* of the stack
-/// region, not the bottom. The layout is
-///
-/// ```text
-///   __sretained = ORIGIN(RETAINED) <- the real ceiling; below it is
-///        .retained (cross-boot records)      the SD's
-///   _stack_end = ORIGIN(RAM)
-///        |  stack, grows DOWN
-///   __sdata = _stack_start     <- what nrf-softdevice compares against
-///        .data / .bss
-/// ```
-///
-/// so a configuration whose requirement lands anywhere inside the
-/// retained region or the stack passes the crate's check, the SoftDevice
-/// takes it, and the symptom is not a refusal at boot but an SD internal
-/// assertion under load, once the stack happens to get that deep — or,
-/// for the retained region, silently corrupted post-mortems. Raising
-/// `conn_count` is exactly the change that moves the requirement, which
-/// is why this guard lands in phase A, before the change that needs it.
-///
-/// A violation panics: the post-mortem survives the reset and
-/// `scripts/lnode-panic-query.sh` reads it back, so the board says which
-/// two numbers disagreed instead of dying silently later.
-fn assert_sd_fits_below_retained(wanted: u32) {
-    // `floor=` on the wire for continuity: the value is the same address
-    // the pre-RETAINED layout logged (ORIGIN(RETAINED) took over the old
-    // ORIGIN(RAM)), only what sits directly above it changed.
-    let floor = sd_ceiling();
-    if wanted == 0 {
-        // Inconclusive, not "fits". Loud, but not fatal: refusing to
-        // boot over a probe that could not run would trade a possible
-        // problem for a certain one.
-        crate::warn!("BLE: SD RAM probe inconclusive, floor={} unchecked", floor);
-        return;
-    }
-    crate::log::log_fmt_critical(
-        "[BLE ] ",
-        format_args!(
-            "SD_RAM_FLOOR wanted=0x{:08x} floor=0x{:08x} margin={} fits={}",
-            wanted,
-            floor,
-            i64::from(floor) - i64::from(wanted),
-            u8::from(wanted <= floor),
-        ),
-    );
-    assert!(
-        wanted <= floor,
-        "SoftDevice wants app RAM base {wanted:#010x}, its ceiling (ORIGIN(RETAINED)) is \
-         {floor:#010x}: the SD would own the retained records and then the bottom of our stack. \
-         Raise ORIGIN(RETAINED) and ORIGIN(RAM) in memory.x by the shortfall and shrink \
-         LENGTH(RAM) by the same amount."
-    );
-}
 
 /// Write this node's GAP device name into the SoftDevice's attribute
 /// table: the operator's name (#235) if one is set, `LN-<hex8>` of the
@@ -719,8 +576,8 @@ fn set_gap_device_name(name: NodeName) {
     // No write access: the name is ours to publish, a peer has no
     // business changing it. Same permission the config carries.
     let write_perm: raw::ble_gap_conn_sec_mode_t = unsafe { mem::zeroed() };
-    // SAFETY: the SoftDevice is enabled (the caller just returned from
-    // `Softdevice::enable`), both pointers are valid for the duration of
+    // SAFETY: the SoftDevice is enabled with BLE (the caller is the `Ok`
+    // arm of `Softdevice::try_enable`), both pointers are valid for the duration of
     // the call, and `len` is the true length of `name`.
     let ret = unsafe {
         raw::sd_ble_gap_device_name_set(&write_perm, name.as_bytes().as_ptr(), name.len() as u16)
@@ -862,30 +719,76 @@ pub fn init(
     _ppi_ch29: Peri<'static, peripherals::PPI_CH29>,
     _rng_periph: Peri<'static, peripherals::RNG>,
 ) -> &'static Softdevice {
-    // Measure first, enable second: the probe leaves the BLE stack
-    // uninitialised, so a configuration that would eat our stack is
-    // refused before it can.
+    // One enable, which also measures (#359): `try_enable` judges the
+    // requirement against `sd_ceiling()` and hands it back either way.
+    // The probe it replaces enabled, disabled and enabled again, and its
+    // disable hung the next boot after a reset during an LFRC calibration.
     //
     // Each step names itself in the boot record before it is taken
-    // (#469, order 1056): two boots of the Pocket hung after
-    // `lora-task` and before `SD_RAM_FLOOR`, and `lora-task` alone
-    // could not say whether the probe, the settle or the enable held them.
-    leviculum_firmware::boot_trace::phase(leviculum_firmware::boot_trace::Phase::SdProbe);
-    let wanted = required_app_ram_base();
-    leviculum_firmware::boot_trace::phase(leviculum_firmware::boot_trace::Phase::SdSettle);
-    cortex_m::asm::delay(PROBE_SETTLE_CYCLES);
-    assert_sd_fits_below_retained(wanted);
-
+    // (#469, order 1056), so a boot that hangs in the enable reads
+    // `sd-enable` rather than `lora-task`.
     leviculum_firmware::boot_trace::phase(leviculum_firmware::boot_trace::Phase::SdEnable);
-    let sd = Softdevice::enable(&sd_config());
+    let enabled = Softdevice::try_enable(&sd_config(), sd_ceiling());
     leviculum_firmware::boot_trace::phase(leviculum_firmware::boot_trace::Phase::SdEnabled);
-    leviculum_firmware::seams::BleLink::set_advertised_name(&mut SoftDeviceLink, gap_name);
 
-    let sd = if columba_enabled {
-        columba::spawn(spawner, sd, identity_hash, gap_name)
-    } else {
-        leviculum_firmware::media::log_carrier_held_down("ble");
-        sd
+    // `floor=` keeps its name from the probe era: ORIGIN(RETAINED) took
+    // over the old ORIGIN(RAM), the same address. Critical path on both
+    // arms: the line fires before the host's DTR-assert opens the
+    // runtime drain.
+    let floor = sd_ceiling();
+    let sd: &'static Softdevice = match enabled {
+        Ok(Enabled { sd, wanted }) => {
+            crate::log::log_fmt_critical(
+                "[BLE ] ",
+                format_args!(
+                    "SD_RAM_FLOOR wanted=0x{:08x} floor=0x{:08x} margin={} fits=1 source=try_enable",
+                    wanted,
+                    floor,
+                    i64::from(floor) - i64::from(wanted),
+                ),
+            );
+            leviculum_firmware::seams::BleLink::set_advertised_name(&mut SoftDeviceLink, gap_name);
+            if columba_enabled {
+                columba::spawn(spawner, sd, identity_hash, gap_name)
+            } else {
+                leviculum_firmware::media::log_carrier_held_down("ble");
+                sd
+            }
+        }
+        // `sd_ble_enable` answered NO_MEM: the configuration does not fit
+        // below the ceiling. Loud, as the probe's assert was: the panic
+        // text with both numbers is persisted as a post-mortem.
+        Err(EnableError::NoMem { wanted, .. }) => {
+            crate::log::log_fmt_critical(
+                "[BLE ] ",
+                format_args!(
+                    "SD_RAM_FLOOR wanted=0x{:08x} floor=0x{:08x} margin={} fits=0 source=try_enable",
+                    wanted,
+                    floor,
+                    i64::from(floor) - i64::from(wanted),
+                ),
+            );
+            if wanted <= floor {
+                panic!(
+                    "SD_CONFIG_TOO_LARGE wanted={wanted:#010x} floor={floor:#010x}: the BLE \
+                     configuration exceeds the SoftDevice's own RAM limit, so memory.x does \
+                     not help; the configuration has to shrink."
+                )
+            } else {
+                panic!(
+                    "SoftDevice wants app RAM base {wanted:#010x}, its ceiling (ORIGIN(RETAINED)) is \
+                     {floor:#010x}: the SD would own the retained records and then the bottom of our stack. \
+                     Raise ORIGIN(RETAINED) and ORIGIN(RAM) in memory.x by the shortfall and shrink \
+                     LENGTH(RAM) by the same amount."
+                )
+            }
+        }
+        // Any other enable error: `Softdevice::enable` panicked here, and
+        // so do we. `EnableError::Raw` does not say which of the two calls
+        // failed, so the text names both.
+        Err(EnableError::Raw(e)) => {
+            panic!("sd_softdevice_enable or sd_ble_enable err {:?}", e)
+        }
     };
     spawner.must_spawn(softdevice_task(sd, vbus));
     leviculum_firmware::boot_trace::phase(leviculum_firmware::boot_trace::Phase::BleTask);
@@ -900,7 +803,7 @@ pub fn init(
 }
 
 /// The five BLE configs of `sd_config` as `(id, cfg)` pairs for
-/// `sd_ble_cfg_set`, in the order `Softdevice::enable` registers them
+/// `sd_ble_cfg_set`, in the order `Softdevice::try_enable` registers them
 /// (GAP conn, GATT conn, role count, device name, attribute table) and
 /// under the tag it opens connections on. Public for the SD RAM probe
 /// (#359), which must measure exactly the config the firmware enables.

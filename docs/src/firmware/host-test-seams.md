@@ -545,9 +545,9 @@ what a cell would have to make happen, dearest first, one line a row:
 | 44 | 412 | the same for its second candidate |
 
 No row needs a SoftDevice other than the one the image was built for: the
-boot does not compare a version banner; `assert_sd_fits_below_retained`
-(`leviculum-nrf/src/ble/mod.rs`) checks the RAM the configuration asks
-for, and a mismatched SoftDevice fails `Softdevice::enable` before any
+boot does not compare a version banner; `Softdevice::try_enable` in
+`ble::init` (`leviculum-nrf/src/ble/mod.rs`) checks the RAM the configuration
+asks for against `__sretained`, and a mismatched SoftDevice fails that enable before any
 decision of the firmware's own. Nor does a profile from an older firmware:
 every page record carries a format version, and
 `leviculum_core::media_profile_store::decode_media_profile` and
@@ -813,9 +813,9 @@ own issue, not a finding of this page.
 | 90 | `leviculum-nrf/ble-link/src/link.rs:726` | a peer hint aims at that peer, none floods | peer hint | `ble_mesh_formation` | 600 | 3/2 (>2) |  |
 | 91 | `leviculum-nrf/ble-link/src/link.rs:759` | carrier off swallows an outbound packet as Ok | ble_link ACTIVE | none | - | - || `leviculum_ble_tx::saturation::tests::a_full_outbound_queue_answers_buffer_full_and_a_dark_carrier_answers_ok_first`<br>`leviculum_ble_tx::carrier::tests::only_a_session_disconnects_and_only_the_outbound_path_answers_ok` |
 | 92 | `leviculum-nrf/ble-link/src/link.rs:785` | BLE_OUTGOING full answers BufferFull with an IFACE_FULL line | BLE_OUTGOING | none | - | - || `leviculum_ble_tx::saturation::tests::a_full_outbound_queue_answers_buffer_full_and_a_dark_carrier_answers_ok_first` |
-| 93 | `leviculum-nrf/src/ble/mod.rs:659` | inconclusive SoftDevice RAM probe skips the RAM-floor guard | probe result | `boot_smoke_t114` | 300 | 1/1 |  |
-| 94 | `leviculum-nrf/src/ble/mod.rs:676` | SoftDevice RAM above `__sretained` panics at boot | wanted, sd_ceiling | `boot_smoke_t114` | 300 | 1/1 |  |
-| 95 | `leviculum-nrf/src/ble/mod.rs:884` | columba enabled spawns the BLE tasks, else holds the carrier down | boot media profile | `ble_mesh_formation` | 600 | 3/2 (>2) |  |
+| 93 | `leviculum-nrf/src/ble/mod.rs#init` | SoftDevice RAM within `__sretained` enables BLE (`SD_RAM_FLOOR … fits=1`); above it `try_enable` answers NoMem, logs `fits=0` and panics with both numbers | wanted, sd_ceiling | `boot_smoke_t114` | 300 | 1/1 |  |
+| 94 | `leviculum-nrf/src/ble/mod.rs#init` | a NoMem whose `wanted` is at or below `__sretained` panics `SD_CONFIG_TOO_LARGE`; any other enable error (`EnableError::Raw`) panics too | wanted, sd_ceiling, EnableError | none | - | - |  |
+| 95 | `leviculum-nrf/src/ble/mod.rs#init` | columba enabled spawns the BLE tasks, else holds the carrier down | boot media profile | `ble_mesh_formation` | 600 | 3/2 (>2) |  |
 | 96 | `leviculum-nrf/src/ble/notify.rs:79` | notify error class: Resources is QueueFull, Disconnected, other Failed | NotifyValueError | none | - | - | no decision: HAL glue, the SoftDevice error mapped onto `NotifyOutcome`; what each outcome does is `PacketTx`'s, host-tested |
 | 97 | `leviculum-nrf/src/ble/notify.rs:128` | a torn packet not caused by a disconnect disconnects the link (BLE_TX_RESYNC) | tx.torn, AbortReason | none | - | - | `leviculum_ble_tx::tests::the_notify_path_disconnects_only_on_a_tear_the_peer_still_holds` |
 | 98 | `leviculum-nrf/src/ble/notify.rs:149` | Action::Nothing is reported as drop `internal` | action | none | - | - | no decision: unreachable, the driver feeds only the event the action asked for; the machine side is `leviculum_ble_tx::tests::an_event_the_machine_did_not_ask_for_cannot_provoke_a_second_send` |

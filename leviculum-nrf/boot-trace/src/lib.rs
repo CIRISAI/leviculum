@@ -59,23 +59,26 @@ pub enum Phase {
     LoraTask = 4,
     /// LoRa held down by the media profile (`lora=off`), task not spawned.
     LoraSkipped = 5,
-    /// `Softdevice::enable` returned.
+    /// `Softdevice::try_enable` returned (#359). Written on every arm,
+    /// also right before `ble::init` panics on a NoMem or any other
+    /// enable error.
     SdEnabled = 6,
     /// SoftDevice event task spawned (`ble::init` about to return).
     BleTask = 7,
     /// Main event loop entered. The healthy steady state: every clean
     /// boot's record reads this until the next reset.
     MainLoop = 8,
-    /// `ble::init` entered its SoftDevice RAM probe: the raw
-    /// `sd_softdevice_enable`, the config sets, `sd_ble_enable` and the
-    /// disable (#469, order 1056). Written BEFORE the step, so a boot that
-    /// hangs inside the probe reads this rather than `lora-task`.
+    /// Unused since #359: `ble::init` entered its SoftDevice RAM probe
+    /// (enable, config sets, `sd_ble_enable`, disable; #469, order 1056).
+    /// The boot no longer probes, so no image writes it; the variant and
+    /// its number stay because a record of an older image may carry it
+    /// across the reset.
     SdProbe = 9,
-    /// The probe returned; the blocking settle delay before the real
-    /// enable is running.
+    /// Unused since #359: the probe's settle delay before the real enable
+    /// was running. Kept for the same reason as [`Phase::SdProbe`].
     SdSettle = 10,
-    /// The settle delay is over, the `SD_RAM_FLOOR` check passed, and
-    /// `Softdevice::enable` is being called.
+    /// `Softdevice::try_enable(&sd_config(), sd_ceiling())`, the boot's one
+    /// SoftDevice enable, is being called (#359). Written BEFORE the step.
     SdEnable = 11,
 }
 
