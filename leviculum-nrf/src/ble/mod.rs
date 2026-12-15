@@ -898,3 +898,59 @@ pub fn init(
 
     sd
 }
+
+/// The five BLE configs of `sd_config` as `(id, cfg)` pairs for
+/// `sd_ble_cfg_set`, in the order `Softdevice::enable` registers them
+/// (GAP conn, GATT conn, role count, device name, attribute table) and
+/// under the tag it opens connections on. Public for the SD RAM probe
+/// (#359), which must measure exactly the config the firmware enables.
+pub fn shipped_ble_cfgs() -> [(u32, raw::ble_cfg_t); 5] {
+    [
+        (
+            raw::BLE_CONN_CFGS_BLE_CONN_CFG_GAP,
+            raw::ble_cfg_t {
+                conn_cfg: raw::ble_conn_cfg_t {
+                    conn_cfg_tag: APP_CONN_CFG_TAG,
+                    params: raw::ble_conn_cfg_t__bindgen_ty_1 {
+                        gap_conn_cfg: CONN_GAP,
+                    },
+                },
+            },
+        ),
+        (
+            raw::BLE_CONN_CFGS_BLE_CONN_CFG_GATT,
+            raw::ble_cfg_t {
+                conn_cfg: raw::ble_conn_cfg_t {
+                    conn_cfg_tag: APP_CONN_CFG_TAG,
+                    params: raw::ble_conn_cfg_t__bindgen_ty_1 {
+                        gatt_conn_cfg: CONN_GATT,
+                    },
+                },
+            },
+        ),
+        (
+            raw::BLE_GAP_CFGS_BLE_GAP_CFG_ROLE_COUNT,
+            raw::ble_cfg_t {
+                gap_cfg: raw::ble_gap_cfg_t {
+                    role_count_cfg: role_count_cfg(),
+                },
+            },
+        ),
+        (
+            raw::BLE_GAP_CFGS_BLE_GAP_CFG_DEVICE_NAME,
+            raw::ble_cfg_t {
+                gap_cfg: raw::ble_gap_cfg_t {
+                    device_name_cfg: gap_device_name_cfg(),
+                },
+            },
+        ),
+        (
+            raw::BLE_GATTS_CFGS_BLE_GATTS_CFG_ATTR_TAB_SIZE,
+            raw::ble_cfg_t {
+                gatts_cfg: raw::ble_gatts_cfg_t {
+                    attr_tab_size: ATTR_TAB_SIZE,
+                },
+            },
+        ),
+    ]
+}

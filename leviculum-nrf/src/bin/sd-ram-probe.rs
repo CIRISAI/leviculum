@@ -7,7 +7,7 @@
 //! series → `sd_ble_enable` against a deliberately undersized RAM base
 //! → read the exact required base out of the `NRF_ERROR_NO_MEM` reply →
 //! `sd_softdevice_disable`. One boot yields the whole cost curve, and
-//! the BLE stack is never actually initialised.
+//! for these cases the BLE stack is never actually initialised.
 //!
 //! Fits-today is judged against `__sretained` (= ORIGIN(RETAINED) from
 //! memory.x, the SoftDevice's ceiling: above it sit the cross-boot
@@ -16,9 +16,22 @@
 //! stack region higher: by that check a config can "fit" while the
 //! SoftDevice reservation overlaps the retained records or our stack.
 //!
-//! This binary is a measurement instrument, not firmware: it is not
-//! flashed by any recipe, and per the #255 T2 batch instruction it must
-//! not go onto a rig board without the report saying so first.
+//! Two more measurements (#359) ask `sd_ble_enable` about the shipped
+//! config itself, taken from `ble::shipped_ble_cfgs` and enabled with
+//! `ble::CLOCK_CFG`, at an honest base rather than an undersized one:
+//!
+//! | line | base_in | what it settles |
+//! |---|---|---|
+//! | `SD_MEASURE case=shipped_at_sretained` | `__sretained` | does it succeed there, and does the in-out parameter then hold the required base? |
+//! | `SD_MEASURE case=shipped_below_requirement` | `BELOW_STEP` under that requirement (under `REQUIREMENT_FALLBACK` if the first failed) | does it answer `NRF_ERROR_NO_MEM`, with the required base written back? |
+//!
+//! Each line carries `base_in=`, `ret=` (the raw NRF code of
+//! `sd_ble_enable`, or of the call that failed before it) and `base_out=`
+//! (the in-out parameter afterwards).
+//!
+//! This binary is a measurement instrument, not firmware: it is flashed
+//! only by `just flash-t114-sd-ram-probe <port>`, in no bundle and no
+//! nightly; `just flash-one <port>` puts the firmware back.
 
 #![no_std]
 #![no_main]
@@ -27,7 +40,7 @@ extern crate alloc;
 
 use embassy_executor::Spawner;
 use embassy_time::Timer;
-use leviculum_nrf::log_critical;
+use leviculum_nrf::{ble, log_critical};
 use nrf_softdevice::raw;
 
 #[cfg(feature = "bsp-rak4631")]
@@ -244,6 +257,76 @@ fn measure(case: &Case, linked_base: u32) -> Reading {
     Reading { ret, wanted }
 }
 
+/// How far under the requirement the second shipped-config measurement
+/// sets its base.
+const BELOW_STEP: u32 = 0x100;
+
+/// The requirement the boot logs show for the shipped config, used for the
+/// second measurement when the first one did not succeed.
+const REQUIREMENT_FALLBACK: u32 = 0x2000_5da0;
+
+/// One shipped-config measurement: the base handed in, the raw NRF code
+/// that decided it, and the in-out parameter after `sd_ble_enable` (equal
+/// to `base_in` if that call was never reached).
+#[derive(Clone, Copy)]
+struct Shipped {
+    base_in: u32,
+    ret: u32,
+    base_out: u32,
+}
+
+/// One enable / cfg_set / ble_enable / disable cycle with the shipped
+/// config, registered against `base_in` and asked with `base_in` as the
+/// in-out parameter. At a base that suffices `sd_ble_enable` initialises
+/// the BLE stack; the disable afterwards tears it down again.
+fn measure_shipped(base_in: u32) -> Shipped {
+    // SAFETY: the previous cycle disabled the SoftDevice; `CLOCK_CFG` is a
+    // const that outlives the call.
+    let ret = unsafe { raw::sd_softdevice_enable(&ble::CLOCK_CFG, Some(fault_handler)) };
+    if ret != raw::NRF_SUCCESS {
+        return Shipped {
+            base_in,
+            ret,
+            base_out: base_in,
+        };
+    }
+    for (id, cfg) in ble::shipped_ble_cfgs().iter() {
+        let id = *id;
+        // SAFETY: enabled above; `cfg` outlives the call.
+        let ret = unsafe { raw::sd_ble_cfg_set(id, cfg, base_in) };
+        if ret != raw::NRF_SUCCESS && ret != raw::NRF_ERROR_NO_MEM {
+            // SAFETY: enabled above.
+            let _ = unsafe { raw::sd_softdevice_disable() };
+            return Shipped {
+                base_in,
+                ret,
+                base_out: base_in,
+            };
+        }
+    }
+    let mut base_out: u32 = base_in;
+    // SAFETY: enabled; `base_out` is a live in-out parameter.
+    let ret = unsafe { raw::sd_ble_enable(&mut base_out) };
+    // SAFETY: enabled above.
+    let _ = unsafe { raw::sd_softdevice_disable() };
+    Shipped {
+        base_in,
+        ret,
+        base_out,
+    }
+}
+
+/// The base of the second measurement: `BELOW_STEP` under the requirement
+/// the first one wrote back, or under `REQUIREMENT_FALLBACK` if it failed.
+fn below_requirement(r: &Shipped) -> u32 {
+    let requirement = if r.ret == raw::NRF_SUCCESS {
+        r.base_out
+    } else {
+        REQUIREMENT_FALLBACK
+    };
+    requirement.saturating_sub(BELOW_STEP)
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut config = embassy_nrf::config::Config::default();
@@ -272,6 +355,11 @@ async fn main(spawner: Spawner) {
         Timer::after_millis(100).await;
     }
 
+    let at_sretained = measure_shipped(linked_ram_origin());
+    Timer::after_millis(100).await;
+    let below = measure_shipped(below_requirement(&at_sretained));
+    Timer::after_millis(100).await;
+
     // Re-print forever so the numbers appear whenever the host attaches.
     loop {
         for (case, r) in CASES.iter().zip(results.iter()) {
@@ -289,6 +377,18 @@ async fn main(spawner: Spawner) {
                 i64::from(base) - i64::from(r.wanted),
             );
         }
+        log_critical!(
+            "SD_MEASURE case=shipped_at_sretained base_in={:#010x} ret={} base_out={:#010x}",
+            at_sretained.base_in,
+            at_sretained.ret,
+            at_sretained.base_out,
+        );
+        log_critical!(
+            "SD_MEASURE case=shipped_below_requirement base_in={:#010x} ret={} base_out={:#010x}",
+            below.base_in,
+            below.ret,
+            below.base_out,
+        );
         Timer::after_secs(5).await;
     }
 }

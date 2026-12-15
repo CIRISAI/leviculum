@@ -3496,3 +3496,13 @@ nessa-check-selftest script="scripts/nessa-render.py":
 [doc('Measurement tool: one T114 resets during LFRC calibration (#359)')]
 flash-t114-lfrc-reset-probe PORT:
     LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh lfrc-reset-probe bsp-t114
+
+# Flash the SD RAM probe (leviculum-nrf/src/bin/sd-ram-probe.rs, whose header
+# names its lines) onto one T114: the RAM requirement of candidate BLE configs,
+# and sd_ble_enable with the shipped config at __sretained and below the
+# requirement (#359). In no bundle and no nightly. It keeps the firmware's USB
+# ports, so the runner confirms it as usual and `just flash-one <port>` puts
+# the firmware back.
+[doc('Measurement tool: SoftDevice RAM requirement on one T114 (#359)')]
+flash-t114-sd-ram-probe PORT:
+    LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh sd-ram-probe bsp-t114
