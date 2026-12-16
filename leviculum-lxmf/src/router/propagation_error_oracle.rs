@@ -66,7 +66,7 @@
 //!   `haves` and the transfer limit. The rows
 //!   at PR:802 and PR:865 cover the send half of these two sites.
 //! - identify from `PathRequested` (PR:415, `NodeAnnounced` arm): not
-//!   reachable. It needs `transport.active_link` (PR:413) to name a link
+//!   reachable. It needs `transport.active_link` (PR:414) to name a link
 //!   while the state is `PathRequested`. That state is entered only at
 //!   PR:1785, in `request_messages_from_propagation_node`, whose branch is
 //!   taken only when the node holds no active listed link (PR:1764-1770,

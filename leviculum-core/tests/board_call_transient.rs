@@ -4509,8 +4509,10 @@ macro_rules! payload_table {
         use $path as E;
 
         // `NodeEvent` is `#[non_exhaustive]`, so the match needs a
-        // wildcard and a new variant of it is not caught here; the premise
-        // that `Plain` bounds the real enum catches one that makes the enum
+        // wildcard. The macro writes it for both enums, so a new variant is
+        // caught here for neither: not of `NodeEvent`, and not of
+        // `TransportEvent` either, which is exhaustive. The premise that
+        // `Plain` bounds the real enum catches one that makes the enum
         // larger. Fields and their types are caught for both.
         #[allow(dead_code, unreachable_patterns)]
         fn guard(e: $enum) {
@@ -4759,7 +4761,8 @@ fn report_payloads(name: &str, real: usize, payloads: &[(&'static str, usize)], 
 /// `TransportEvent` and `NodeEvent` on the target the suite runs on, the
 /// five largest named. Order B2a boxed `AnnounceReceived`'s announce, the
 /// one payload that set the slot size (212 of 216 B on the board), so the
-/// slot is now set by the transport's own small variants.
+/// slot is now set by the largest remaining payload: `ProofReceived` in
+/// `TransportEvent`, `RequestReceived` in `NodeEvent`.
 ///
 /// Green by design: it asserts its premises only. The mirror with every
 /// payload a tuple is no smaller than the real enum, so the field lists
@@ -4782,6 +4785,10 @@ fn variant_payload_sizes_of_the_event_enums() {
         ),
     ] {
         report_payloads(name, real, &payloads, plain);
+        // The sizes confirm only the total, which the largest payload alone
+        // sets (`ProofReceived`, `RequestReceived`), even where mirror and
+        // real enum are equal. Every other variant's payload rests on its
+        // field list and on `guard`, not on this comparison.
         assert!(
             plain >= real,
             "premise {name}: the tuple mirror ({plain} B) bounds the real enum ({real} B)"

@@ -1,7 +1,8 @@
 //! The allocation instrument of the board heap tests, in one place.
 //!
-//! `board_link_budget.rs`, `board_call_transient.rs` and
-//! `heap_fragmentation.rs` measure what the core holds on a board heap.
+//! `board_link_budget.rs`, `board_call_transient.rs`,
+//! `heap_fragmentation.rs` and `link_packet_memory.rs` measure what the
+//! core holds on a board heap.
 //! They share the attributing allocator, its trace of ops, and the replay
 //! of that trace into an `embedded_alloc::LlffHeap` the size of a board
 //! pool. Until LV-1006 order 1's follow-up each binary carried its own

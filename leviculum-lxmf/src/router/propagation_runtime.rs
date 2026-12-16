@@ -340,11 +340,11 @@ impl PropagationRuntime {
         // the round ends in `TransferFailed` at once. Without this the state
         // would stay where the error left it until a `LinkClosed` came; the
         // other arms that end a round on their own (a failed List repeat, a
-        // second lost answer, an answer that does not decode) set
-        // `TransferFailed` themselves. The batch's later events are still
-        // handled: the only batches with more than one event start with
-        // `UploadFailed`, whose arm cannot fail, and a `LinkClosed` after the
-        // round end finds `TransferFailed` and changes nothing.
+        // second lost answer, an undecodable answer, the peer's error answer,
+        // `handle_remote_error`) set `TransferFailed` (or `NoIdentity`,
+        // `NoAccess`) themselves. The batch's later events are still handled:
+        // the only batches with more than one event start with `UploadFailed`,
+        // whose arm cannot fail, and a `LinkClosed` after the round ended changes nothing.
         //
         // An `Err` comes only from the three arms with a `?` (see
         // `error_stage`), and only while a round runs: the identify and the

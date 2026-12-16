@@ -3193,9 +3193,9 @@ pub enum TransportEvent {
         /// "whose drop is it" (858 §Q5).
         ///
         /// Cost: this field and `header_type` add 18 bytes to this variant, and none to the event: on
-        /// `thumbv7em-none-eabihf` `TransportEvent` and `NodeEvent` stay 216
-        /// bytes each (232 on x86_64), set by larger variants, measured
-        /// before and after with a `size_of` probe. The queue entry, which
+        /// `thumbv7em-none-eabihf` both enums keep the sizes pinned as
+        /// `TRANSPORT_EVENT_BYTES` and `NODE_EVENT_BYTES` in
+        /// `leviculum-nrf/heap-budget/src/lib.rs`, set by larger variants. The queue entry, which
         /// on a shared medium carries more of these than of anything else,
         /// did not grow.
         transport_id: Option<[u8; TRUNCATED_HASHBYTES]>,
