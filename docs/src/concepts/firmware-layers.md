@@ -49,8 +49,9 @@ tree:
   `leviculum-nrf/src/bin/t1000e.rs:784-1380` and 110 references into
   `leviculum_nrf::`; `bin/t114.rs`, `bin/rak4631.rs` and
   `bin/solarnode.rs` carry the same loop, and `t114` and `rak4631`
-  differ by 500 lines. Beside the four board binaries sit two probes
-  (`bin/sd-ram-probe.rs` 294, `bin/qspi-selftest.rs` 634).
+  differ by 500 lines. Beside the four board binaries sit three probes
+  (`bin/sd-ram-probe.rs` 294, `bin/qspi-selftest.rs` 634,
+  `bin/lfrc-reset-probe.rs` 510).
 - **Orchestration modules** that know no chip but call each other
   freely: `announce.rs` 587, `mgmt.rs` 259, `media.rs` 320, `name.rs`
   259, `events.rs` 261, `heap_census.rs` 398, `remote_status.rs` 139,

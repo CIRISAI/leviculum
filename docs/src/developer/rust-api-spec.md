@@ -136,11 +136,11 @@ source):
 
 | Variant | Fields | Source |
 |---------|--------|--------|
-| `AnnounceReceived` | `announce: Box<ReceivedAnnounce>, interface_index: usize` | `event.rs:24` |
+| `AnnounceReceived` | `announce: Box<ReceivedAnnounce>, interface_index: usize` | `leviculum-core/src/node/event.rs#NodeEvent::AnnounceReceived` |
 | `PathFound` | `destination_hash: DestinationHash, hops: u8, interface_index: usize` | `event.rs:32` |
 | `PacketReceived` | `destination: DestinationHash, data: Vec<u8>, interface_index: usize` | `event.rs:59` |
 | `PacketDeliveryConfirmed` | `packet_hash: [u8; TRUNCATED_HASHBYTES]` | `event.rs:69` |
-| `LinkEstablished` | `link_id: LinkId, is_initiator: bool` | `leviculum-core/src/node/event.rs#NodeEvent::LinkEstablished` |
+| `LinkEstablished` | `link_id: LinkId, is_initiator: bool, destination_hash: DestinationHash` | `leviculum-core/src/node/event.rs#NodeEvent::LinkEstablished` |
 | `MessageReceived` | `link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8>` | `event.rs:95` |
 | `LinkDataReceived` | `link_id: LinkId, data: Vec<u8>` | `event.rs:111` |
 | `LinkClosed` | (see source) | `leviculum-core/src/node/event.rs#NodeEvent::LinkClosed` |

@@ -81,7 +81,7 @@ pub fn shared_flash(sd: &'static nrf_softdevice::Softdevice) -> &'static SharedF
 /// Which step of one page-save attempt failed, and how it failed (order
 /// 1626).
 ///
-/// `nrf-softdevice` (1d813cb, `nrf-softdevice/src/flash.rs`, `erase` and
+/// `nrf-softdevice` (1d998aa, `nrf-softdevice/src/flash.rs`, `erase` and
 /// `write`) folds both SoftDevice failure paths into one
 /// `FlashError::Failed` and drops the numeric code, so the code is read off
 /// the clock instead. The two paths differ by orders of magnitude:

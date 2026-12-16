@@ -26,7 +26,7 @@
 //! | 0x02 | arm B: start a calibration, wait for `EVENTS_DONE` (bounded), then reset |
 //! | 0x03 | arm C: enable the SoftDevice with `CLOCK_CFG` (it calibrates every 4 s), wait a pseudo-random 0 to 8000 ms, `sd_softdevice_disable`, then reset |
 //! | 0x04 | arm D: as arm A; the record names D, so the next boot skips the probe and enables the SoftDevice once, as `Softdevice::enable` does |
-//! | 0x05 | print this boot's stage lines again, unchanged and in order |
+//! | 0x05 | print this boot's kept lines again in order: the `[FW_BUILD]` line and the stage lines, each with its text unchanged and a new `t=` |
 //! | `b` | print the `[FW_BUILD]` line again, for the flash runner's read-back |
 //!
 //! Without a command the board never resets. No text the probe prints
@@ -35,8 +35,10 @@
 //!
 //! # Lines
 //!
-//! Every line is `[INFO!] LFRC_PROBE boot=<n> stage=<name> ...`, one line
-//! each, in this order. `boot` counts boots since the last power-on (a
+//! Every line is `[INFO!] LFRC_PROBE boot=<n> stage=<name> ... t=<uptime_ms>`,
+//! one line each, in this order. The log writer stamps ` t=` with the uptime
+//! when it prints the line, so a line reprinted by 0x05 has the same text
+//! and a new `t=`. `boot` counts boots since the last power-on (a
 //! record in `.retained`, which survives `sys_reset` and not a power cycle).
 //! A boot that hangs in the SoftDevice probe stops after `stage=clocks` or
 //! `stage=sd_enable_ok` and never enumerates on USB: the host sees no port.
@@ -57,17 +59,18 @@
 //! | `stage=sd_enable_failed` | `boot=` `ret=` | it returned `ret`; no disable line follows |
 //! | `stage=sd_disable_ok` | `boot=` `ret=` | `sd_softdevice_disable` returned `ret` (the hang of #359 sits inside this call) |
 //! | `stage=sd_up` | `boot=` `ret=` | only after an arm D reset, in place of the probe lines: `sd_softdevice_enable` with `CLOCK_CFG` returned `ret`; the SoftDevice stays enabled |
-//! | `stage=clocks_after` | `boot=` `hfxo_ok=` `hfxo_us=` `lfrc_ok=` `lfrc_us=` | after the probe, the clocks started again where the teardown stopped them; USB and the timers need both, so a 0 here explains a board that never enumerates |
+//! | `stage=clocks_after` | `boot=` `hfxo_ok=` `hfxo_us=` `lfrc_ok=` `lfrc_us=` | after the probe, the clocks started again where the teardown stopped them; USB and the timers need both, so a 0 reaches the host only while USB still enumerates: a board whose HFXO did not start shows no port, and over USB it cannot be told from a hang |
 //! | `stage=cal_done` | `boot=` `us=` | arm B: `EVENTS_DONE` came after `us` |
 //! | `stage=cal_timeout` | `boot=` `us=` | arm B: no `EVENTS_DONE` within `us` |
 //! | `stage=c_disable` | `boot=` `ret=` `us=` `wait_ms=` | arm C: after `wait_ms` with the SoftDevice enabled, `sd_softdevice_disable` returned `ret` after `us`; then the clocks are started again for the reset line |
 //! | `stage=reset` | `boot=` `arm=` `hfxo_ok=` `lfrc_ok=` | last line before `sys_reset`; the clock flags as they stood when the calibration started |
 //! | `stage=refused` | `boot=` `arm=` `reason=` | an arm byte in a boot whose SoftDevice is up (`reason=sd-up`); no reset follows, and the line is not kept for the reprint |
 //!
-//! The build stamp `[FW_BUILD] ...` precedes `stage=start`. The shared USB
-//! code adds `[BOOT_TRACE] stage=usb_enabled` and `stage=usb_up` lines,
-//! without `LFRC_PROBE`; a reader takes only `LFRC_PROBE` lines as stage
-//! lines. They are not reprinted.
+//! The build stamp `[FW_BUILD] ...` precedes `stage=start` and is kept, so
+//! 0x05 prints it again too. The shared USB code adds `[BOOT_TRACE]
+//! stage=usb_enabled` and `stage=usb_up` lines, without `LFRC_PROBE`; a
+//! reader takes only `LFRC_PROBE` lines as stage lines. The `[BOOT_TRACE]`
+//! lines are not reprinted.
 //!
 //! # Calibration preconditions
 //!

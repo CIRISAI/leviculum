@@ -76,10 +76,12 @@ the same source, because s140 is a path dependency inside that
 repository and the two must resolve to one copy.
 
 The standing rule until #315 is merged upstream: a pin bump of
-`nrf-softdevice` rebases `1d813cb` onto the new upstream rev, pushes the
-result to the fork on a branch named after the new base, and pins both
-lines to the rebased commit. Once #315 is in an upstream rev, the pin
-goes back to `embassy-rs/nrf-softdevice`.
+`nrf-softdevice` rebases both the drop-fix commit and the `try_enable`
+commits (#359) onto the new upstream rev, pushes the result to the
+fork's branch `leviculum-try-enable` (not a branch named after a base),
+and pins both lines to the rebased head. Once #315 is in an upstream
+rev, only the `try_enable` commits remain on the fork, and the pin goes
+back to `embassy-rs/nrf-softdevice` once upstream carries those too.
 
 ## The guard
 

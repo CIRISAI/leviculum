@@ -163,9 +163,12 @@ struct Reading {
 }
 
 /// The SoftDevice calls this on an internal assertion. The probe never
-/// starts BLE activity, so reaching it means the enable/disable cycle
-/// itself faulted — worth a loud panic (the lib panic handler persists
-/// it as a post-mortem).
+/// starts BLE activity (no advertising, scan or connection), so reaching
+/// it means an enable/disable cycle itself faulted — worth a loud panic
+/// (the lib panic handler persists it as a post-mortem). The cycle may
+/// still initialise the BLE stack: the shipped-config cycle at
+/// `__sretained` (`measure_shipped`) runs `sd_ble_enable` at a base that
+/// suffices, and the disable tears the stack down again.
 unsafe extern "C" fn fault_handler(id: u32, pc: u32, info: u32) {
     panic!("SD fault id={id} pc={pc:#x} info={info:#x}");
 }
