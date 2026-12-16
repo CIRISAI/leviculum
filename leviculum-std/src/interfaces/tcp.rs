@@ -82,7 +82,12 @@ pub(crate) const TCP_DEFAULT_BUFFER_SIZE: usize = 256;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 const TCP_USER_TIMEOUT: Duration = Duration::from_secs(24);
 const TCP_PROBE_AFTER: Duration = Duration::from_secs(5);
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+))]
 const TCP_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 const TCP_PROBES: u32 = 12;
@@ -160,7 +165,7 @@ fn apply_liveness_options<S: std::os::windows::io::AsSocket>(stream: &S) -> io::
 /// drop time apply on Linux/Android (`TCP_USER_TIMEOUT`) and on Apple targets
 /// (`TCP_RXT_CONNDROPTIME`, leviculum#85). Other platforms get the universal
 /// idle-keepalive and fall back to kernel-default dead-peer detection
-/// (best-effort by contract).
+/// (best-effort by contract); Windows also gets the probe interval.
 fn apply_liveness_sockref(sock: socket2::SockRef<'_>) -> io::Result<()> {
     use socket2::TcpKeepalive;
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -175,10 +180,22 @@ fn apply_liveness_sockref(sock: socket2::SockRef<'_>) -> io::Result<()> {
     sock.set_tcp_user_timeout(Some(TCP_USER_TIMEOUT))?;
     #[cfg(target_vendor = "apple")]
     set_rxt_conndroptime(&sock, TCP_USER_TIMEOUT)?;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    {
-        sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(TCP_PROBE_AFTER))?;
-    }
+    // Windows takes the idle time and the probe interval in one call, and an
+    // interval left unset goes to it as 0 ms, not as its default: name it. The
+    // probe count stays the system's.
+    #[cfg(windows)]
+    sock.set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(TCP_PROBE_AFTER)
+            .with_interval(TCP_PROBE_INTERVAL),
+    )?;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    )))]
+    sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(TCP_PROBE_AFTER))?;
     Ok(())
 }
 
@@ -1985,7 +2002,12 @@ mod tests {
 
     /// A connected loopback socket with the liveness options applied, plus
     /// its peer (kept open for the duration of a witness).
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    ))]
     fn liveness_socket() -> (std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2023,6 +2045,20 @@ mod tests {
         assert_eq!(sock.tcp_keepalive_interval().unwrap(), TCP_PROBE_INTERVAL);
         assert_eq!(sock.tcp_keepalive_retries().unwrap(), TCP_PROBES);
         assert_eq!(sock.tcp_user_timeout().unwrap(), Some(TCP_USER_TIMEOUT));
+    }
+
+    /// The Windows part of the same table. The idle time and the probe interval
+    /// go in one call there, and an interval left unset goes as 0 ms: probes
+    /// with no pause between them, and a healthy connection dropped after 5 s
+    /// of quiet when the path is slower than the burst.
+    #[cfg(windows)]
+    #[test]
+    fn windows_sockets_name_the_probe_interval() {
+        let (client, _peer) = liveness_socket();
+        let sock = socket2::SockRef::from(&client);
+        assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE");
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), TCP_PROBE_AFTER);
+        assert_eq!(sock.tcp_keepalive_interval().unwrap(), TCP_PROBE_INTERVAL);
     }
 
     /// A reconnecting TCP client for the leviculum#84 tests: a long base

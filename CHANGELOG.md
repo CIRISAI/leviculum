@@ -11,6 +11,12 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: a TCP connection's keepalive names its probe interval (2 s, as on
+  Linux). Left unset it went to the system as 0 ms, so the probes after 5 s of
+  quiet had no pause between them and a healthy connection could be dropped.
+
 ## [0.34.0+ciris.6] — CIRIS fork
 
 ### Added
