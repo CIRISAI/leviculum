@@ -158,7 +158,11 @@ pub enum Probe {
     /// exists only once the started lnsd wrote it. Before that the query goes
     /// with an empty key, and the daemon's authentication refusal is answer
     /// enough that it is there. For a tool that speaks RPC only and must not
-    /// show up as a program of the daemon it reports on (LV-1166).
+    /// show up as a program of the daemon it reports on (LV-1166). The data
+    /// channel is still asked once when the RPC find missed and a start
+    /// would follow, and a holder ends the call in
+    /// [`InstanceError::RpcSilent`]; a tool that attaches anyway, such as
+    /// `lnstatus -R`, uses [`Probe::Data`].
     Rpc,
 }
 

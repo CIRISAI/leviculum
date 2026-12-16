@@ -215,9 +215,11 @@ impl Args {
             name_filter: self.filter.clone(),
             origin: self.origin,
             src_tags: self.src_tags,
-            // We reach the daemon over the RPC socket only and never attach
-            // as a shared-instance client, so none of the clients the daemon
-            // counts is us. See `StatusOptions::observer_clients`.
+            // The local modes reach the daemon over the RPC socket only and
+            // never attach as a shared-instance client, so none of the
+            // clients the daemon counts is us. `-R` does attach to the data
+            // channel, but renders the remote node's figures, whose clients
+            // are not us either. See `StatusOptions::observer_clients`.
             observer_clients: 0,
         }
     }

@@ -111,7 +111,7 @@ With **-R** it queries a remote transport instance over a link, the way `rnstatu
 :   Refresh interval for monitor mode (default: 1).
 
 **--no-start**
-:   Fail when no shared instance answers, as the tools did before the zero-config step 4, instead of starting **lnsd**(1) as a child. Without it, **lnstatus** in its local modes looks for a running shared instance on its RPC channel, the channel it queries anyway (the abstract socket `@rns/`*instance*`/rpc`, then TCP loopback at the configured `instance_control_port`, else 37429, for the instance `default` or a configured port; on a `shared_instance_type = tcp` configuration TCP only). It never dials the data channel `@rns/`*instance* (port 37428) to look, because a daemon counts a connect there as a served program and **lnstatus** would show itself. One RPC probe is a whole RPC exchange and may take up to 5 seconds against a daemon that accepts and does not answer. When the RPC channel does not answer and a start would follow, **lnstatus** asks the data channel once: if a daemon holds it (an **rnsd** still bringing up its interfaces binds RPC only afterwards, or a daemon whose RPC channel failed to bind), **lnstatus** starts nothing beside it, prints no status, and exits 1 with a message that names both channels. With **-R** (and without **-d**/**-D**) it looks on the data channel instead, the one it attaches to for the remote query, so a daemon whose RPC channel does not answer is still used. When nothing holds the channel or channels asked, it starts `lnsd -c` *dir* on the same configuration directory and waits until it accepts. The daemon is **lnstatus**'s child and goes when **lnstatus** exits; its output goes to `lnsd.log` in the configuration directory. One line on standard error says which, `INSTANCE started=yes via=unix pid=`*pid* after a start, and with **-v** also `INSTANCE found=yes via=unix pid=none`. A configuration with `share_instance = No` starts nothing. The **lnsd** started is `$LEVICULUM_LNSD`, else the one beside **lnstatus**, else the one on `PATH`.
+:   Fail when no shared instance answers (exit 2 when the status query then finds no daemon, exit 1 when no RPC authkey can be derived; see EXIT STATUS), as the tools did before the zero-config step 4, instead of starting **lnsd**(1) as a child. Without it, **lnstatus** in its local modes looks for a running shared instance on its RPC channel, the channel it queries anyway (the abstract socket `@rns/`*instance*`/rpc`, then TCP loopback at the configured `instance_control_port`, else 37429, for the instance `default` or a configured port; on a `shared_instance_type = tcp` configuration TCP only). It never dials the data channel `@rns/`*instance* (port 37428) to look, because a daemon counts a connect there as a served program and **lnstatus** would show itself. One RPC probe is a whole RPC exchange and may take up to 5 seconds against a daemon that accepts and does not answer. When the RPC channel does not answer and a start would follow, **lnstatus** asks the data channel once: if a daemon holds it (an **rnsd** still bringing up its interfaces binds RPC only afterwards, or a daemon whose RPC channel failed to bind), **lnstatus** starts nothing beside it, prints no status, and exits 1 with a message that names both channels. With **-R** (and without **-d**/**-D**) it looks on the data channel instead, the one it attaches to for the remote query, so a daemon whose RPC channel does not answer is still used. When nothing holds the channel or channels asked, it starts `lnsd -c` *dir* on the same configuration directory and waits until it accepts. The daemon is **lnstatus**'s child and goes when **lnstatus** exits; its output goes to `lnsd.log` in the configuration directory. One line on standard error says which, `INSTANCE started=yes via=unix pid=`*pid* after a start, and with **-v** also `INSTANCE found=yes via=unix pid=none`. A configuration with `share_instance = No` starts nothing. The **lnsd** started is `$LEVICULUM_LNSD`, else the one beside **lnstatus**, else the one on `PATH`.
 
 **-v**, **--verbose**
 :   Increase verbosity. Repeat for more detail.
@@ -156,7 +156,18 @@ Without **--config**, **lnstatus** takes the first directory of the lookup order
 :   Success.
 
 **1**
-:   No shared RNS instance available to get status from (could not derive the RPC authkey).
+:   No shared RNS instance available to get status from. Every such case
+    prints that line first, then the cause: the data channel is held by a
+    daemon whose RPC channel does not answer, so nothing is started beside
+    it (see **--no-start**); the **lnsd** started as a child could not be
+    run, exited, or did not answer in time; the configuration directory,
+    its start lock or the child's log could not be opened; the RPC authkey
+    could not be derived for the local status, **-d**/**-D** or **-N**; or,
+    with **-R**, attaching to the shared instance's data channel failed.
+    Nothing answering where nothing may be started (**--no-start**, or
+    `share_instance = No`) is not by itself exit 1: **lnstatus** goes on to
+    the query, which then fails with exit 2, or with exit 1 when no RPC
+    authkey can be derived.
 
 **2**
 :   The status query failed.
