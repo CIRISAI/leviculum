@@ -3634,8 +3634,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Keyed by destination hash; value = (requesting interface, expiry ms).
     /// Consumed in `handle_announce` when the client's PATH_RESPONSE
     /// arrives (Transport.py:1910-1930). Removal paths: consumption, the
-    /// cached targeted answer to that interface going out (LV-1251: one
-    /// announce per request), requesting-interface departure (handle_interface_down, mirroring
+    /// cached targeted answer to that interface going out (LV-1251, rule in
+    /// the #171 comment), requesting-interface departure (handle_interface_down, mirroring
     /// Transport.py:645-655), and the `PENDING_LOCAL_PR_EXPIRY_MS` time
     /// bound in `poll` (deliberate bounded-map deviation, see the constant).
     pending_local_path_requests: BTreeMap<[u8; TRUNCATED_HASHBYTES], (usize, u64)>,
@@ -13031,11 +13031,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // the path lifetime. The forward is byte-identical to the
                 // reference's non-transport local-client forward.
                 //
-                // When the client's fresh answer wins. This is the one
-                // authoritative statement; the #172 note above, the
-                // `retransmit_at_ms` note in `handle_announce_inner` and the
-                // tests in `node/mvr_pending_local_path_requests.rs` point
-                // here instead of restating it.
+                // When the client's fresh answer wins. The one authoritative statement;
+                // the #172 note above, the `pending_local_path_requests` field doc, the
+                // `retransmit_at_ms` note in `handle_announce_inner`, the LV-1251 note at
+                // the targeted send in `check_announce_rebroadcasts` and the test comments
+                // in `node/mvr_pending_local_path_requests.rs` point here, none restates it.
                 // - The client's fresh PATH_RESPONSE replaces the cached
                 //   answer only while no cached answer toward this requesting
                 //   interface has been SENT. Sending it consumes the pending
@@ -13803,11 +13803,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             // skip is our own next hop's for this destination
                             // (leviculum#854, split horizon).
                             self.push_announce(target_iface, &dest_hash, buf[..len].to_vec());
-                            // LV-1251: one path request gets at most one
-                            // announce toward its interface. The client's
-                            // fresh answer (#171) may replace this one only
-                            // while it is unsent; now it is sent, so the
-                            // pending entry for this requester is consumed.
+                            // LV-1251: the cached answer toward the requesting
+                            // interface went out, so the pending entry for
+                            // this requester is consumed here. When the
+                            // client's answer wins instead is the #171
+                            // comment in `handle_path_request`.
                             if self
                                 .pending_local_path_requests
                                 .get(&dest_hash)
