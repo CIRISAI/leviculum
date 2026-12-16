@@ -375,8 +375,7 @@ Not a way of its own: how the device learns 2b, 3 and 4.
 
 - **Content:** a short list of `(kind, address, port)`: the LAN address
   per IP family, the global IPv6 address, the pinholed or mapped address
-  and port, an I2P destination when configured, and a counter that grows
-  when the list changes.
+  and port, and a counter that grows when the list changes.
 - **First over the link (slice 2).** An admitted device asks for it with
   a request on its link to `loquax.home` (`/endpoints`), as it asks for
   everything else; the mailbox checks membership as on every request.

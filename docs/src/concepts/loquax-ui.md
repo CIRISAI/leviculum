@@ -454,7 +454,7 @@ Per target:
   intent (`ACTION_IMAGE_CAPTURE` into `CaptureProvider`'s one file): the
   app builds without Gradle and AndroidX, so CameraX is not on the table,
   and the intent needs no preview code of ours. The sheets are bottom
-  sheets as the map's Friends sheet is.
+  sheets as the map's People sheet is.
 - **The window** draws the same buttons from the scene. It has no
   camera, no recorder, no picker and no position today, so its bar is
   the emoji and Send; a button appears there once the window can do it.

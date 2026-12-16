@@ -1191,11 +1191,15 @@ The 4 KB limit is a deviation from lxmd's 256 KB under the deviation
 rule ([Python-RNS compatibility](python-rns-compatibility.md), "The
 deviation rule"): the wire is unchanged, since the limit is announced in
 field 3 where every peer reads it; the semantics are unchanged, since a
-peer offers the board nothing above it, and a client's upload larger
-than the board holds is refused at its advertisement, as lxmd refuses
-one above its own delivery limit; and it serves
-Priority 1, since the board's RAM holds two phones' uploads at 4 KB and
-not at 256 KB. A notice to the sender whose message the board refused
+peer offers the board nothing above it, and a stock client, which does
+not read field 3 (below), sees an upload larger than the board holds
+refused at its advertisement, as lxmd refuses a propagation resource
+above its per-sync limit (`reference/LXMF/LXMF/LXMRouter.py:2220-2224`);
+and it measurably improves robustness, as the rule's third clause asks:
+two phones' uploads at `BOARD_TRANSFER_LIMIT_KB` (4 KB) are 8 KB of the
+96 KiB heap, which had 39 308 B free at the field run's high-water mark
+(§2, "Scan, and what it costs in RAM"), while one upload at 256 KB
+alone would exceed that heap. A notice to the sender whose message the board refused
 is later work (LV-1002).
 
 A client learns none of the board's limits before it uploads: only a

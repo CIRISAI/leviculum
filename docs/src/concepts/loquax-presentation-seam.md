@@ -151,7 +151,8 @@ never a promised factor. No SIMD code in this order.
 Each slice is measured by `just window-bench` and `just map-bench`
 against their committed baselines, and by the M9's flush measurement.
 
-- **S1 — the window on wgpu (1442, runs next and follows this note).**
+- **S1 — the window on wgpu (1442).** It waits for the clean-up, green
+  walks and Lew's acceptance of the CPU map.
   A moving frame at Lew's 1276 x 2099 window averaged 9.3–13.0 ms,
   2.0–10.7 ms after 1442's CPU fast paths, and averages 0.8–2.4 ms
   since 1468 and 1473 (map drag 1.65, map wheel 1.70,

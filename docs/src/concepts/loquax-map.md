@@ -129,15 +129,15 @@ ago` or `last position 3 h ago` (older runs keep their count), the
 list's line `📍 live` or `📍 3 h ago` (the terminal `◎ position ·
 live`), and every avatar of the peer carries a thin ring: the accent
 while live, the secondary text colour when recent, none when stale, in
-the chat's bar, the Friends sheet and on the map's pin, where
+the chat's bar, the People sheet and on the map's pin, where
 a live ring pulses (one alpha cycle of 2 s, redrawn only while the map
 is on screen) and a stale pin is drawn grey. The phone's card says the
 row's words. The facade carries `liveness`, `cadence_s` and
-`last_fix_at` on the list's, the friends' and the chat's rows.
+`last_fix_at` on the list's, the people sheet's and the chat's rows.
 
 **The list's map pin** (1224, Lew 2026-10-31). In the conversation list
 the ring gave way to a small map pin, one element with one meaning: a
-row whose peer has a fix younger than a day (the Friends sheet's rule,
+row whose peer has a fix younger than a day (the People sheet's rule,
 `scene::PositionBadge`) shows it under the time, left of the delivery
 mark or the unread count, tinted as the ring was (accent while live,
 the secondary text colour otherwise). A tap on it is the intent
@@ -899,10 +899,13 @@ The name shown follows a chain: `name:<locale>`; else `name:en` where
 does (Latin is read by every locale, so a German map of Athens says
 Athens); else `name`.
 
-Every name the map places comes from the loaded map data, the label
-sections of the region files on the device. No name is fetched from a
-service outside them, and where no region is loaded the map shows no
-names.
+Every name the map places comes from data on the device: inside a
+loaded region from the label sections of its region file, and in the
+world view from the baked Natural Earth table
+`leviculum-map/src/outline.rs#NAMES_50M` (on the M9
+`leviculum-map/src/outline.rs#NAMES_M9`), which names the countries,
+seas, ranges and populated places with no region loaded. No name is
+fetched from a service outside them.
 
 A tile with nothing left under the profile has no entry; a reader draws
 the background there. Two entries may share a blob (the cut stores
@@ -1489,7 +1492,7 @@ true`. A receiver's liveness (1209, `ui::liveness`) keeps a stream live
 for twice the promise whatever cadence it learned, so a sharer who walked
 (reports a minute apart) and then sat down stays live for half an hour
 between rest reports; the end report makes the stream not live at all,
-only as old as it is: the chat's header and the Friends sheet say the
+only as old as it is: the chat's header and the People sheet say the
 age words (`last position 2 min ago`) from then on. A receiver that does
 not know the mark sees the same fixes and an older last one.
 
@@ -1557,7 +1560,7 @@ not keep; since schema 14 the store keeps every announced fix for the
 track, marked `positions.source = 1`, one row a peer and fix time
 ([tracks on the map](loquax-tracks.md)). An announced fix newer than every
 report is the row's newest fix (`UiModel::liveness`), so the list's ⌖
-(1224), the ring and the Friends sheet show it unchanged.
+(1224), the ring and the People sheet show it unchanged.
 
 **The pin and the card.** A peer whose shown position came from the mesh
 and who is none of the reader's people (`UiModel::is_contact`: ourselves,
