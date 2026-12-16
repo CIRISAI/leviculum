@@ -3433,8 +3433,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// re-origination is bounded to ONE request per destination per
     /// PATH_REQUEST_MIN_INTERVAL_MS and must never reach interfaces
     /// without live peers, which the all-interfaces retry broadcast
-    /// would violate. Pruned against the discovery table on each retry
-    /// cycle and removed with the entry when the response fires.
+    /// would violate. Pruned against the discovery table on every tick, due
+    /// or not, and removed with the entry when the response fires.
     peer_link_reoriginations: BTreeSet<[u8; TRUNCATED_HASHBYTES]>,
 
     /// The peer link a pending discovery's request arrived on, beside
@@ -3443,9 +3443,9 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Kept here rather than in the `Storage` entry because it is a
     /// property of the live discovery, not of anything persisted: the
     /// retry broadcast has to exclude the same LINK the first pass
-    /// excluded, or the six retries at 5 s repeat the first pass's
-    /// mistake. Bounded by the discovery table, pruned against it on
-    /// every retry cycle and removed with the entry when the response
+    /// excluded, or its up to five retries (each 5 s after the window's last
+    /// send, LV-1200) repeat that mistake. Bounded by the discovery table,
+    /// pruned on every tick and removed with the entry when the response
     /// fires — exactly like `peer_link_reoriginations`. Absent for every
     /// request that arrived without a named link, which is every
     /// broadcast medium.
