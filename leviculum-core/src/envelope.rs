@@ -493,7 +493,9 @@ pub const TYPE_BENCH_FORGET: u8 = 0x1D;
 /// so no floor applies to it: it releases and is always acked, even when
 /// the board's own use already leaves less than its safety floor. Only a
 /// positive count that would leave less than that floor, or that the heap
-/// cannot serve in blocks, is refused [`REFUSE_VALUE`] and holds nothing.
+/// cannot serve in blocks, is refused [`REFUSE_VALUE`] and holds nothing:
+/// the ballast held before it is released too, not kept (pinned by
+/// `a_refused_hold_drops_the_old_ballast_too` in the firmware's ballast tests).
 /// Any other payload length is [`REFUSE_MALFORMED`]. Only an
 /// nRF image built with `leviculum-nrf`'s `test-hooks` feature accepts it
 /// (its capability report names it); every release image refuses it as an

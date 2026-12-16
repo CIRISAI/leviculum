@@ -556,9 +556,10 @@ fn observer_footprint(stats: &Value) -> ObserverFootprint {
     }
 }
 
-/// The reference's teardown window, recorded (LV-1166): the observer's row is
-/// already out of the list, the Shared Instance still counts it. Not gone;
-/// once the count falls to 0 it is.
+/// The reference's teardown window (LV-1166), as hand-built JSON in the shape
+/// rnsd's stats take, not a capture: the observer's row is already out of
+/// the list, the Shared Instance still counts it. Not gone; once the count
+/// falls to 0 it is.
 #[test]
 fn observer_footprint_waits_for_the_shared_instance_count() {
     let snapshot = |clients: i64| {

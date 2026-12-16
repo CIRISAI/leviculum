@@ -9,8 +9,8 @@
 //! largest=<l>`. A count of 0 releases and is always acked, even when
 //! the board's own use leaves less than the floor; a reboot releases too.
 //! A positive count that would leave less than [`FLOOR_BYTES`] free, or
-//! that the heap cannot serve in blocks, is refused and holds nothing:
-//! the line then adds `refused=<n> floor=<floor>`.
+//! that the heap cannot serve in blocks, is refused and holds nothing, not
+//! even the old ballast: the line then adds `refused=<n> floor=<floor>`.
 //!
 //! Only an image built with `leviculum-nrf`'s `test-hooks` feature carries
 //! this module (and this crate's host tests); a release image has none of

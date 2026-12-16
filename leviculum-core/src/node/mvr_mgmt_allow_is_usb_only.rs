@@ -10,9 +10,14 @@
 //! *where the parser sits*: `leviculum_nrf::usb::retic_serial_task` is the
 //! only caller of
 //! [`classify_control_frame`](crate::envelope::classify_control_frame) in
-//! the firmware (`leviculum-nrf/src/usb.rs:866`), and it reads from the
-//! transport CDC alone. Bytes from the LoRa and BLE tasks are handed to
-//! the node core as Reticulum packets instead.
+//! the firmware (`leviculum-nrf/src/usb.rs#retic_serial_task`, its
+//! `classify_control_frame(data, ACCEPTED_CONTROL_TYPES)` call), and it
+//! reads from the transport CDC alone. The one frame answered before that
+//! call, a test image's heap ballast (the `#[cfg(feature = "test-hooks")]`
+//! intercept just above it in the same function), sits in the same CDC
+//! loop.
+//! Bytes from the LoRa and BLE tasks are handed to the node core as
+//! Reticulum packets instead.
 //!
 //! "Only the CDC parses it" is an argument about firmware structure. What
 //! this test adds is the other half, which is a property of the node and
