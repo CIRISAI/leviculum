@@ -13,8 +13,9 @@
 #
 #   <member dir>/<target, or * for all of the member's targets> <recipe> <text>
 #
-# <recipe> is the recipe holding that line; it must be `standard` or a recipe
-# `standard` reaches. <text> is the rest of the line and must occur in that
+# <recipe> is the recipe holding that line; it must be `standard`, the tier
+# `standard` walks through scripts/just-timed.py (`standard-tier`, LV-1127),
+# or a recipe either of them reaches. <text> is the rest of the line and must occur in that
 # recipe's body. scripts/check-standard-integ.py checks both, so removing the
 # line a claim stands for turns `just guards` red instead of quietly dropping
 # the target out of `standard`.

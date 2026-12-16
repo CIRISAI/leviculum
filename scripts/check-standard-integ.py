@@ -21,8 +21,10 @@ each of them:
      that recipe's body holds. A claim whose line was deleted is a target
      `standard` silently stopped running: the synthetic omission the
      fixtures below plant.
-  3. The call. `standard` itself must run scripts/standard-integ.sh, and
-     must reach `tmp-leftovers`, whose scripts/tmp-leftovers.sh runs the
+  3. The call. `standard` hands its tier to scripts/just-timed.py
+     (LV-1127), so the recipe it names there, `standard-tier`, must run
+     scripts/standard-integ.sh in its body, and `standard` or that tier
+     must reach `tmp-leftovers` (through `fast`), whose scripts/tmp-leftovers.sh runs the
      whole `cargo test --workspace` under the manifest gate `workspace-tmp`.
      Since LV-1125 that is the run that executes every target without
      required features; standard-integ.sh no longer runs a selection of its
