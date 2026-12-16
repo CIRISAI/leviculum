@@ -20,6 +20,7 @@ git tag, not the version string. -->
   the I/O error's kind and system code), how long the far end had been quiet and
   how long the connection had lasted.
   It carries no address.
+- `url` 2.5.9 and `serde_json` 1.0.157, for their published advisories.
 
 ## [0.34.0+ciris.6] — CIRIS fork
 
