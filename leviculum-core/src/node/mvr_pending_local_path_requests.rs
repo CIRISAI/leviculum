@@ -392,10 +392,10 @@ fn non_transport_full_chain_serves_fresh_response_to_requester() {
 }
 
 /// Adverse case: the client never answers. The requester still gets the
-/// cached answer at the grace (graceful fallback), and that answer going
-/// out consumes the pending entry (LV-1251). The expiry of an entry no
-/// answer consumes is pinned on the non-transport instance below, where no
-/// cached answer exists.
+/// cached answer at the grace (graceful fallback), and the pending entry is
+/// gone afterwards; why is in the #171 comment in `handle_path_request`
+/// (transport.rs). The expiry of an entry nothing removes is pinned on the
+/// non-transport instance below, where no cached answer exists.
 #[test]
 fn cache_answers_and_consumes_the_entry_when_client_is_silent() {
     let (mut node, net, client) = make_shared_instance(true);
@@ -419,11 +419,8 @@ fn cache_answers_and_consumes_the_entry_when_client_is_silent() {
         "with the client silent, the cached copy must still answer at the \
          grace (fallback); emissions: {emissions:?}"
     );
-    // One path request gets at most one announce toward the requester
-    // (LV-1251). The client's fresh answer may only replace a cached answer
-    // that is still unsent; once the cached answer went out, a late fresh
-    // answer would be a second announce on every interface, so the entry
-    // that would have forwarded it is consumed by the cached answer.
+    // The rule behind this assertion is the #171 comment in
+    // `handle_path_request` (transport.rs, LV-1251).
     assert_eq!(
         node.transport().pending_local_path_request_count(),
         0,
@@ -553,8 +550,9 @@ fn requester_interface_down_culls_pending_entry() {
 
 /// Adverse case: the client disconnects between request and response. The
 /// fresh response can no longer arrive; the already-scheduled cached
-/// answer still serves the requester, and sending it consumes the pending
-/// entry (LV-1251), so nothing is left for the time bound to drain.
+/// answer still serves the requester, and afterwards no pending entry is
+/// left for the time bound to drain (rule: the #171 comment in
+/// `handle_path_request`, transport.rs).
 #[test]
 fn client_disconnect_after_request_still_answers_from_cache() {
     let (mut node, net, client) = make_shared_instance(true);
@@ -717,15 +715,11 @@ fn one_request_with_client_answer_at(response_after_ms: Option<u64>) -> (Vec<u64
     )
 }
 
-/// LV-1251 O1: one path request gets at most one announce of the
-/// destination toward the requesting interface. The client's fresh answer
-/// may only REPLACE the cached answer while that one is unsent; once the
-/// cached answer went out at the grace, the pending entry is consumed and a
-/// client answer one millisecond later adds nothing. Our own client waits
-/// the same grace before answering (`node/mod.rs`, Block A), so its answer
-/// reaches the daemon one IPC round trip after the cached one by
-/// construction; before the fix it left as a second, all-interface
-/// broadcast (`[5000, 6000]`).
+/// LV-1251 O1: the client answers one millisecond after the cached answer
+/// went out at the grace; the requester gets exactly one announce, the
+/// cached one. Before the fix the late answer left as a second,
+/// all-interface broadcast (`[5000, 6000]`). When the client's answer wins
+/// is stated in the #171 comment in `handle_path_request` (transport.rs).
 #[test]
 fn a_client_answer_after_the_cached_answer_adds_no_second_announce() {
     let (emissions, pending_after_grace) =
@@ -876,9 +870,10 @@ fn an_answer_to_another_interface_keeps_the_second_requesters_entry() {
     );
 }
 
-/// LV-1251: a cached answer that duty hold suppresses was not sent, so it
-/// leaves the pending entry in place, and the requester later gets exactly
-/// the client's fresh answer.
+/// LV-1251: duty hold suppresses the cached answer toward the requester;
+/// the pending entry is still there afterwards, and a later client answer
+/// reaches the requester as exactly the fresh copy. Pins the duty-hold half
+/// of the #171 comment in `handle_path_request` (transport.rs).
 #[test]
 fn a_cached_answer_suppressed_by_duty_hold_keeps_the_entry() {
     let (mut node, net, client) = make_shared_instance(true);
@@ -925,6 +920,72 @@ fn a_cached_answer_suppressed_by_duty_hold_keeps_the_entry() {
         emissions_reaching(&actions, net, &dest_hash),
         std::vec![FRESH_EMISSION_SECS],
         "after a suppressed cached answer the requester gets exactly the fresh one"
+    );
+}
+
+/// LV-1251: the cached answer toward the requester is dropped at the hop
+/// ceiling; the pending entry is still there afterwards, and a later client
+/// answer reaches the requester as exactly the fresh copy. Pins the
+/// max-hops half of the #171 comment in `handle_path_request`
+/// (transport.rs). The client's registration announce carries a hop byte
+/// of `PATHFINDER_MAX_HOPS`: the receipt gate admits it (stored count 128,
+/// not above `max_hops`), and the targeted answer sheds it because 128 is
+/// above `hop_ceiling()` (127).
+#[test]
+fn a_cached_answer_dropped_at_the_hop_ceiling_keeps_the_entry() {
+    let (mut node, net, client) = make_shared_instance(true);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    let mut raw = make_client_announce(&dest, CACHED_EMISSION_SECS, PacketContext::None);
+    raw[1] = crate::constants::PATHFINDER_MAX_HOPS;
+    let _ = node.handle_packet(InterfaceId(client), &raw);
+    let now = node.transport().clock().now_ms();
+    node.transport().clock().set(now + 5_000);
+    let _ = node.handle_timeout();
+
+    let mut actions: Vec<Action> = Vec::new();
+    let t0 = node.transport().clock().now_ms();
+    let out = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xA4));
+    actions.extend(out.actions);
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    let drops_before = node.transport().stats().drops_forward_max_hops();
+    node.transport()
+        .clock()
+        .set(t0 + PATH_REQUEST_GRACE_MS + 50);
+    let out = node.handle_timeout();
+    actions.extend(out.actions);
+    assert!(
+        emissions_reaching(&actions, net, &dest_hash).is_empty(),
+        "hop ceiling: the cached answer must not reach the requester"
+    );
+    assert_eq!(
+        node.transport().stats().drops_forward_max_hops() - drops_before,
+        1,
+        "positive control: the cached answer was dropped at the hop ceiling"
+    );
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "the cached answer was not sent, so it must not consume the entry"
+    );
+
+    node.transport()
+        .clock()
+        .set(t0 + PATH_REQUEST_GRACE_MS + 100);
+    let fresh = make_client_announce(&dest, FRESH_EMISSION_SECS, PacketContext::PathResponse);
+    let out = node.handle_packet(InterfaceId(client), &fresh);
+    actions.extend(out.actions);
+    for delta in [10, 5_000] {
+        let now = node.transport().clock().now_ms();
+        node.transport().clock().set(now + delta);
+        let out = node.handle_timeout();
+        actions.extend(out.actions);
+    }
+    assert_eq!(
+        emissions_reaching(&actions, net, &dest_hash),
+        std::vec![FRESH_EMISSION_SECS],
+        "after a cached answer dropped at the hop ceiling the requester gets exactly the fresh one"
     );
 }
 
