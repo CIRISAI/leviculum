@@ -30,7 +30,9 @@ failure:
 * known: on the list. Reported and counted; does not fail the run.
 * NEW: not on the list. Fails the run.
 * healed: on the list, walked, and every verdict of it passes. Fails the
-  run until the line is removed: the list only shrinks.
+  run until the line is removed: the list only shrinks, but for one
+  exception: a moved scene is a new subject, and its rows are added with
+  the commit that moved it (order 2239) and an owner.
 * unwalked: on the list and absent from the rows. A run that leaves a
   part of its set out (`render-walk --no-screens`) counts it only; a
   complete run fails on it, because an entry whose picture is gone can

@@ -39,7 +39,9 @@ results, the gestures' frame times and heap) and `OUT/summary.tsv`. A failed
 rule is judged against the known-failures ratchet
 (`scripts/walk-known-failures.tsv`, `scripts/walk_ratchet.py`, order 1994):
 exits 1 on a NEW failure, on a listed failure that now passes (the list
-only shrinks), and on a listed one no longer walked; a known
+only shrinks, but a moved scene is a new subject whose rows are added with
+the commit that moved it, order 2239), and on a listed one no longer
+walked; a known
 failure is counted and printed and does not fail the run. Exits 2 when the
 walk could not run or the list is refused. `--quick` walks a reduced ladder (two frame sizes, three
 centres, eight zooms) and the gestures on Lew's phone's frame; `--selftest`

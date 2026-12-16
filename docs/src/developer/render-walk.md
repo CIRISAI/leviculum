@@ -256,7 +256,9 @@ A walk then judges every failed row:
 - **known**, on the list: printed and counted, the run stays green;
 - **NEW**, not on the list: the run fails;
 - **healed**, on the list and passing: the run fails until the line is
-  removed. The list only shrinks;
+  removed. The list only shrinks, with one exception: a moved scene is a
+  new subject, so its rows are added with the commit that moved it (order
+  2239) and an owner;
 - **gone**, on the list and not walked: the run fails, since a picture that
   is no longer drawn can never heal. A run that leaves part of its set out
   (`--no-screens`) only counts these.

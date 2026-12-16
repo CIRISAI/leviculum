@@ -219,8 +219,8 @@ fn steps(scene: &Scene, size: Size) -> Vec<Step> {
 
 /// What lies under `step` on `size`: the regions drawn there that meet
 /// the screen, the ground blocks that overlap the screen AND one of those
-/// regions, and the largest share of the screen one drawn region's box
-/// covers.
+/// regions, and the share of the screen the union of the drawn regions'
+/// boxes covers.
 fn under<'a>(
     step: &Step,
     size: Size,

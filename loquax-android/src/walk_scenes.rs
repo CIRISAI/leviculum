@@ -209,9 +209,11 @@ const ERG_CHEBBI: Centre = Centre {
 /// renderer lays ground only inside a region's pass. Not checked: the
 /// pinches' frames below z10, where no region is drawn anywhere and the
 /// world's outline is the frame, and on the tablet the two at about
-/// z9.5 where Merzouga's box covers less than that share. A blank
-/// moving frame among the checked ones is the renderer's fault, not the
-/// scene's; among the others the scene does not decide it.
+/// z9.5 where Merzouga's box covers less than that share. What the
+/// test shows is the share of the screen the regions' boxes cover at the
+/// view's zoom, judged without drawing, while the walk's `map_content`
+/// measures the unscaled step frame of a moving flat pinch, where a
+/// region covers less of the frame.
 pub const OVER_DATA: [Scene; 4] = [
     // Over the Bani escarpment's relief (1868): its region on disk, its
     // pack brought by the loader; across the seams at z12, 40 px a
