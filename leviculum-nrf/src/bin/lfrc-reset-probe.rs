@@ -36,12 +36,10 @@
 //! # Lines
 //!
 //! Every line is `[INFO!] LFRC_PROBE boot=<n> stage=<name> ... t=<uptime_ms>`,
-//! one line each, in this order. The log writer stamps ` t=` with the uptime
-//! when it prints the line, so a line reprinted by 0x05 has the same text
-//! and a new `t=`. `boot` counts boots since the last power-on (a
-//! record in `.retained`, which survives `sys_reset` and not a power cycle).
-//! A boot that hangs in the SoftDevice probe stops after `stage=clocks` or
-//! `stage=sd_enable_ok` and never enumerates on USB: the host sees no port.
+//! the `t=` stamped at print time, in this order. `boot` counts boots since
+//! the last power-on (a record in `.retained`, which survives `sys_reset` and
+//! not a power cycle). A boot that hangs in the SoftDevice probe stops after
+//! `stage=clocks` or `stage=sd_enable_ok`, never enumerates: the host sees no port.
 //!
 //! A boot after an arm D reset prints `stage=sd_up` in place of the two
 //! probe lines and keeps the SoftDevice enabled. Its clocks are then only
@@ -66,11 +64,10 @@
 //! | `stage=reset` | `boot=` `arm=` `hfxo_ok=` `lfrc_ok=` | last line before `sys_reset`; the clock flags as they stood when the calibration started |
 //! | `stage=refused` | `boot=` `arm=` `reason=` | an arm byte in a boot whose SoftDevice is up (`reason=sd-up`); no reset follows, and the line is not kept for the reprint |
 //!
-//! The build stamp `[FW_BUILD] ...` precedes `stage=start` and is kept, so
-//! 0x05 prints it again too. The shared USB code adds `[BOOT_TRACE]
-//! stage=usb_enabled` and `stage=usb_up` lines, without `LFRC_PROBE`; a
-//! reader takes only `LFRC_PROBE` lines as stage lines. The `[BOOT_TRACE]`
-//! lines are not reprinted.
+//! The build stamp `[FW_BUILD] ...` precedes `stage=start`. The shared USB
+//! code adds `[BOOT_TRACE] stage=usb_enabled` and `stage=usb_up` lines,
+//! without `LFRC_PROBE`; a reader takes only `LFRC_PROBE` lines as stage
+//! lines. The `[BOOT_TRACE]` lines are not reprinted.
 //!
 //! # Calibration preconditions
 //!
