@@ -91,9 +91,9 @@ change in `leviculum-core/src/transport.rs` ~1.65 s; the downstream
 build-and-run 4.3 s. Floor ~2 s per mutant. `cargo-mutants` generates
 roughly 3-15 mutants per subject (its documented behaviour, not measured
 here). At an *assumed* 200 pins that is 600-3000 mutants:
-**realistically over an hour**, against a ~15 min batch budget. The
-dominant term is the rebuild, which scales with the codebase, not with
-the number of pins.
+**realistically over an hour**, on top of the per-batch check `just standard`,
+whose Tier 0 workspace run alone takes about 25 min on the land gate (LV-1125).
+The dominant term is the rebuild, which scales with the codebase, not with the number of pins.
 
 Two reach limits. `cargo-mutants` replaces a function body with a
 guessed value, swaps binary operators, deletes unary ones, deletes match
