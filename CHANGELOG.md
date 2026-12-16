@@ -14,8 +14,12 @@ git tag, not the version string. -->
 ### Fixed
 
 - Windows: a TCP connection's keepalive names its probe interval (2 s, as on
-  Linux). Left unset it went to the system as 0 ms, so the probes after 5 s of
-  quiet had no pause between them and a healthy connection could be dropped.
+  Linux). Left unset it went to the system as 0 ms. On a hosted Windows machine
+  that did not drop a quiet connection, so this is not a known cause of one.
+- "connection lost, will reconnect" names the reason (closed by the far end, or
+  the I/O error's kind and system code), how long the far end had been quiet and
+  how long the connection had lasted.
+  It carries no address.
 
 ## [0.34.0+ciris.6] — CIRIS fork
 
