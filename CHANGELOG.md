@@ -34,6 +34,10 @@ git tag, not the version string. -->
 
 ### Fixed
 
+- A link that falls back from a direct path to its relay no longer takes its
+  channel timeouts from the direct path: with a direct round trip of a few
+  milliseconds all five tries went out in 1.3 s, so a relay slower than that (or
+  silent for that long) ended the link.
 - Windows: a TCP connection's keepalive names its probe interval (2 s, as on
   Linux). Left unset it went to the system as 0 ms. On a hosted Windows machine
   that did not drop a quiet connection, so this is not a known cause of one.
