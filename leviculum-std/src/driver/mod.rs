@@ -4231,6 +4231,22 @@ impl ReticulumNode {
     /// `NodeCore::direct_link_escalation_allowed`). Takes the core lock.
     pub fn set_direct_link_escalation(&self, link_id: &LinkId, allowed: Option<bool>) {
         self.inner
+    /// +ciris: [`Self::reject_direct_link`] with the reason the peer is told.
+    pub async fn reject_direct_link_as(
+        &self,
+        link_id: &LinkId,
+        refusal: leviculum_core::node::DirectLinkRefusal,
+    ) -> Result<(), Error> {
+        let output = self
+            .inner
+            .lock_recover()
+            .reject_direct_link_as(link_id, refusal)?;
+        self.action_dispatch_tx()
+            .send(output)
+            .await
+            .map_err(|_| Error::NotRunning)
+    }
+
             .lock_recover()
             .set_direct_link_escalation(link_id, allowed);
     }

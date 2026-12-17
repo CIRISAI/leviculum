@@ -11,6 +11,19 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+### Added
+
+- Every refusal of a direct link has its own REJECT reason:
+  `REJECT_NOT_YET` 0x13 (whoever decides has not decided yet),
+  `REJECT_COOLING_DOWN` 0x14, `REJECT_NO_FACILITATOR_YET` 0x15,
+  `REJECT_TOO_MANY` 0x16, `REJECT_NO_ANSWER` 0x17, `REJECT_PROBE_FAILED` 0x18.
+  They were sent as BUSY, POLICY or UNSUPPORTED. `wire::reject_is_not_now`
+  tells them from a no. `reject_direct_link_as` (node and core) takes a
+  `DirectLinkRefusal`; `reject_direct_link` is still POLICY.
+- A NOT_YET lifts the 60 s proposal cooldown on the link at the end that
+  proposed, for both ends' next proposal, at most `MAX_NOT_YET_LIFTS` (3) times
+  per cooldown.
+
 ### Fixed
 
 - Windows: a TCP connection's keepalive names its probe interval (2 s, as on

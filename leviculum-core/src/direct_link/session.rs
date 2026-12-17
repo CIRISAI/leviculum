@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::net::SocketAddr;
 
 use super::wire::{
-    ProbeProtocol, SessionId, Signal, REJECT_GLARE, REJECT_PUNCH_FAILED, REJECT_UNSUPPORTED,
+    ProbeProtocol, SessionId, Signal, REJECT_GLARE, REJECT_PROBE_FAILED, REJECT_PUNCH_FAILED,
 };
 
 /// How long each waiting phase may last before the session gives up.
@@ -591,7 +591,7 @@ impl Session {
         if self.role == Role::Responder {
             steps.push(Step::Send(Signal::Reject {
                 session: self.id,
-                reason: REJECT_UNSUPPORTED,
+                reason: REJECT_PROBE_FAILED,
             }));
         }
         steps.push(Step::Failed(Failure::ProbeFailed));
@@ -1384,7 +1384,7 @@ mod tests {
             [
                 Step::Send(Signal::Reject {
                     session: ID,
-                    reason: REJECT_UNSUPPORTED
+                    reason: REJECT_PROBE_FAILED
                 }),
                 Step::Failed(Failure::ProbeFailed)
             ]
