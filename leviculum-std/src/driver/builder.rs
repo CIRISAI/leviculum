@@ -1253,21 +1253,23 @@ impl ReticulumNodeBuilder {
         node_core.set_datagram_sink_reserve(leviculum_core::node::datagram_sink_reserve_for(
             data_channel_capacity,
         ));
-        // The facilitator address is resolved at each proposal and, +ciris
-        // (CC 5.4.6, re-review A), by the event loop in the background: at
-        // start, again every RESOLVE_REFRESH, and every RESOLVE_RETRY while it
-        // does not resolve, because a responder probes its OWN facilitator
+        // The facilitator addresses are resolved by the event loop in the
+        // background (CC 5.4.6, re-review A): at start, again every
+        // RESOLVE_REFRESH, and every RESOLVE_RETRY while one does not
+        // resolve, because a responder probes its OWN facilitator
         // and a node may answer before it ever proposes. Never here: a
         // blocking lookup inside an async build.
         // Configured but unresolved until then: a proposal meanwhile is
-        // refused BUSY, which the peer retries (fourth review item 1).
+        // refused as "not yet resolved", which the peer retries (fourth
+        // review item 1).
+        let facilitators = crate::direct_link::Facilitators::new(&direct_link);
         node_core.set_direct_link_config(
             leviculum_core::node::DirectLinkConfig::new(
                 direct_link.policy,
                 None,
                 direct_link.protocol,
             )
-            .with_facilitator_configured(direct_link.facilitator.is_some()),
+            .with_facilitator_configured(facilitators.configured()),
         );
         // +ciris (leviculum#91): the relay table is off in core (boards);
         // a std node keeps it.
@@ -1288,6 +1290,7 @@ impl ReticulumNodeBuilder {
         if let Some(bytes) = self.max_assembled_resource_size_explicit {
             node.max_assembled_resource_size = bytes;
         }
+        node.facilitators = facilitators;
         node.direct_link = direct_link;
         super::port_mapping::configure(&mut node, self.port_map_cfg.take(), &config.reticulum)?;
         node.outbound_socket_hook = self.outbound_socket_hook.clone();

@@ -45,7 +45,7 @@ pub struct DirectLinkSettings {
     /// How this node answers a peer's upgrade request.
     pub policy: DirectLinkPolicy,
     /// The facilitator this node probes when it proposes, as `host:port`.
-    /// Resolved at each proposal, so a DNS change is picked up.
+    /// Kept resolved in the background, so a DNS change is picked up.
     pub facilitator: Option<String>,
     /// How to probe `facilitator`.
     pub protocol: ProbeProtocol,
@@ -60,6 +60,13 @@ pub struct DirectLinkSettings {
     pub facilitator2: Option<String>,
     /// How to probe `facilitator2`.
     pub protocol2: ProbeProtocol,
+    /// +ciris: this node's own facilitators (`host:port`, RNSP), in the order
+    /// they are asked: the next is asked only when the ones before it stay
+    /// silent, and the one after the first that answers is the second
+    /// observer. At most [`MAX_FACILITATORS`]. Empty: `facilitator` and
+    /// `facilitator2`. Replaceable on a running node
+    /// ([`crate::ReticulumNode::set_direct_link_facilitators`]).
+    pub facilitators: Vec<String>,
     /// +ciris (review item 6): a node running a facilitator also answers
     /// probes on the next UDP port (`facilitator_port + 1`): the second
     /// observer probers derive from its dial. UDP and probes only. Off by
@@ -114,6 +121,7 @@ impl DirectLinkSettings {
                 .filter(|s| !s.is_empty()),
             protocol,
             facilitator_port: config.direct_link.probe_port,
+            facilitators: Vec::new(),
             facilitator2: config
                 .direct_link
                 .probe_addr2
@@ -144,7 +152,9 @@ impl DirectLinkSettings {
     /// facilitator) or accepts (policy other than reject). When false the
     /// event loop never looks for direct-link work.
     pub fn active(&self) -> bool {
-        self.facilitator.is_some() || self.policy != DirectLinkPolicy::Reject
+        self.facilitator.is_some()
+            || !self.facilitators.is_empty()
+            || self.policy != DirectLinkPolicy::Reject
     }
 }
 
@@ -250,6 +260,123 @@ pub(crate) async fn resolve_facilitator(addr: &str) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the facilitator has no address"))
 }
 
+/// +ciris: the most facilitators a node asks.
+pub const MAX_FACILITATORS: usize = 4;
+
+/// +ciris: the facilitators this node asks, shared between the node, which
+/// replaces them, the resolver task and the probes.
+#[derive(Debug)]
+pub(crate) struct Facilitators {
+    /// `facilitator` and `facilitator2`, in force while the list is empty.
+    fixed: Vec<(String, ProbeProtocol)>,
+    wanted: tokio::sync::watch::Sender<Vec<(String, ProbeProtocol)>>,
+    /// What the names resolved to last, in the same order.
+    resolved: std::sync::Mutex<Vec<(SocketAddr, ProbeProtocol)>>,
+}
+
+impl Facilitators {
+    pub(crate) fn new(settings: &DirectLinkSettings) -> Arc<Self> {
+        let fixed: Vec<_> = settings
+            .facilitator
+            .iter()
+            .map(|a| (a.clone(), settings.protocol))
+            .chain(
+                settings
+                    .facilitator2
+                    .iter()
+                    .map(|a| (a.clone(), settings.protocol2)),
+            )
+            .collect();
+        let this = Facilitators {
+            wanted: tokio::sync::watch::Sender::new(fixed.clone()),
+            fixed,
+            resolved: std::sync::Mutex::new(Vec::new()),
+        };
+        this.replace(&settings.facilitators);
+        Arc::new(this)
+    }
+
+    /// Ask these from now on; none: the two of the settings. Names the list
+    /// already holds keep what they resolved to until they resolve again.
+    pub(crate) fn replace(&self, list: &[String]) {
+        let mut next: Vec<(String, ProbeProtocol)> = Vec::new();
+        for addr in list.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+            if next.len() < MAX_FACILITATORS && !next.iter().any(|(a, _)| a == addr) {
+                next.push((addr.to_string(), ProbeProtocol::Rnsp));
+            }
+        }
+        if next.is_empty() {
+            next.clone_from(&self.fixed);
+        }
+        self.wanted.send_if_modified(|now| {
+            let changed = *now != next;
+            if changed {
+                *now = next;
+            }
+            changed
+        });
+    }
+
+    pub(crate) fn configured(&self) -> bool {
+        !self.wanted.borrow().is_empty()
+    }
+
+    pub(crate) fn resolved(&self) -> Vec<(SocketAddr, ProbeProtocol)> {
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_resolved(&self, list: Vec<(SocketAddr, ProbeProtocol)>) {
+        *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    /// Resolve the names now, each lookup bounded, all at once. Returns whether
+    /// every one resolved.
+    pub(crate) async fn resolve(&self) -> bool {
+        let names = self.wanted.borrow().clone();
+        let mut tasks = Vec::new();
+        for (addr, protocol) in names.iter().cloned() {
+            tasks.push((
+                protocol,
+                tokio::spawn(async move { resolve_facilitator(&addr).await }),
+            ));
+        }
+        let mut out: Vec<(SocketAddr, ProbeProtocol)> = Vec::new();
+        let mut all = true;
+        for (protocol, task) in tasks {
+            match task.await {
+                Ok(Ok(addr)) if !out.iter().any(|(a, _)| *a == addr) => out.push((addr, protocol)),
+                Ok(Ok(_)) => {}
+                _ => all = false,
+            }
+        }
+        // Replaced meanwhile: these are not what is asked any more.
+        if *self.wanted.borrow() == names {
+            self.set_resolved(out);
+        }
+        all
+    }
+
+    /// Keep the list resolved: at once, whenever it is replaced, every
+    /// [`RESOLVE_REFRESH`], and every [`RESOLVE_RETRY`] while a name does not
+    /// resolve. `told` hears of each pass.
+    pub(crate) async fn keep_resolved(&self, told: impl Fn(&Self)) {
+        let mut wanted = self.wanted.subscribe();
+        loop {
+            wanted.mark_unchanged();
+            let all = self.resolve().await;
+            told(self);
+            let wait = if all { RESOLVE_REFRESH } else { RESOLVE_RETRY };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = wanted.changed() => {}
+            }
+        }
+    }
+}
+
 /// +ciris (re-review items 8, A): how long one facilitator lookup may take.
 pub(crate) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// +ciris (re-review items 8, A): how often a resolved facilitator (and the
@@ -267,6 +394,10 @@ const PROBE_WAIT: Duration = Duration::from_secs(2);
 /// and the allocation probes are skipped, so the whole discovery (at most
 /// about 3 s + 0.5 s + 1 s) stays well inside the peer's 10 s wait.
 pub(crate) const DISCOVERY_EXTRAS_UNTIL: Duration = Duration::from_secs(3);
+
+/// +ciris: how long the facilitators asked so far may stay silent before the
+/// next is asked too.
+pub(crate) const NEXT_FACILITATOR_AFTER: Duration = Duration::from_secs(1);
 
 /// One probe request and what identifies its answer.
 enum ProbeAttempt {
@@ -381,6 +512,91 @@ pub(crate) async fn probe_with_stats(
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         "the facilitator did not answer",
+    ))
+}
+
+/// +ciris: ask `servers` for `socket`'s reflexive address, in order: the first
+/// at once, each next only after [`NEXT_FACILITATOR_AFTER`] more of silence (or
+/// at once when the one before cannot be sent to). The first answer wins,
+/// whoever it is from, also one to an earlier attempt: it names the same
+/// socket. Each is asked up to [`PROBE_ATTEMPTS`] times, [`PROBE_WAIT`] apart,
+/// and the whole takes no longer than one server's attempts do. Returns the
+/// address and which server said it.
+pub(crate) async fn probe_first(
+    socket: &UdpSocket,
+    servers: &[(SocketAddr, ProbeProtocol)],
+) -> io::Result<(SocketAddr, usize, ProbeStats)> {
+    struct Asked {
+        due: Option<tokio::time::Instant>,
+        sent: Vec<(ProbeAttempt, tokio::time::Instant)>,
+    }
+    let mut rng = rand_core::OsRng;
+    let mut buf = [0u8; 512];
+    let start = tokio::time::Instant::now();
+    let end = start + PROBE_WAIT * PROBE_ATTEMPTS;
+    let mut asked: Vec<Asked> = (0u32..)
+        .zip(servers)
+        .map(|(i, _)| Asked {
+            due: Some(start + NEXT_FACILITATOR_AFTER * i),
+            sent: Vec::new(),
+        })
+        .collect();
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= end {
+            break;
+        }
+        let mut refused = false;
+        for (a, (server, protocol)) in asked.iter_mut().zip(servers) {
+            if !a.due.is_some_and(|d| d <= now || refused) {
+                continue;
+            }
+            refused = false;
+            let attempt = ProbeAttempt::new(*protocol, &mut rng);
+            let sent = socket
+                .send_to(&attempt.request(), on_socket(socket, *server))
+                .await;
+            if let Err(e) = sent {
+                tracing::debug!("direct link: probe send error: {e}");
+                a.due = None;
+                refused = a.sent.is_empty();
+                continue;
+            }
+            a.sent.push((attempt, now));
+            a.due = (a.sent.len() < PROBE_ATTEMPTS as usize).then_some(now + PROBE_WAIT);
+        }
+        if asked.iter().all(|a| a.due.is_none() && a.sent.is_empty()) {
+            break;
+        }
+        let until = asked
+            .iter()
+            .filter_map(|a| a.due)
+            .fold(end, |t, d| t.min(d));
+        match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+            Err(_) => {}
+            Ok(Err(e)) => tracing::debug!("direct link: probe recv error: {e}"),
+            Ok(Ok((len, src))) => {
+                for (i, (a, (server, _))) in asked.iter().zip(servers).enumerate() {
+                    if canonical(src) != canonical(*server) {
+                        continue;
+                    }
+                    for (n, (attempt, sent_at)) in (1u32..).zip(&a.sent) {
+                        if let Some(public) = attempt.answer(&buf[..len]) {
+                            let stats = ProbeStats {
+                                attempts: n,
+                                rtt_ms: sent_at.elapsed().as_millis() as u64,
+                            };
+                            return Ok((public, i, stats));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // No address in the error: it reaches the node's INFO log (review 9).
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "no facilitator answered",
     ))
 }
 
@@ -2773,6 +2989,19 @@ fn host_candidates(socket: &UdpSocket, server: SocketAddr) -> Vec<SocketAddr> {
     out
 }
 
+/// +ciris: this socket's global IPv6 address among its own candidates: the one
+/// address a peer elsewhere can reach that no facilitator has to name. Never a
+/// local-network address, which says nothing to a peer elsewhere.
+fn global_v6_of(local: &[SocketAddr]) -> Option<SocketAddr> {
+    local
+        .iter()
+        .find(|a| match canonical(**a).ip() {
+            std::net::IpAddr::V6(ip) => leviculum_core::direct_link::session::is_global_v6(&ip),
+            std::net::IpAddr::V4(_) => false,
+        })
+        .copied()
+}
+
 // Facilitator
 
 /// Answer RNSP and STUN Binding requests on `port`, telling each prober the
@@ -2988,15 +3217,14 @@ pub(crate) struct DirectLinkRuntime {
     /// +ciris: sessions whose own NAT allocates at random, from the probe:
     /// their punch holds birthday sockets open.
     birthday: HashMap<SessionId, EdmEvidence>,
-    /// +ciris (review item 6, re-review 8): the second observer the session
-    /// socket also probes, resolved in the background and cached. `None`
-    /// until it resolves (or none configured): the fallback decides alone.
-    observer2: Arc<std::sync::Mutex<Option<(SocketAddr, ProbeProtocol)>>>,
-    observer2_resolver: Option<AbortOnDrop>,
+    /// +ciris (review item 6, re-review 8): this node's facilitators,
+    /// resolved in the background: the stand-ins for the one a job names, and
+    /// the second observer the session socket also probes.
+    facilitators: Arc<Facilitators>,
 }
 
 impl DirectLinkRuntime {
-    pub(crate) fn new(outcomes: mpsc::Sender<Outcome>) -> Self {
+    pub(crate) fn new(outcomes: mpsc::Sender<Outcome>, facilitators: Arc<Facilitators>) -> Self {
         DirectLinkRuntime {
             outcomes,
             sockets: HashMap::new(),
@@ -3008,41 +3236,8 @@ impl DirectLinkRuntime {
             timing: DirectUdpTiming::default(),
             fast_liveness: HashMap::new(),
             birthday: HashMap::new(),
-            observer2: Arc::new(std::sync::Mutex::new(None)),
-            observer2_resolver: None,
+            facilitators,
         }
-    }
-
-    /// +ciris (review item 6, re-review 8): the second observer, from the
-    /// settings: resolved now and every RESOLVE_REFRESH (RESOLVE_RETRY while
-    /// it does not resolve), each lookup bounded.
-    pub(crate) fn set_second_observer(&mut self, observer: Option<(String, ProbeProtocol)>) {
-        self.observer2_resolver = None;
-        *self.observer2.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let Some((addr, protocol)) = observer else {
-            return;
-        };
-        let cache = Arc::clone(&self.observer2);
-        self.observer2_resolver = Some(AbortOnDrop(
-            tokio::spawn(async move {
-                loop {
-                    let wait = match resolve_facilitator(&addr).await {
-                        Ok(server2) => {
-                            *cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some((server2, protocol));
-                            RESOLVE_REFRESH
-                        }
-                        Err(_) => RESOLVE_RETRY,
-                    };
-                    tokio::time::sleep(wait).await;
-                }
-            })
-            .abort_handle(),
-        ));
-    }
-
-    fn observer2_cached(&self) -> Option<(SocketAddr, ProbeProtocol)> {
-        *self.observer2.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Start (or stop) whatever a node job asks for.
@@ -3120,22 +3315,33 @@ impl DirectLinkRuntime {
         };
         self.sockets.insert(session, Arc::clone(&socket));
         // Resolved in the background and cached (re-review item 8): never
-        // a lookup per session.
-        let observer2 = self.observer2_cached();
+        // a lookup per session. The one the job names is asked first.
+        let mut servers = vec![(server, protocol)];
+        for (addr, p) in self.facilitators.resolved() {
+            if !servers
+                .iter()
+                .any(|(a, _)| canonical(*a) == canonical(addr))
+            {
+                servers.push((addr, p));
+            }
+        }
         let task = tokio::spawn(async move {
             let probe_start = tokio::time::Instant::now();
-            let (public, stats) =
-                match probe_with_stats(&socket, server, protocol, PROBE_ATTEMPTS, PROBE_WAIT).await
-                {
-                    Ok((public, stats)) => {
-                        tracing::info!("direct link: the facilitator answered the probe");
-                        (Some(public), Some(stats))
-                    }
-                    Err(e) => {
-                        tracing::info!("direct link: probe failed: {e}");
-                        (None, None)
-                    }
-                };
+            let (answered, which, stats) = match probe_first(&socket, &servers).await {
+                Ok((public, which, stats)) => {
+                    tracing::info!(
+                        stand_in = which > 0,
+                        "direct link: the facilitator answered the probe"
+                    );
+                    (Some(public), which, Some(stats))
+                }
+                Err(e) => {
+                    tracing::info!("direct link: probe failed: {e}");
+                    (None, 0, None)
+                }
+            };
+            // Whoever answered is the first observer.
+            let (server, protocol) = servers[which];
             // +ciris (fourth review F): a responder's READY must beat the
             // initiator's READY_TIMEOUT (10 s). A main probe that already
             // took past DISCOVERY_EXTRAS_UNTIL (a lost attempt or two) skips
@@ -3143,15 +3349,28 @@ impl DirectLinkRuntime {
             // "q" and no two-observer "b", but the READY is in time.
             let late = probe_start.elapsed() > DISCOVERY_EXTRAS_UNTIL;
             let local = host_candidates(&socket, server);
+            // +ciris: no facilitator answers, but a global IPv6 address needs
+            // none to be known: it is where the peer can reach this socket. It
+            // goes where the answer would have gone, to a peer the host let
+            // this session start with.
+            let public = answered.or_else(|| {
+                let v6 = global_v6_of(&local);
+                if v6.is_some() {
+                    tracing::info!("direct link: no facilitator answered, going on with IPv6");
+                }
+                v6
+            });
+            let observer2 = servers
+                .iter()
+                .find(|(s, _)| second_observer_usable(server, *s))
+                .copied();
             // +ciris (review item 6): the same session socket toward a second
             // observer (the facilitator's second probe port, or one the
             // operator configured); never a third party chosen here. Only
             // the same address family as the facilitator, and another
             // endpoint (re-review 6): across families nothing is compared.
-            let second = match (observer2, public) {
-                (Some((server2, protocol2)), Some(_))
-                    if !late && second_observer_usable(server, server2) =>
-                {
+            let second = match (observer2, answered) {
+                (Some((server2, protocol2)), Some(_)) if !late => {
                     probe_with(&socket, server2, protocol2, 2, ALLOCATION_DEADLINE / 2)
                         .await
                         .ok()
@@ -3578,6 +3797,115 @@ mod tests {
             assert_eq!(public, socket.local_addr().unwrap(), "{protocol:?}");
         }
         task.abort();
+    }
+
+    /// A silent facilitator costs a second, not the attempt: the next is asked
+    /// from the same socket, so the address it names is the one that is punched
+    /// from. Would catch one dead facilitator keeping every pair relayed.
+    #[tokio::test]
+    async fn a_silent_facilitator_is_stood_in_for_by_the_next() {
+        let silent = loopback().await;
+        let facilitator = loopback().await;
+        let servers = [
+            (silent.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (facilitator.local_addr().unwrap(), ProbeProtocol::Rnsp),
+        ];
+        let task = AbortOnDrop(serve_facilitator(facilitator));
+        let socket = loopback().await;
+        let t0 = tokio::time::Instant::now();
+        let (public, which, _) = probe_first(&socket, &servers).await.unwrap();
+        let took = t0.elapsed();
+        assert_eq!((public, which), (socket.local_addr().unwrap(), 1));
+        assert!(
+            (NEXT_FACILITATOR_AFTER..NEXT_FACILITATOR_AFTER * 2).contains(&took),
+            "{took:?}"
+        );
+        drop(task);
+    }
+
+    /// The next is not told of an attempt the first answers.
+    #[tokio::test]
+    async fn the_next_facilitator_hears_nothing_while_the_first_answers() {
+        let first = loopback().await;
+        let next = loopback().await;
+        let servers = [
+            (first.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (next.local_addr().unwrap(), ProbeProtocol::Rnsp),
+        ];
+        let _task = AbortOnDrop(serve_facilitator(first));
+        let socket = loopback().await;
+        let (_, which, stats) = probe_first(&socket, &servers).await.unwrap();
+        assert_eq!((which, stats.attempts), (0, 1));
+        let mut buf = [0u8; 64];
+        let heard =
+            tokio::time::timeout(NEXT_FACILITATOR_AFTER * 2, next.recv_from(&mut buf)).await;
+        assert!(heard.is_err(), "the stand-in was asked for nothing");
+    }
+
+    /// All silent: the attempt ends when one facilitator's attempts would,
+    /// inside the peer's wait.
+    #[tokio::test(start_paused = true)]
+    async fn all_silent_facilitators_take_no_longer_than_one() {
+        let mut silent = Vec::new();
+        for _ in 0..MAX_FACILITATORS {
+            silent.push(loopback().await);
+        }
+        let servers: Vec<_> = silent
+            .iter()
+            .map(|s| (s.local_addr().unwrap(), ProbeProtocol::Rnsp))
+            .collect();
+        let socket = loopback().await;
+        let t0 = tokio::time::Instant::now();
+        assert!(probe_first(&socket, &servers).await.is_err());
+        assert_eq!(t0.elapsed(), PROBE_WAIT * PROBE_ATTEMPTS);
+    }
+
+    /// With no facilitator only a global IPv6 address may stand for the public
+    /// one. Would catch a local-network address, or an IPv4 one written as
+    /// IPv6, sent to a peer as the address to reach.
+    #[test]
+    fn only_a_global_ipv6_address_stands_in_for_the_facilitators_answer() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let v6 = a("[2001:4860:4860::8888]:7");
+        assert_eq!(global_v6_of(&[a("192.168.1.2:7"), v6]), Some(v6));
+        for other in [
+            "192.168.1.2:7",
+            "[::ffff:192.168.1.2]:7",
+            "[fe80::1]:7",
+            "[fd00::1]:7",
+            "[::1]:7",
+        ] {
+            assert_eq!(global_v6_of(&[a(other)]), None, "{other}");
+        }
+        assert_eq!(global_v6_of(&[]), None);
+    }
+
+    /// The list is replaced while the node runs: bounded, without repeats, and
+    /// an empty one brings the two of the settings back.
+    #[tokio::test]
+    async fn the_facilitators_are_replaced_at_run_time() {
+        let settings = DirectLinkSettings {
+            facilitator: Some("127.0.0.1:1001".into()),
+            facilitator2: Some("127.0.0.1:1002".into()),
+            ..Default::default()
+        };
+        let f = Facilitators::new(&settings);
+        let ports =
+            |f: &Facilitators| -> Vec<u16> { f.resolved().iter().map(|(a, _)| a.port()).collect() };
+        assert!(f.configured());
+        assert!(f.resolve().await);
+        assert_eq!(ports(&f), [1001, 1002]);
+        let list: Vec<String> = [1, 2, 1, 3, 4, 5]
+            .iter()
+            .map(|p| format!("127.0.0.1:{p}"))
+            .collect();
+        f.replace(&list);
+        assert!(f.resolve().await);
+        assert_eq!(ports(&f), [1, 2, 3, 4]);
+        f.replace(&[]);
+        assert!(f.resolve().await);
+        assert_eq!(ports(&f), [1001, 1002]);
+        assert!(!Facilitators::new(&DirectLinkSettings::default()).configured());
     }
 
     #[test]
@@ -4505,8 +4833,9 @@ mod tests {
             })
         };
         let (tx, mut rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx);
-        *rt.observer2.lock().unwrap() = Some((second_addr, ProbeProtocol::Rnsp));
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        facilitators.set_resolved(vec![(second_addr, ProbeProtocol::Rnsp)]);
+        let mut rt = DirectLinkRuntime::new(tx, facilitators);
         rt.run(DirectLinkJob::Probe {
             session: [31u8; 16],
             server: first_addr,
@@ -5542,7 +5871,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_direct_interface_announces_again_while_it_lives() {
         let (tx, _rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx);
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        let mut rt = DirectLinkRuntime::new(tx, facilitators);
         let live = InterfaceId(41);
         let gone = InterfaceId(42);
         for id in [live, gone] {
@@ -5600,6 +5930,7 @@ mod tests {
                 facilitator_port: Some(4343),
                 facilitator2: Some("rns2.example.org:4343".into()),
                 protocol2: ProbeProtocol::Rnsp,
+                facilitators: Vec::new(),
                 facilitator_second_port: false,
             }
         );
@@ -5687,10 +6018,14 @@ mod tests {
         session: SessionId,
     ) -> (bool, EdmEvidence, NatClass, bool) {
         let (tx, mut rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx);
-        if let Some(o) = observer2 {
-            *rt.observer2.lock().unwrap() = Some((o, ProbeProtocol::Rnsp));
-        }
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        facilitators.set_resolved(
+            observer2
+                .iter()
+                .map(|o| (*o, ProbeProtocol::Rnsp))
+                .collect(),
+        );
+        let mut rt = DirectLinkRuntime::new(tx, facilitators);
         rt.run(DirectLinkJob::Probe {
             session,
             server,

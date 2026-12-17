@@ -23,6 +23,14 @@ git tag, not the version string. -->
 - A NOT_YET lifts the 60 s proposal cooldown on the link at the end that
   proposed, for both ends' next proposal, at most `MAX_NOT_YET_LIFTS` (3) times
   per cooldown.
+- `DirectLinkSettings::facilitators` and
+  `ReticulumNode::set_direct_link_facilitators`: up to four of this node's own
+  facilitators, replaceable while it runs. The next is asked from the same
+  socket after a second of silence, the first answer wins, and the whole takes
+  no longer than one silent facilitator did. An empty list is `facilitator` and
+  `facilitator2` as before; `facilitator2` now stands in too.
+- With no facilitator answering, a node with a global IPv6 address goes on with
+  that address instead of failing the attempt.
 
 ### Fixed
 

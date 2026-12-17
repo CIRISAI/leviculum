@@ -1631,6 +1631,8 @@ pub struct ReticulumNode {
     pub(crate) metrics_baseline: Mutex<crate::telemetry::CounterBaseline>, // leviculum#77
     /// Direct-link upgrade settings (+ciris, leviculum#70).
     pub(crate) direct_link: crate::direct_link::DirectLinkSettings,
+    /// +ciris: the facilitators in force.
+    pub(crate) facilitators: Arc<crate::direct_link::Facilitators>,
     /// Merged event receiver for consuming events. `None` either because the
     /// node was built with `without_events()`, or because
     /// `take_event_receiver()` already handed it out.
@@ -1833,6 +1835,9 @@ impl ReticulumNode {
             max_assembled_resource_size: segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             metrics_baseline: Mutex::default(),
             direct_link: crate::direct_link::DirectLinkSettings::default(),
+            facilitators: crate::direct_link::Facilitators::new(
+                &crate::direct_link::DirectLinkSettings::default(),
+            ),
             event_rx,
             run: Mutex::new(lifecycle::RunState::new(action_dispatch_tx)),
             corrupt_every,
@@ -2392,6 +2397,7 @@ impl ReticulumNode {
         let max_assembled_resource_size = self.max_assembled_resource_size;
         let plane_counters = Arc::clone(&self.plane_counters);
         let direct_link = self.direct_link.clone();
+        let facilitators = Arc::clone(&self.facilitators);
 
         // Spawn the runner
         let runner_handle = tokio::spawn(async move {
@@ -2433,6 +2439,7 @@ impl ReticulumNode {
                 max_assembled_resource_size,
                 plane_counters,
                 direct_link,
+                facilitators,
             )
             .await;
         });
@@ -4160,18 +4167,21 @@ impl ReticulumNode {
         link_id: &LinkId,
         host_payload: Option<Vec<u8>>,
     ) -> Result<(), Error> {
-        let addr = self
-            .direct_link
-            .facilitator
-            .clone()
-            .ok_or(Error::DirectLink(
-                leviculum_core::node::DirectLinkError::NoFacilitator,
-            ))?;
-        let facilitator = crate::direct_link::resolve_facilitator(&addr).await?;
+        let none = || Error::DirectLink(leviculum_core::node::DirectLinkError::NoFacilitator);
+        if !self.facilitators.configured() {
+            return Err(none());
+        }
+        // Kept resolved by the event loop; looked up here only before its
+        // first pass ended.
+        if self.facilitators.resolved().is_empty() {
+            self.facilitators.resolve().await;
+        }
+        let (facilitator, protocol) = *self.facilitators.resolved().first().ok_or_else(none)?;
         let output = {
             let mut core = self.inner.lock_recover();
             let mut config = core.direct_link_config();
             config.facilitator = Some(facilitator);
+            config.protocol = protocol;
             core.set_direct_link_config(config);
             core.propose_direct_link_with(link_id, host_payload)?
         };
@@ -4180,6 +4190,16 @@ impl ReticulumNode {
             .await
             .map_err(|_| Error::NotRunning)?;
         Ok(())
+    }
+
+    /// +ciris: replace this node's own facilitators (`host:port`, RNSP), in the
+    /// order they are asked, on a running node: at most
+    /// [`crate::direct_link::MAX_FACILITATORS`], the rest are left out. An empty
+    /// list brings back the `facilitator` and `facilitator2` of the settings.
+    /// Only ones this node knows itself (CC 5.4.6), never one a peer named.
+    /// Running sessions keep the one they asked.
+    pub fn set_direct_link_facilitators(&self, facilitators: &[String]) {
+        self.facilitators.replace(facilitators);
     }
 
     /// +ciris (leviculum#70): the direct interface a link travels over, if
@@ -4211,6 +4231,22 @@ impl ReticulumNode {
             .map_err(|_| Error::NotRunning)
     }
 
+    /// +ciris: [`Self::reject_direct_link`] with the reason the peer is told.
+    pub async fn reject_direct_link_as(
+        &self,
+        link_id: &LinkId,
+        refusal: leviculum_core::node::DirectLinkRefusal,
+    ) -> Result<(), Error> {
+        let output = self
+            .inner
+            .lock_recover()
+            .reject_direct_link_as(link_id, refusal)?;
+        self.action_dispatch_tx()
+            .send(output)
+            .await
+            .map_err(|_| Error::NotRunning)
+    }
+
     /// +ciris (leviculum#83): move `link_id` off its direct interface and back
     /// onto its relayed one now, as core does when the link goes stale on the
     /// direct path, for a host whose liveness signal sees a dead path sooner.
@@ -4231,22 +4267,6 @@ impl ReticulumNode {
     /// `NodeCore::direct_link_escalation_allowed`). Takes the core lock.
     pub fn set_direct_link_escalation(&self, link_id: &LinkId, allowed: Option<bool>) {
         self.inner
-    /// +ciris: [`Self::reject_direct_link`] with the reason the peer is told.
-    pub async fn reject_direct_link_as(
-        &self,
-        link_id: &LinkId,
-        refusal: leviculum_core::node::DirectLinkRefusal,
-    ) -> Result<(), Error> {
-        let output = self
-            .inner
-            .lock_recover()
-            .reject_direct_link_as(link_id, refusal)?;
-        self.action_dispatch_tx()
-            .send(output)
-            .await
-            .map_err(|_| Error::NotRunning)
-    }
-
             .lock_recover()
             .set_direct_link_escalation(link_id, allowed);
     }
@@ -5203,6 +5223,7 @@ async fn run_event_loop(
     max_assembled_resource_size: usize,
     plane_counters: Arc<PlaneCounters>,
     direct_link: crate::direct_link::DirectLinkSettings,
+    facilitators: Arc<crate::direct_link::Facilitators>,
 ) {
     // A slot rather than the bare box: a panicking hook is detached from
     // inside its own call frame, several `dispatch_output` frames down from
@@ -5249,13 +5270,8 @@ async fn run_event_loop(
     let direct_link_active = direct_link.active();
     let (direct_outcome_tx, mut direct_outcome_rx) =
         mpsc::channel::<crate::direct_link::Outcome>(64);
-    let mut direct_links = crate::direct_link::DirectLinkRuntime::new(direct_outcome_tx);
-    direct_links.set_second_observer(
-        direct_link
-            .facilitator2
-            .clone()
-            .map(|addr| (addr, direct_link.protocol2)),
-    );
+    let mut direct_links =
+        crate::direct_link::DirectLinkRuntime::new(direct_outcome_tx, Arc::clone(&facilitators));
     let _facilitator = match direct_link.facilitator_port {
         Some(port) => match crate::direct_link::spawn_facilitator(port).await {
             Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
@@ -5285,30 +5301,27 @@ async fn run_event_loop(
         }
         _ => None,
     };
-    // +ciris (CC 5.4.6, re-review A): this node's own facilitator, resolved
-    // in the background (bounded), so a node that only ever answers has one
-    // to probe: at start, every RESOLVE_REFRESH, every RESOLVE_RETRY while
-    // it does not resolve.
-    let _facilitator_resolver = direct_link.facilitator.clone().map(|addr| {
+    // +ciris (CC 5.4.6, re-review A): this node's own facilitators, kept
+    // resolved in the background (bounded), so a node that only ever answers
+    // has one to probe.
+    let _facilitator_resolver = direct_link_active.then(|| {
         let inner = Arc::clone(&inner);
         crate::direct_link::AbortOnDrop(
             tokio::spawn(async move {
-                loop {
-                    let wait = match crate::direct_link::resolve_facilitator(&addr).await {
-                        Ok(facilitator) => {
-                            let mut core = inner.lock_recover();
-                            let mut config = core.direct_link_config();
-                            config.facilitator = Some(facilitator);
-                            core.set_direct_link_config(config);
-                            crate::direct_link::RESOLVE_REFRESH
+                facilitators
+                    .keep_resolved(|f| {
+                        let first = f.resolved().first().copied();
+                        if first.is_none() && f.configured() {
+                            tracing::info!("direct link: no facilitator resolved; trying again");
                         }
-                        Err(e) => {
-                            tracing::info!("direct link: {e}; trying again");
-                            crate::direct_link::RESOLVE_RETRY
-                        }
-                    };
-                    tokio::time::sleep(wait).await;
-                }
+                        let mut core = inner.lock_recover();
+                        let mut config = core.direct_link_config();
+                        config.facilitator = first.map(|(addr, _)| addr);
+                        config.protocol = first.map_or(config.protocol, |(_, p)| p);
+                        config.facilitator_configured = f.configured();
+                        core.set_direct_link_config(config);
+                    })
+                    .await;
             })
             .abort_handle(),
         )
@@ -11854,6 +11867,9 @@ mod tests {
             segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             Arc::new(PlaneCounters::default()),
             crate::direct_link::DirectLinkSettings::default(),
+            crate::direct_link::Facilitators::new(
+                &crate::direct_link::DirectLinkSettings::default(),
+            ),
         ));
 
         FlushLoopHarness {
