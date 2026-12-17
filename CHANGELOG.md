@@ -11,6 +11,8 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+## [0.34.0+ciris.7] — CIRIS fork
+
 ### Added
 
 - Every refusal of a direct link has its own REJECT reason:
