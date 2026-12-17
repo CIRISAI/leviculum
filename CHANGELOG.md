@@ -29,6 +29,14 @@ git tag, not the version string. -->
   socket after a second of silence, the first answer wins, and the whole takes
   no longer than one silent facilitator did. An empty list is `facilitator` and
   `facilitator2` as before; `facilitator2` now stands in too.
+- `DirectLinkSettings::confirm_address` (and `DirectLinkConfig`), off by
+  default: right before this node's address goes to the peer, whichever end
+  proposed, `NodeEvent::DirectLinkAddressDue` asks the host once more.
+  `show_direct_link_address` sends it; no answer within
+  `ASK_ADDRESS_TIMEOUT_MS` (2 s) ends the attempt.
+- `end_direct_link_attempt` ends a running attempt at any point before the link
+  is direct, the probe included. The peer hears the reason, and a peer still
+  deciding or probing stops too. `Failure::Ended` says so locally.
 - With no facilitator answering, a node with a global IPv6 address goes on with
   that address instead of failing the attempt.
 

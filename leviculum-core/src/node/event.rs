@@ -241,6 +241,18 @@ pub enum NodeEvent {
         punch: crate::direct_link::PunchCounts,
     },
 
+    /// +ciris: this node's address is about to go to the peer of `link_id`,
+    /// under [`crate::node::DirectLinkConfig::confirm_address`]. Nothing is
+    /// sent until the host calls `show_direct_link_address`;
+    /// `end_direct_link_attempt`, or no answer within
+    /// [`crate::node::ASK_ADDRESS_TIMEOUT_MS`], ends the attempt instead.
+    DirectLinkAddressDue {
+        /// The link ID
+        link_id: LinkId,
+        /// Whether this node proposed the upgrade
+        proposed: bool,
+    },
+
     /// +ciris: this side's probe for a direct-link upgrade of `link_id`
     /// finished: what it found its NAT to be. Classes and counts only, no
     /// address or port. One per probe that found its session still running.
@@ -796,6 +808,7 @@ impl NodeEvent {
             | NodeEvent::LinkIdentified { link_id, .. }
             | NodeEvent::DirectLinkEstablished { link_id, .. }
             | NodeEvent::DirectLinkRequested { link_id, .. }
+            | NodeEvent::DirectLinkAddressDue { link_id, .. }
             | NodeEvent::DirectLinkFailed { link_id, .. }
             | NodeEvent::DirectLinkLost { link_id, .. }
             | NodeEvent::DirectLinkProbed { link_id, .. }
@@ -928,6 +941,7 @@ impl NodeEvent {
             // path depends on seeing them.
             NodeEvent::DirectLinkEstablished { .. }
             | NodeEvent::DirectLinkRequested { .. }
+            | NodeEvent::DirectLinkAddressDue { .. }
             | NodeEvent::DirectLinkFailed { .. }
             | NodeEvent::DirectLinkLost { .. }
             | NodeEvent::DirectLinkProbed { .. } => EventClass::Control,
@@ -1036,6 +1050,7 @@ impl NodeEvent {
             NodeEvent::LinkIdentified { .. } => "LinkIdentified",
             NodeEvent::DirectLinkEstablished { .. } => "DirectLinkEstablished",
             NodeEvent::DirectLinkRequested { .. } => "DirectLinkRequested",
+            NodeEvent::DirectLinkAddressDue { .. } => "DirectLinkAddressDue",
             NodeEvent::DirectLinkFailed { .. } => "DirectLinkFailed",
             NodeEvent::DirectLinkLost { .. } => "DirectLinkLost",
             NodeEvent::DirectLinkProbed { .. } => "DirectLinkProbed",

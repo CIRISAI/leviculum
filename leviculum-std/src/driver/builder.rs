@@ -1269,7 +1269,8 @@ impl ReticulumNodeBuilder {
                 None,
                 direct_link.protocol,
             )
-            .with_facilitator_configured(facilitators.configured()),
+            .with_facilitator_configured(facilitators.configured())
+            .with_confirm_address(direct_link.confirm_address),
         );
         // +ciris (leviculum#91): the relay table is off in core (boards);
         // a std node keeps it.

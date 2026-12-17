@@ -1861,6 +1861,196 @@ fn ask_host_holds_the_request_and_does_nothing_else_until_answered() {
     );
 }
 
+fn confirming(policy: DirectLinkPolicy) -> DirectLinkConfig {
+    DirectLinkConfig::new(policy, Some(facilitator()), ProbeProtocol::Rnsp)
+        .with_confirm_address(true)
+}
+
+fn address_due(events: &[NodeEvent], link: LinkId, by_us: bool) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(e, NodeEvent::DirectLinkAddressDue { link_id, proposed }
+                if *link_id == link && *proposed == by_us)
+        })
+        .count()
+}
+
+/// The host's no, or its "not yet", in the seconds between its yes and the
+/// address going out: the peer never gets the address, whichever end proposed,
+/// whether the probe still runs or is done, and whether a facilitator named the
+/// address (IPv4) or it is the node's own global IPv6. Would catch a contact
+/// removed during the probe who still learns where this node is.
+#[test]
+fn a_no_before_the_address_goes_out_keeps_it_from_the_peer() {
+    use super::DirectLinkRefusal as R;
+    let v6: SocketAddr = "[2001:db8::7]:40001".parse().unwrap();
+    for (refusal, reason) in [
+        (R::Policy, REJECT_POLICY),
+        (R::NotYet, wire::REJECT_NOT_YET),
+    ] {
+        for address in [a_public(), v6] {
+            for probe_done in [false, true] {
+                // This node proposed.
+                let mut pair = Pair::new();
+                pair.configure(DirectLinkPolicy::AskHost);
+                pair.a
+                    .set_direct_link_config(confirming(DirectLinkPolicy::Reject));
+                pair.propose();
+                let session = only_probe(&pair.a.take_direct_link_jobs());
+                let probed = |node: &mut Node| node.direct_link_probed(&session, Some(address));
+                if probe_done {
+                    let out = probed(&mut pair.a);
+                    assert_eq!(packets(&out).len(), 0, "nothing leaves unasked");
+                    assert_eq!(address_due(&out.events, pair.link, true), 1);
+                }
+                let out = pair.a.end_direct_link_attempt(&pair.link, refusal).unwrap();
+                pair.a_events.extend(out.events.clone());
+                pair.pump_from_a(packets(&out));
+                if !probe_done {
+                    let out = probed(&mut pair.a);
+                    pair.pump_from_a(packets(&out));
+                }
+                pair.advance(3_000);
+                assert_eq!(requested(&pair.b_events, pair.link), 0, "B heard of it");
+                assert!(pair.b.take_direct_link_jobs().is_empty());
+                assert_eq!(a_failed(&pair), [Failure::Ended(reason)]);
+                assert_eq!(
+                    pair.a.show_direct_link_address(&pair.link).unwrap_err(),
+                    DirectLinkError::NoAttempt,
+                    "a yes after the no sends nothing"
+                );
+
+                // This node answered.
+                let mut pair = Pair::new();
+                let session = asked(&mut pair);
+                pair.b
+                    .set_direct_link_config(confirming(DirectLinkPolicy::AskHost));
+                let out = pair.b.accept_direct_link(&pair.link).unwrap();
+                pair.pump_from_b(packets(&out));
+                assert_eq!(only_probe(&pair.b.take_direct_link_jobs()), session);
+                let probed = |node: &mut Node| node.direct_link_probed(&session, Some(address));
+                if probe_done {
+                    let out = probed(&mut pair.b);
+                    assert_eq!(packets(&out).len(), 0, "nothing leaves unasked");
+                    assert_eq!(address_due(&out.events, pair.link, false), 1);
+                }
+                let out = pair.b.end_direct_link_attempt(&pair.link, refusal).unwrap();
+                pair.b_events.extend(out.events.clone());
+                pair.pump_from_b(packets(&out));
+                if !probe_done {
+                    let out = probed(&mut pair.b);
+                    pair.pump_from_b(packets(&out));
+                }
+                pair.advance(3_000);
+                assert!(
+                    !pair
+                        .a
+                        .take_direct_link_jobs()
+                        .iter()
+                        .any(|j| matches!(j, DirectLinkJob::Punch { .. })),
+                    "A has no address to punch"
+                );
+                assert_eq!(a_failed(&pair), [Failure::Rejected(reason)]);
+                assert_eq!(b_failed(&pair), [Failure::Ended(reason)]);
+            }
+        }
+    }
+}
+
+/// With the host's yes the attempt goes on as it does without the question.
+#[test]
+fn a_yes_sends_the_address_and_the_attempt_goes_on() {
+    let mut pair = Pair::new();
+    pair.a
+        .set_direct_link_config(confirming(DirectLinkPolicy::Reject));
+    pair.b
+        .set_direct_link_config(confirming(DirectLinkPolicy::AcceptAll));
+    pair.propose();
+    let session = only_probe(&pair.a.take_direct_link_jobs());
+    let _ = pair.a.direct_link_probed(&session, Some(a_public()));
+    let out = pair.a.show_direct_link_address(&pair.link).unwrap();
+    pair.pump_from_a(packets(&out));
+    assert_eq!(only_probe(&pair.b.take_direct_link_jobs()), session);
+    let _ = pair.b.direct_link_probed(&session, Some(b_public()));
+    let out = pair.b.show_direct_link_address(&pair.link).unwrap();
+    pair.pump_from_b(packets(&out));
+    let (_, b_peer, _) = only_punch(&pair.b.take_direct_link_jobs());
+    let (_, a_peer, _) = only_punch(&pair.a.take_direct_link_jobs());
+    assert_eq!((a_peer, b_peer), (b_public(), a_public()));
+}
+
+/// A host that does not say ends the attempt, and the peer is told.
+#[test]
+fn an_address_nobody_answers_for_is_not_sent() {
+    let mut pair = Pair::new();
+    let session = asked(&mut pair);
+    pair.b
+        .set_direct_link_config(confirming(DirectLinkPolicy::AskHost));
+    let out = pair.b.accept_direct_link(&pair.link).unwrap();
+    pair.pump_from_b(packets(&out));
+    let out = pair.b.direct_link_probed(&session, Some(b_public()));
+    assert_eq!(packets(&out).len(), 0);
+    pair.advance(crate::node::ASK_ADDRESS_TIMEOUT_MS);
+    assert_eq!(b_failed(&pair), [Failure::Ended(wire::REJECT_NO_ANSWER)]);
+    assert_eq!(a_failed(&pair), [Failure::Rejected(wire::REJECT_NO_ANSWER)]);
+    assert_eq!(
+        pair.b.show_direct_link_address(&pair.link).unwrap_err(),
+        DirectLinkError::NoAttempt
+    );
+}
+
+/// The proposer's host takes the attempt back while the peer decides, probes or
+/// punches: the peer stops too, and shows its own address to nobody.
+#[test]
+fn an_attempt_ended_by_the_proposer_ends_at_the_peer() {
+    use super::DirectLinkRefusal as R;
+    // Undecided.
+    let mut pair = Pair::new();
+    asked(&mut pair);
+    let out = pair
+        .a
+        .end_direct_link_attempt(&pair.link, R::Policy)
+        .unwrap();
+    pair.pump_from_a(packets(&out));
+    assert_eq!(
+        pair.b.accept_direct_link(&pair.link).unwrap_err(),
+        DirectLinkError::NoPendingRequest
+    );
+    // Probing.
+    let mut pair = Pair::new();
+    let session = asked(&mut pair);
+    let out = pair.b.accept_direct_link(&pair.link).unwrap();
+    pair.pump_from_b(packets(&out));
+    pair.b.take_direct_link_jobs();
+    let out = pair
+        .a
+        .end_direct_link_attempt(&pair.link, R::Policy)
+        .unwrap();
+    pair.pump_from_a(packets(&out));
+    assert_eq!(b_failed(&pair), [Failure::Rejected(REJECT_POLICY)]);
+    let out = pair.b.direct_link_probed(&session, Some(b_public()));
+    assert_eq!(packets(&out).len(), 0);
+    // Punching.
+    let mut pair = Pair::new();
+    let (session, _) = to_punch(&mut pair);
+    let out = pair
+        .a
+        .end_direct_link_attempt(&pair.link, R::Policy)
+        .unwrap();
+    pair.pump_from_a(packets(&out));
+    let released = [DirectLinkJob::Release { session }];
+    assert_eq!(pair.a.take_direct_link_jobs(), released);
+    assert_eq!(pair.b.take_direct_link_jobs(), released);
+    assert_eq!(b_failed(&pair), [Failure::Rejected(REJECT_POLICY)]);
+    assert_eq!(
+        pair.a
+            .end_direct_link_attempt(&pair.link, R::Policy)
+            .unwrap_err(),
+        DirectLinkError::NoAttempt
+    );
+}
+
 #[test]
 fn a_refusing_host_rejects_and_no_address_is_exchanged() {
     let mut pair = Pair::new();

@@ -4247,6 +4247,36 @@ impl ReticulumNode {
             .map_err(|_| Error::NotRunning)
     }
 
+    /// +ciris: the host's yes to a `NodeEvent::DirectLinkAddressDue`
+    /// (`NodeCore::show_direct_link_address`).
+    pub async fn show_direct_link_address(&self, link_id: &LinkId) -> Result<(), Error> {
+        let output = self
+            .inner
+            .lock_recover()
+            .show_direct_link_address(link_id)?;
+        self.action_dispatch_tx()
+            .send(output)
+            .await
+            .map_err(|_| Error::NotRunning)
+    }
+
+    /// +ciris: end the attempt running on `link_id` now, the probe and an
+    /// address not yet sent included (`NodeCore::end_direct_link_attempt`).
+    pub async fn end_direct_link_attempt(
+        &self,
+        link_id: &LinkId,
+        refusal: leviculum_core::node::DirectLinkRefusal,
+    ) -> Result<(), Error> {
+        let output = self
+            .inner
+            .lock_recover()
+            .end_direct_link_attempt(link_id, refusal)?;
+        self.action_dispatch_tx()
+            .send(output)
+            .await
+            .map_err(|_| Error::NotRunning)
+    }
+
     /// +ciris (leviculum#83): move `link_id` off its direct interface and back
     /// onto its relayed one now, as core does when the link goes stale on the
     /// direct path, for a host whose liveness signal sees a dead path sooner.

@@ -119,6 +119,9 @@ pub enum Failure {
     /// +ciris (leviculum#98): the peer left the direct path while this node
     /// waited on a transfer, so there is nothing to move onto.
     PeerFellBack,
+    /// +ciris: this node's own host ended the attempt, for the reason the
+    /// REJECT byte names: it said no, not yet, or nothing at all.
+    Ended(u8),
 }
 
 /// +ciris — the peer's host candidates worth punching:
@@ -664,6 +667,11 @@ impl Session {
                     escalated_window: self.escalated_window(),
                     nomination: self.nomination(),
                 }]
+            }
+            // +ciris: the peer's host ended the attempt while this node was
+            // still probing: nothing to answer, so no address is sent either.
+            (Role::Responder, Phase::Discovering, Signal::Reject { reason, .. }) => {
+                alloc::vec![Step::Failed(Failure::Rejected(*reason))]
             }
             // +ciris (leviculum#89): the peer's half of the two-sided commit.
             (_, Phase::Punching, Signal::Complete { .. }) if self.commit => {

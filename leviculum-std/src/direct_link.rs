@@ -67,6 +67,10 @@ pub struct DirectLinkSettings {
     /// `facilitator2`. Replaceable on a running node
     /// ([`crate::ReticulumNode::set_direct_link_facilitators`]).
     pub facilitators: Vec<String>,
+    /// +ciris: ask the host once more right before this node's address goes to
+    /// a peer (`DirectLinkConfig::confirm_address`). Off unless the host sets
+    /// it: one that does not answer gets no direct link.
+    pub confirm_address: bool,
     /// +ciris (review item 6): a node running a facilitator also answers
     /// probes on the next UDP port (`facilitator_port + 1`): the second
     /// observer probers derive from its dial. UDP and probes only. Off by
@@ -122,6 +126,7 @@ impl DirectLinkSettings {
             protocol,
             facilitator_port: config.direct_link.probe_port,
             facilitators: Vec::new(),
+            confirm_address: false,
             facilitator2: config
                 .direct_link
                 .probe_addr2
@@ -5956,6 +5961,7 @@ mod tests {
                 facilitator2: Some("rns2.example.org:4343".into()),
                 protocol2: ProbeProtocol::Rnsp,
                 facilitators: Vec::new(),
+                confirm_address: false,
                 facilitator_second_port: false,
             }
         );
