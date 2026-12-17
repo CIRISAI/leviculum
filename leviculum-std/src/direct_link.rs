@@ -3823,6 +3823,31 @@ mod tests {
         drop(task);
     }
 
+    /// The first facilitator is silent on IPv4 and the next has only IPv6: one
+    /// dual-stack socket asks both, and learns the IPv6 address it is seen
+    /// from. Would catch a stand-in asked only in the first one's family.
+    #[tokio::test]
+    async fn a_silent_ipv4_facilitator_is_stood_in_for_by_an_ipv6_one() {
+        let Ok(facilitator) = UdpSocket::bind("[::1]:0").await else {
+            eprintln!("no IPv6 loopback here: not tested");
+            return;
+        };
+        let silent = loopback().await;
+        let servers = [
+            (silent.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (facilitator.local_addr().unwrap(), ProbeProtocol::Rnsp),
+        ];
+        let _task = AbortOnDrop(serve_facilitator(facilitator));
+        let socket = UdpSocket::from_std(bind_session_socket(servers[0].0).unwrap()).unwrap();
+        let (public, which, stats) = probe_first(&socket, &servers).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        assert_eq!(public, format!("[::1]:{port}").parse().unwrap());
+        assert_eq!((which, stats.attempts), (1, 1));
+        let mut buf = [0u8; 64];
+        let asked = tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut buf)).await;
+        assert!(asked.is_ok(), "the first was asked too");
+    }
+
     /// The next is not told of an attempt the first answers.
     #[tokio::test]
     async fn the_next_facilitator_hears_nothing_while_the_first_answers() {
