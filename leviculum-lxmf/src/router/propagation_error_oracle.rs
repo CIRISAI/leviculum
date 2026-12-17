@@ -36,8 +36,11 @@
 //!   what [`is_attempt`] counts per row: a core `LinkRefused` for the connect
 //!   rows, a fed row event for the link rows. No counter in the router is
 //!   read or added. The reports are the product's `PropagationError` events
-//!   ([`is_error_report_for_stage`], since order 1b); the connect rows send
-//!   none yet, so for them (v) checks only that the attempts end.
+//!   ([`is_error_report_for_stage`], since order 1b). The connect rows send
+//!   one `Connect` report for each dial an announce or a found path makes
+//!   and the link cap refuses (LV-1412 step 2); a dial from `tick_client`
+//!   (its `ensure_link`) still leaves `tick` as an `Err` with no report, so for
+//!   them (v) checks the reports against all dials and that the dials end.
 //!
 //! The set of rows today's code fails is checked in beside this file
 //! (`propagation_error_oracle_register.txt`). The test is green exactly when

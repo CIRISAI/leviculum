@@ -137,12 +137,35 @@ pub enum PropagationTransportEvent {
 pub struct PropagationTransportOutput {
     pub core: TickOutput,
     pub events: Vec<PropagationTransportEvent>,
+    /// A connect to the wanted node that an announce or a found path
+    /// triggered in [`PropagationTransport::handle_event`] and that failed
+    /// (the link cap, LV-1412). Carried as data instead of an `Err`, so the
+    /// events and core output written before it reach the caller; no link
+    /// was started, and the node stays wanted, so the caller's next pass
+    /// tries again.
+    pub connect_error: Option<PropagationTransportError>,
 }
 
 impl PropagationTransportOutput {
     fn merge(&mut self, mut other: Self) {
         self.core.merge(other.core);
         self.events.append(&mut other.events);
+        if self.connect_error.is_none() {
+            self.connect_error = other.connect_error;
+        }
+    }
+
+    /// Merge the result of a connect attempt: its output, or its error as
+    /// [`Self::connect_error`].
+    fn merge_connect(&mut self, attempt: Result<Self, PropagationTransportError>) {
+        match attempt {
+            Ok(other) => self.merge(other),
+            Err(error) => {
+                if self.connect_error.is_none() {
+                    self.connect_error = Some(error);
+                }
+            }
+        }
     }
 }
 
@@ -509,6 +532,11 @@ impl PropagationTransport {
         self.active_links.get(destination).copied()
     }
 
+    /// Whether a link to `destination` was started (pending) or is up.
+    pub(crate) fn has_link_to(&self, destination: &DestinationHash) -> bool {
+        self.pending_links.contains_key(destination) || self.active_links.contains_key(destination)
+    }
+
     /// Return whether this adapter owns an outgoing Link.
     pub fn owns_link(&self, link_id: &LinkId) -> bool {
         self.link_destinations.contains_key(link_id)
@@ -576,12 +604,14 @@ impl PropagationTransport {
             return Ok(PropagationTransportOutput {
                 core: node.request_path(&destination),
                 events: Vec::new(),
+                ..PropagationTransportOutput::default()
             });
         }
         if !node.has_path(&destination) {
             return Ok(PropagationTransportOutput {
                 core: node.request_path_unthrottled(&destination),
                 events: Vec::new(),
+                ..PropagationTransportOutput::default()
             });
         }
         self.connect(node, destination)
@@ -645,6 +675,7 @@ impl PropagationTransport {
         Ok(PropagationTransportOutput {
             core: node.request_path(&destination),
             events: Vec::new(),
+            ..PropagationTransportOutput::default()
         })
     }
 
@@ -684,6 +715,7 @@ impl PropagationTransport {
         Ok(PropagationTransportOutput {
             core,
             events: Vec::new(),
+            ..PropagationTransportOutput::default()
         })
     }
 
@@ -843,6 +875,7 @@ impl PropagationTransport {
                 message_id,
                 representation,
             }],
+            connect_error: None,
         }
     }
 
@@ -994,10 +1027,13 @@ impl PropagationTransport {
                         .push(PropagationTransportEvent::NodeAnnounced(known));
                 }
 
+                // A failed connect does not leave this call (LV-1412): the
+                // `NodeAnnounced` above and the core output reach the caller,
+                // the error goes with them as `connect_error`.
                 if self.wanted_links.contains(&destination)
                     && !self.pending_links.contains_key(&destination)
                 {
-                    output.merge(self.connect_or_ask(node, destination)?);
+                    output.merge_connect(self.connect_or_ask(node, destination));
                 }
             }
             NodeEvent::PathFound {
@@ -1005,7 +1041,7 @@ impl PropagationTransport {
             } if self.wanted_links.contains(destination_hash)
                 && !self.pending_links.contains_key(destination_hash) =>
             {
-                output.merge(self.connect_or_ask(node, *destination_hash)?);
+                output.merge_connect(self.connect_or_ask(node, *destination_hash));
             }
             NodeEvent::LinkEstablished {
                 link_id,
