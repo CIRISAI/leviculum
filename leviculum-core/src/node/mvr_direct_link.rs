@@ -2173,11 +2173,14 @@ fn not_yet_lifts_the_cooldown_a_bounded_number_of_times() {
         let out = pair
             .b
             .reject_direct_link_as(&pair.link, DirectLinkRefusal::NotYet)
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{e:?} at {proposals}: {:?}", a_failed(&pair)));
         pair.pump_from_b(packets(&out));
         pair.a.take_direct_link_jobs();
         match pair.a.propose_direct_link(&pair.link) {
-            Ok(_) => proposals += 1,
+            Ok(out) => {
+                proposals += 1;
+                pair.pump_from_a(packets(&out));
+            }
             Err(e) => {
                 assert_eq!(e, DirectLinkError::CoolingDown);
                 break;
@@ -2187,6 +2190,8 @@ fn not_yet_lifts_the_cooldown_a_bounded_number_of_times() {
         let session = only_probe(&pair.a.take_direct_link_jobs());
         let out = pair.a.direct_link_probed(&session, Some(a_public()));
         pair.pump_from_a(packets(&out));
+        // The channel paces what it sends: the REQUEST may wait for its turn.
+        pair.advance(1_000);
     }
     assert_eq!(proposals, 1 + usize::from(MAX_NOT_YET_LIFTS));
     pair.advance(PROPOSAL_COOLDOWN_MS);
