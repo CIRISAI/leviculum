@@ -317,29 +317,17 @@ impl PropagationRuntime {
             core: transport.core,
             events: Vec::new(),
         };
-        // A failed connect after an announce or a found path (LV-1412) is
-        // not a round end: the error reaches the app as data, the client
-        // stays in `PathRequested` with its deadline: the guards below and
-        // in the `NodeAnnounced` arm see no link and leave the state alone.
-        if let Some(error) = transport.connect_error {
-            output.events.push(RouterEvent::PropagationError {
-                stage: PropagationStage::Connect,
-                error: error.into(),
-            });
-        }
         if let leviculum_core::NodeEvent::PathFound {
             destination_hash, ..
         } = event
         {
-            // Only when the transport holds a link to the node: a path
-            // whose identity was evicted in the same batch starts none
-            // (order 2081), and neither does a connect the link cap refused
-            // (LV-1412); then the wait keeps its deadline instead of sitting
-            // in LinkEstablishing with no link and no clock. `can_connect`
-            // alone does not say it: it reads path and identity only.
+            // Only when the transport above started the link: a path whose
+            // identity was evicted in the same batch starts none (order
+            // 2081), and the wait keeps its deadline instead of sitting in
+            // LinkEstablishing with no link and no clock.
             if self.outbound_node.as_ref() == Some(destination_hash)
                 && self.client.state == PropagationClientState::PathRequested
-                && self.transport.has_link_to(destination_hash)
+                && PropagationTransport::can_connect(node, destination_hash)
             {
                 self.client.path_deadline_ms = None;
                 self.set_state(PropagationClientState::LinkEstablishing, &mut output);
@@ -416,11 +404,10 @@ impl PropagationRuntime {
                 let destination = known.destination;
                 // The same rule as the `PathFound` arm: the announce may
                 // have been followed by an eviction of its identity in the
-                // same batch (order 2081), or the link cap refused the
-                // connect (LV-1412), and then no link was started.
+                // same batch, and then no link was started (order 2081).
                 if self.outbound_node == Some(destination)
                     && self.client.state == PropagationClientState::PathRequested
-                    && self.transport.has_link_to(&destination)
+                    && PropagationTransport::can_connect(node, &destination)
                 {
                     self.client.path_deadline_ms = None;
                     self.set_state(PropagationClientState::LinkEstablishing, output);
