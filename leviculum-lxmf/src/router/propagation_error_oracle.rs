@@ -661,6 +661,12 @@ fn picked_link(held: &TickOutput, pick: fn(&NodeEvent) -> bool) -> LinkId {
 }
 
 fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
+    run_row_with_cap(row, faulted, MAX_WINDOW_TICKS)
+}
+
+/// [`run_row`] with the window's tick cap as a parameter, so a test can cut
+/// the window short and see `tick_cap` set by the run itself.
+fn run_row_with_cap(row: &Row, faulted: bool, tick_cap: usize) -> (MailboxPair, Probe) {
     let mut pair = mailbox_pair();
     let mut held = match row.drive {
         Drive::AnnounceAtLinkCap => hold_announce(&mut pair, faulted),
@@ -740,7 +746,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         merge_deadline(&mut probe.wake, deadline);
     }
     if faulted {
-        tick_lasting_fault(&mut pair, row, &mut probe);
+        tick_lasting_fault(&mut pair, row, &mut probe, tick_cap);
     }
     (pair, probe)
 }
@@ -755,9 +761,10 @@ const MAX_SAME_CLOCK_DRAINS: usize = 16;
 /// advances the core clock to the deadline the router's last call asked for
 /// (`output.core.next_deadline_ms`, the earliest over the call's outputs),
 /// with the driver's floor and ceiling ([`driver_step`]), until the window
-/// covers [`LASTING_FAULT_WINDOW_MS`] of core clock or reaches
-/// [`MAX_WINDOW_TICKS`]. A tick is the core's `handle_timeout`, then the
-/// router's public `tick` (which runs `tick_client`), every node event of
+/// covers [`LASTING_FAULT_WINDOW_MS`] of core clock or reaches `tick_cap`
+/// ticks ([`MAX_WINDOW_TICKS`] for every row). A tick is the core's
+/// `handle_timeout`, then the router's public `tick` (which runs
+/// `tick_client`), every node event of
 /// either fed back to the router. After the router's `tick` and after each
 /// round of fed events the core is drained again at the same clock value
 /// until it holds no event, so a refused dial is counted in the tick that
@@ -767,10 +774,10 @@ const MAX_SAME_CLOCK_DRAINS: usize = 16;
 /// Packets the client sends are lost. The fields (i) to (iv) read right after
 /// the probed call were taken before; the window adds the counts of (v) and
 /// (vi) and the end state of (iii).
-fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
+fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe, tick_cap: usize) {
     let node = pair.server.propagation_destination;
     let start = pair.client_clock.get();
-    let mut clock = WindowClock::new(start, MAX_WINDOW_TICKS);
+    let mut clock = WindowClock::new(start, tick_cap);
     let mut wake = probe.wake;
     while clock.step(wake) {
         let now = clock.now;
@@ -1824,7 +1831,7 @@ fn upload_dial_at_link_cap(offset_ms: u64) -> (MailboxPair, Row, Probe) {
 #[test]
 fn audit2493_a_dial_at_the_path_deadline_is_not_late() {
     let (mut pair, row, mut probe) = upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS);
-    tick_lasting_fault(&mut pair, &row, &mut probe);
+    tick_lasting_fault(&mut pair, &row, &mut probe, MAX_WINDOW_TICKS);
     assert_eq!(
         (probe.attempts, probe.late_attempts),
         (1, 0),
@@ -1841,7 +1848,7 @@ fn audit2493_a_dial_at_the_path_deadline_is_not_late() {
 #[test]
 fn audit2493_a_dial_after_the_path_deadline_is_late() {
     let (mut pair, row, mut probe) = upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS + 250);
-    tick_lasting_fault(&mut pair, &row, &mut probe);
+    tick_lasting_fault(&mut pair, &row, &mut probe, MAX_WINDOW_TICKS);
     assert_eq!(
         (probe.attempts, probe.late_attempts),
         (1, 1),
@@ -1914,4 +1921,34 @@ fn lv1412_oracle_window_clock_stops_at_the_cap() {
     assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_003, 3, 3));
     assert!(clock.capped);
     assert!(clock.now < 5_000 + LASTING_FAULT_WINDOW_MS);
+}
+
+/// The tick cap as it runs inside the window, not on a hand-built probe: a
+/// faulted connect row whose window is cut by a cap below its tick count
+/// ends with `tick_cap` set, and the cap adds (vi), and only (vi), to what
+/// the row fails with the full window.
+#[test]
+fn lv1412_oracle_a_window_cut_by_a_small_cap_fails_property_six() {
+    const SMALL_CAP: usize = 5;
+    let row = row_named("connect-after-announce");
+    let (pair, full) = run_row(&row, true);
+    assert!(
+        !full.tick_cap && full.ticks > SMALL_CAP,
+        "the full window ends uncapped and takes more than {SMALL_CAP} ticks: ticks={}",
+        full.ticks
+    );
+    let (cut_pair, cut) = run_row_with_cap(&row, true, SMALL_CAP);
+    assert_eq!((cut.ticks, cut.tick_cap), (SMALL_CAP, true));
+    let full_fails = failing(&row, &full, &pair.message_id, None);
+    let cut_fails = failing(&row, &cut, &cut_pair.message_id, None);
+    assert!(!full_fails.contains(&Property::Six));
+    assert_eq!(
+        cut_fails
+            .difference(&full_fails)
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([Property::Six]),
+        "the cap adds only (vi): full={full_fails:?} cut={cut_fails:?}"
+    );
+    assert!(full_fails.is_subset(&cut_fails));
 }
