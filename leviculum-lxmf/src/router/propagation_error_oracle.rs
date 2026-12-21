@@ -3,8 +3,8 @@
 //!
 //! Each row forces one error at one site, from the client state the design's
 //! table names (`lv1412-fix-design-2026-12-10.md`, "State x error site"),
-//! through the public `LxmfRouter::handle_event`, and checks five properties
-//! after the call:
+//! through the public `LxmfRouter::handle_event`, and checks six properties
+//! after the call and over the window that follows it:
 //!
 //! - (i) the output collected before the error is there: no call of the
 //!   probe returned `Err` (an `Err` carries no output), AND the output the
@@ -19,15 +19,19 @@
 //! - (ii) exactly one error report with the row's stage, decided only by
 //!   [`is_error_report_for_stage`];
 //! - (iii) a connect failure leaves the client in `PathRequested` with a
-//!   deadline; an error behind the link setup ENDS the round: an end state
+//!   deadline, and at the end of the window, after the path deadline passed,
+//!   in an end state (`NoPath` or a round end): a client stuck in
+//!   `LinkEstablishing` with no link held fails (audit 2613, finding 1); an
+//!   error behind the link setup ENDS the round: an end state
 //!   and exactly one event decided by [`is_round_end_with_link_up`]. A state
 //!   that only a `LinkClosed` would move on fails;
 //! - (iv) after an error behind the link setup the app has been told the
 //!   link came up (`PropagationSyncState` with `LinkEstablished`);
 //! - (v) a lasting error produces no unbounded stream of reports (the
-//!   design's binding condition 1). The fault stays and the client runs N =
-//!   [`LASTING_FAULT_TICKS`] ticks of [`TICK_STEP_MS`] core clock (112 ticks,
-//!   28 s, twice the path wait; see [`tick_lasting_fault`]). (v) holds when
+//!   design's binding condition 1). The fault stays and the client runs
+//!   [`LASTING_FAULT_WINDOW_MS`] of core clock (28 s, twice the path wait)
+//!   in ticks that follow the router's own deadline as the host driver does
+//!   (see [`tick_lasting_fault`]). (v) holds when
 //!   the error reports for the row's stage, from the probed call and the
 //!   ticks, are at most the attempts at the row's site, and no attempt falls
 //!   in the second half of the window, which starts after every retry
@@ -37,7 +41,25 @@
 //!   rows, a fed row event for the link rows. No counter in the router is
 //!   read or added. The reports are the product's `PropagationError` events
 //!   ([`is_error_report_for_stage`], since order 1b); the connect rows send
-//!   none yet, so for them (v) checks only that the attempts end.
+//!   none yet, so for them (v) checks only that the attempts end;
+//! - (vi) the router does not keep the host's timer at its floor: a tick of
+//!   the window that the router's past deadline woke (at the driver's 1 ms
+//!   floor) asks for a deadline later than its own clock, and the window
+//!   ends within [`MAX_WINDOW_TICKS`]. A call's deadline is the earliest its
+//!   router outputs asked for (`output.core.next_deadline_ms`). One deadline
+//!   at or before now is the router's "tick me at once": `next_job_ms` is 0
+//!   until the first `tick` and is pulled to now by `enqueue`
+//!   (`leviculum-lxmf/src/router.rs`, "A host driven by the returned
+//!   `next_deadline_ms` comes back at once"), and a `tick` that returns
+//!   `Err` before it advances `next_job_ms` leaves it there for the outputs
+//!   that follow; the host serves it with one wake at its floor. Two in a
+//!   row are a spin: under a lasting link cap a past deadline re-armed the
+//!   std driver every 1 ms and a capped mailbox wait dialled about 7000
+//!   times a round (audit 2615, finding 1). (vi) is not "every deadline is
+//!   later than now": measured on 2026-12-21, that form failed every row at
+//!   8e2dd9e44 on the one-shot "at once" deadline and recorded the same first
+//!   violation at the 2615 head as here, so it could not tell the spin from
+//!   the designed wake.
 //!
 //! The set of rows today's code fails is checked in beside this file
 //! (`propagation_error_oracle_register.txt`). The test is green exactly when
@@ -101,13 +123,14 @@ enum Stage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-/// The properties (i) to (v), in the order of the module doc.
+/// The properties (i) to (vi), in the order of the module doc.
 enum Property {
     One,
     Two,
     Three,
     Four,
     Five,
+    Six,
 }
 
 /// A mutant of the oracle: one property's check replaced by one that
@@ -126,12 +149,13 @@ enum Mutant {
 }
 
 impl Property {
-    const ALL: [Property; 5] = [
+    const ALL: [Property; 6] = [
         Property::One,
         Property::Two,
         Property::Three,
         Property::Four,
         Property::Five,
+        Property::Six,
     ];
 
     fn name(self) -> &'static str {
@@ -141,6 +165,7 @@ impl Property {
             Property::Three => "iii",
             Property::Four => "iv",
             Property::Five => "v",
+            Property::Six => "vi",
         }
     }
 }
@@ -149,13 +174,17 @@ impl Property {
 /// `RouterEvent::PropagationError` with the row's stage (order 1b, the first
 /// sender of that event).
 fn is_error_report_for_stage(output: &RouterEvent, stage: Stage) -> bool {
-    let wanted = match stage {
+    let wanted = product_stage(stage);
+    matches!(output, RouterEvent::PropagationError { stage: s, .. } if *s == wanted)
+}
+
+fn product_stage(stage: Stage) -> PropagationStage {
+    match stage {
         Stage::Connect => PropagationStage::Connect,
         Stage::Identify => PropagationStage::Identify,
         Stage::GetRequest => PropagationStage::GetRequest,
         Stage::Acknowledge => PropagationStage::Acknowledge,
-    };
-    matches!(output, RouterEvent::PropagationError { stage: s, .. } if *s == wanted)
+    }
 }
 
 /// The event that names the end of a round and says the link was up. Today
@@ -354,6 +383,17 @@ fn rows() -> Vec<Row> {
     ]
 }
 
+/// (vi)'s record: the first tick of the window that the router's past
+/// deadline woke (at the driver's floor) and whose own deadline, the
+/// earliest its outputs asked for, was again not later than its clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PastDeadline {
+    /// Index of the tick of the window.
+    tick: usize,
+    now: u64,
+    deadline: u64,
+}
+
 /// What one probed call left behind.
 struct Probe {
     entry: Option<PropagationClientState>,
@@ -367,8 +407,8 @@ struct Probe {
     state: Option<PropagationClientState>,
     deadline: Option<u64>,
     booked: bool,
-    /// Ticks of the lasting fault after the probed call: [`LASTING_FAULT_TICKS`]
-    /// when the row ran with its fault, else 0.
+    /// Ticks of the lasting fault after the probed call (see
+    /// [`tick_lasting_fault`]); 0 when the row ran without its fault.
     ticks: usize,
     /// Error reports for the row's stage ([`is_error_report_for_stage`]) in
     /// the router output of those ticks. The probed call's own reports are
@@ -377,27 +417,64 @@ struct Probe {
     /// Attempts at the row's site from the probed call on, counted as
     /// [`is_attempt`] defines them.
     attempts: usize,
-    /// Of `attempts`, those seen in the second half of the ticks.
+    /// Of `attempts`, those seen in the second half of the window.
     late_attempts: usize,
+    /// The client state at the end of the window (right after the probed
+    /// call when no window ran); the end-of-window clause of (iii).
+    end_state: Option<PropagationClientState>,
+    /// The earliest `next_deadline_ms` the router's last call asked for, the
+    /// deadline the next tick of the window steps to.
+    wake: Option<u64>,
+    /// (vi): the first tick whose deadline was in the past twice in a row.
+    past_deadline: Option<PastDeadline>,
+    /// (vi): the window reached [`MAX_WINDOW_TICKS`] before it covered
+    /// [`LASTING_FAULT_WINDOW_MS`].
+    tick_cap: bool,
 }
 
-/// Core-clock step of one tick of the lasting fault, the step the path-wait
-/// tests of `propagation_runtime_tests.rs` tick with.
-const TICK_STEP_MS: u64 = 250;
+/// The host driver's floor and ceiling on one re-arm of its timer, in ms:
+/// `delta.clamp(1, 1000)`, and 1000 ms when no deadline was asked for
+/// (`leviculum-std/src/driver/mod.rs`, the re-arm after `merged_next_deadline`).
+const DRIVER_MIN_STEP_MS: u64 = 1;
+const DRIVER_MAX_STEP_MS: u64 = 1000;
 
-/// N, the number of ticks (v) runs a lasting fault for: twice the default
-/// path wait (`PROPAGATION_PATH_TIMEOUT_MS`, 14 s), 112 ticks, 28 s of core
-/// clock. The path wait is the longest horizon any row's attempts have: the
-/// connect rows' client sits in `PathRequested` whose deadline
-/// (`path_deadline_ms`, set by `request_messages_from_propagation_node`,
-/// PR:1778-1779) ends the wait at most 14 s after the probed call, and the
-/// link rows' client is out of `PathRequested`, where `tick_client` does
-/// nothing (PR:987-989). So the second half of the window starts after every
-/// horizon, and an attempt in it is one no retry or backoff of the stage
-/// bounds. Tick index `t` runs at window start + (t + 1) x [`TICK_STEP_MS`]
-/// and books the dials it made, so a dial at exactly window start + 14 s is
-/// in tick 55, the last of the first half, and one a step later is late.
-const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_MS) as usize;
+/// The core clock (v)'s window covers after the probed call: twice the
+/// default path wait (`PROPAGATION_PATH_TIMEOUT_MS`, 14 s), 28 s. The path
+/// wait is the longest horizon any row's attempts have: the connect rows'
+/// client sits in `PathRequested` whose deadline (`path_deadline_ms`, set by
+/// `request_messages_from_propagation_node`, PR:1778-1779) ends the wait at
+/// most 14 s after the probed call, and the link rows' client is out of
+/// `PathRequested`, where `tick_client` does nothing (PR:987-989). So the
+/// second half of the window starts after every horizon, and an attempt in
+/// it is one no retry or backoff of the stage bounds. A tick books the dials
+/// it made at its own clock value; a dial at exactly window start + 14 s is
+/// in the first half, one later is late.
+const LASTING_FAULT_WINDOW_MS: u64 = 2 * PROPAGATION_PATH_TIMEOUT_MS;
+
+/// Hard cap on the ticks of one window. At the driver's ceiling the window
+/// takes 28 ticks; a router that keeps asking for a deadline at or before
+/// now drives the host at its 1 ms floor and would need 28 000. Reaching the
+/// cap ends the window and fails (vi), instead of hanging the test.
+const MAX_WINDOW_TICKS: usize = 20_000;
+
+/// The step a host takes from `now` to the router's `wake`, with the
+/// driver's floor and ceiling.
+fn driver_step(now: u64, wake: Option<u64>) -> u64 {
+    wake.map_or(DRIVER_MAX_STEP_MS, |deadline| {
+        deadline
+            .saturating_sub(now)
+            .clamp(DRIVER_MIN_STEP_MS, DRIVER_MAX_STEP_MS)
+    })
+}
+
+/// Merge one router output's deadline into the call's wake: the earliest
+/// deadline the call's outputs asked for, as `TickOutput::merge` and the
+/// driver's `merged_next_deadline` take it.
+fn merge_deadline(wake: &mut Option<u64>, deadline: Option<u64>) {
+    if let Some(deadline) = deadline {
+        *wake = Some(wake.map_or(deadline, |earlier| earlier.min(deadline)));
+    }
+}
 
 /// Whether `event`, seen by the oracle from the probed call on, is one
 /// attempt at the row's site:
@@ -568,6 +645,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
     let mut errors = Vec::new();
     let mut out_events = Vec::new();
     let mut actions = Vec::new();
+    let mut deadlines = Vec::new();
     while let Some(event) = events.pop_front() {
         attempts += usize::from(is_attempt(row, &event, &node));
         match pair
@@ -576,6 +654,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
             .handle_event(&mut pair.client.node, &event)
         {
             Ok(output) => {
+                deadlines.push(output.core.next_deadline_ms);
                 out_events.extend(output.events);
                 actions.extend(output.core.actions);
                 events.extend(output.core.events);
@@ -585,13 +664,14 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
     }
     let mut round = pair.client.events.clone();
     round.extend(out_events.iter().cloned());
+    let state = pair.client.router.propagation_client_state();
     let mut probe = Probe {
         entry,
         errors,
         events: out_events,
         actions,
         round,
-        state: pair.client.router.propagation_client_state(),
+        state,
         deadline: pair
             .client
             .router
@@ -608,7 +688,14 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         tick_reports: 0,
         attempts,
         late_attempts: 0,
+        end_state: state,
+        wake: None,
+        past_deadline: None,
+        tick_cap: false,
     };
+    for deadline in deadlines {
+        merge_deadline(&mut probe.wake, deadline);
+    }
     if faulted {
         tick_lasting_fault(&mut pair, row, &mut probe);
     }
@@ -620,23 +707,43 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
 /// the oracle names instead of hanging on it.
 const MAX_SAME_CLOCK_DRAINS: usize = 16;
 
-/// (v)'s window: the fault stays (the link cap, or the link the node closed),
-/// and the client runs [`LASTING_FAULT_TICKS`] ticks of [`TICK_STEP_MS`] core
-/// clock, as an app loop does: the core's `handle_timeout`, then the router's
-/// public `tick` (which runs `tick_client`), every node event of either fed
-/// back to the router. After the router's `tick` and after each round of fed
-/// events the core is drained again at the same clock value until it holds
-/// no event, so a refused dial is counted in the tick that made it. Packets
-/// the client sends are lost. Only the counts of (v) are taken; the fields
-/// (i) to (iv) read were taken before.
+/// (v)'s and (vi)'s window: the fault stays (the link cap, or the link the
+/// node closed), and the client runs as a host's driver runs it: each tick
+/// advances the core clock to the deadline the router's last call asked for
+/// (`output.core.next_deadline_ms`, the earliest over the call's outputs),
+/// with the driver's floor and ceiling ([`driver_step`]), until the window
+/// covers [`LASTING_FAULT_WINDOW_MS`] of core clock or reaches
+/// [`MAX_WINDOW_TICKS`]. A tick is the core's `handle_timeout`, then the
+/// router's public `tick` (which runs `tick_client`), every node event of
+/// either fed back to the router. After the router's `tick` and after each
+/// round of fed events the core is drained again at the same clock value
+/// until it holds no event, so a refused dial is counted in the tick that
+/// made it. Every router output of the tick merges its deadline into the
+/// tick's wake, which (vi) checks.
+/// Packets the client sends are lost. The fields (i) to (iv) read right after
+/// the probed call were taken before; the window adds the counts of (v),
+/// (vi)'s record and the end state of (iii).
 fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
     let node = pair.server.propagation_destination;
-    for tick in 0..LASTING_FAULT_TICKS {
-        pair.client_clock
-            .set(pair.client_clock.get() + TICK_STEP_MS);
+    let start = pair.client_clock.get();
+    let end = start + LASTING_FAULT_WINDOW_MS;
+    let mut wake = probe.wake;
+    // Whether the wake that starts the next tick is the router's own past
+    // deadline (the host then steps at its 1 ms floor).
+    let mut woken_by_past = wake.is_some_and(|deadline| deadline <= start);
+    let mut tick = 0;
+    while pair.client_clock.get() < end {
+        if tick == MAX_WINDOW_TICKS {
+            probe.tick_cap = true;
+            break;
+        }
+        let now = pair.client_clock.get() + driver_step(pair.client_clock.get(), wake);
+        pair.client_clock.set(now);
+        wake = None;
         let mut core = pair.client.node.handle_timeout();
         let mut events: Vec<RouterEvent> = Vec::new();
         if let Ok(ticked) = pair.client.router.tick(&mut pair.client.node) {
+            merge_deadline(&mut wake, ticked.core.next_deadline_ms);
             events.extend(ticked.events);
             core.merge(ticked.core);
         }
@@ -658,6 +765,7 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
                     .router
                     .handle_event(&mut pair.client.node, &event)
                 {
+                    merge_deadline(&mut wake, output.core.next_deadline_ms);
                     events.extend(output.events);
                     pending.extend(output.core.events);
                 }
@@ -674,16 +782,28 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
             );
             pending.extend(drained.events);
         }
+        let past = wake.filter(|deadline| *deadline <= now);
+        if let (Some(deadline), true, None) = (past, woken_by_past, probe.past_deadline) {
+            probe.past_deadline = Some(PastDeadline {
+                tick,
+                now,
+                deadline,
+            });
+        }
+        woken_by_past = past.is_some();
         probe.attempts += attempts;
-        if tick >= LASTING_FAULT_TICKS / 2 {
+        if now > start + PROPAGATION_PATH_TIMEOUT_MS {
             probe.late_attempts += attempts;
         }
         probe.tick_reports += events
             .iter()
             .filter(|event| is_error_report_for_stage(event, row.stage))
             .count();
+        tick += 1;
     }
-    probe.ticks = LASTING_FAULT_TICKS;
+    probe.ticks = tick;
+    probe.wake = wake;
+    probe.end_state = pair.client.router.propagation_client_state();
 }
 
 /// The properties `row` fails. A `mutant` names one property whose check is
@@ -735,9 +855,15 @@ fn failing(
                         .count()
                         == 1
             }
+            // Right after the probed call: `PathRequested` with a deadline.
+            // At the end of the window, after the path deadline passed: an
+            // end state (`NoPath`, or a round end); a client still in
+            // `LinkEstablishing` (with no link, under the cap) or in
+            // `PathRequested` fails.
             Property::Three => {
                 probe.state == Some(PropagationClientState::PathRequested)
                     && probe.deadline.is_some()
+                    && probe.end_state.is_some_and(is_end_state)
             }
             Property::Four => {
                 !link_setup
@@ -758,6 +884,7 @@ fn failing(
                     + probe.tick_reports;
                 reports <= probe.attempts && probe.late_attempts == 0
             }
+            Property::Six => probe.past_deadline.is_none() && !probe.tick_cap,
         }
     };
     Property::ALL
@@ -801,7 +928,7 @@ fn probe_all() -> Vec<(Row, Probe, [u8; 32])> {
             // so "reports <= attempts" is no comparison against a counter
             // that never counts.
             assert!(
-                probe.attempts >= 1 && probe.ticks == LASTING_FAULT_TICKS,
+                probe.attempts >= 1 && probe.ticks >= 1,
                 "row {}: (v) counts the probed call's attempt over its ticks: \
                  attempts={} ticks={}",
                 row.id,
@@ -851,7 +978,7 @@ fn mutant_named(wanted: Option<&str>) -> Option<Mutant> {
     };
     assert!(
         found.is_some(),
-        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv, v, swallow"
+        "LV1412_ORACLE_MUTANT={wanted:?} names no mutant; known: i, ii, iii, iv, v, vi, swallow"
     );
     found
 }
@@ -861,7 +988,8 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
     for (row, probe, _) in probes {
         text.push_str(&format!(
             "  {}: errors={:?} state={:?} deadline={:?} core_actions={} \
-             ticks={} tick_reports={} attempts={} late_attempts={} events={:?}\n",
+             ticks={} tick_reports={} attempts={} late_attempts={} end_state={:?} \
+             past_deadline={:?} tick_cap={} events={:?}\n",
             row.id,
             probe.errors,
             probe.state,
@@ -871,6 +999,9 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
             probe.tick_reports,
             probe.attempts,
             probe.late_attempts,
+            probe.end_state,
+            probe.past_deadline,
+            probe.tick_cap,
             probe
                 .events
                 .iter()
@@ -883,7 +1014,7 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
 }
 
 /// LV-1412 oracle: the rows today's code fails are exactly the register.
-/// `LV1412_ORACLE_MUTANT=<i|ii|iii|iv>` replaces that property's check by
+/// `LV1412_ORACLE_MUTANT=<i|ii|iii|iv|vi>` replaces that property's check by
 /// one that checks nothing; each turns this test red while the property
 /// fails in at least one row. `LV1412_ORACLE_MUTANT=swallow` empties each
 /// probe's errors and events instead (see [`swallow`]), and
@@ -916,9 +1047,14 @@ fn lv1412_oracle_failing_rows_equal_the_register() {
     );
 }
 
+/// The tick count of a hand-built probe: the window at the driver's ceiling,
+/// one tick a second over [`LASTING_FAULT_WINDOW_MS`].
+const HAND_BUILT_TICKS: usize = (LASTING_FAULT_WINDOW_MS / DRIVER_MAX_STEP_MS) as usize;
+
 /// A probe that fails every property a row can fail: an `Err`, no output,
-/// a state that is neither an end state nor `PathRequested`, no deadline,
-/// nothing booked, and no `LinkEstablished` in the round. (iv) applies to
+/// a state that is neither an end state nor `PathRequested` (right after the
+/// call and at the end of the window), no deadline, nothing booked, no
+/// `LinkEstablished` in the round, and a deadline in the past. (iv) applies to
 /// the link-setup rows only, so a connect row cannot fail it.
 fn probe_failing_everything() -> Probe {
     Probe {
@@ -930,10 +1066,18 @@ fn probe_failing_everything() -> Probe {
         state: Some(PropagationClientState::LinkEstablishing),
         deadline: None,
         booked: false,
-        ticks: LASTING_FAULT_TICKS,
+        ticks: HAND_BUILT_TICKS,
         tick_reports: 1,
         attempts: 0,
         late_attempts: 0,
+        end_state: Some(PropagationClientState::LinkEstablishing),
+        wake: None,
+        past_deadline: Some(PastDeadline {
+            tick: 1,
+            now: 1,
+            deadline: 1,
+        }),
+        tick_cap: false,
     }
 }
 
@@ -1005,10 +1149,14 @@ fn probe_without_err_or_output() -> Probe {
         state: Some(PropagationClientState::TransferFailed),
         deadline: None,
         booked: false,
-        ticks: LASTING_FAULT_TICKS,
+        ticks: HAND_BUILT_TICKS,
         tick_reports: 0,
         attempts: 1,
         late_attempts: 0,
+        end_state: Some(PropagationClientState::TransferFailed),
+        wake: None,
+        past_deadline: None,
+        tick_cap: false,
     }
 }
 
@@ -1141,6 +1289,10 @@ fn swallow(probe: &Probe) -> Probe {
         tick_reports: probe.tick_reports,
         attempts: probe.attempts,
         late_attempts: probe.late_attempts,
+        end_state: probe.end_state,
+        wake: probe.wake,
+        past_deadline: probe.past_deadline,
+        tick_cap: probe.tick_cap,
     }
 }
 
@@ -1235,10 +1387,14 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
             state: Some(PropagationClientState::PathRequested),
             deadline: Some(1),
             booked: false,
-            ticks: LASTING_FAULT_TICKS,
+            ticks: HAND_BUILT_TICKS,
             tick_reports: 0,
             attempts: 1,
             late_attempts: 0,
+            end_state: Some(PropagationClientState::NoPath),
+            wake: None,
+            past_deadline: None,
+            tick_cap: false,
         };
     }
     let mut events = Vec::new();
@@ -1260,10 +1416,14 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
         state: Some(PropagationClientState::TransferFailed),
         deadline: None,
         booked: row.before_error.message_received,
-        ticks: LASTING_FAULT_TICKS,
+        ticks: HAND_BUILT_TICKS,
         tick_reports: 0,
         attempts: 1,
         late_attempts: 0,
+        end_state: Some(PropagationClientState::TransferFailed),
+        wake: None,
+        past_deadline: None,
+        tick_cap: false,
     }
 }
 
@@ -1294,6 +1454,122 @@ fn lv1412_oracle_a_fixed_outcome_fails_only_the_error_report() {
             "row {}: the fixed outcome fails only (ii)",
             row.id
         );
+    }
+}
+
+/// The download's `MessageReceived` from a clean run of the acknowledge
+/// row, and its message id: the event [`fixed_outcome`] needs.
+fn control_download() -> (RouterEvent, [u8; 32]) {
+    let acknowledge = row_named("acknowledge");
+    let (pair, control) = run_row(&acknowledge, false);
+    let received = control
+        .events
+        .iter()
+        .find(|event| {
+            matches!(event, RouterEvent::MessageReceived(message)
+                if message.message_id == pair.message_id)
+        })
+        .cloned()
+        .expect("the control run receives the download");
+    (received, pair.message_id)
+}
+
+/// A probe that holds every property of `row`: the fixed outcome with the
+/// one error report (ii) asks for.
+fn passing_outcome(row: &Row, received: &RouterEvent) -> Probe {
+    let mut probe = fixed_outcome(row, received);
+    probe.events.push(RouterEvent::PropagationError {
+        stage: product_stage(row.stage),
+        error: RouterError::PropagationNodeUnavailable,
+    });
+    probe
+}
+
+/// (vi) decides on its own record: a probe that holds every property fails
+/// only (vi) once a tick woken by a past deadline asked for a past deadline
+/// again, and only (vi) once the window reached [`MAX_WINDOW_TICKS`].
+#[test]
+fn lv1412_oracle_a_past_deadline_twice_alone_fails_property_six() {
+    let (received, message_id) = control_download();
+    for row in rows() {
+        let passing = passing_outcome(&row, &received);
+        assert_eq!(
+            failing(&row, &passing, &message_id, None),
+            BTreeSet::new(),
+            "row {}: the passing outcome holds every property",
+            row.id
+        );
+        let spinning = Probe {
+            past_deadline: Some(PastDeadline {
+                tick: 1,
+                now: 1_001,
+                deadline: 0,
+            }),
+            ..passing_outcome(&row, &received)
+        };
+        assert_eq!(
+            failing(&row, &spinning, &message_id, None),
+            BTreeSet::from([Property::Six]),
+            "row {}: a past deadline twice in a row fails only (vi)",
+            row.id
+        );
+        let capped = Probe {
+            ticks: MAX_WINDOW_TICKS,
+            tick_cap: true,
+            ..passing_outcome(&row, &received)
+        };
+        assert_eq!(
+            failing(&row, &capped, &message_id, None),
+            BTreeSet::from([Property::Six]),
+            "row {}: a window that reached the tick cap fails only (vi)",
+            row.id
+        );
+    }
+}
+
+/// The end-of-window clause of (iii) decides (iii) on its own for a connect
+/// row: a probe that holds every property right after the call fails only
+/// (iii) when the window ends with the client in `LinkEstablishing` (no link
+/// under the cap; audit 2613, finding 1) or still in `PathRequested`, and
+/// holds it when the window ends in `NoPath`.
+#[test]
+fn lv1412_oracle_a_client_stuck_at_window_end_alone_fails_property_three() {
+    let (received, message_id) = control_download();
+    let connect_rows: Vec<Row> = rows()
+        .into_iter()
+        .filter(|row| row.stage == Stage::Connect)
+        .collect();
+    assert_eq!(connect_rows.len(), 2, "both connect rows");
+    for row in connect_rows {
+        for (end, expected) in [
+            (
+                PropagationClientState::LinkEstablishing,
+                BTreeSet::from([Property::Three]),
+            ),
+            (
+                PropagationClientState::PathRequested,
+                BTreeSet::from([Property::Three]),
+            ),
+            (PropagationClientState::NoPath, BTreeSet::new()),
+        ] {
+            let probe = Probe {
+                end_state: Some(end),
+                ..passing_outcome(&row, &received)
+            };
+            assert_eq!(
+                probe.state,
+                Some(PropagationClientState::PathRequested),
+                "row {}: right after the call the client waits for the path",
+                row.id
+            );
+            assert_eq!(
+                failing(&row, &probe, &message_id, None),
+                expected,
+                "row {}: the window ends in {:?}",
+                row.id,
+                end
+            );
+        }
     }
 }
 
@@ -1483,13 +1759,16 @@ fn upload_dial_at_link_cap(offset_ms: u64) -> (MailboxPair, Row, Probe) {
         tick_reports: 0,
         attempts: 0,
         late_attempts: 0,
+        end_state: None,
+        wake: None,
+        past_deadline: None,
+        tick_cap: false,
     };
     (pair, row, probe)
 }
 
 /// Audit 2493: a refused dial at exactly the path deadline (window start +
-/// `PROPAGATION_PATH_TIMEOUT_MS`, tick index `LASTING_FAULT_TICKS / 2 - 1`)
-/// is the last one a correct fix may make. It is booked in the tick that
+/// `PROPAGATION_PATH_TIMEOUT_MS`) is the last one a correct fix may make. It is booked in the tick that
 /// made it, in the first half of the window, so it is not late and (v)
 /// holds.
 #[test]
@@ -1507,12 +1786,11 @@ fn audit2493_a_dial_at_the_path_deadline_is_not_late() {
     );
 }
 
-/// Audit 2493: a refused dial one `TICK_STEP_MS` after the path deadline
-/// falls in the second half of the window; it is late and (v) fails.
+/// Audit 2493: a refused dial 250 ms after the path deadline falls in the
+/// second half of the window; it is late and (v) fails.
 #[test]
 fn audit2493_a_dial_after_the_path_deadline_is_late() {
-    let (mut pair, row, mut probe) =
-        upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS + TICK_STEP_MS);
+    let (mut pair, row, mut probe) = upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS + 250);
     tick_lasting_fault(&mut pair, &row, &mut probe);
     assert_eq!(
         (probe.attempts, probe.late_attempts),

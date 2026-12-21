@@ -1,6 +1,6 @@
 # LV-1412 oracle register: one line per (error site x state) row that
-# today's code fails, with the properties (i)-(v) it fails. The oracle
+# today's code fails, with the properties (i)-(vi) it fails. The oracle
 # (propagation_error_oracle.rs) is green exactly when its measured set of
 # failing rows equals these lines. A fix that heals a row removes its line.
-connect-after-announce site=PC:1000 state=PathRequested fails=i,ii LV-1412
-connect-after-path-found site=PC:1008 state=PathRequested fails=i,ii LV-1412
+connect-after-announce site=PC:1000 state=PathRequested fails=i,ii,iii LV-1412
+connect-after-path-found site=PC:1008 state=PathRequested fails=i,ii,iii LV-1412
