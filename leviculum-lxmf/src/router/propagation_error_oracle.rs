@@ -684,6 +684,7 @@ fn run_row_with_cap(row: &Row, faulted: bool, tick_cap: usize) -> (MailboxPair, 
         "row {}: the held output carries the row's event",
         row.id
     );
+    let held_deadline = held.next_deadline_ms;
     let entry = pair.client.router.propagation_client_state();
     let mut events: VecDeque<NodeEvent> = core::mem::take(&mut held.events)
         .into_iter()
@@ -742,6 +743,9 @@ fn run_row_with_cap(row: &Row, faulted: bool, tick_cap: usize) -> (MailboxPair, 
         floor_wakes: 0,
         tick_cap: false,
     };
+    // The held core output's own deadline is part of the probed call's
+    // wake, as the window merges every core output's deadline.
+    merge_deadline(&mut probe.wake, held_deadline);
     for deadline in deadlines {
         merge_deadline(&mut probe.wake, deadline);
     }
