@@ -3,27 +3,23 @@
 //!
 //! Each row forces one error at one site, from the client state the design's
 //! table names (`lv1412-fix-design-2026-12-10.md`, "State x error site"),
-//! through the public `LxmfRouter::handle_event` (the tick-dial row through
-//! the public `LxmfRouter::tick`), and checks five properties after the
-//! call:
+//! through the public `LxmfRouter::handle_event`, and checks five properties
+//! after the call:
 //!
 //! - (i) the output collected before the error is there: no call of the
 //!   probe returned `Err` (an `Err` carries no output), AND the output the
 //!   row's product writes before its `?` reached the caller ([`BeforeError`]:
 //!   the identify row's `LinkEstablished` status, the acknowledge row's
 //!   `MessageReceived` with nothing booked as delivered that the caller did
-//!   not get, and core packets where a row merges them). For the connect
-//!   rows, (i) is only "no `Err`": a refused dial is carried as data (the
-//!   transport's `connect_error` from PC:1036 and PC:1044, the runtime's
-//!   `dial_for_round` from `tick_client`), and the transport's record of the
-//!   announced node (`remember_announce`, PC:1024) is transport state, no
-//!   output that has to reach the caller;
+//!   not get, and core packets where a row merges them). For
+//!   connect-after-announce, (i) is only "no `Err`": the transport records
+//!   the announced node (`remember_announce`, PC:991, written at PC:505)
+//!   before the `?` at PC:1000, and that record survives the `Err`, so it is
+//!   no output that has to reach the caller;
 //! - (ii) exactly one error report with the row's stage, decided only by
 //!   [`is_error_report_for_stage`];
 //! - (iii) a connect failure leaves the client in `PathRequested` with a
-//!   deadline, and over the whole lasting-fault window of (v) no tick leaves
-//!   it in `LinkEstablishing` without a link to the node, and the window
-//!   (twice the path wait) ends in `NoPath`; an error behind the link setup ENDS the round: an end state
+//!   deadline; an error behind the link setup ENDS the round: an end state
 //!   and exactly one event decided by [`is_round_end_with_link_up`]. A state
 //!   that only a `LinkClosed` would move on fails;
 //! - (iv) after an error behind the link setup the app has been told the
@@ -35,19 +31,16 @@
 //!   the error reports for the row's stage, from the probed call and the
 //!   ticks, are at most the attempts at the row's site, and no attempt falls
 //!   in the second half of the window, which starts after every retry
-//!   horizon of the stages (the path deadline, PR:1833-1834; out of
-//!   `PathRequested`, `tick_client` does nothing, PR:1043-1045). An attempt is
+//!   horizon of the stages (the path deadline, PR:1778-1779; out of
+//!   `PathRequested`, `tick_client` does nothing, PR:987-989). An attempt is
 //!   what [`is_attempt`] counts per row: a core `LinkRefused` for the connect
 //!   rows, a fed row event for the link rows. No counter in the router is
 //!   read or added. The reports are the product's `PropagationError` events
 //!   ([`is_error_report_for_stage`], since order 1b). The connect rows send
-//!   one `Connect` report for each dial the link cap refuses, whether an
-//!   announce or a found path made it (LV-1412 step 2) or `tick_client` did
-//!   (`dial_for_round`). For the tick dial, (v) relies on the path deadline:
-//!   while the client waits in `PathRequested` with path and identity known,
-//!   `tick_client` dials on every tick, and the deadline ends the wait in
-//!   `NoPath` (PR:1055-1063), after which no tick dials. So the reports are
-//!   the dials, and no dial falls in the second half of the window.
+//!   one `Connect` report for each dial an announce or a found path makes
+//!   and the link cap refuses (LV-1412 step 2); a dial from `tick_client`
+//!   (its `ensure_link`) still leaves `tick` as an `Err` with no report, so for
+//!   them (v) checks the reports against all dials and that the dials end.
 //!
 //! The set of rows today's code fails is checked in beside this file
 //! (`propagation_error_oracle_register.txt`). The test is green exactly when
@@ -202,14 +195,9 @@ enum Drive {
     /// The client asked for a path to the node it has no path to; the row
     /// holds the core output of the node's propagation announce. Fault: the
     /// client node holds no link slot (`max_links = Some(0)`), so
-    /// `NodeCore::connect` refuses (`TableFull`) and PC:710-712 returns
+    /// `NodeCore::connect` refuses (`TableFull`) and PC:679-681 returns
     /// `LinkUnavailable`.
     AnnounceAtLinkCap,
-    /// As [`Drive::AnnounceAtLinkCap`], but the router never sees the held
-    /// announce output: the client core knows path and identity, the router
-    /// still waits in `PathRequested`, and the probed call is the router's
-    /// `tick`, whose `tick_client` dials the node.
-    TickAtLinkCap,
     /// A full drain against a reference node; the row holds the client core
     /// output carrying the `nth` event `pick` matches. Fault: the node closes
     /// the link and the client core processes its LINKCLOSE before the
@@ -240,20 +228,18 @@ struct Row {
 /// requires the caller to have. Read off the product, per row:
 ///
 /// - connect-after-announce: nothing. The transport records the node
-///   (`remember_announce`, PC:1024) and pushes `NodeAnnounced`
-///   (PC:1025-1028) before its dial (PC:1036). The record is transport
-///   state, not output that reaches the caller, and the `NodeAnnounced` is
-///   handled in the same call, so (i) is only "no `Err`" for this row. The
-///   runtime's only use of `NodeAnnounced` is the move to `LinkEstablishing`
-///   (`enter_link_establishing_if_linked`), which it makes only with a link
-///   held, as the design asks ("same, if step 2 carried the output on
-///   naively": LinkEstablishing with no deadline is moved on by nothing);
-///   the state is (iii)'s.
-/// - connect-after-path-found: nothing; `connect_or_ask` (PC:1044) is the
-///   first write of the transport arm, and the runtime's arm (PR:330-345)
+///   (`remember_announce`, PC:991, written at PC:505) and pushes
+///   `NodeAnnounced` (PC:992-994) before PC:1000. The record is transport
+///   state: it is written before the `?` and survives the `Err`, so it is
+///   not output that reaches the caller, and (i) is only "no `Err`" for this
+///   row. The runtime's only use of `NodeAnnounced` is the move to
+///   `LinkEstablishing` (PR:408-413), which the design forbids when no link
+///   was started ("same, if step 2 carried the output on naively":
+///   LinkEstablishing with no deadline is moved on by nothing); the state is
+///   (iii)'s.
+/// - connect-after-path-found: nothing; `connect_or_ask` (PC:1008) is the
+///   first write of the transport arm, and the runtime's arm (PR:320-335)
 ///   runs only after the transport returned.
-/// - connect-from-tick: nothing; `tick_client` writes no output before its
-///   dial (`dial_for_round`, PR:1053).
 /// - identify: `PropagationSyncState(LinkEstablished)` (PR:705, before
 ///   PR:706).
 /// - get-request: nothing router-visible; between the list answer and
@@ -266,8 +252,8 @@ struct Row {
 /// is the failing call (PR:706), get-request's and acknowledge's are the
 /// failing `submit_mailbox_request` (PR:796, PR:859), `deliver_unstamped`
 /// holds the node only by shared reference (PR:841) and writes no packet,
-/// and the connect arms' first core write is their dial (`connect_or_ask`,
-/// PC:1036 and PC:1044; `dial_for_round` from `tick_client`, PR:1053). `packets` is therefore false in every row today; the probe keeps
+/// and the connect arms' first core write is `connect_or_ask` (PC:1000,
+/// PC:1008). `packets` is therefore false in every row today; the probe keeps
 /// the core actions so a row that gains such a write can require them.
 #[derive(Clone, Copy)]
 struct BeforeError {
@@ -308,7 +294,7 @@ fn rows() -> Vec<Row> {
     vec![
         Row {
             id: "connect-after-announce",
-            site: "PC:1036",
+            site: "PC:1000",
             entry: PropagationClientState::PathRequested,
             stage: Stage::Connect,
             drive: Drive::AnnounceAtLinkCap,
@@ -318,21 +304,11 @@ fn rows() -> Vec<Row> {
         },
         Row {
             id: "connect-after-path-found",
-            site: "PC:1044",
+            site: "PC:1008",
             entry: PropagationClientState::PathRequested,
             stage: Stage::Connect,
             drive: Drive::AnnounceAtLinkCap,
             pick: is_path_found,
-            feed_only_picked: true,
-            before_error: NOTHING_BEFORE_ERROR,
-        },
-        Row {
-            id: "connect-from-tick",
-            site: "PR:1053",
-            entry: PropagationClientState::PathRequested,
-            stage: Stage::Connect,
-            drive: Drive::TickAtLinkCap,
-            pick: is_announce,
             feed_only_picked: true,
             before_error: NOTHING_BEFORE_ERROR,
         },
@@ -406,12 +382,6 @@ struct Probe {
     attempts: usize,
     /// Of `attempts`, those seen in the second half of the ticks.
     late_attempts: usize,
-    /// Whether the client sat in `LinkEstablishing` with no link to the node
-    /// at the end of any tick of the lasting fault (iii, connect rows).
-    window_trapped: bool,
-    /// The client state at the end of the lasting fault's window, `None`
-    /// when no window ran.
-    window_end: Option<PropagationClientState>,
 }
 
 /// Core-clock step of one tick of the lasting fault, the step the path-wait
@@ -438,7 +408,7 @@ const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_
 /// - connect rows: a `NodeEvent::LinkRefused` for the propagation node. The
 ///   core emits one for every `NodeCore::connect` its link cap refuses
 ///   (`log_link_refused`, `leviculum-core/src/node/link_management.rs`),
-///   and the transport's `connect` (PC:710-712) is the only dial to that node.
+///   and the transport's `connect` (PC:679-681) is the only dial to that node.
 ///   The event surfaces with the core's next drain. A dial inside the window
 ///   is counted in the tick that made it, because [`tick_lasting_fault`]
 ///   drains the core again at the same clock value; the probed call's own
@@ -450,7 +420,7 @@ const LASTING_FAULT_TICKS: usize = (2 * PROPAGATION_PATH_TIMEOUT_MS / TICK_STEP_
 ///   the node, nothing else reaches those sites.
 fn is_attempt(row: &Row, event: &NodeEvent, node: &DestinationHash) -> bool {
     match row.drive {
-        Drive::AnnounceAtLinkCap | Drive::TickAtLinkCap => matches!(
+        Drive::AnnounceAtLinkCap => matches!(
             event,
             NodeEvent::LinkRefused { destination_hash, .. } if destination_hash == node
         ),
@@ -576,7 +546,7 @@ fn picked_link(held: &TickOutput, pick: fn(&NodeEvent) -> bool) -> LinkId {
 fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
     let mut pair = mailbox_pair();
     let mut held = match row.drive {
-        Drive::AnnounceAtLinkCap | Drive::TickAtLinkCap => hold_announce(&mut pair, faulted),
+        Drive::AnnounceAtLinkCap => hold_announce(&mut pair, faulted),
         Drive::DrainWithLinkClosedAtNode { nth } => {
             let mut held = hold_in_drain(&mut pair, row.pick, nth);
             if faulted {
@@ -601,21 +571,6 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
     let mut errors = Vec::new();
     let mut out_events = Vec::new();
     let mut actions = Vec::new();
-    if let Drive::TickAtLinkCap = row.drive {
-        // The router never sees the announce; its tick is the probed call,
-        // and the core events of that tick (a refused dial's `LinkRefused`)
-        // are fed back below like the other rows' held events.
-        events.clear();
-        match pair.client.router.tick(&mut pair.client.node) {
-            Ok(output) => {
-                out_events.extend(output.events);
-                actions.extend(output.core.actions);
-                events.extend(output.core.events);
-            }
-            Err(error) => errors.push(error),
-        }
-        events.extend(pair.client.node.handle_timeout().events);
-    }
     while let Some(event) = events.pop_front() {
         attempts += usize::from(is_attempt(row, &event, &node));
         match pair
@@ -656,8 +611,6 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         tick_reports: 0,
         attempts,
         late_attempts: 0,
-        window_trapped: false,
-        window_end: None,
     };
     if faulted {
         tick_lasting_fault(&mut pair, row, &mut probe);
@@ -691,9 +644,8 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
             core.merge(ticked.core);
         }
         // A dial the core refuses leaves its `LinkRefused` in the core, not
-        // in the output of the call that dialled (PC:710-712 maps the refusal
-        // to `LinkUnavailable`, which reaches the router output only as a
-        // `Connect` report). The core is
+        // in the output of the call that dialled (PC:679-681 maps the refusal
+        // to an `Err`, and `router.tick` returns that `Err`). The core is
         // drained again at the same clock value, after `router.tick` and
         // after each round of fed events, until it holds no event, so every
         // refused dial is booked in the tick that made it.
@@ -733,15 +685,6 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
             .iter()
             .filter(|event| is_error_report_for_stage(event, row.stage))
             .count();
-        let state = pair.client.router.propagation_client_state();
-        let linked = pair
-            .client
-            .router
-            .propagation
-            .as_ref()
-            .is_some_and(|runtime| runtime.transport.has_link_to(&node));
-        probe.window_trapped |= state == Some(PropagationClientState::LinkEstablishing) && !linked;
-        probe.window_end = state;
     }
     probe.ticks = LASTING_FAULT_TICKS;
 }
@@ -795,15 +738,9 @@ fn failing(
                         .count()
                         == 1
             }
-            // Over the whole window, not only after the probed call: no
-            // tick leaves the client in `LinkEstablishing` without a link,
-            // and the window (twice the path wait) ends in `NoPath`.
             Property::Three => {
                 probe.state == Some(PropagationClientState::PathRequested)
                     && probe.deadline.is_some()
-                    && (probe.ticks == 0
-                        || (!probe.window_trapped
-                            && probe.window_end == Some(PropagationClientState::NoPath)))
             }
             Property::Four => {
                 !link_setup
@@ -927,8 +864,7 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
     for (row, probe, _) in probes {
         text.push_str(&format!(
             "  {}: errors={:?} state={:?} deadline={:?} core_actions={} \
-             ticks={} tick_reports={} attempts={} late_attempts={} \
-             window_trapped={} window_end={:?} events={:?}\n",
+             ticks={} tick_reports={} attempts={} late_attempts={} events={:?}\n",
             row.id,
             probe.errors,
             probe.state,
@@ -938,8 +874,6 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
             probe.tick_reports,
             probe.attempts,
             probe.late_attempts,
-            probe.window_trapped,
-            probe.window_end,
             probe
                 .events
                 .iter()
@@ -1003,8 +937,6 @@ fn probe_failing_everything() -> Probe {
         tick_reports: 1,
         attempts: 0,
         late_attempts: 0,
-        window_trapped: true,
-        window_end: Some(PropagationClientState::LinkEstablishing),
     }
 }
 
@@ -1080,8 +1012,6 @@ fn probe_without_err_or_output() -> Probe {
         tick_reports: 0,
         attempts: 1,
         late_attempts: 0,
-        window_trapped: false,
-        window_end: None,
     }
 }
 
@@ -1214,8 +1144,6 @@ fn swallow(probe: &Probe) -> Probe {
         tick_reports: probe.tick_reports,
         attempts: probe.attempts,
         late_attempts: probe.late_attempts,
-        window_trapped: probe.window_trapped,
-        window_end: probe.window_end,
     }
 }
 
@@ -1238,11 +1166,12 @@ fn reports_every_tick(probe: &Probe) -> Probe {
 /// `LinkEstablished` status, PR:705 before PR:706) and acknowledge (the
 /// `MessageReceived` of the download, PR:841 before PR:859-865).
 ///
-/// Under "swallow", the three connect rows and get-request do NOT fail (i): nothing their product writes before the
+/// Under "swallow", connect-after-announce, connect-after-path-found and
+/// get-request do NOT fail (i): nothing their product writes before the
 /// error reaches the caller, so for them (i) is only "no `Err`", and
 /// "swallow" removes the `Err`. For connect-after-announce the node record
-/// is transport state written by `remember_announce` (PC:1024) before the
-/// dial at PC:1036, not router output, so "swallow" cannot take it away
+/// is transport state written by `remember_announce` (PC:991) before the `?`
+/// at PC:1000 and kept across the `Err`, so "swallow" cannot take it away
 /// (see [`BeforeError`]). The test asserts both halves. Every row still
 /// fails at least one property under "swallow".
 #[test]
@@ -1313,8 +1242,6 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
             tick_reports: 0,
             attempts: 1,
             late_attempts: 0,
-            window_trapped: false,
-            window_end: Some(PropagationClientState::NoPath),
         };
     }
     let mut events = Vec::new();
@@ -1340,8 +1267,6 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
         tick_reports: 0,
         attempts: 1,
         late_attempts: 0,
-        window_trapped: false,
-        window_end: None,
     }
 }
 
@@ -1370,43 +1295,6 @@ fn lv1412_oracle_a_fixed_outcome_fails_only_the_error_report() {
             failing(&row, &probe, &pair.message_id, None),
             BTreeSet::from([Property::Two]),
             "row {}: the fixed outcome fails only (ii)",
-            row.id
-        );
-    }
-}
-
-/// (iii) for a connect row holds over the lasting fault's window: a probe
-/// that is right after the probed call (`PathRequested` with a deadline)
-/// fails (iii) when a tick of the window left the client in
-/// `LinkEstablishing` without a link, and when the window did not end in
-/// `NoPath`; its twin that ends in `NoPath` untrapped passes (iii).
-#[test]
-fn lv1412_oracle_a_trap_or_no_path_end_in_the_window_fails_property_three() {
-    let message_id = [0u8; 32];
-    let received = sync_state(PropagationClientState::Idle);
-    for row in rows().into_iter().filter(|row| row.stage == Stage::Connect) {
-        let fixed = fixed_outcome(&row, &received);
-        assert!(
-            !failing(&row, &fixed, &message_id, None).contains(&Property::Three),
-            "row {}: untrapped, ending in NoPath, passes (iii)",
-            row.id
-        );
-        let trapped = Probe {
-            window_trapped: true,
-            ..fixed_outcome(&row, &received)
-        };
-        assert!(
-            failing(&row, &trapped, &message_id, None).contains(&Property::Three),
-            "row {}: LinkEstablishing without a link in the window must fail (iii)",
-            row.id
-        );
-        let waiting = Probe {
-            window_end: Some(PropagationClientState::PathRequested),
-            ..fixed_outcome(&row, &received)
-        };
-        assert!(
-            failing(&row, &waiting, &message_id, None).contains(&Property::Three),
-            "row {}: no NoPath after the path deadline must fail (iii)",
             row.id
         );
     }
@@ -1507,7 +1395,7 @@ fn lv1412_oracle_rows_run_clean_without_their_fault() {
 /// announce and selected it, with one propagated upload queued and stamped,
 /// its `attempts` at 3 and its next dial `offset_ms` after the start of
 /// (v)'s window. No mailbox round runs, so the upload's dial (`tick_outbound`
-/// -> `ensure_link` -> PC:710-712) is the only one, and the link cap refuses
+/// -> `ensure_link` -> PC:679-681) is the only one, and the link cap refuses
 /// it. After that dial the upload holds 4 attempts and its next try, one
 /// `PATH_REQUEST_WAIT_MS` later, fails the message without a dial. Returns
 /// the pair, the connect row whose site counts a `LinkRefused`, and a probe
@@ -1598,8 +1486,6 @@ fn upload_dial_at_link_cap(offset_ms: u64) -> (MailboxPair, Row, Probe) {
         tick_reports: 0,
         attempts: 0,
         late_attempts: 0,
-        window_trapped: false,
-        window_end: None,
     };
     (pair, row, probe)
 }

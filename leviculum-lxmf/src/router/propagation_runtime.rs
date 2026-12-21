@@ -339,8 +339,10 @@ impl PropagationRuntime {
             // alone does not say it: it reads path and identity only.
             if self.outbound_node.as_ref() == Some(destination_hash)
                 && self.client.state == PropagationClientState::PathRequested
+                && self.transport.has_link_to(destination_hash)
             {
-                self.enter_link_establishing_if_linked(destination_hash, &mut output);
+                self.client.path_deadline_ms = None;
+                self.set_state(PropagationClientState::LinkEstablishing, &mut output);
             }
         }
         // An error behind the link ends the round instead of leaving
@@ -418,8 +420,10 @@ impl PropagationRuntime {
                 // connect (LV-1412), and then no link was started.
                 if self.outbound_node == Some(destination)
                     && self.client.state == PropagationClientState::PathRequested
-                    && self.enter_link_establishing_if_linked(&destination, output)
+                    && self.transport.has_link_to(&destination)
                 {
+                    self.client.path_deadline_ms = None;
+                    self.set_state(PropagationClientState::LinkEstablishing, output);
                     if let Some(link_id) = self.transport.active_link(&destination) {
                         self.begin_list_request(node, link_id, output)?;
                     }
@@ -982,53 +986,6 @@ impl PropagationRuntime {
             .push(RouterEvent::PropagationSyncState(self.sync_status()));
     }
 
-    /// The one rule for every site that moves a mailbox round on to the link
-    /// (LV-1412): enter `LinkEstablishing`, and give up the path deadline,
-    /// only when the transport holds a pending or active link to the node.
-    /// `can_connect` does not say it: it reads path and identity only and
-    /// stays true after a dial the link cap refused, and an identity evicted
-    /// in the same batch starts no link either (order 2081). Without a link
-    /// the client keeps waiting in its state, with its deadline, which ends
-    /// the wait in `NoPath` (`tick_client`). Returns whether it entered.
-    fn enter_link_establishing_if_linked(
-        &mut self,
-        destination: &DestinationHash,
-        output: &mut RouterOutput,
-    ) -> bool {
-        if !self.transport.has_link_to(destination) {
-            return false;
-        }
-        self.client.path_deadline_ms = None;
-        self.set_state(PropagationClientState::LinkEstablishing, output);
-        true
-    }
-
-    /// Dial the node for a mailbox round (`ensure_link`) and apply
-    /// [`Self::enter_link_establishing_if_linked`]. A refused dial does not
-    /// leave the call: its error goes into `output` as one
-    /// `PropagationError { stage: Connect }` beside what the call wrote
-    /// before it. Returns whether the client entered `LinkEstablishing`.
-    fn dial_for_round<R, C, S>(
-        &mut self,
-        node: &mut NodeCore<R, C, S>,
-        destination: DestinationHash,
-        output: &mut RouterOutput,
-    ) -> bool
-    where
-        R: CryptoRngCore,
-        C: Clock,
-        S: Storage,
-    {
-        match self.transport.ensure_link(node, destination) {
-            Ok(dialled) => output.core.merge(dialled.core),
-            Err(error) => output.events.push(RouterEvent::PropagationError {
-                stage: PropagationStage::Connect,
-                error: error.into(),
-            }),
-        }
-        self.enter_link_establishing_if_linked(&destination, output)
-    }
-
     /// Advances the path wait without blocking an executor or event loop.
     pub(super) fn tick_client<R, C, S>(
         &mut self,
@@ -1047,11 +1004,13 @@ impl PropagationRuntime {
             self.set_state(PropagationClientState::Failed, &mut output);
             return Ok(output);
         };
-        let connectable = PropagationTransport::can_connect(node, &destination);
-        // A dial the link cap refuses keeps the wait (LV-1412): the refusal
-        // is reported and the deadline below still ends it in `NoPath`.
-        if connectable && self.dial_for_round(node, destination, &mut output) {
+        if PropagationTransport::can_connect(node, &destination) {
+            self.client.path_deadline_ms = None;
             self.client.path_ended_ms = Some(node.now_ms());
+            self.set_state(PropagationClientState::LinkEstablishing, &mut output);
+            output
+                .core
+                .merge(self.transport.ensure_link(node, destination)?.core);
         } else if self
             .client
             .path_deadline_ms
@@ -1062,11 +1021,10 @@ impl PropagationRuntime {
             output.core.merge(self.transport.cancel(node, destination));
             self.set_state(PropagationClientState::NoPath, &mut output);
         } else {
-            if !connectable
-                && self
-                    .client
-                    .next_path_request_ms
-                    .is_some_and(|due| node.now_ms() >= due)
+            if self
+                .client
+                .next_path_request_ms
+                .is_some_and(|due| node.now_ms() >= due)
             {
                 // Unthrottled: the core's per-destination interval (20 s) is
                 // longer than this whole window, so the plain call would drop
@@ -1821,26 +1779,26 @@ impl LxmfRouter {
             .transport
             .active_link(&destination)
             .filter(|link_id| node.link(link_id).is_some_and(|link| link.is_active()));
-        let connectable = PropagationTransport::can_connect(node, &destination);
         if let Some(link_id) = active_link {
             propagation.begin_list_request(node, link_id, &mut output)?;
-        } else if connectable && propagation.dial_for_round(node, destination, &mut output) {
-            // The link is started; `LinkEstablishing` was entered.
+        } else if PropagationTransport::can_connect(node, &destination) {
+            propagation.set_state(PropagationClientState::LinkEstablishing, &mut output);
+            output
+                .core
+                .merge(propagation.transport.ensure_link(node, destination)?.core);
         } else {
-            // No path yet, or the link cap refused the dial (LV-1412): wait
-            // for the path or a free slot until the deadline.
             let now_ms = node.now_ms();
             propagation.client.path_deadline_ms =
                 Some(now_ms.saturating_add(propagation.config.path_timeout_ms));
             propagation.client.next_path_request_ms =
                 Some(now_ms.saturating_add(super::PATH_REQUEST_WAIT_MS));
+            // `ensure_link` below sends the first request.
+            propagation.client.path_requests = 1;
             propagation.client.path_started_ms = Some(now_ms);
             propagation.set_state(PropagationClientState::PathRequested, &mut output);
-            if !connectable {
-                // `ensure_link` sends the first request.
-                propagation.client.path_requests = 1;
-                propagation.dial_for_round(node, destination, &mut output);
-            }
+            output
+                .core
+                .merge(propagation.transport.ensure_link(node, destination)?.core);
             output.core.next_deadline_ms = propagation.next_deadline();
         }
         Ok(self.finish_output(output))
