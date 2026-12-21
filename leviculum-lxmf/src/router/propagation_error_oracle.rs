@@ -42,24 +42,24 @@
 //!   read or added. The reports are the product's `PropagationError` events
 //!   ([`is_error_report_for_stage`], since order 1b); the connect rows send
 //!   none yet, so for them (v) checks only that the attempts end;
-//! - (vi) the router does not keep the host's timer at its floor: a tick of
-//!   the window that the router's past deadline woke (at the driver's 1 ms
-//!   floor) asks for a deadline later than its own clock, and the window
-//!   ends within [`MAX_WINDOW_TICKS`]. A call's deadline is the earliest its
-//!   router outputs asked for (`output.core.next_deadline_ms`). One deadline
-//!   at or before now is the router's "tick me at once": `next_job_ms` is 0
-//!   until the first `tick` and is pulled to now by `enqueue`
-//!   (`leviculum-lxmf/src/router.rs`, "A host driven by the returned
-//!   `next_deadline_ms` comes back at once"), and a `tick` that returns
-//!   `Err` before it advances `next_job_ms` leaves it there for the outputs
-//!   that follow; the host serves it with one wake at its floor. Two in a
-//!   row are a spin: under a lasting link cap a past deadline re-armed the
-//!   std driver every 1 ms and a capped mailbox wait dialled about 7000
-//!   times a round (audit 2615, finding 1). (vi) is not "every deadline is
-//!   later than now": measured on 2026-12-21, that form failed every row at
-//!   8e2dd9e44 on the one-shot "at once" deadline and recorded the same first
-//!   violation at the 2615 head as here, so it could not tell the spin from
-//!   the designed wake.
+//! - (vi) the router does not keep the host's timer at its floor: the
+//!   window takes at most [`FLOOR_WAKE_LIMIT`] (8) floor wakes, and it ends
+//!   within [`MAX_WINDOW_TICKS`]; reaching the cap fails (vi) on its own
+//!   (`tick_cap`). A floor wake is a step of the window whose wake, the
+//!   merged deadline of the core and the router, is at or before the clock,
+//!   so the driver clamps it to its 1 ms floor ([`WindowClock`]). One floor
+//!   wake per input is the router's designed "tick me at once":
+//!   `next_job_ms` is 0 until the first `tick` and is pulled to now by
+//!   `enqueue` (`leviculum-lxmf/src/router.rs`, "A host driven by the
+//!   returned `next_deadline_ms` comes back at once"), and a `tick` that
+//!   returns `Err` before it advances `next_job_ms` leaves it there for the
+//!   outputs that follow. Measured on 2026-12-21 with this window: 1 floor
+//!   wake in every row at d58dd75e5; 2 in the connect rows at c03955b35
+//!   (the Err-then-event double, audit 2618 finding 2), which (vi) holds;
+//!   7001 in the connect rows at 669fa23b0, where a past deadline under a
+//!   lasting link cap re-armed the std driver every 1 ms and the capped
+//!   mailbox wait dialled 7009 times (audit 2615, finding 1), which (vi)
+//!   fails.
 //!
 //! The set of rows today's code fails is checked in beside this file
 //! (`propagation_error_oracle_register.txt`). The test is green exactly when
@@ -383,17 +383,6 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// (vi)'s record: the first tick of the window that the router's past
-/// deadline woke (at the driver's floor) and whose own deadline, the
-/// earliest its outputs asked for, was again not later than its clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PastDeadline {
-    /// Index of the tick of the window.
-    tick: usize,
-    now: u64,
-    deadline: u64,
-}
-
 /// What one probed call left behind.
 struct Probe {
     entry: Option<PropagationClientState>,
@@ -422,11 +411,12 @@ struct Probe {
     /// The client state at the end of the window (right after the probed
     /// call when no window ran); the end-of-window clause of (iii).
     end_state: Option<PropagationClientState>,
-    /// The earliest `next_deadline_ms` the router's last call asked for, the
-    /// deadline the next tick of the window steps to.
+    /// The earliest `next_deadline_ms` the last call's core and router
+    /// outputs asked for, the deadline the next tick of the window steps to.
     wake: Option<u64>,
-    /// (vi): the first tick whose deadline was in the past twice in a row.
-    past_deadline: Option<PastDeadline>,
+    /// (vi): the window's steps clamped to the driver's floor
+    /// ([`WindowClock`]).
+    floor_wakes: usize,
     /// (vi): the window reached [`MAX_WINDOW_TICKS`] before it covered
     /// [`LASTING_FAULT_WINDOW_MS`].
     tick_cap: bool,
@@ -473,6 +463,59 @@ fn driver_step(now: u64, wake: Option<u64>) -> u64 {
 fn merge_deadline(wake: &mut Option<u64>, deadline: Option<u64>) {
     if let Some(deadline) = deadline {
         *wake = Some(wake.map_or(deadline, |earlier| earlier.min(deadline)));
+    }
+}
+
+/// (vi)'s bound on the floor wakes of one window. The router's designed
+/// "tick me at once" costs one floor wake per input; the Err-then-event
+/// double of audit 2618 (finding 2) costs two. The capped-dial spin of the
+/// 2615 head cost 7001 (measured counts in the module doc, (vi)).
+const FLOOR_WAKE_LIMIT: usize = 8;
+
+/// The clock of (v)'s and (vi)'s window, as the host driver runs it: each
+/// step goes from `now` to the merged deadline of the last tick with the
+/// driver's floor and ceiling ([`driver_step`]). A step whose deadline is at
+/// or before `now` is clamped to the 1 ms floor and counted as a floor wake.
+/// The window ends once it covers [`LASTING_FAULT_WINDOW_MS`] from its start,
+/// or at `cap` ticks, which sets `capped`.
+struct WindowClock {
+    now: u64,
+    end: u64,
+    cap: usize,
+    ticks: usize,
+    floor_wakes: usize,
+    capped: bool,
+}
+
+impl WindowClock {
+    fn new(start: u64, cap: usize) -> Self {
+        Self {
+            now: start,
+            end: start + LASTING_FAULT_WINDOW_MS,
+            cap,
+            ticks: 0,
+            floor_wakes: 0,
+            capped: false,
+        }
+    }
+
+    /// Advance to the next tick, woken by `merged_deadline`. Returns whether
+    /// a tick runs at the new `now`; `false` once the window is covered or
+    /// the cap is reached.
+    fn step(&mut self, merged_deadline: Option<u64>) -> bool {
+        if self.now >= self.end {
+            return false;
+        }
+        if self.ticks == self.cap {
+            self.capped = true;
+            return false;
+        }
+        if merged_deadline.is_some_and(|deadline| deadline <= self.now) {
+            self.floor_wakes += 1;
+        }
+        self.now += driver_step(self.now, merged_deadline);
+        self.ticks += 1;
+        true
     }
 }
 
@@ -690,7 +733,7 @@ fn run_row(row: &Row, faulted: bool) -> (MailboxPair, Probe) {
         late_attempts: 0,
         end_state: state,
         wake: None,
-        past_deadline: None,
+        floor_wakes: 0,
         tick_cap: false,
     };
     for deadline in deadlines {
@@ -718,29 +761,29 @@ const MAX_SAME_CLOCK_DRAINS: usize = 16;
 /// either fed back to the router. After the router's `tick` and after each
 /// round of fed events the core is drained again at the same clock value
 /// until it holds no event, so a refused dial is counted in the tick that
-/// made it. Every router output of the tick merges its deadline into the
-/// tick's wake, which (vi) checks.
+/// made it. Every core and router output of the tick merges its deadline
+/// into the tick's wake; the [`WindowClock`] steps to it and counts the
+/// floor wakes (vi) checks.
 /// Packets the client sends are lost. The fields (i) to (iv) read right after
-/// the probed call were taken before; the window adds the counts of (v),
-/// (vi)'s record and the end state of (iii).
+/// the probed call were taken before; the window adds the counts of (v) and
+/// (vi) and the end state of (iii).
 fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
     let node = pair.server.propagation_destination;
     let start = pair.client_clock.get();
-    let end = start + LASTING_FAULT_WINDOW_MS;
+    let mut clock = WindowClock::new(start, MAX_WINDOW_TICKS);
     let mut wake = probe.wake;
-    // Whether the wake that starts the next tick is the router's own past
-    // deadline (the host then steps at its 1 ms floor).
-    let mut woken_by_past = wake.is_some_and(|deadline| deadline <= start);
-    let mut tick = 0;
-    while pair.client_clock.get() < end {
-        if tick == MAX_WINDOW_TICKS {
-            probe.tick_cap = true;
-            break;
-        }
-        let now = pair.client_clock.get() + driver_step(pair.client_clock.get(), wake);
+    while clock.step(wake) {
+        let now = clock.now;
         pair.client_clock.set(now);
         wake = None;
+        // The host's wake is `merged_next_deadline` of the core's own
+        // deadline and the router's (`leviculum-std/src/driver/mod.rs`,
+        // `merged_next_deadline`, and its call before the re-arm
+        // `delta.clamp(1, 1000)`); that function is private to the std
+        // crate, so [`merge_deadline`] takes the same minimum here, over the
+        // core's `handle_timeout` outputs and every router output.
         let mut core = pair.client.node.handle_timeout();
+        merge_deadline(&mut wake, core.next_deadline_ms);
         let mut events: Vec<RouterEvent> = Vec::new();
         if let Ok(ticked) = pair.client.router.tick(&mut pair.client.node) {
             merge_deadline(&mut wake, ticked.core.next_deadline_ms);
@@ -753,7 +796,9 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
         // drained again at the same clock value, after `router.tick` and
         // after each round of fed events, until it holds no event, so every
         // refused dial is booked in the tick that made it.
-        core.merge(pair.client.node.handle_timeout());
+        let drained = pair.client.node.handle_timeout();
+        merge_deadline(&mut wake, drained.next_deadline_ms);
+        core.merge(drained);
         let mut pending: VecDeque<NodeEvent> = core.events.into();
         let mut attempts = 0;
         let mut drains = 0;
@@ -771,6 +816,7 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
                 }
             }
             let drained = pair.client.node.handle_timeout();
+            merge_deadline(&mut wake, drained.next_deadline_ms);
             if drained.events.is_empty() {
                 break;
             }
@@ -782,15 +828,6 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
             );
             pending.extend(drained.events);
         }
-        let past = wake.filter(|deadline| *deadline <= now);
-        if let (Some(deadline), true, None) = (past, woken_by_past, probe.past_deadline) {
-            probe.past_deadline = Some(PastDeadline {
-                tick,
-                now,
-                deadline,
-            });
-        }
-        woken_by_past = past.is_some();
         probe.attempts += attempts;
         if now > start + PROPAGATION_PATH_TIMEOUT_MS {
             probe.late_attempts += attempts;
@@ -799,9 +836,10 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe) {
             .iter()
             .filter(|event| is_error_report_for_stage(event, row.stage))
             .count();
-        tick += 1;
     }
-    probe.ticks = tick;
+    probe.ticks = clock.ticks;
+    probe.floor_wakes = clock.floor_wakes;
+    probe.tick_cap = clock.capped;
     probe.wake = wake;
     probe.end_state = pair.client.router.propagation_client_state();
 }
@@ -884,7 +922,7 @@ fn failing(
                     + probe.tick_reports;
                 reports <= probe.attempts && probe.late_attempts == 0
             }
-            Property::Six => probe.past_deadline.is_none() && !probe.tick_cap,
+            Property::Six => probe.floor_wakes <= FLOOR_WAKE_LIMIT && !probe.tick_cap,
         }
     };
     Property::ALL
@@ -989,7 +1027,7 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
         text.push_str(&format!(
             "  {}: errors={:?} state={:?} deadline={:?} core_actions={} \
              ticks={} tick_reports={} attempts={} late_attempts={} end_state={:?} \
-             past_deadline={:?} tick_cap={} events={:?}\n",
+             floor_wakes={} tick_cap={} events={:?}\n",
             row.id,
             probe.errors,
             probe.state,
@@ -1000,7 +1038,7 @@ fn describe(probes: &[(Row, Probe, [u8; 32])]) -> String {
             probe.attempts,
             probe.late_attempts,
             probe.end_state,
-            probe.past_deadline,
+            probe.floor_wakes,
             probe.tick_cap,
             probe
                 .events
@@ -1072,11 +1110,7 @@ fn probe_failing_everything() -> Probe {
         late_attempts: 0,
         end_state: Some(PropagationClientState::LinkEstablishing),
         wake: None,
-        past_deadline: Some(PastDeadline {
-            tick: 1,
-            now: 1,
-            deadline: 1,
-        }),
+        floor_wakes: FLOOR_WAKE_LIMIT + 1,
         tick_cap: false,
     }
 }
@@ -1155,7 +1189,7 @@ fn probe_without_err_or_output() -> Probe {
         late_attempts: 0,
         end_state: Some(PropagationClientState::TransferFailed),
         wake: None,
-        past_deadline: None,
+        floor_wakes: 0,
         tick_cap: false,
     }
 }
@@ -1291,7 +1325,7 @@ fn swallow(probe: &Probe) -> Probe {
         late_attempts: probe.late_attempts,
         end_state: probe.end_state,
         wake: probe.wake,
-        past_deadline: probe.past_deadline,
+        floor_wakes: probe.floor_wakes,
         tick_cap: probe.tick_cap,
     }
 }
@@ -1393,7 +1427,7 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
             late_attempts: 0,
             end_state: Some(PropagationClientState::NoPath),
             wake: None,
-            past_deadline: None,
+            floor_wakes: 0,
             tick_cap: false,
         };
     }
@@ -1422,7 +1456,7 @@ fn fixed_outcome(row: &Row, received: &RouterEvent) -> Probe {
         late_attempts: 0,
         end_state: Some(PropagationClientState::TransferFailed),
         wake: None,
-        past_deadline: None,
+        floor_wakes: 0,
         tick_cap: false,
     }
 }
@@ -1485,11 +1519,10 @@ fn passing_outcome(row: &Row, received: &RouterEvent) -> Probe {
     probe
 }
 
-/// (vi) decides on its own record: a probe that holds every property fails
-/// only (vi) once a tick woken by a past deadline asked for a past deadline
-/// again, and only (vi) once the window reached [`MAX_WINDOW_TICKS`].
+/// (vi) is a count: a probe that holds every property still holds them all
+/// with [`FLOOR_WAKE_LIMIT`] floor wakes, and fails only (vi) with one more.
 #[test]
-fn lv1412_oracle_a_past_deadline_twice_alone_fails_property_six() {
+fn lv1412_oracle_one_floor_wake_over_the_limit_alone_fails_property_six() {
     let (received, message_id) = control_download();
     for row in rows() {
         let passing = passing_outcome(&row, &received);
@@ -1499,22 +1532,39 @@ fn lv1412_oracle_a_past_deadline_twice_alone_fails_property_six() {
             "row {}: the passing outcome holds every property",
             row.id
         );
-        let spinning = Probe {
-            past_deadline: Some(PastDeadline {
-                tick: 1,
-                now: 1_001,
-                deadline: 0,
-            }),
+        let at_limit = Probe {
+            floor_wakes: FLOOR_WAKE_LIMIT,
             ..passing_outcome(&row, &received)
         };
         assert_eq!(
-            failing(&row, &spinning, &message_id, None),
-            BTreeSet::from([Property::Six]),
-            "row {}: a past deadline twice in a row fails only (vi)",
+            failing(&row, &at_limit, &message_id, None),
+            BTreeSet::new(),
+            "row {}: {FLOOR_WAKE_LIMIT} floor wakes hold (vi)",
             row.id
         );
+        let over = Probe {
+            floor_wakes: FLOOR_WAKE_LIMIT + 1,
+            ..passing_outcome(&row, &received)
+        };
+        assert_eq!(
+            failing(&row, &over, &message_id, None),
+            BTreeSet::from([Property::Six]),
+            "row {}: one floor wake over the limit fails only (vi)",
+            row.id
+        );
+    }
+}
+
+/// (vi) fails on the tick cap alone: a probe that holds every property, with
+/// no floor wake, fails only (vi) once the window reached
+/// [`MAX_WINDOW_TICKS`].
+#[test]
+fn lv1412_oracle_the_tick_cap_alone_fails_property_six() {
+    let (received, message_id) = control_download();
+    for row in rows() {
         let capped = Probe {
             ticks: MAX_WINDOW_TICKS,
+            floor_wakes: 0,
             tick_cap: true,
             ..passing_outcome(&row, &received)
         };
@@ -1761,16 +1811,16 @@ fn upload_dial_at_link_cap(offset_ms: u64) -> (MailboxPair, Row, Probe) {
         late_attempts: 0,
         end_state: None,
         wake: None,
-        past_deadline: None,
+        floor_wakes: 0,
         tick_cap: false,
     };
     (pair, row, probe)
 }
 
 /// Audit 2493: a refused dial at exactly the path deadline (window start +
-/// `PROPAGATION_PATH_TIMEOUT_MS`) is the last one a correct fix may make. It is booked in the tick that
-/// made it, in the first half of the window, so it is not late and (v)
-/// holds.
+/// `PROPAGATION_PATH_TIMEOUT_MS`) is the last one a correct fix may make. It
+/// is booked in the tick that made it, in the first half of the window, so
+/// it is not late and (v) holds.
 #[test]
 fn audit2493_a_dial_at_the_path_deadline_is_not_late() {
     let (mut pair, row, mut probe) = upload_dial_at_link_cap(PROPAGATION_PATH_TIMEOUT_MS);
@@ -1795,10 +1845,73 @@ fn audit2493_a_dial_after_the_path_deadline_is_late() {
     assert_eq!(
         (probe.attempts, probe.late_attempts),
         (1, 1),
-        "one refused dial, one tick after the path deadline, late"
+        "one refused dial, 250 ms after the path deadline, late"
     );
     assert!(
         failing(&row, &probe, &[0u8; 32], None).contains(&Property::Five),
         "(v) fails for a dial after the path deadline"
     );
+}
+
+/// The window clock follows a future deadline: the step is the distance to
+/// it, below the driver's ceiling, and it is no floor wake.
+#[test]
+fn lv1412_oracle_window_clock_follows_a_future_deadline() {
+    let mut clock = WindowClock::new(5_000, MAX_WINDOW_TICKS);
+    assert!(clock.step(Some(5_007)));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_007, 1, 0));
+    assert!(clock.step(Some(5_500)));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_500, 2, 0));
+    // A far deadline: the driver's ceiling.
+    assert!(clock.step(Some(60_000)));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (6_500, 3, 0));
+}
+
+/// The window clock takes the driver's 1000 ms when no deadline was asked
+/// for.
+#[test]
+fn lv1412_oracle_window_clock_takes_the_ceiling_without_a_deadline() {
+    let mut clock = WindowClock::new(5_000, MAX_WINDOW_TICKS);
+    assert!(clock.step(None));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (6_000, 1, 0));
+}
+
+/// The window clock clamps a deadline at or before its clock to the
+/// driver's 1 ms floor and counts each such step as a floor wake.
+#[test]
+fn lv1412_oracle_window_clock_clamps_a_past_deadline_to_the_floor() {
+    let mut clock = WindowClock::new(5_000, MAX_WINDOW_TICKS);
+    assert!(clock.step(Some(0)));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_001, 1, 1));
+    // At now is a floor wake too.
+    assert!(clock.step(Some(5_001)));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_002, 2, 2));
+    // One ms ahead is a 1 ms step but no floor wake: the deadline is later
+    // than the clock.
+    assert!(clock.step(Some(5_003)));
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_003, 3, 2));
+}
+
+/// With no deadline the window clock covers [`LASTING_FAULT_WINDOW_MS`],
+/// twice the path wait, in the driver's 1000 ms steps and then ends.
+#[test]
+fn lv1412_oracle_window_clock_covers_twice_the_path_wait() {
+    let mut clock = WindowClock::new(5_000, MAX_WINDOW_TICKS);
+    while clock.step(None) {}
+    assert_eq!(clock.now, 5_000 + 2 * PROPAGATION_PATH_TIMEOUT_MS);
+    assert_eq!(clock.ticks, HAND_BUILT_TICKS);
+    assert!(!clock.capped);
+    assert!(!clock.step(None), "an ended window takes no further tick");
+    assert_eq!(clock.ticks, HAND_BUILT_TICKS);
+}
+
+/// The window clock stops at its tick cap and says so: a router that keeps
+/// asking for a past deadline would otherwise need 28 000 ticks.
+#[test]
+fn lv1412_oracle_window_clock_stops_at_the_cap() {
+    let mut clock = WindowClock::new(5_000, 3);
+    while clock.step(Some(0)) {}
+    assert_eq!((clock.now, clock.ticks, clock.floor_wakes), (5_003, 3, 3));
+    assert!(clock.capped);
+    assert!(clock.now < 5_000 + LASTING_FAULT_WINDOW_MS);
 }
