@@ -465,8 +465,10 @@ fn driver_step(now: u64, wake: Option<u64>) -> u64 {
 /// `lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core`
 /// guards this body, and
 /// `lv1412_oracle_a_core_deadline_before_the_routers_is_woken_for` the
-/// calls on core outputs in [`tick_lasting_fault`] — all three together;
-/// each alone is masked by the other two (pass log, 2026-12-22).
+/// calls on core outputs in [`tick_lasting_fault`] — all three together.
+/// Measured by deletion (pass logs of orders 2628 and 2629, 2026-12-22):
+/// each single call, and each pair of them, can be dropped with the test
+/// green; only dropping all three turns it red.
 fn merge_deadline(wake: &mut Option<u64>, deadline: Option<u64>) {
     if let Some(deadline) = deadline {
         *wake = Some(wake.map_or(deadline, |earlier| earlier.min(deadline)));
@@ -2020,11 +2022,13 @@ fn lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core() {
 /// the core's 6_000. With the merge of a core deadline into the tick's
 /// wake dropped (the three [`merge_deadline`] calls on `handle_timeout`
 /// outputs in [`tick_lasting_fault`]), the fifth tick stays on the
-/// ceiling's grid at 6_300 (pass log, 2026-12-22), so no router output
-/// asked for anything earlier. Any single one of the three calls keeps
-/// the tick at 6_000: all three read the same `node.next_deadline()` at
-/// the same clock value, so this test goes red only when every one of
-/// them is dropped (measured in the same pass log).
+/// ceiling's grid at 6_300, so no router output asked for anything
+/// earlier. Measured by deletion, 2026-12-22: green without the first
+/// call alone, without the second alone, and without those two (order
+/// 2628); green without the drain-loop call alone, and without it plus
+/// either the first or the second (order 2629); red at `(5, 6300)`
+/// against `(5, 6000)` without all three (both orders). So any single
+/// one of the three keeps the tick at 6_000.
 #[test]
 fn lv1412_oracle_a_core_deadline_before_the_routers_is_woken_for() {
     const ESTABLISHED_MS: u64 = 1_000;
