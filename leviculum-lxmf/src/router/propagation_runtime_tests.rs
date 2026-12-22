@@ -5575,3 +5575,144 @@ fn audit2541_a_new_round_after_a_switch_away_and_back_survives_the_old_round() {
     );
     assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
 }
+
+// ---------------------------------------------------------------------------
+// Audit 2615, finding 3: the `PathFound` block of `handle_event` moves the
+// client to `LinkEstablishing` only from `PathRequested`. A `PathFound` for
+// the outbound node at any other time (a round past its path wait, or no
+// round at all while the transport holds a link) leaves the state alone.
+// ---------------------------------------------------------------------------
+
+fn path_found_for(pair: &mut MailboxPair, node: DestinationHash) -> RouterOutput {
+    pair.client
+        .router
+        .handle_event(
+            &mut pair.client.node,
+            &NodeEvent::PathFound {
+                destination_hash: node,
+                hops: 1,
+                interface_index: 0,
+            },
+        )
+        .expect("PathFound is no error")
+}
+
+fn emits_link_establishing(output: &RouterOutput) -> bool {
+    output.events.iter().any(|event| {
+        matches!(
+            event,
+            RouterEvent::PropagationSyncState(status)
+                if status.state == PropagationClientState::LinkEstablishing
+        )
+    })
+}
+
+fn path_deadline(pair: &MailboxPair) -> Option<u64> {
+    pair.client
+        .router
+        .propagation
+        .as_ref()
+        .expect("propagation runtime")
+        .client
+        .path_deadline_ms
+}
+
+fn held_link(pair: &MailboxPair, node: &DestinationHash) -> Option<LinkId> {
+    pair.client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| runtime.transport.active_link(node))
+}
+
+/// Audit 2615 (second auditor): a sync round has its link and sent its List
+/// request; a `PathFound` for the node keeps it in `RequestSent` with its
+/// path deadline untouched and emits no `LinkEstablishing`.
+#[test]
+fn lv1412_a_path_found_in_a_running_round_leaves_the_round_alone() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let node = pair.server.propagation_destination;
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let _held = hold_nth_answer(&mut pair, requested, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent),
+        "precondition: the round is past its path wait"
+    );
+    assert!(
+        held_link(&pair, &node).is_some(),
+        "precondition: the link to the node is held"
+    );
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: a link to the node could be built"
+    );
+    let deadline = path_deadline(&pair);
+
+    let output = path_found_for(&mut pair, node);
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent),
+        "the PathFound moved the running round: {:?}",
+        output.events
+    );
+    assert_eq!(path_deadline(&pair), deadline, "the path deadline moved");
+    assert!(
+        !emits_link_establishing(&output),
+        "LinkEstablishing emitted in a running round: {:?}",
+        output.events
+    );
+}
+
+/// Audit 2615 (first auditor), the `Idle` example: no round runs, the
+/// transport holds an established link to the outbound node (opened as an
+/// upload link is, through `ensure_link`); a `PathFound` for the node keeps
+/// the client `Idle` and emits no `LinkEstablishing`.
+#[test]
+fn lv1412_a_path_found_outside_a_wait_starts_no_link_establishing() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let node = pair.server.propagation_destination;
+    let connecting = pair
+        .client
+        .router
+        .propagation
+        .as_mut()
+        .expect("propagation runtime")
+        .transport
+        .ensure_link(&mut pair.client.node, node)
+        .expect("start propagation link");
+    let to_server = pair.client.absorb_core(connecting.core);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "precondition: no round runs"
+    );
+    assert!(
+        held_link(&pair, &node).is_some(),
+        "precondition: the link to the node is held"
+    );
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: a link to the node could be built"
+    );
+
+    let output = path_found_for(&mut pair, node);
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "the PathFound started a round state: {:?}",
+        output.events
+    );
+    assert!(
+        !emits_link_establishing(&output),
+        "LinkEstablishing emitted outside a wait: {:?}",
+        output.events
+    );
+}
