@@ -1039,3 +1039,70 @@ fn a_roaming_requester_gets_a_leviculum_clients_answer_after_the_base_grace() {
         "roaming requester: the leviculum client's answer arrives inside the grace and replaces the cached one"
     );
 }
+
+/// Only the local client's PATH_RESPONSE consumes the pending entry: a
+/// validly signed PATH_RESPONSE for the same destination that arrives from
+/// the network leaves it in place, and the client's own answer afterwards
+/// still consumes it (`from_local` in `forwards_pending_response`,
+/// transport.rs).
+#[test]
+fn a_path_response_from_the_network_does_not_consume_the_pending_entry() {
+    let (mut node, net, client) = make_shared_instance(true);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let t0 = node.transport().clock().now_ms();
+    let _ = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xC1));
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "precondition: the request for a client-hosted destination records a pending entry"
+    );
+
+    node.transport().clock().set(t0 + 20);
+    let forged = make_client_announce(&dest, FRESH_EMISSION_SECS, PacketContext::PathResponse);
+    let _ = node.handle_packet(InterfaceId(net), &forged);
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "a PATH_RESPONSE arriving from the network must not consume the local client's pending entry"
+    );
+
+    node.transport().clock().set(t0 + 50);
+    let genuine = make_client_announce(&dest, FRESH_EMISSION_SECS + 1, PacketContext::PathResponse);
+    let _ = node.handle_packet(InterfaceId(client), &genuine);
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        0,
+        "positive control: the local client's own PATH_RESPONSE consumes the entry"
+    );
+}
+
+/// Only a PATH_RESPONSE consumes the pending entry: a plain announce of the
+/// same destination from the local client leaves it in place
+/// (`is_path_response` in `forwards_pending_response`, transport.rs).
+#[test]
+fn a_non_path_response_from_the_client_does_not_consume_the_pending_entry() {
+    let (mut node, net, client) = make_shared_instance(true);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let t0 = node.transport().clock().now_ms();
+    let _ = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xC2));
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "precondition: the request for a client-hosted destination records a pending entry"
+    );
+
+    node.transport().clock().set(t0 + 20);
+    let plain = make_client_announce(&dest, FRESH_EMISSION_SECS, PacketContext::None);
+    let _ = node.handle_packet(InterfaceId(client), &plain);
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "a plain announce from the local client must not consume its pending entry"
+    );
+}
