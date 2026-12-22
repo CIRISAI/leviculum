@@ -13035,7 +13035,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // the #172 note above, the `pending_local_path_requests` field doc, the
                 // `retransmit_at_ms` note in `handle_announce_inner`, the LV-1251 note at
                 // the targeted send in `check_announce_rebroadcasts` and the test comments
-                // in `node/mvr_pending_local_path_requests.rs` point here, none restates it.
+                // in `node/mvr_pending_local_path_requests.rs` point here.
                 // - The client's fresh PATH_RESPONSE replaces the cached
                 //   answer only while no cached answer toward this requesting
                 //   interface has been SENT. Sending it consumes the pending
