@@ -459,7 +459,11 @@ fn driver_step(now: u64, wake: Option<u64>) -> u64 {
 
 /// Merge one router output's deadline into the call's wake: the earliest
 /// deadline the call's outputs asked for, as `TickOutput::merge` and the
-/// driver's `merged_next_deadline` take it.
+/// driver's `merged_next_deadline` take it. In the oracle's rows the core
+/// never asks earlier than the router (measured 2026-12-21: the counts are
+/// equal with and without the core merges in [`tick_lasting_fault`]), so
+/// only `lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core`
+/// guards the merge.
 fn merge_deadline(wake: &mut Option<u64>, deadline: Option<u64>) {
     if let Some(deadline) = deadline {
         *wake = Some(wake.map_or(deadline, |earlier| earlier.min(deadline)));
@@ -1955,4 +1959,46 @@ fn lv1412_oracle_a_window_cut_by_a_small_cap_fails_property_six() {
         "the cap adds only (vi): full={full_fails:?} cut={cut_fails:?}"
     );
     assert!(full_fails.is_subset(&cut_fails));
+}
+
+/// The window's wiring, pinned by its measured counts: every row's window
+/// at this head takes [`PINNED_WINDOW_TICKS`] ticks with
+/// [`PINNED_FLOOR_WAKES`] floor wake and no tick cap. The counts move when
+/// a merge of a core deadline into the wake is dropped, or when the probe
+/// stops taking the clock's floor wakes; the register alone sees neither,
+/// since every row holds (vi) either way.
+const PINNED_WINDOW_TICKS: usize = 29;
+const PINNED_FLOOR_WAKES: usize = 1;
+
+#[test]
+fn lv1412_oracle_rows_take_the_measured_window() {
+    let probes = probe_all();
+    for (row, probe, _) in &probes {
+        assert_eq!(
+            (probe.ticks, probe.floor_wakes, probe.tick_cap),
+            (PINNED_WINDOW_TICKS, PINNED_FLOOR_WAKES, false),
+            "row {}: (ticks, floor_wakes, tick_cap) of the window\nprobes:\n{}",
+            row.id,
+            describe(&probes),
+        );
+    }
+}
+
+/// [`merge_deadline`] takes the earliest deadline asked for: `None` stays
+/// `None` when nothing asks, either deadline alone is taken, and of two the
+/// earlier wins in either order. The rows cannot guard the merge (the core
+/// never asks earlier than the router there), so this test does.
+#[test]
+fn lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core() {
+    let merged = |wake: Option<u64>, deadline: Option<u64>| {
+        let mut wake = wake;
+        merge_deadline(&mut wake, deadline);
+        wake
+    };
+    assert_eq!(merged(None, None), None, "nothing asked");
+    assert_eq!(merged(Some(7), None), Some(7), "router alone");
+    assert_eq!(merged(None, Some(5)), Some(5), "core alone");
+    assert_eq!(merged(Some(7), Some(5)), Some(5), "core earlier");
+    assert_eq!(merged(Some(5), Some(7)), Some(5), "router earlier");
+    assert_eq!(merged(Some(5), Some(5)), Some(5), "equal");
 }
