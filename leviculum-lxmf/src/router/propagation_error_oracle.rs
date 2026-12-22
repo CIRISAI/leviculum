@@ -462,8 +462,11 @@ fn driver_step(now: u64, wake: Option<u64>) -> u64 {
 /// driver's `merged_next_deadline` take it. In the oracle's rows the core
 /// never asks earlier than the router (measured 2026-12-21: the counts are
 /// equal with and without the core merges in [`tick_lasting_fault`]), so
-/// only `lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core`
-/// guards the merge.
+/// `lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core`
+/// guards this body, and
+/// `lv1412_oracle_a_core_deadline_before_the_routers_is_woken_for` the
+/// calls on core outputs in [`tick_lasting_fault`] — all three together;
+/// each alone is masked by the other two (pass log, 2026-12-22).
 fn merge_deadline(wake: &mut Option<u64>, deadline: Option<u64>) {
     if let Some(deadline) = deadline {
         *wake = Some(wake.map_or(deadline, |earlier| earlier.min(deadline)));
@@ -2001,4 +2004,77 @@ fn lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core() {
     assert_eq!(merged(Some(7), Some(5)), Some(5), "core earlier");
     assert_eq!(merged(Some(5), Some(7)), Some(5), "router earlier");
     assert_eq!(merged(Some(5), Some(5)), Some(5), "equal");
+}
+
+/// A core deadline before the router's is woken for: the tick's wake takes
+/// the core's `next_deadline_ms`, not only the router's. The client holds
+/// an active initiator link to the node, so its core holds the link
+/// keepalive as a core-side timer: due at `established_at + keepalive_ms`
+/// (`link_next_deadline`, `leviculum-core/src/node/link_management.rs:4754-4763`),
+/// with `keepalive_ms` pinned to its 5_000 ms floor by the public
+/// `set_keepalive_override` (`leviculum-core/src/link/mod.rs:1596`), so the
+/// keepalive is due at 6_000. The router never saw the establishment (the
+/// held events are not fed) and waits out its own deadlines. The window
+/// starts at 1_300, off the keepalive's grid: its first four ticks follow
+/// the driver's 1_000 ms ceiling (2_300 to 5_300) and the fifth lands on
+/// the core's 6_000. With the merge of a core deadline into the tick's
+/// wake dropped (the three [`merge_deadline`] calls on `handle_timeout`
+/// outputs in [`tick_lasting_fault`]), the fifth tick stays on the
+/// ceiling's grid at 6_300 (pass log, 2026-12-22), so no router output
+/// asked for anything earlier. Any single one of the three calls keeps
+/// the tick at 6_000: all three read the same `node.next_deadline()` at
+/// the same clock value, so this test goes red only when every one of
+/// them is dropped (measured in the same pass log).
+#[test]
+fn lv1412_oracle_a_core_deadline_before_the_routers_is_woken_for() {
+    const ESTABLISHED_MS: u64 = 1_000;
+    const KEEPALIVE_DEADLINE_MS: u64 = ESTABLISHED_MS + 5 * 1_000;
+    let mut pair = mailbox_pair();
+    // The identify row's unfaulted drive: a real handshake against the
+    // reference node, the client's `LinkEstablished` held back unfed.
+    let held = hold_in_drain(&mut pair, is_link_up, 1);
+    let link_id = picked_link(&held, is_link_up);
+    assert_eq!(pair.client_clock.get(), ESTABLISHED_MS, "the link's clock");
+    let link = pair
+        .client
+        .node
+        .link_mut(&link_id)
+        .expect("the client holds the established link");
+    assert!(link.is_active(), "the link is active");
+    link.set_keepalive_override(Some(5));
+    assert_eq!(
+        pair.client.node.next_deadline(),
+        Some(KEEPALIVE_DEADLINE_MS),
+        "the core's earliest timer is the link keepalive"
+    );
+    // Off the keepalive's grid, so only the merged core deadline can put a
+    // tick at it.
+    pair.client_clock.set(1_300);
+    let row = row_named("identify");
+    let mut probe = Probe {
+        entry: pair.client.router.propagation_client_state(),
+        errors: Vec::new(),
+        events: Vec::new(),
+        actions: Vec::new(),
+        round: Vec::new(),
+        state: pair.client.router.propagation_client_state(),
+        deadline: None,
+        booked: false,
+        ticks: 0,
+        tick_reports: 0,
+        attempts: 0,
+        late_attempts: 0,
+        end_state: None,
+        wake: None,
+        floor_wakes: 0,
+        tick_cap: false,
+    };
+    // Five ticks: four at the driver's ceiling, the fifth at the core's
+    // deadline.
+    tick_lasting_fault(&mut pair, &row, &mut probe, 5);
+    assert_eq!(
+        (probe.ticks, pair.client_clock.get()),
+        (5, KEEPALIVE_DEADLINE_MS),
+        "the window's fifth tick is at the core's keepalive deadline"
+    );
 }
