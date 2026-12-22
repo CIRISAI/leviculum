@@ -509,6 +509,11 @@ impl PropagationTransport {
         self.active_links.get(destination).copied()
     }
 
+    /// Whether a link to `destination` was started (pending) or is up.
+    pub(crate) fn has_link_to(&self, destination: &DestinationHash) -> bool {
+        self.pending_links.contains_key(destination) || self.active_links.contains_key(destination)
+    }
+
     /// Return whether this adapter owns an outgoing Link.
     pub fn owns_link(&self, link_id: &LinkId) -> bool {
         self.link_destinations.contains_key(link_id)

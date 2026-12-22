@@ -5716,3 +5716,209 @@ fn lv1412_a_path_found_outside_a_wait_starts_no_link_establishing() {
         output.events
     );
 }
+
+/// Per fed event of an announce's core output: the event and the router's
+/// answer to it.
+type FedAnnounce = Vec<(NodeEvent, Result<RouterOutput, RouterError>)>;
+
+/// The client asked for a path to the propagation node and then hears its
+/// announce, on a node built from `builder`. Returns the pair, every event
+/// of the announce's core output fed to the router in order with what the
+/// call returned ([`FedAnnounce`]), and the path deadline that
+/// `request_messages_from_propagation_node` set before the announce.
+fn hear_node_announce_on(builder: NodeCoreBuilder) -> (MailboxPair, FedAnnounce, Option<u64>) {
+    let mut pair = mailbox_pair();
+    let (client, clock) = mailbox_client_on(PropagationClientConfig::default(), builder);
+    pair.client = client;
+    pair.client_clock = clock;
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select propagation node");
+    let _ = pair.client.absorb_router(selected);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let _ = pair.client.absorb_router(requested);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: no path to the node yet"
+    );
+    let deadline = path_deadline(&pair);
+    assert!(deadline.is_some(), "precondition: the wait has a deadline");
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    let mut results = Vec::new();
+    for packet in take_packets(announce.actions) {
+        let core = pair.client.node.handle_packet(InterfaceId(0), &packet);
+        for event in &core.events {
+            results.push((
+                event.clone(),
+                pair.client
+                    .router
+                    .handle_event(&mut pair.client.node, event),
+            ));
+        }
+    }
+    (pair, results, deadline)
+}
+
+fn connect_reports(events: &[RouterEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                RouterEvent::PropagationError {
+                    stage: PropagationStage::Connect,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// Refused dials to `node` among `events` (the core's `LinkRefused`, one per
+/// `NodeCore::connect` the link cap refuses).
+fn refused_dials(events: &[NodeEvent], node: &DestinationHash) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(event, NodeEvent::LinkRefused { destination_hash, .. }
+                if destination_hash == node)
+        })
+        .count()
+}
+
+/// LV-1412 order 2631: in `PathRequested` with path and identity known, a
+/// tick dial the link cap refuses is reported as one `Connect` error, leaves
+/// state and path deadline alone, and is not repeated before one
+/// `PATH_REQUEST_WAIT_MS` has passed.
+/// Helpers: hear_node_announce_on, connect_reports, refused_dials,
+/// path_deadline (this file).
+#[test]
+fn lv1412_a_refused_tick_dial_waits_one_path_request_interval() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let announce_ms = pair.client.node.now_ms();
+    // Drain the refusal of the announce-time dial, so the counts below are
+    // the tick's alone.
+    let _ = pair.client.node.handle_timeout();
+    let deadline = path_deadline(&pair).expect("precondition: the wait has a deadline");
+    let now = announce_ms + crate::router::PATH_REQUEST_WAIT_MS;
+    pair.client_clock.set(now);
+    let ticked = match pair.client.router.tick(&mut pair.client.node) {
+        Ok(output) => output,
+        Err(error) => panic!("the tick returned Err: {error:?}"),
+    };
+    let drained = pair.client.node.handle_timeout();
+    assert_eq!(
+        refused_dials(&drained.events, &node),
+        1,
+        "the tick dialled once: {:?}",
+        drained.events
+    );
+    assert_eq!(
+        connect_reports(&ticked.events),
+        1,
+        "the refused dial is reported once: {:?}",
+        ticked.events
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "a refused dial does not change the state"
+    );
+    assert_eq!(
+        path_deadline(&pair),
+        Some(deadline),
+        "a refused dial does not move the path deadline"
+    );
+    assert_eq!(
+        pair.client
+            .router
+            .propagation
+            .as_ref()
+            .expect("propagation runtime")
+            .next_deadline(),
+        Some((now + crate::router::PATH_REQUEST_WAIT_MS).min(deadline)),
+        "the wait asks back at the earlier of the redial and the deadline"
+    );
+    let path_requests = |pair: &MailboxPair| {
+        pair.client
+            .router
+            .propagation
+            .as_ref()
+            .expect("propagation runtime")
+            .client
+            .path_requests
+    };
+    assert_eq!(path_requests(&pair), 1, "the request from the drain start");
+
+    pair.client_clock.set(now + 250);
+    let again = match pair.client.router.tick(&mut pair.client.node) {
+        Ok(output) => output,
+        Err(error) => panic!("the second tick returned Err: {error:?}"),
+    };
+    let drained = pair.client.node.handle_timeout();
+    assert_eq!(
+        refused_dials(&drained.events, &node),
+        0,
+        "no second dial 250 ms after a refused one: {:?}",
+        drained.events
+    );
+    assert_eq!(
+        connect_reports(&again.events),
+        0,
+        "no second Connect report 250 ms after a refused dial: {:?}",
+        again.events
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "still waiting"
+    );
+    assert_eq!(path_requests(&pair), 1, "no path-request repeat either");
+}
+
+/// LV-1412 order 2631 (the second auditor's proof 2, audit 2615): a host that
+/// ticks a capped wait every millisecond gets `Ok` from every tick, at most
+/// one `Connect` report per `PATH_REQUEST_WAIT_MS`, and sees the wait end in
+/// `NoPath`. Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn lv1412_a_capped_wait_ticked_every_millisecond_reports_once_per_wait() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let mut reports = 0usize;
+    for _ in 0..(2 * PROPAGATION_PATH_TIMEOUT_MS) {
+        pair.client_clock.set(pair.client_clock.get() + 1);
+        let now = pair.client.node.now_ms();
+        let ticked = match pair.client.router.tick(&mut pair.client.node) {
+            Ok(output) => output,
+            Err(error) => panic!("tick at {now}: {error:?}"),
+        };
+        reports += connect_reports(&ticked.events);
+    }
+    let cap = (2 * PROPAGATION_PATH_TIMEOUT_MS / crate::router::PATH_REQUEST_WAIT_MS + 2) as usize;
+    assert!(
+        reports <= cap,
+        "{reports} Connect reports for one wait ticked every millisecond, cap {cap}"
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the wait ends in NoPath"
+    );
+}

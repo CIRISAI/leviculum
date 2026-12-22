@@ -40,20 +40,23 @@
 //!   what [`is_attempt`] counts per row: a core `LinkRefused` for the connect
 //!   rows, a fed row event for the link rows. No counter in the router is
 //!   read or added. The reports are the product's `PropagationError` events
-//!   ([`is_error_report_for_stage`], since order 1b); the connect rows send
-//!   none yet, so for them (v) checks only that the attempts end;
+//!   ([`is_error_report_for_stage`], since order 1b); since order 2631 the
+//!   connect rows send them too, at most one per path-request wait of a
+//!   refused dial;
 //! - (vi) the router does not keep the host's timer at its floor: the
 //!   window takes at most [`FLOOR_WAKE_LIMIT`] (8) floor wakes, and it ends
 //!   within [`MAX_WINDOW_TICKS`]; reaching the cap fails (vi) on its own
 //!   (`tick_cap`). A floor wake is a step of the window whose wake, the
 //!   merged deadline of the core and the router, is at or before the clock,
-//!   so the driver clamps it to its 1 ms floor ([`WindowClock`]). One floor
-//!   wake per input is the router's designed "tick me at once":
-//!   `next_job_ms` is 0 until the first `tick` and is pulled to now by
-//!   `enqueue` (`leviculum-lxmf/src/router.rs`, "A host driven by the
-//!   returned `next_deadline_ms` comes back at once"), and a `tick` that
-//!   returns `Err` before it advances `next_job_ms` leaves it there for the
-//!   outputs that follow. Measured on 2026-12-21 with this window: 1 floor
+//!   so the driver clamps it to its 1 ms floor ([`WindowClock`]). Measured
+//!   at this head: the link rows take one floor wake per input, the
+//!   router's designed "tick me at once" (`next_job_ms` is 0 until the
+//!   first `tick` and is pulled to now by `enqueue`,
+//!   `leviculum-lxmf/src/router.rs`, "A host driven by the returned
+//!   `next_deadline_ms` comes back at once"); the connect rows take none,
+//!   because since order 2631 a tick whose dial the link cap refuses
+//!   returns `Ok`, so no `tick` returns `Err` before `next_job_ms`
+//!   advances. Measured on 2026-12-21 with this window: 1 floor
 //!   wake in every row at d58dd75e5; 2 in the connect rows at c03955b35
 //!   (the Err-then-event double, audit 2618 finding 2), which (vi) holds;
 //!   7001 in the connect rows at 669fa23b0, where a past deadline under a
@@ -320,7 +323,7 @@ fn rows() -> Vec<Row> {
     vec![
         Row {
             id: "connect-after-announce",
-            site: "PC:1000",
+            site: "PC:1005",
             entry: PropagationClientState::PathRequested,
             stage: Stage::Connect,
             drive: Drive::AnnounceAtLinkCap,
@@ -330,7 +333,7 @@ fn rows() -> Vec<Row> {
         },
         Row {
             id: "connect-after-path-found",
-            site: "PC:1008",
+            site: "PC:1013",
             entry: PropagationClientState::PathRequested,
             stage: Stage::Connect,
             drive: Drive::AnnounceAtLinkCap,
@@ -812,7 +815,8 @@ fn tick_lasting_fault(pair: &mut MailboxPair, row: &Row, probe: &mut Probe, tick
         }
         // A dial the core refuses leaves its `LinkRefused` in the core, not
         // in the output of the call that dialled (PC:679-681 maps the refusal
-        // to an `Err`, and `router.tick` returns that `Err`). The core is
+        // to an `Err`; since order 2631 `router.tick` books it as a `Connect`
+        // report and returns `Ok`). The core is
         // drained again at the same clock value, after `router.tick` and
         // after each round of fed events, until it holds no event, so every
         // refused dial is booked in the tick that made it.
@@ -1938,8 +1942,11 @@ fn lv1412_oracle_window_clock_stops_at_the_cap() {
 
 /// The tick cap as it runs inside the window, not on a hand-built probe: a
 /// faulted connect row whose window is cut by a cap below its tick count
-/// ends with `tick_cap` set, and the cap adds (vi), and only (vi), to what
-/// the row fails with the full window.
+/// ends with `tick_cap` set. The cap adds (vi); it adds (iii) exactly when
+/// the full window does not fail (iii) and the cut window does not reach an
+/// end state (a cut that stops before the path deadline leaves the wait in
+/// `PathRequested`, which (iii) counts as stuck); it adds nothing else; and
+/// the full window's failures are a subset of the cut's.
 #[test]
 fn lv1412_oracle_a_window_cut_by_a_small_cap_fails_property_six() {
     const SMALL_CAP: usize = 5;
@@ -1955,33 +1962,47 @@ fn lv1412_oracle_a_window_cut_by_a_small_cap_fails_property_six() {
     let full_fails = failing(&row, &full, &pair.message_id, None);
     let cut_fails = failing(&row, &cut, &cut_pair.message_id, None);
     assert!(!full_fails.contains(&Property::Six));
+    let mut added = BTreeSet::from([Property::Six]);
+    if !full_fails.contains(&Property::Three) && !cut.end_state.is_some_and(is_end_state) {
+        added.insert(Property::Three);
+    }
     assert_eq!(
         cut_fails
             .difference(&full_fails)
             .copied()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([Property::Six]),
-        "the cap adds only (vi): full={full_fails:?} cut={cut_fails:?}"
+        added,
+        "the cap adds (vi), and (iii) only for a cut that ends no wait: \
+         full={full_fails:?} cut={cut_fails:?} cut end state={:?}",
+        cut.end_state
     );
     assert!(full_fails.is_subset(&cut_fails));
 }
 
-/// The window's wiring, pinned by its measured counts: every row's window
-/// at this head takes [`PINNED_WINDOW_TICKS`] ticks with
-/// [`PINNED_FLOOR_WAKES`] floor wake and no tick cap. The counts move when
-/// a merge of a core deadline into the wake is dropped, or when the probe
-/// stops taking the clock's floor wakes; the register alone sees neither,
-/// since every row holds (vi) either way.
-const PINNED_WINDOW_TICKS: usize = 29;
-const PINNED_FLOOR_WAKES: usize = 1;
+/// The window's wiring, pinned by its measured counts per row at this head:
+/// the two connect rows take [`PINNED_CONNECT_WINDOW`], 28 ticks with no
+/// floor wake and no tick cap, because since order 2631 a tick whose dial
+/// the link cap refuses returns `Ok`, so `next_job_ms` advances before the
+/// output reaches the host; every other row takes [`PINNED_LINK_WINDOW`],
+/// 29 ticks with the one floor wake per input that is the router's designed
+/// "tick me at once". The counts move when a merge of a core deadline into
+/// the wake is dropped, or when the probe stops taking the clock's floor
+/// wakes; the register alone sees neither, since every row holds (vi)
+/// either way.
+const PINNED_CONNECT_WINDOW: (usize, usize, bool) = (28, 0, false);
+const PINNED_LINK_WINDOW: (usize, usize, bool) = (29, 1, false);
 
 #[test]
 fn lv1412_oracle_rows_take_the_measured_window() {
     let probes = probe_all();
     for (row, probe, _) in &probes {
+        let pinned = match row.id {
+            "connect-after-announce" | "connect-after-path-found" => PINNED_CONNECT_WINDOW,
+            _ => PINNED_LINK_WINDOW,
+        };
         assert_eq!(
             (probe.ticks, probe.floor_wakes, probe.tick_cap),
-            (PINNED_WINDOW_TICKS, PINNED_FLOOR_WAKES, false),
+            pinned,
             "row {}: (ticks, floor_wakes, tick_cap) of the window\nprobes:\n{}",
             row.id,
             describe(&probes),

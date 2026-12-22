@@ -150,6 +150,10 @@ struct MailboxSync {
     /// When the path request is repeated if no path has turned up. Read only
     /// in [`PropagationClientState::PathRequested`], which sets it.
     next_path_request_ms: Option<u64>,
+    /// The earliest time a dial for this wait may be repeated after the link
+    /// cap refused one (order 2631). `None` while no dial of this wait was
+    /// refused yet.
+    next_dial_ms: Option<u64>,
     /// Path requests this drain has sent.
     path_requests: u32,
     /// When the first of them went out; `None` if the drain needed none.
@@ -173,6 +177,7 @@ impl Default for MailboxSync {
             duplicates: 0,
             path_deadline_ms: None,
             next_path_request_ms: None,
+            next_dial_ms: None,
             path_requests: 0,
             path_started_ms: None,
             path_ended_ms: None,
@@ -973,6 +978,63 @@ impl PropagationRuntime {
             .push(RouterEvent::PropagationSyncState(self.sync_status()));
     }
 
+    /// End the path wait into `LinkEstablishing` only when the transport
+    /// holds a pending or active link to `destination`; returns whether it
+    /// entered. Entering without a link held would strand the client: no
+    /// `LinkClosed` ever comes for a link that was never started (audit
+    /// 2613, finding 1), so a refused dial leaves the wait as it is.
+    fn enter_link_establishing_if_linked(
+        &mut self,
+        now_ms: u64,
+        destination: &DestinationHash,
+        output: &mut RouterOutput,
+    ) -> bool {
+        if !self.transport.has_link_to(destination) {
+            return false;
+        }
+        self.client.path_deadline_ms = None;
+        self.client.path_ended_ms = Some(now_ms);
+        self.set_state(PropagationClientState::LinkEstablishing, output);
+        true
+    }
+
+    /// Dial the node for the round: `ensure_link`, its core output merged on
+    /// `Ok`. A refusal (the link cap) does not leave this call as an `Err`:
+    /// it is pushed as one [`RouterEvent::PropagationError`] with
+    /// [`PropagationStage::Connect`], and the next dial and path-request
+    /// repeat of this wait are both moved to now plus
+    /// [`PATH_REQUEST_WAIT_MS`](super::PATH_REQUEST_WAIT_MS), so the wait
+    /// redials and reports at most once per path-request wait (order 2631,
+    /// audit 2615). The state follows the link actually held
+    /// ([`Self::enter_link_establishing_if_linked`]).
+    fn dial_for_round<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        destination: DestinationHash,
+        output: &mut RouterOutput,
+    ) where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        match self.transport.ensure_link(node, destination) {
+            Ok(ensured) => output.core.merge(ensured.core),
+            Err(error) => {
+                let now_ms = node.now_ms();
+                if self.client.next_dial_ms.is_none_or(|due| now_ms >= due) {
+                    output.events.push(RouterEvent::PropagationError {
+                        stage: PropagationStage::Connect,
+                        error: error.into(),
+                    });
+                    let again = now_ms.saturating_add(super::PATH_REQUEST_WAIT_MS);
+                    self.client.next_dial_ms = Some(again);
+                    self.client.next_path_request_ms = Some(again);
+                }
+            }
+        }
+        self.enter_link_establishing_if_linked(node.now_ms(), &destination, output);
+    }
+
     /// Advances the path wait without blocking an executor or event loop.
     pub(super) fn tick_client<R, C, S>(
         &mut self,
@@ -991,13 +1053,16 @@ impl PropagationRuntime {
             self.set_state(PropagationClientState::Failed, &mut output);
             return Ok(output);
         };
-        if PropagationTransport::can_connect(node, &destination) {
-            self.client.path_deadline_ms = None;
-            self.client.path_ended_ms = Some(node.now_ms());
-            self.set_state(PropagationClientState::LinkEstablishing, &mut output);
-            output
-                .core
-                .merge(self.transport.ensure_link(node, destination)?.core);
+        if PropagationTransport::can_connect(node, &destination)
+            && self
+                .client
+                .next_dial_ms
+                .is_none_or(|due| node.now_ms() >= due)
+        {
+            self.dial_for_round(node, destination, &mut output);
+            if self.client.state == PropagationClientState::PathRequested {
+                output.core.next_deadline_ms = self.next_deadline();
+            }
         } else if self
             .client
             .path_deadline_ms
@@ -1423,13 +1488,14 @@ impl PropagationRuntime {
         if self.client.state != PropagationClientState::PathRequested {
             return None;
         }
-        match (
+        [
             self.client.path_deadline_ms,
             self.client.next_path_request_ms,
-        ) {
-            (Some(deadline), Some(repeat)) => Some(deadline.min(repeat)),
-            (deadline, repeat) => deadline.or(repeat),
-        }
+            self.client.next_dial_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
