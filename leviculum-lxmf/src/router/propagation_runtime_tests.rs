@@ -2515,6 +2515,15 @@ fn pn_fleet(count: usize) -> PnFleet {
 fn capped_mailbox_client_with(
     caps: leviculum_core::memory_storage::TableCaps,
 ) -> (ClientHarness, Rc<Cell<u64>>) {
+    capped_mailbox_client_on(caps, NodeCoreBuilder::new())
+}
+
+/// [`capped_mailbox_client_with`] on a node built from `builder` (audit
+/// 2632: a small identity table and a link cap in one client).
+fn capped_mailbox_client_on(
+    caps: leviculum_core::memory_storage::TableCaps,
+    builder: NodeCoreBuilder,
+) -> (ClientHarness, Rc<Cell<u64>>) {
     let client_identity = identity(1);
     let client_identity_hash = *client_identity.hash();
     let delivery =
@@ -2522,7 +2531,7 @@ fn capped_mailbox_client_with(
     let propagation = PropagationTransport::destination(identity_copy(&client_identity))
         .expect("propagation client");
     let clock = Rc::new(Cell::new(1_000));
-    let mut client_node = NodeCoreBuilder::new().build(
+    let mut client_node = builder.build(
         OsRng,
         TestClock(Rc::clone(&clock)),
         MemoryStorage::with_caps(caps),
@@ -5727,8 +5736,18 @@ type FedAnnounce = Vec<(NodeEvent, Result<RouterOutput, RouterError>)>;
 /// call returned ([`FedAnnounce`]), and the path deadline that
 /// `request_messages_from_propagation_node` set before the announce.
 fn hear_node_announce_on(builder: NodeCoreBuilder) -> (MailboxPair, FedAnnounce, Option<u64>) {
-    let mut pair = mailbox_pair();
     let (client, clock) = mailbox_client_on(PropagationClientConfig::default(), builder);
+    hear_node_announce_for(client, clock)
+}
+
+/// [`hear_node_announce_on`] with a prebuilt client (audit 2632: the
+/// identity-eviction test needs capped storage and a link cap together,
+/// which no builder alone provides).
+fn hear_node_announce_for(
+    client: ClientHarness,
+    clock: Rc<Cell<u64>>,
+) -> (MailboxPair, FedAnnounce, Option<u64>) {
+    let mut pair = mailbox_pair();
     pair.client = client;
     pair.client_clock = clock;
     let selected = pair
@@ -5920,5 +5939,511 @@ fn lv1412_a_capped_wait_ticked_every_millisecond_reports_once_per_wait() {
         pair.client.router.propagation_client_state(),
         Some(PropagationClientState::NoPath),
         "the wait ends in NoPath"
+    );
+}
+
+/// Audit 2632 finding 1: a dial is refused at the link cap, then the path is
+/// lost. Every later tick of the wait asks the host back strictly after now;
+/// at dc351ec66 the stale `next_dial_ms` fed `next_deadline` and the answer
+/// was `now` itself from the dial time to the path deadline.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_capped_wait_that_loses_its_path_never_asks_back_in_the_past() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is lost now"
+    );
+    let mut checked = 0usize;
+    for _ in 0..(2 * PROPAGATION_PATH_TIMEOUT_MS / 250) {
+        pair.client_clock.set(pair.client_clock.get() + 250);
+        let now = pair.client.node.now_ms();
+        let _ = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick of a wait without a path");
+        if pair.client.router.propagation_client_state()
+            != Some(PropagationClientState::PathRequested)
+        {
+            break;
+        }
+        checked += 1;
+        let due = pair.client.router.next_deadline();
+        assert!(
+            due.is_none_or(|due| due > now),
+            "the wait asks the host back at {due:?}, now {now}"
+        );
+    }
+    assert!(checked >= 40, "precondition: the wait lasted ({checked})");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath)
+    );
+}
+
+/// Audit 2632 finding 1 (second auditor): one tick, both deadline surfaces.
+/// After a refused dial and a lost path, a tick one `PATH_REQUEST_WAIT_MS`
+/// later must return a `core.next_deadline_ms` later than now, and
+/// `LxmfRouter::next_deadline()` must agree.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_path_lost_after_a_refused_dial_never_asks_the_host_back_in_the_past() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let start = pair.client.node.now_ms();
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("first tick");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the tick dial was refused"
+    );
+    assert!(
+        first.core.next_deadline_ms.is_some_and(|due| due > start),
+        "control: with the path present the deadline is in the future"
+    );
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is now lost"
+    );
+
+    let now = start + crate::router::PATH_REQUEST_WAIT_MS;
+    pair.client_clock.set(now);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick without a path");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: the wait still runs"
+    );
+    assert!(
+        ticked.core.next_deadline_ms.is_some_and(|due| due > now),
+        "the tick asks the host back at {:?}, now {now}",
+        ticked.core.next_deadline_ms
+    );
+    assert!(
+        pair.client
+            .router
+            .next_deadline()
+            .is_some_and(|due| due > now),
+        "router.next_deadline() is {:?}, now {now}",
+        pair.client.router.next_deadline()
+    );
+}
+
+/// Audit 2632 finding 1, the host's cost: a host that wakes when the router
+/// asks (the returned `core.next_deadline_ms`, stepped as the std driver
+/// does, clamped to 1..=1000 ms) ticks a capped wait whose path is lost a
+/// bounded number of times. At dc351ec66 one wait cost 7007 wakes.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_host_following_the_deadline_does_not_spin_after_the_path_is_lost() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is lost now"
+    );
+    let mut wake = first.core.next_deadline_ms;
+    let mut ticks = 0usize;
+    while pair.client.router.propagation_client_state()
+        == Some(PropagationClientState::PathRequested)
+        && ticks < 20_000
+    {
+        let now = pair.client.node.now_ms();
+        let step = wake.map_or(1_000, |due| due.saturating_sub(now).clamp(1, 1_000));
+        pair.client_clock.set(now + step);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick of a wait without a path");
+        wake = ticked.core.next_deadline_ms;
+        ticks += 1;
+    }
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the wait ends in NoPath"
+    );
+    assert!(
+        ticks <= 100,
+        "{ticks} host wakes for one wait without a path"
+    );
+}
+
+/// Audit 2632 finding 2: the first tick dial of a wait is refused exactly at
+/// the path deadline. The wait ends in `NoPath` in that same tick and the
+/// router does not ask the host back at or before now; at dc351ec66 it stayed
+/// in `PathRequested` and asked back at the elapsed deadline itself.
+/// Helpers: hear_node_announce_on (this file).
+#[test]
+fn audit2632_a_dial_refused_at_the_path_deadline_ends_the_wait() {
+    let (mut pair, _, deadline) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let deadline = deadline.expect("precondition: the wait has a deadline");
+    pair.client_clock.set(deadline);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick at the path deadline");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the refused dial at the deadline ends the wait in the same tick"
+    );
+    let due = pair.client.router.next_deadline();
+    assert!(
+        due.is_none_or(|due| due > deadline),
+        "the router asks the host back at {due:?}, now {deadline}"
+    );
+    assert!(
+        ticked
+            .core
+            .next_deadline_ms
+            .is_none_or(|due| due > deadline),
+        "the tick asks the host back at {:?}, now {deadline}",
+        ticked.core.next_deadline_ms
+    );
+}
+
+/// Audit 2632 finding 2 (second auditor): refused dials at the start and one
+/// interval in put the next dial on the path deadline itself
+/// (`PROPAGATION_PATH_TIMEOUT_MS` is exactly two intervals). The third tick,
+/// at the deadline, ends the wait in `NoPath` instead of leaving it in
+/// `PathRequested` with an expired deadline, as dc351ec66 did.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_redial_refused_at_the_path_deadline_ends_the_wait() {
+    let (mut pair, _, deadline) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let deadline = deadline.expect("precondition: the wait has a deadline");
+    let start = pair.client.node.now_ms();
+    assert_eq!(
+        deadline,
+        start + 2 * crate::router::PATH_REQUEST_WAIT_MS,
+        "precondition: the second redial falls on the path deadline"
+    );
+    for now in [start, start + crate::router::PATH_REQUEST_WAIT_MS] {
+        pair.client_clock.set(now);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick before the deadline");
+        assert_eq!(
+            connect_reports(&ticked.events),
+            1,
+            "precondition: a refused dial at {now}"
+        );
+    }
+    pair.client_clock.set(deadline);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick at the deadline");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the wait ends at its deadline; the tick asked back at {:?}, now {deadline}",
+        ticked.core.next_deadline_ms
+    );
+}
+
+/// Audit 2632 finding 3: a refused wait dials and reports again when one
+/// `PATH_REQUEST_WAIT_MS` has passed, and not 1 ms earlier. Declared as
+/// pinning behaviour that already holds at dc351ec66.
+/// Helpers: hear_node_announce_on, connect_reports, refused_dials (this
+/// file).
+#[test]
+fn audit2632_a_capped_wait_dials_again_after_one_interval() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let start = pair.client.node.now_ms();
+    // Drain the refusal of the announce-time dial.
+    let _ = pair.client.node.handle_timeout();
+    let wait = crate::router::PATH_REQUEST_WAIT_MS;
+    for (at, expected) in [(start, 1), (start + wait - 1, 0), (start + wait, 1)] {
+        pair.client_clock.set(at);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("a refused dial is no Err");
+        let drained = pair.client.node.handle_timeout();
+        assert_eq!(
+            refused_dials(&drained.events, &node),
+            expected,
+            "dials at {at}, start {start}"
+        );
+        assert_eq!(
+            connect_reports(&ticked.events),
+            expected,
+            "Connect reports at {at}, start {start}"
+        );
+    }
+}
+
+/// Audit 2632, the other direction of the deadline rule: dropping a dial
+/// throttle that passed while the path was gone must not delay the dial once
+/// the path is back. The next tick after the returning announce dials at
+/// once. Holds at dc351ec66 (there the passed `next_dial_ms` also allowed
+/// the dial) and must survive the fix.
+/// Helpers: hear_node_announce_on, connect_reports, refused_dials (this
+/// file).
+#[test]
+fn audit2632_a_path_back_after_the_dial_time_lets_the_next_tick_dial() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+    let _ = pair.client.node.handle_timeout();
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is lost now"
+    );
+
+    // One tick past the dial time without a path, then the path returns:
+    // the announce reaches the node, not the router, so only the next tick
+    // can dial.
+    pair.client_clock
+        .set(pair.client.node.now_ms() + crate::router::PATH_REQUEST_WAIT_MS + 250);
+    let _ = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick of a wait without a path");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: the wait still runs"
+    );
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("second announce");
+    for packet in take_packets(announce.actions) {
+        let _ = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: the path is back"
+    );
+
+    pair.client_clock.set(pair.client.node.now_ms() + 250);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick with the path back");
+    let drained = pair.client.node.handle_timeout();
+    assert_eq!(
+        refused_dials(&drained.events, &node),
+        1,
+        "the next tick dials at once: {:?}",
+        drained.events
+    );
+    assert_eq!(
+        connect_reports(&ticked.events),
+        1,
+        "the dial is reported: {:?}",
+        ticked.events
+    );
+}
+
+/// Audit 2632 (second auditor): the other way to lose `can_connect` — the
+/// node's identity is evicted while its path stays. Every tick that leaves
+/// the client in `PathRequested` returns a deadline later than now, on both
+/// surfaces, and the wait still ends in `NoPath`.
+/// Helpers: hear_node_announce_for, capped_mailbox_client_on,
+/// connect_reports, pn_fleet (this file).
+#[test]
+fn audit2632_an_evicted_identity_after_a_refused_dial_never_asks_back_in_the_past() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (client, clock) = capped_mailbox_client_on(
+        TableCaps {
+            identity_cap: 2,
+            ..TableCaps::desktop()
+        },
+        NodeCoreBuilder::new().max_links(Some(0)),
+    );
+    let (mut pair, _, _) = hear_node_announce_for(client, clock);
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+
+    // Two more announced identities evict the node's from the capped table;
+    // they reach the node only, so the router's wait is untouched.
+    let mut fleet = pn_fleet(3);
+    for index in 1..3 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        for packet in take_packets(announce.actions) {
+            let _ = pair.client.node.handle_packet(InterfaceId(0), &packet);
+        }
+    }
+    assert!(
+        pair.client.node.has_path(&node),
+        "precondition: the path stays"
+    );
+    assert!(
+        pair.client
+            .node
+            .storage()
+            .get_identity(node.as_bytes())
+            .is_none(),
+        "precondition: the identity is evicted"
+    );
+
+    let mut checked = 0usize;
+    for _ in 0..(2 * PROPAGATION_PATH_TIMEOUT_MS / 250) {
+        pair.client_clock.set(pair.client_clock.get() + 250);
+        let now = pair.client.node.now_ms();
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick of a wait without the identity");
+        if pair.client.router.propagation_client_state()
+            != Some(PropagationClientState::PathRequested)
+        {
+            break;
+        }
+        checked += 1;
+        assert!(
+            ticked.core.next_deadline_ms.is_some_and(|due| due > now),
+            "the tick asks the host back at {:?}, now {now}",
+            ticked.core.next_deadline_ms
+        );
+        assert!(
+            pair.client
+                .router
+                .next_deadline()
+                .is_some_and(|due| due > now),
+            "router.next_deadline() is {:?}, now {now}",
+            pair.client.router.next_deadline()
+        );
+    }
+    assert!(checked >= 40, "precondition: the wait lasted ({checked})");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath)
+    );
+}
+
+/// Audit 2632 (second auditor, the surviving mutant on the state check in
+/// `tick_client`'s dial branch): a
+/// successful tick dial keeps the core deadline `ensure_link` merged in the
+/// tick's output. `tick_client` overwrites the output deadline only while
+/// the client stays in `PathRequested`; a dial that moves it to
+/// `LinkEstablishing` leaves the merged handshake deadline alone. Pins
+/// behaviour that already holds at dc351ec66.
+/// Helpers: mailbox_pair, propagation_announce, take_packets (this file).
+#[test]
+fn audit2632_a_successful_tick_dial_keeps_the_core_deadline_from_ensure_link() {
+    let mut pair = mailbox_pair();
+    let node = pair.server.propagation_destination;
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(&mut pair.client.node, Some(node))
+        .expect("select propagation node");
+    let _ = pair.client.absorb_router(selected);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let _ = pair.client.absorb_router(requested);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: no path to the node yet"
+    );
+    // The announce reaches the node, not the router: path and identity are
+    // known, no link exists, and only the next tick dials.
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    for packet in take_packets(announce.actions) {
+        let _ = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: path and identity known"
+    );
+
+    let ticked = pair
+        .client
+        .router
+        .propagation
+        .as_mut()
+        .expect("propagation runtime")
+        .tick_client(&mut pair.client.node)
+        .expect("tick dial");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::LinkEstablishing),
+        "precondition: the tick dial succeeded"
+    );
+    assert!(
+        ticked.core.next_deadline_ms.is_some(),
+        "the dial's merged core deadline was dropped from the tick's output"
     );
 }

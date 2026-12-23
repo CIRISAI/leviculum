@@ -150,9 +150,12 @@ struct MailboxSync {
     /// When the path request is repeated if no path has turned up. Read only
     /// in [`PropagationClientState::PathRequested`], which sets it.
     next_path_request_ms: Option<u64>,
-    /// The earliest time a dial for this wait may be repeated after the link
-    /// cap refused one (order 2631). `None` while no dial of this wait was
-    /// refused yet.
+    /// The earliest time a dial for this wait may be repeated, set only by a
+    /// tick dial the link cap refused (order 2631); a dial refused in
+    /// `handle_event` leaves it alone. A value that has passed while no link
+    /// can be built is dropped by the tick (audit 2632): a stale throttle
+    /// throttles nothing, must not feed the deadline, and a path that
+    /// returns is dialled at once.
     next_dial_ms: Option<u64>,
     /// Path requests this drain has sent.
     path_requests: u32,
@@ -1035,6 +1038,25 @@ impl PropagationRuntime {
         self.enter_link_establishing_if_linked(node.now_ms(), &destination, output);
     }
 
+    /// End the path wait in [`PropagationClientState::NoPath`]: its deadline
+    /// passed without a usable link, by the clock alone or through a dial
+    /// the link cap refused at or after it (audit 2632).
+    fn end_wait_no_path<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        destination: DestinationHash,
+        output: &mut RouterOutput,
+    ) where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        self.client.path_deadline_ms = None;
+        self.client.path_ended_ms = Some(node.now_ms());
+        output.core.merge(self.transport.cancel(node, destination));
+        self.set_state(PropagationClientState::NoPath, output);
+    }
+
     /// Advances the path wait without blocking an executor or event loop.
     pub(super) fn tick_client<R, C, S>(
         &mut self,
@@ -1053,30 +1075,44 @@ impl PropagationRuntime {
             self.set_state(PropagationClientState::Failed, &mut output);
             return Ok(output);
         };
+        let now_ms = node.now_ms();
         if PropagationTransport::can_connect(node, &destination)
-            && self
-                .client
-                .next_dial_ms
-                .is_none_or(|due| node.now_ms() >= due)
+            && self.client.next_dial_ms.is_none_or(|due| now_ms >= due)
         {
             self.dial_for_round(node, destination, &mut output);
             if self.client.state == PropagationClientState::PathRequested {
-                output.core.next_deadline_ms = self.next_deadline();
+                // The dial was refused. At or past the path deadline the
+                // wait ends now: left in `PathRequested`, its expired
+                // deadline would ask the host straight back (audit 2632).
+                if self
+                    .client
+                    .path_deadline_ms
+                    .is_some_and(|deadline| now_ms >= deadline)
+                {
+                    self.end_wait_no_path(node, destination, &mut output);
+                } else {
+                    output.core.next_deadline_ms = self.next_deadline();
+                }
             }
         } else if self
             .client
             .path_deadline_ms
-            .is_some_and(|deadline| node.now_ms() >= deadline)
+            .is_some_and(|deadline| now_ms >= deadline)
         {
-            self.client.path_deadline_ms = None;
-            self.client.path_ended_ms = Some(node.now_ms());
-            output.core.merge(self.transport.cancel(node, destination));
-            self.set_state(PropagationClientState::NoPath, &mut output);
+            self.end_wait_no_path(node, destination, &mut output);
         } else {
+            // No link can be built now, or the dial is throttled. A dial
+            // throttle that has passed throttles nothing: drop it, so it
+            // cannot feed the deadline while the path or identity is gone,
+            // and a path that returns is dialled on the next tick at once
+            // (audit 2632).
+            if self.client.next_dial_ms.is_some_and(|due| now_ms >= due) {
+                self.client.next_dial_ms = None;
+            }
             if self
                 .client
                 .next_path_request_ms
-                .is_some_and(|due| node.now_ms() >= due)
+                .is_some_and(|due| now_ms >= due)
             {
                 // Unthrottled: the core's per-destination interval (20 s) is
                 // longer than this whole window, so the plain call would drop
