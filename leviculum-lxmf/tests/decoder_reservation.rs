@@ -1,22 +1,32 @@
 //! Bound decoder reservations by the input length (LV-1647).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
-use leviculum_lxmf::constants::FIELD_FILE_ATTACHMENTS;
-use leviculum_lxmf::{msgpack, DeliveryMethod, Field, FileAttachment, Message, MessageAttachments};
+use leviculum_lxmf::constants::{FIELD_FILE_ATTACHMENTS, LXMF_OVERHEAD};
+use leviculum_lxmf::{
+    msgpack, DeliveryMethod, Field, FileAttachment, Message, MessageAttachments, MessageGetRequest,
+    MessageListResponse, OfferResponse, PeerOffer, PeerSyncEnvelope, PropagationNodeAnnounce,
+    TransientId,
+};
 
 struct Counting;
 
-static ARMED: AtomicBool = AtomicBool::new(false);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
+// Per thread, so that tests running in parallel do not count each
+// other's allocations.
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: every call is handed to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ARMED.load(Ordering::SeqCst) {
-            LARGEST.fetch_max(layout.size(), Ordering::SeqCst);
-        }
+        let _ = ARMED.try_with(|armed| {
+            if armed.get() {
+                let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
+            }
+        });
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -28,11 +38,11 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 fn largest_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    LARGEST.store(0, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
+    LARGEST.with(|largest| largest.set(0));
+    ARMED.with(|armed| armed.set(true));
     let value = f();
-    ARMED.store(false, Ordering::SeqCst);
-    (value, LARGEST.load(Ordering::SeqCst))
+    ARMED.with(|armed| armed.set(false));
+    (value, LARGEST.with(Cell::get))
 }
 
 const TAIL: usize = 4096;
@@ -80,4 +90,162 @@ fn reservation_is_bounded_by_the_input_measured() {
     assert!(refused);
     let bound = TAIL / 2 * std::mem::size_of::<FileAttachment>();
     assert!(largest <= bound, "files: {largest} over {bound}");
+}
+
+/// Bound decoder reservations by the input length (LV-1647):
+/// `MAX_INCOMING_RESOURCE_BYTES` (`leviculum-nrf/heap-budget/src/lib.rs`).
+const BUDGET: usize = 8192;
+
+/// Bound decoder reservations by the input length (LV-1647).
+fn largest_count(prefix: &[u8], marker: u8) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    let count = BUDGET - out.len() - 5;
+    out.push(marker);
+    out.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+    out.resize(BUDGET, 0xc1);
+    out
+}
+
+fn assert_within_budget(name: &str, decode: impl FnOnce() -> bool) {
+    let (refused, largest) = largest_during(decode);
+    eprintln!("{name}: refused={refused} largest allocation {largest} bytes");
+    assert!(largest <= BUDGET, "{name}: {largest} bytes over {BUDGET}");
+}
+
+fn assert_near_budget(name: &str, encoded: &[u8]) {
+    eprintln!("{name}: legitimate input {} bytes", encoded.len());
+    assert!(encoded.len() <= BUDGET && encoded.len() > BUDGET - 256);
+}
+
+fn decode_legitimate<T>(name: &str, decode: impl FnOnce() -> T) -> T {
+    let (decoded, largest) = largest_during(decode);
+    eprintln!("{name}: legitimate decode, largest allocation {largest} bytes");
+    assert!(largest <= BUDGET, "{name}: {largest} bytes over {BUDGET}");
+    decoded
+}
+
+fn ids(count: usize) -> Vec<TransientId> {
+    (0..count).map(|i| [i as u8; 32]).collect()
+}
+
+fn messages(count: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|i| vec![i as u8; LXMF_OVERHEAD]).collect()
+}
+
+const PEERING_KEY: [u8; 34] = {
+    let mut key = [0u8; 34];
+    key[0] = 0xc4;
+    key[1] = 0x20;
+    key
+};
+
+#[test]
+fn peer_offer_decode_stays_within_the_budget() {
+    let offer = PeerOffer {
+        peering_key: [7; 32],
+        transient_ids: ids(239),
+    };
+    let encoded = offer.encode();
+    assert_near_budget("peer offer", &encoded);
+    let decoded = decode_legitimate("PeerOffer", || PeerOffer::decode(&encoded));
+    assert_eq!(decoded.unwrap(), offer);
+
+    let mut prefix = vec![0x92];
+    prefix.extend_from_slice(&PEERING_KEY);
+    let worst = largest_count(&prefix, 0xdd);
+    assert_within_budget("peer offer", || PeerOffer::decode(&worst).is_err());
+}
+
+#[test]
+fn offer_response_decode_stays_within_the_budget() {
+    let response = OfferResponse::Wanted(ids(240));
+    let encoded = response.encode();
+    assert_near_budget("offer response", &encoded);
+    let decoded = decode_legitimate("OfferResponse", || OfferResponse::decode(&encoded));
+    assert_eq!(decoded.unwrap(), response);
+
+    let worst = largest_count(&[], 0xdd);
+    assert_within_budget("offer response", || OfferResponse::decode(&worst).is_err());
+}
+
+#[test]
+fn peer_sync_envelope_decode_stays_within_the_budget() {
+    let envelope = PeerSyncEnvelope {
+        timestamp: 1_700_000_000.0,
+        messages: messages(71),
+    };
+    let encoded = envelope.encode();
+    assert_near_budget("peer sync envelope", &encoded);
+    let decoded = decode_legitimate("PeerSyncEnvelope", || PeerSyncEnvelope::decode(&encoded));
+    assert_eq!(decoded.unwrap(), envelope);
+
+    let mut prefix = vec![0x92, 0xcb];
+    prefix.extend_from_slice(&1_700_000_000f64.to_be_bytes());
+    let worst = largest_count(&prefix, 0xdd);
+    assert_within_budget("peer sync envelope", || {
+        PeerSyncEnvelope::decode(&worst).is_err()
+    });
+}
+
+#[test]
+fn propagation_node_announce_decode_stays_within_the_budget() {
+    let mut name = Vec::new();
+    msgpack::bin(&mut name, &[b'n'; 8000]);
+    let announce = PropagationNodeAnnounce {
+        legacy_support: false,
+        timebase: 1_700_000_000,
+        enabled: true,
+        transfer_limit_kb: 256,
+        sync_limit_kb: 10240,
+        stamp_cost: 16,
+        stamp_cost_flexibility: 3,
+        peering_cost: 18,
+        metadata: vec![(1, name)],
+    };
+    let encoded = announce.encode().unwrap();
+    assert_near_budget("propagation node announce", &encoded);
+    let decoded = decode_legitimate("PropagationNodeAnnounce", || {
+        PropagationNodeAnnounce::decode(&encoded)
+    });
+    assert_eq!(decoded.unwrap(), announce);
+
+    let prefix = [0x97, 0xc2, 0x00, 0xc2, 0x00, 0x00, 0x93, 0x00, 0x00, 0x00];
+    let worst = largest_count(&prefix, 0xdf);
+    assert_within_budget("propagation node announce", || {
+        PropagationNodeAnnounce::decode(&worst).is_err()
+    });
+}
+
+#[test]
+fn message_get_request_decode_stays_within_the_budget() {
+    let request = MessageGetRequest {
+        wants: Some(ids(120)),
+        haves: Some(ids(120)),
+        transfer_limit_kb: None,
+    };
+    let encoded = request.encode().unwrap();
+    assert_near_budget("message get request", &encoded);
+    let decoded = decode_legitimate("MessageGetRequest", || MessageGetRequest::decode(&encoded));
+    assert_eq!(decoded.unwrap(), request);
+
+    let worst = largest_count(&[0x92], 0xdd);
+    assert_within_budget("message get request", || {
+        MessageGetRequest::decode(&worst).is_err()
+    });
+}
+
+#[test]
+fn message_list_response_decode_stays_within_the_budget() {
+    let response = MessageListResponse::TransientIds(ids(240));
+    let encoded = response.encode().unwrap();
+    assert_near_budget("message list response", &encoded);
+    let decoded = decode_legitimate("MessageListResponse", || {
+        MessageListResponse::decode(&encoded)
+    });
+    assert_eq!(decoded.unwrap(), response);
+
+    let worst = largest_count(&[], 0xdd);
+    assert_within_budget("message list response", || {
+        MessageListResponse::decode(&worst).is_err()
+    });
 }

@@ -597,7 +597,21 @@ impl PropagationNodeAnnounce {
             msgpack::skip(bytes, &mut position)?;
         }
         let metadata_count = msgpack::map_len(bytes, &mut position)?;
-        reserve_guard(bytes, position, metadata_count)?;
+        // Bound decoder reservations by the input length (LV-1647). The
+        // app data travels in one announce, which the reference never
+        // packs over the MTU (`reference/Reticulum/RNS/Packet.py:235-236`,
+        // announced at `reference/LXMF/LXMF/LXMRouter.py:341`).
+        if metadata_count
+            > leviculum_core::constants::MTU / crate::constants::MIN_METADATA_ENTRY_WIRE_SIZE
+        {
+            return Err(PropagationError::InvalidLength);
+        }
+        element_count_guard(
+            bytes,
+            position,
+            metadata_count,
+            crate::constants::MIN_METADATA_ENTRY_WIRE_SIZE,
+        )?;
         let mut metadata = Vec::with_capacity(metadata_count);
         for _ in 0..metadata_count {
             let key = msgpack::read_uint(bytes, &mut position)?;
@@ -653,8 +667,16 @@ fn finish(bytes: &[u8], position: usize) -> Result<(), PropagationError> {
     }
 }
 
-fn reserve_guard(bytes: &[u8], position: usize, count: usize) -> Result<(), PropagationError> {
-    if count > bytes.len().saturating_sub(position) {
+/// Bound decoder reservations by the input length (LV-1647): refuse a
+/// `count` that elements of at least `min_wire_size` bytes each could
+/// not fill from what is left of `bytes`.
+pub(crate) fn element_count_guard(
+    bytes: &[u8],
+    position: usize,
+    count: usize,
+    min_wire_size: usize,
+) -> Result<(), PropagationError> {
+    if count > bytes.len().saturating_sub(position) / min_wire_size {
         Err(PropagationError::InvalidLength)
     } else {
         Ok(())
@@ -679,7 +701,12 @@ fn decode_fixed_bin<const N: usize>(
 
 fn decode_ids(bytes: &[u8], position: &mut usize) -> Result<Vec<TransientId>, PropagationError> {
     let count = msgpack::array_len(bytes, position)?;
-    reserve_guard(bytes, *position, count)?;
+    element_count_guard(
+        bytes,
+        *position,
+        count,
+        crate::constants::MIN_TRANSIENT_ID_WIRE_SIZE,
+    )?;
     let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
         ids.push(decode_fixed_bin::<32>(bytes, position)?);
@@ -719,7 +746,7 @@ fn decode_binary_list(
     position: &mut usize,
 ) -> Result<Vec<Vec<u8>>, PropagationError> {
     let count = msgpack::array_len(bytes, position)?;
-    reserve_guard(bytes, *position, count)?;
+    element_count_guard(bytes, *position, count, 1)?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         values.push(msgpack::read_bin(bytes, position)?.to_vec());

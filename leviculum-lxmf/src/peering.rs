@@ -1488,9 +1488,12 @@ impl PeerOffer {
             .try_into()
             .map_err(|_| PropagationError::InvalidLength)?;
         let count = msgpack::array_len(bytes, &mut position)?;
-        if count > bytes.len().saturating_sub(position) {
-            return Err(PropagationError::InvalidLength);
-        }
+        crate::propagation::element_count_guard(
+            bytes,
+            position,
+            count,
+            crate::constants::MIN_TRANSIENT_ID_WIRE_SIZE,
+        )?;
         let mut transient_ids = Vec::with_capacity(count);
         for _ in 0..count {
             let id: TransientId = msgpack::read_bin(bytes, &mut position)?
@@ -1541,9 +1544,12 @@ impl OfferResponse {
             msgpack::Kind::True => Ok(Self::WantAll),
             msgpack::Kind::Array => {
                 let count = msgpack::array_len(bytes, &mut position)?;
-                if count > bytes.len().saturating_sub(position) {
-                    return Err(PropagationError::InvalidLength);
-                }
+                crate::propagation::element_count_guard(
+                    bytes,
+                    position,
+                    count,
+                    crate::constants::MIN_TRANSIENT_ID_WIRE_SIZE,
+                )?;
                 let mut ids = Vec::with_capacity(count);
                 for _ in 0..count {
                     let id: TransientId = msgpack::read_bin(bytes, &mut position)?
@@ -1593,9 +1599,12 @@ impl PeerSyncEnvelope {
         }
         let timestamp = msgpack::read_number_f64(bytes, &mut position)?;
         let count = msgpack::array_len(bytes, &mut position)?;
-        if count > bytes.len().saturating_sub(position) {
-            return Err(PropagationError::InvalidLength);
-        }
+        crate::propagation::element_count_guard(
+            bytes,
+            position,
+            count,
+            crate::constants::MIN_PROPAGATED_MESSAGE_SIZE,
+        )?;
         let mut messages = Vec::with_capacity(count);
         for _ in 0..count {
             messages.push(msgpack::read_bin(bytes, &mut position)?.to_vec());

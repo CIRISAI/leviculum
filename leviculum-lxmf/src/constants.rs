@@ -94,6 +94,22 @@ pub const REACTION_CONTENT: i64 = 0x01;
 /// A host propagation node's announce field 4 when nothing names one.
 pub const SYNC_LIMIT_KB: u64 = PROPAGATION_LIMIT_KB * 40;
 
+/// Smallest message a propagation node stores, serves or syncs: the
+/// reference drops a shorter one before storing it
+/// (`reference/LXMF/LXMF/LXMRouter.py:2493`), serves stored messages
+/// without their stamp (`:1549`) and syncs them whole
+/// (`reference/LXMF/LXMF/LXMPeer.py:462`); a stored message carries a
+/// stamp (`LXMRouter.py:2512`, `LXStamper.py:86`).
+pub const MIN_PROPAGATED_MESSAGE_SIZE: usize = LXMF_OVERHEAD;
+/// Bytes a transient id takes on the wire: a 32-byte full hash
+/// (`reference/LXMF/LXMF/LXMRouter.py:2494`) behind a two-byte `bin 8`
+/// header.
+pub const MIN_TRANSIENT_ID_WIRE_SIZE: usize = 2 + 32;
+/// Bytes a propagation-node metadata entry takes on the wire at least: a
+/// one-byte integer key and a one-byte value
+/// (`reference/LXMF/LXMF/LXMRouter.py:319-336`).
+pub const MIN_METADATA_ENTRY_WIRE_SIZE: usize = 2;
+
 /// The single-packet size limits are written here as literals; Python
 /// computes them. This module proves the two agree.
 ///
