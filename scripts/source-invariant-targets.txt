@@ -134,6 +134,7 @@ skip  leviculum-heap-lab pools                 # the per-core pools' routing wit
 skip  leviculum-heap-lab rebuild               # the M9 rebuild's largest heap block under TLSF; subject is the code, and over a second
 skip  leviculum-lxmf  announce_name_airtime      # airtime arithmetic; subject is the code
 skip  leviculum-lxmf  control_vectors            # vector corpus; subject is the codec
+skip  leviculum-lxmf  decoder_reservation        # measures the decoders in process; subject is the code
 skip  leviculum-lxmf  delivery_promise           # delivery state machine; subject is the code
 skip  leviculum-lxmf  direct_delivery_attempts   # delivery state machine; subject is the code
 skip  leviculum-lxmf  foreign_payload_encodings  # decodes foreign payloads; subject is the decoder
