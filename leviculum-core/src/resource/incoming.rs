@@ -250,10 +250,14 @@ impl IncomingResource {
         max_size: usize,
         window_policy: WindowPolicy,
     ) -> Result<(Self, Vec<u8>), ResourceError> {
-        // Reject oversized resources before allocating
-        if adv.transfer_size as usize > max_size {
-            return Err(ResourceError::ResourceTooLarge);
-        }
+        // Reject oversized resources before allocating. The comparison runs
+        // on the wire value: on a 32-bit target a narrowing cast would drop
+        // its upper bits before the bound saw them (LV-1647). Every later use
+        // of the size works from `transfer_size`, which is at most `max_size`.
+        let transfer_size = usize::try_from(adv.transfer_size)
+            .ok()
+            .filter(|&size| size <= max_size)
+            .ok_or(ResourceError::ResourceTooLarge)?;
 
         // `d` is the total uncompressed size of the whole transfer, summed
         // over all segments (Resource.py:1282 `self.d = resource.total_size`),
@@ -287,7 +291,7 @@ impl IncomingResource {
         // reference does: `total_parts = ceil(size / sdu)` (Resource.py:187,
         // computed from `adv.t`). Python never reads the advertisement's `n`
         // at all, so a peer cannot size our allocations with it.
-        let num_parts = u32::try_from((adv.transfer_size as usize).div_ceil(sdu))
+        let num_parts = u32::try_from(transfer_size.div_ceil(sdu))
             .map_err(|_| ResourceError::InvalidAdvertisement)?;
 
         // `n` is still read off the wire, but only to reject an advertisement
@@ -783,7 +787,12 @@ impl IncomingResource {
         if self.parts.iter().any(|p| p.is_none()) {
             return Err(ResourceError::HashMismatch);
         }
-        let mut stream = Vec::with_capacity(self.transfer_size as usize);
+        // `from_advertisement` admitted `transfer_size` only after it fit in
+        // `usize` and stayed within `max_size`, so this conversion cannot fail;
+        // it is checked rather than narrowed all the same (LV-1647).
+        let capacity =
+            usize::try_from(self.transfer_size).map_err(|_| ResourceError::ResourceTooLarge)?;
+        let mut stream = Vec::with_capacity(capacity);
         for part in self.parts.iter_mut() {
             if let Some(data) = part.take() {
                 stream.extend_from_slice(&data);
@@ -1864,6 +1873,27 @@ mod tests {
             WindowPolicy::Current,
         );
         assert!(result.is_ok(), "expected Ok, got Err");
+    }
+
+    /// Bound decoder reservations by the input length (LV-1647). The size
+    /// bound must hold on every target width, the 32-bit boards included.
+    #[test]
+    fn advertised_size_is_compared_at_its_wire_width() {
+        let mut adv = make_test_adv(1, vec![0u8; RESOURCE_HASHMAP_LEN]);
+        adv.transfer_size = (1u64 << 32) + 8;
+        let result = IncomingResource::from_advertisement(
+            &adv,
+            431,
+            400,
+            1000,
+            8 * 1024,
+            WindowPolicy::Current,
+        );
+        match result {
+            Err(ResourceError::ResourceTooLarge) => {}
+            Err(e) => panic!("expected ResourceTooLarge, got {e}"),
+            Ok(_) => panic!("expected Err, got Ok"),
+        }
     }
 
     /// Pins the exact receive-window trajectory of the window adaptation
