@@ -378,7 +378,9 @@ pub fn pack_fields(fields: &[Field]) -> Vec<u8> {
 pub fn unpack_fields(packed: &[u8]) -> Option<Vec<Field>> {
     let mut p = 0;
     let count = msgpack::map_len(packed, &mut p).ok()?;
-    let mut fields = Vec::with_capacity(count);
+    // Bound decoder reservations by the input length (LV-1647): an entry
+    // takes at least two input bytes, a key and a value.
+    let mut fields = Vec::with_capacity(count.min(packed.len().saturating_sub(p) / 2));
     for _ in 0..count {
         let key = msgpack::read_int(packed, &mut p).ok()?;
         fields.push((key, msgpack::raw(packed, &mut p).ok()?.to_vec()));
@@ -1291,6 +1293,16 @@ mod tests {
         let packed = pack_fields(&fields);
         assert_eq!(unpack_fields(&packed), Some(fields));
         assert_eq!(unpack_fields(&[0x01]), None);
+    }
+
+    // Bound decoder reservations by the input length (LV-1647).
+    #[test]
+    fn unpack_fields_reservation_is_bounded_by_the_input() {
+        assert_eq!(
+            unpack_fields(&[0x81, 0x01, 0xc0]),
+            Some(vec![(1, vec![0xc0])])
+        );
+        assert_eq!(unpack_fields(&[0xdf, 0xff, 0xff, 0xff, 0xff]), None);
     }
 
     #[test]
