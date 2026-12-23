@@ -296,6 +296,16 @@ impl IncomingResource {
             return Err(ResourceError::InvalidAdvertisement);
         }
 
+        // The part tables below hold one slot per part, so their size
+        // follows the part count, not the transfer size. Bound them by the
+        // caller's `max_size` before either is allocated (LV-1647).
+        let slot_bytes = core::mem::size_of::<Option<Vec<u8>>>()
+            + core::mem::size_of::<Option<[u8; RESOURCE_HASHMAP_LEN]>>();
+        let table_bytes = (num_parts as usize).checked_mul(slot_bytes);
+        if table_bytes.is_none_or(|bytes| bytes > max_size) {
+            return Err(ResourceError::InvalidAdvertisement);
+        }
+
         // Initialize hashmap from advertisement's hashmap_data
         let initial_entries = adv.hashmap_data.len() / RESOURCE_HASHMAP_LEN;
         let mut hashmap = vec![None; num_parts as usize];
@@ -2245,6 +2255,131 @@ mod tests {
             &proof[32..],
             &sha256(&p_input),
             "proof hash must equal full_hash(assembled-with-metadata + h)"
+        );
+    }
+}
+
+/// The largest single allocation `from_advertisement` makes, measured
+/// (LV-1647). A counting allocator for this crate's unit-test binary: it
+/// forwards to System and, on a thread that armed it, remembers the largest
+/// request. The probe is a `const`-initialised thread-local read through
+/// `try_with`, so the other tests of the binary, running beside it, neither
+/// show up in its number nor pay more than one flag read per allocation.
+#[cfg(test)]
+mod reservation_probe {
+    extern crate std;
+
+    use super::*;
+    use crate::resource::RESOURCE_MAX_INCOMING_SIZE;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note(size: usize) {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            let _ = LARGEST.try_with(|l| l.set(l.get().max(size)));
+        }
+    }
+
+    struct LargestAlloc;
+
+    // SAFETY: every op forwards to System with the layout it was handed;
+    // the bookkeeping only reads the requested size.
+    unsafe impl GlobalAlloc for LargestAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc(layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc_zeroed(layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note(new_size);
+            System.realloc(ptr, layout, new_size)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: LargestAlloc = LargestAlloc;
+
+    /// Run `from_advertisement` for a transfer of `size` bytes over `sdu`
+    /// with `max_size`; returns whether it accepted and the largest single
+    /// allocation it made.
+    fn largest_allocation(size: usize, sdu: usize, max_size: usize) -> (bool, usize) {
+        let adv = ResourceAdvertisement {
+            transfer_size: size as u64,
+            // The uncompressed size of one segment stays within what one
+            // advertisement may carry; `transfer_size` is that plus the
+            // random hash and the token overhead.
+            data_size: size.min(RESOURCE_MAX_EFFICIENT_SIZE) as u64,
+            num_parts: 1,
+            resource_hash: [0xAA; 32],
+            random_hash: [0xBB; RESOURCE_RANDOM_HASH_SIZE],
+            original_hash: [0xCC; 32],
+            segment_index: 1,
+            total_segments: 1,
+            request_id: None,
+            flags: ResourceFlags {
+                encrypted: true,
+                ..Default::default()
+            },
+            hashmap_data: vec![0x11; RESOURCE_HASHMAP_LEN],
+        };
+        LARGEST.with(|l| l.set(0));
+        ARMED.with(|a| a.set(true));
+        let result = IncomingResource::from_advertisement(
+            &adv,
+            431,
+            sdu,
+            0,
+            max_size,
+            WindowPolicy::Current,
+        );
+        ARMED.with(|a| a.set(false));
+        let largest = LARGEST.with(Cell::get);
+        (result.is_ok(), largest)
+    }
+
+    #[test]
+    fn part_reservation_is_bounded_for_every_sdu() {
+        const BOARD_MAX: usize = 8192;
+        let mut over = Vec::new();
+
+        let (accepted, largest) = largest_allocation(BOARD_MAX, 464, BOARD_MAX);
+        std::println!("board sdu 464: accepted={accepted} largest={largest}");
+        assert!(accepted, "sdu 464 must be accepted at max_size {BOARD_MAX}");
+        if largest > BOARD_MAX {
+            over.push((464, largest));
+        }
+
+        for sdu in [1usize, 2, 4, 8, 16] {
+            let (accepted, largest) = largest_allocation(BOARD_MAX, sdu, BOARD_MAX);
+            std::println!("board sdu {sdu}: accepted={accepted} largest={largest}");
+            if accepted && largest > BOARD_MAX {
+                over.push((sdu, largest));
+            }
+        }
+
+        let host = RESOURCE_MAX_INCOMING_SIZE;
+        let (accepted, largest) = largest_allocation(host, 464, host);
+        std::println!("host sdu 464: accepted={accepted} largest={largest}");
+        assert!(accepted, "sdu 464 must be accepted at max_size {host}");
+        assert!(
+            largest <= host,
+            "host sdu 464 reserved {largest} over {host}"
+        );
+
+        assert!(
+            over.is_empty(),
+            "accepted with a reservation over {BOARD_MAX} bytes (sdu, bytes): {over:?}"
         );
     }
 }
