@@ -114,9 +114,15 @@ pub const MIN_PROPAGATED_MESSAGE_SIZE: usize = LXMF_OVERHEAD;
 /// The fields map of a message and the file list of an attachments
 /// field hold at most `DECODE_BUDGET / size_of` of their element: a
 /// larger count is refused with the decoder's format error. This is a
-/// deviation from the reference, which reads any count; it keeps one
-/// decode within the board's budget. The wire format is unchanged, and
-/// it leaves room for every field id the reference defines
+/// deviation from the reference, which reads any count; it keeps the
+/// element lists of the fields map and of the file list within this
+/// budget. The largest single allocation of a whole message decode
+/// stays within twice its input plus this budget, because the decoder
+/// still copies the payload. Known
+/// limit: the refusal event is compiled out where `leviculum-lxmf` is
+/// built without its `tracing` feature (the nRF boards and the M9). The
+/// wire format is unchanged, and the cap leaves room for every field id
+/// the reference defines
 /// (`reference/LXMF/LXMF/LXMF.py:8-27` and `:44-51`, `FIELD_EMBEDDED_LXMS`
 /// 0x01 to `FIELD_RENDERER` 0x0F, `FIELD_REPLY_TO` 0x30 to
 /// `FIELD_CONTINUATION` 0x42, `FIELD_CUSTOM_TYPE` 0xFB to `FIELD_DEBUG`
