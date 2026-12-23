@@ -3,7 +3,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use leviculum_lxmf::constants::{FIELD_FILE_ATTACHMENTS, LXMF_OVERHEAD};
+use leviculum_lxmf::constants::{
+    DECODE_BUDGET, FIELD_FILE_ATTACHMENTS, LXMF_OVERHEAD, MIN_PROPAGATED_MESSAGE_SIZE,
+};
 use leviculum_lxmf::{
     msgpack, DeliveryMethod, Field, FileAttachment, Message, MessageAttachments, MessageGetRequest,
     MessageGetResponse, MessageListResponse, OfferResponse, PeerOffer, PeerSyncEnvelope,
@@ -333,5 +335,49 @@ fn message_list_count_limit_stays_within_the_budget() {
             envelope_largest, expected,
             "peer sync envelope, count {count}"
         );
+    }
+}
+
+#[test]
+fn message_list_count_rule_grows_with_the_input() {
+    let response = MessageGetResponse::Messages(messages(400));
+    let encoded = response.encode().unwrap();
+    assert!(encoded.len() > BUDGET);
+    assert_eq!(MessageGetResponse::decode(&encoded).unwrap(), response);
+
+    let envelope = PeerSyncEnvelope {
+        timestamp: 1_700_000_000.0,
+        messages: messages(400),
+    };
+    assert_eq!(
+        PeerSyncEnvelope::decode(&envelope.encode()).unwrap(),
+        envelope
+    );
+
+    let floor = DECODE_BUDGET / std::mem::size_of::<Vec<u8>>();
+    let mut sync_prefix = vec![0x92, 0xcb];
+    sync_prefix.extend_from_slice(&1_700_000_000f64.to_be_bytes());
+    for (name, prefix) in [
+        ("message get response", Vec::new()),
+        ("peer sync envelope", sync_prefix),
+    ] {
+        let total = 45_000usize;
+        let remaining = total - prefix.len() - 5;
+        let over = remaining / MIN_PROPAGATED_MESSAGE_SIZE + 1;
+        assert!(over > floor && over > 400);
+        let mut input = prefix;
+        input.push(0xdd);
+        input.extend_from_slice(&u32::try_from(over).unwrap().to_be_bytes());
+        input.resize(total, 0xc1);
+        let (refused, largest) = largest_during(|| {
+            if name == "message get response" {
+                MessageGetResponse::decode(&input).is_err()
+            } else {
+                PeerSyncEnvelope::decode(&input).is_err()
+            }
+        });
+        eprintln!("{name}, count {over} in {total} bytes: refused={refused} largest allocation {largest} bytes");
+        assert!(refused, "{name}: count {over} must be refused");
+        assert_eq!(largest, 0, "{name}");
     }
 }
