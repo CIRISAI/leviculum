@@ -16,7 +16,11 @@
 //! the file, links to the destination through the relay and proposes the
 //! direct link. Both probe the facilitator and the second server from the
 //! session socket. Each peer prints one JSON line: its NAT report, how the
-//! upgrade ended, and its outcome counters.
+//! upgrade ended, what its punch sent, and its outcome counters.
+//!
+//! With `NATLAB_ESCALATE=1` each peer trusts the other, as a host does for its
+//! contacts (`set_direct_link_escalation`): only then may a punch go past the
+//! plain one (predicted ports, a spray, held sockets).
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -128,6 +132,7 @@ async fn peer(args: &[String]) -> Result<(), BoxError> {
     let exchange = std::path::PathBuf::from(arg(args, 6)?);
     let timeout = Duration::from_secs(arg(args, 7)?.parse()?);
     let deadline = tokio::time::Instant::now() + timeout;
+    let trusts = std::env::var("NATLAB_ESCALATE").is_ok_and(|v| v == "1");
     let mut node = run(ReticulumNodeBuilder::new()
         .enable_transport(false)
         .add_tcp_client(relay)
@@ -191,6 +196,9 @@ async fn peer(args: &[String]) -> Result<(), BoxError> {
             let handle = node.connect(&hash, &key).await?;
             let link_id = *handle.link_id();
             node.await_link_established(&link_id).await?;
+            if trusts {
+                node.set_direct_link_escalation(&link_id, Some(true));
+            }
             node.propose_direct_link(&link_id).await?;
             proposed = true;
             std::mem::forget(handle);
@@ -202,6 +210,7 @@ async fn peer(args: &[String]) -> Result<(), BoxError> {
 
     let mut next_announce = tokio::time::Instant::now();
     let mut outcome = serde_json::Value::Null;
+    let mut punched = serde_json::Value::Null;
     let mut nat_events: Vec<serde_json::Value> = Vec::new();
     while tokio::time::Instant::now() < deadline {
         if let Some(hash) = &dest_hash {
@@ -218,11 +227,16 @@ async fn peer(args: &[String]) -> Result<(), BoxError> {
                     "mapping": report.mapping.name(),
                 }));
             }
-            Ok(Some(NodeEvent::DirectLinkEstablished { .. })) => {
+            Ok(Some(NodeEvent::LinkEstablished { link_id, .. })) if trusts => {
+                node.set_direct_link_escalation(&link_id, Some(true));
+            }
+            Ok(Some(NodeEvent::DirectLinkEstablished { punch, .. })) => {
+                punched = serde_json::json!(format!("{punch:?}"));
                 outcome = serde_json::json!({"established": true});
                 break;
             }
-            Ok(Some(NodeEvent::DirectLinkFailed { failure, .. })) => {
+            Ok(Some(NodeEvent::DirectLinkFailed { failure, punch, .. })) => {
+                punched = serde_json::json!(format!("{punch:?}"));
                 outcome =
                     serde_json::json!({"established": false, "failure": format!("{failure:?}")});
                 break;
@@ -239,6 +253,7 @@ async fn peer(args: &[String]) -> Result<(), BoxError> {
             "nat": nat_json(node.nat_report().as_ref()),
             "nat_events": nat_events,
             "outcome": outcome,
+            "punched": punched,
             "after_ms": started.elapsed().as_millis() as u64,
             "counts": {
                 "established": outcomes.established,

@@ -28,6 +28,10 @@ The WITNESS is the classification: a `cone` host must read
 endpoint-independent and a `sym` host endpoint-dependent, every trial. The
 punch outcomes are reported beside it; they are lab measurements of these
 two Linux NATs, not a model of any real network.
+
+Every pair runs twice: `plain`, where neither peer trusts the other and the
+punch may use the plain technique alone, and `trusted`, where each does, as a
+host decides for its contacts, and a punch may escalate.
 """
 
 import argparse
@@ -104,12 +108,12 @@ def flush_conntrack():
         nsx(r, "conntrack -F", check=False)
 
 
-def spawn(ns, args, log):
+def spawn(ns, args, log, env=None):
     return subprocess.Popen(["ip", "netns", "exec", ns] + args, stdout=subprocess.PIPE,
-                            stderr=log, text=True)
+                            stderr=log, text=True, env={**os.environ, **(env or {})})
 
 
-def trial(binary, timeout, logdir, tag):
+def trial(binary, timeout, logdir, tag, trusted):
     exchange = tempfile.mkdtemp(prefix="natlab-")
     os.chmod(exchange, 0o777)
     common = [f"{RELAY_IP}:{TCP_PORT}", f"{RELAY_IP}:{FAC_PORT}", f"{SRV2_IP}:{SRV2_PORT}",
@@ -117,7 +121,9 @@ def trial(binary, timeout, logdir, tag):
     procs = []
     for ns, side in (("hA", "dest"), ("hB", "propose")):
         log = open(os.path.join(logdir, f"{tag}-{side}.log"), "w")
-        procs.append(spawn(ns, [binary, "peer", side] + common, log))
+        procs.append(spawn(ns, [binary, "peer", side] + common, log,
+                           {"NATLAB_ESCALATE": "1" if trusted else "0",
+                            "RUST_LOG": "info,direct_link_diag=info"}))
     out = []
     for p in procs:
         stdout, _ = p.communicate(timeout=timeout + 30)
@@ -140,21 +146,23 @@ def main():
     os.makedirs(args.logs, exist_ok=True)
     rows = []
     wrong = 0
-    for kind_a, kind_b in SCENARIOS:
-        name = f"{kind_a}/{kind_b}"
+    for (kind_a, kind_b), trusted in [(s, t) for s in SCENARIOS for t in (False, True)]:
+        mode = "trusted" if trusted else "plain"
+        name = f"{kind_a}/{kind_b} {mode}"
         setup(kind_a, kind_b)
         servers = [
             spawn("inet", [binary, "relay", RELAY_IP, str(TCP_PORT), str(FAC_PORT)],
-                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-relay.log"), "w")),
+                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-{mode}-relay.log"), "w")),
             spawn("srv2", [binary, "facilitator", str(SRV2_PORT)],
-                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-srv2.log"), "w")),
+                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-{mode}-srv2.log"), "w")),
         ]
         time.sleep(1.5)
         tally = {"classified": 0, "misclassified": 0, "established": 0, "failed": 0}
         trials = []
         for t in range(args.trials):
             flush_conntrack()
-            res = trial(binary, args.timeout, args.logs, f"{kind_a}-{kind_b}-{t}")
+            res = trial(binary, args.timeout, args.logs,
+                        f"{kind_a}-{kind_b}-{mode}-{t}", trusted)
             for r, kind in zip(res, (kind_a, kind_b)):
                 got = (r.get("nat") or {}).get("mapping")
                 if got == EXPECTED[kind]:
