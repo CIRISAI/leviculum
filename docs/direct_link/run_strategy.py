@@ -56,7 +56,7 @@ BASE = dict(
     NLOSS="FALSE", PATHLOSS="FALSE", PLANNER="strategy", UNTAGGED="FALSE",
     MAXATT="2", INVS=INVS, PROPS=PROPS, ACTC=ACTC,
     HIST="3", ANONA="FALSE", ANONB="FALSE", SHAPED="FALSE", HELLOA="FALSE", HELLOB="FALSE", DOWNGRADE="FALSE", ONPATH="FALSE",
-    LANSTRANGER="FALSE", PORTBLOCK="FALSE", TRANCHES="1",
+    LANSTRANGER="FALSE", PORTBLOCK="FALSE", TRANCHES="1", MISREAD="FALSE",
 )
 MAPS = ["EIM", "EDMseq", "EDMrand"]
 FILTS = ["EIF", "ADF", "APDF"]
@@ -131,6 +131,11 @@ def environments():
     yield "anon-responder", dict(ANONB="TRUE", V6A="TRUE", V6B="TRUE")
     yield "shaped-hard", dict(hard, SHAPED="TRUE")
     yield "portblock-hard", dict(hard, PORTBLOCK="TRUE")
+    # A random NAT whose steps look like a progression by chance (#128).
+    yield "misread-hard", dict(hard, MISREAD="TRUE")
+    yield "misread-hard-one-attempt", dict(hard, MISREAD="TRUE", MAXATT="1")
+    yield "misread-hard-budget1", dict(hard, MISREAD="TRUE", BUDGET="1")
+    yield "misread-bothrandom", dict(both, MISREAD="TRUE")
 
 
 def scenarios():

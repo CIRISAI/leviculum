@@ -81,6 +81,9 @@ CONSTANTS
     PortBlock,           \* its ports cluster in a known block (RFC 7422, RFC 7768;
                          \* Richter 2016; Keller 2022)
     Tranches,            \* birthday tranches (64, 128, 256 sockets x 1,750 knocks)
+    Misread,             \* a random NAT's few measured steps look like a
+                         \* progression by chance (seen on a real pair: -23
+                         \* and -64, then 12 and -107; leviculum#128)
     \* ---- the Constitution (CC 5.4.6, CC 1.13.3.1; D7, 2026-11-22) ----
     AnonA, AnonB,        \* the side is an Anonymous-Tier identity: only layer and
                          \* rendezvous links, all shaped; it NEVER upgrades
@@ -97,10 +100,13 @@ Fac(s)  == IF s = "A" THEN FacA ELSE FacB
 Esc(s)  == IF s = "A" THEN EscA ELSE EscB
 OwnFac(s) == "F" \o s
 Facs == {"FA", "FB"}
-\* What own allocation probes (std allocation_steps) see between sockets.
-Steps(s) == CASE Map(s) = "EDMrand" -> "rand"
+\* What own allocation probes (std allocation_steps) see between sockets: a
+\* reading of a few samples, which can be wrong about a random NAT (Misread).
+Steps(s) == CASE Map(s) = "EDMrand" -> IF Misread THEN "seq" ELSE "rand"
               [] Map(s) = "EDMseq"  -> "seq"
               [] OTHER              -> EimSteps
+\* The class two observers and those steps give together.
+Read(s) == IF Map(s) = "EDMrand" /\ Misread THEN "EDMseq" ELSE Map(s)
 
 -----------------------------------------------------------------------------
 (* Techniques. The parameter in a name is the side it is about: the side  *)
@@ -121,6 +127,11 @@ Cost(t) == CASE t \in {"lan", "v6", "rev"} -> 1 [] t \in {"hair", "plain"} -> 2
              [] OTHER -> 12
 Side(t) == IF t \in {"mapA", "predA", "bdayA"} THEN "A" ELSE "B"
 Escalated == {"predA", "predB", "predAB", "bdayA", "bdayB", "bdaySym"}
+\* An escalation is one attempt's grant (std Escalation::grant): what it may
+\* send counts the knocks on predicted ports, the spray and the held sockets
+\* together (ESCALATION_SENDS), so a prediction that reached nobody goes on to
+\* the birthday inside it. Begun: this attempt holds its grant.
+Begun(tr) == tr \cap Escalated /= {}
 HoldsRes == {"mapA", "mapB", "bdayA", "bdayB", "bdaySym"}  \* a router lease; sockets+permits
 \* The resources side s holds while technique t runs.
 Acquire(s, t) == IF t \in {"mapA", "mapB"} THEN (IF s = Side(t) THEN {t} ELSE {})
@@ -229,11 +240,14 @@ WorksAt(t, n) ==
             ~SamePub /\ FacBoth /\ MapA = "EDMseq" /\ MapB = "EDMseq" /\ Wire = "mac"
             /\ ~(FiltA = "APDF" /\ FiltB = "APDF") /\ luck["pred"]
       [] t \in {"bdayA", "bdayB"} ->
-            /\ ~SamePub /\ FacBoth /\ Map(Side(t)) = "EDMrand"
+            \* a sequential side's sockets stand on as many ports as a random
+            \* one's, so the spray meets them as well
+            /\ ~SamePub /\ FacBoth /\ Map(Side(t)) \in {"EDMrand", "EDMseq"}
             /\ \/ EIM(Other(Side(t))) /\ luck["bday"] <= TrancheAt(t, n)
                \* both random: reachable at the mechanism model's NP=4 with
                \* MAC'd frames (matrix.md mac-EDMrand-*), negligible in 16 bits
-               \/ Map(Other(Side(t))) = "EDMrand" /\ Wire = "mac" /\ luck["hh"]
+               \/ /\ Map(Side(t)) = "EDMrand" /\ Map(Other(Side(t))) = "EDMrand"
+                  /\ Wire = "mac" /\ luck["hh"]
       \* D4: both sides hold a first tranche and both spray: covers whichever
       \* side is the random one when the evidence cannot tell
       [] t = "bdaySym" ->
@@ -269,15 +283,19 @@ Carry(F) == {f \in ValidAt(F, att) : f.k \in HistKinds}
 Kn(kn, x) == x \in kn
 KAB(kn) == Sides \subseteq kn
 EDMs == {"EDMseq", "EDMrand", "EDM"}
+\* A prediction that reached nobody takes the reading "sequential" back: the
+\* side is then as good as random (R7), whatever its steps looked like.
+Reread(F, x, read) ==
+    IF read = "EDMseq" /\ HasF(F, "failed", "*", "pred" \o x) THEN "EDMrand" ELSE read
 \* The mapping class as the evidence says: the classifier (two observers at
 \* distinct IPs) when it ran; else a secondary fact that the side's mapping
 \* moved (a peer saw it on another port, or it heard but was never acked),
 \* refined by its own allocation steps; else unknown.
 MapV(kn, F, x) ==
     IF ~Kn(kn, x) THEN "unk"
-    ELSE IF Classify THEN Map(x)
+    ELSE IF Classify THEN Reread(F, x, Read(x))
     ELSE IF HasF(F, "otherPort", x, "*") \/ HasF(F, "heardOnly", x, "*")
-         THEN CASE Steps(x) = "seq" -> "EDMseq" [] Steps(x) = "rand" -> "EDMrand"
+         THEN CASE Steps(x) = "seq" -> Reread(F, x, "EDMseq") [] Steps(x) = "rand" -> "EDMrand"
                 [] OTHER -> "EDM"
     ELSE "unk"
 \* Filtering as the evidence says: a filtering test (none in code), or the
@@ -323,7 +341,7 @@ Pre(kn, F, tr, n, t) ==
         m(x) == MapV(kn, F, x)
         f(x) == FiltV(kn, F, x)
         facb == K /\ FacBoth
-        bud == escUsed < PairBudget \/ t \in tr
+        bud == escUsed < PairBudget \/ Begun(tr)
     IN CASE t = "lan"   -> K /\ SamePub /\ LanWorks
          [] t = "v6"    -> K /\ V6A /\ V6B
          [] t = "hair"  -> K /\ SamePub /\ facb
@@ -420,7 +438,7 @@ Row(kn, F, tr, n) ==
         closedEdm(x) == edm(x) /\ ~mayOpen(x)
         plainCan  == ~(closedEdm("A") /\ closedEdm("B"))
                      /\ ~(closedEdm("A") /\ strict("B")) /\ ~(closedEdm("B") /\ strict("A"))
-        budget(t) == escUsed < PairBudget \/ t \in tr
+        budget(t) == escUsed < PairBudget \/ Begun(tr)
         seqSide   == {e \in Sides : m(e) = "EDMseq" /\ m(Other(e)) \in {"EIM", "unk"}
                                     /\ Gate(kn, Other(e)) /\ untried("pred" \o e)
                                     /\ budget("pred" \o e)}
@@ -466,8 +484,11 @@ Row(kn, F, tr, n) ==
 -----------------------------------------------------------------------------
 (* Today's code, as a planner: every target at once, then escalation on   *)
 (* the silence timer (std punch_inner / punch_birthday, core session).    *)
-TodayB(x) == IF Classify THEN Map(x) = "EDMrand" ELSE Steps(x) = "rand"  \* "b" (std decide)
-TodayQ(x) == Classify /\ Map(x) = "EDMseq"                              \* "q" (std advertise)
+\* "b" (std decide): every endpoint-dependent NAT holds sockets, also one whose
+\* steps look like a progression: the reading may be wrong, and the sockets of
+\* a sequential NAT are met as well (leviculum#128).
+TodayB(x) == IF Classify THEN Read(x) \in {"EDMrand", "EDMseq"} ELSE Steps(x) = "rand"
+TodayQ(x) == Classify /\ Read(x) = "EDMseq"                             \* "q" (std advertise)
 TodayBase(s) ==
     (IF SamePub THEN {"lan", "hair"} ELSE {"plain"})       \* core same_nat_alternates
     \cup (IF V6(Other(s)) THEN {"v6"} ELSE {})             \* global v6 always offered
@@ -559,7 +580,7 @@ Decide(c, F2, base) ==
         /\ el' = [el EXCEPT ![c] = 0]
         /\ res' = [res EXCEPT ![c] = Acquire(c, p)]
         /\ tried' = tried \cup {p}
-        /\ escUsed' = escUsed + (IF p \in Escalated THEN 1 ELSE 0)
+        /\ escUsed' = escUsed + (IF p \in Escalated /\ ~Begun(tried) THEN 1 ELSE 0)
         /\ msgs' = base \cup {Msg("PLAN", c, ep[c] + 1, p,
                                   {f \in F2 : f.n = att /\ f.k \in HistKinds})}
         /\ relaySaw' = relaySaw \cup Observe("PLAN")
@@ -678,7 +699,7 @@ RecvReady(s, m) ==
     /\ IF Planner = "strategy" /\ Row(knows[s] \cup {m.fr}, ValidAt(ev[s] \cup m.f, att), {}, att) /= "none"
        THEN LET p == Row(knows[s] \cup {m.fr}, ValidAt(ev[s] \cup m.f, att), {}, att) IN
             /\ first' = p
-            /\ escUsed' = escUsed + (IF p \in Escalated THEN 1 ELSE 0)
+            /\ escUsed' = escUsed + (IF p \in Escalated /\ ~Begun(tried) THEN 1 ELSE 0)
        ELSE UNCHANGED <<first, escUsed>>
     /\ UNCHANGED <<att, ini, commit, ifail, retry, luck, race, facSaw,
                    strangerSaw, fooled>>
@@ -1166,7 +1187,8 @@ NoSpamStep ==
          /\ t \notin Failed(ValidAt(ev'[s], att), att)
          /\ (Planner = "strategy" => t \notin tried)
 NoSpam == [][NoSpamStep]_vars
-EscPerAttempt == Cardinality(tried \cap Escalated) <= 1
+\* One grant an attempt; inside it a prediction may come before one birthday.
+EscPerAttempt == Cardinality(tried \cap (Escalated \ {"predA", "predB"})) <= 1
 AttemptCost == SumCost(tried) <= CostCap
 CapsHeld == escUsed <= PairBudget
 
@@ -1189,11 +1211,11 @@ PlanFollowsEvidence ==
 \* The environment allows t: its gates, the budget, and the floor (a
 \* both-random birthday is negligible however reachable).
 EnvAllows(t) ==
-    CASE t \in {"predA", "predB"} -> Esc(Other(Side(t))) /\ (escUsed < PairBudget \/ t \in tried)
-      [] t = "predAB" -> EscA /\ EscB /\ (escUsed < PairBudget \/ t \in tried)
-      [] t \in {"bdayA", "bdayB"} -> EscA /\ EscB /\ (escUsed < PairBudget \/ t \in tried)
+    CASE t \in {"predA", "predB"} -> Esc(Other(Side(t))) /\ (escUsed < PairBudget \/ Begun(tried))
+      [] t = "predAB" -> EscA /\ EscB /\ (escUsed < PairBudget \/ Begun(tried))
+      [] t \in {"bdayA", "bdayB"} -> EscA /\ EscB /\ (escUsed < PairBudget \/ Begun(tried))
                                     /\ EIM(Other(Side(t)))
-      [] t = "bdaySym" -> EscA /\ EscB /\ (escUsed < PairBudget \/ t \in tried)
+      [] t = "bdaySym" -> EscA /\ EscB /\ (escUsed < PairBudget \/ Begun(tried))
       [] OTHER -> TRUE
 DirectWhenPossible ==
     (SettledRelayed /\ ~Faults /\ retry = "no" /\ ifail /= "lost"

@@ -36,8 +36,8 @@ probes already gather:
 | R3b one side reachable | reversal, on a router's port, no NAT, or the filtering test's word | needs an observer with a second IP to see open filtering |
 | R4 plain | the public address after R1 and R2 | also run where the classes say it cannot work |
 | R5 a router maps | asked beside the probe, only with the host's switch on | not a step of its own: the port is one more address in the same attempt |
-| R6 one sequential | after 1.5 s of silence | the model starts it at once on the class |
-| R7 one random | after 1 s (two observers) or 1.5 s, 64 sockets every 500 ms up to 256 | the model runs one tranche per attempt |
+| R6 one sequential | after 1.5 s of silence, beside R7: since ciris.5 a side that predicts its ports also opens its sockets | the model starts it at once on the class, and R7 only after it failed |
+| R7 one random | after 1 s (two observers) or 1.5 s, 64 sockets every 500 ms up to 256 | the model runs one tranche per attempt; two sequential NATs both open sockets and spray, as two random ones do (R8) |
 | R8 nothing above the floor | not decided: a pair with two random NATs spends the whole window | both ends would have to know both classes (step 4) |
 | learning | the host's: CIRISEdge tries again only where the evidence says another try can go otherwise | per-technique history (step 8) |
 

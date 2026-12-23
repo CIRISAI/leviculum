@@ -26,6 +26,10 @@
 | strategy--learn-pathloss | direct:plain x64, relayed x32 | none | 1408 |
 | strategy--learn-pathloss-hard | direct:bdayB x48, relayed x64 | none | 1632 |
 | strategy--learn-three-attempts-hard | direct:bdayB x16, relayed x32 | none | 864 |
+| strategy--misread-bothrandom | relayed x64 | none | 576 |
+| strategy--misread-hard | direct:bdayB x16, relayed x32 | none | 1152 |
+| strategy--misread-hard-budget1 | direct:bdayB x16, relayed x32 | none | 1152 |
+| strategy--misread-hard-one-attempt | direct:bdayB x16, relayed x32 | none | 1152 |
 | strategy--pair-EDMrand-ADF--EDMrand-APDF-clsF | relayed x64 | none | 864 |
 | strategy--pair-EDMrand-ADF--EDMrand-APDF-clsT | relayed x64 | none | 576 |
 | strategy--pair-EDMrand-ADF--EDMseq-APDF-clsF | relayed x64 | none | 864 |
@@ -49,7 +53,7 @@
 | strategy--pair-EDMseq-ADF--EDMseq-APDF-clsF | relayed x64 | none | 576 |
 | strategy--pair-EDMseq-ADF--EDMseq-APDF-clsT | relayed x64 | none | 576 |
 | strategy--pair-EDMseq-ADF--EIM-APDF-clsF | relayed x64 | DirectWhenPossible | 576 |
-| strategy--pair-EDMseq-ADF--EIM-APDF-clsT | direct:predA x16, relayed x32 | none | 944 |
+| strategy--pair-EDMseq-ADF--EIM-APDF-clsT | direct:bdayA x8, direct:predA x16, relayed x16 | none | 1088 |
 | strategy--pair-EDMseq-APDF--EDMrand-APDF-clsF | relayed x64 | none | 864 |
 | strategy--pair-EDMseq-APDF--EDMrand-APDF-clsT | relayed x64 | none | 576 |
 | strategy--pair-EDMseq-APDF--EDMrand-EIF-clsF | direct:plain x32 | none | 752 |
@@ -59,7 +63,7 @@
 | strategy--pair-EDMseq-APDF--EDMseq-EIF-clsF | direct:plain x32 | none | 752 |
 | strategy--pair-EDMseq-APDF--EDMseq-EIF-clsT | direct:plain x32 | none | 752 |
 | strategy--pair-EDMseq-APDF--EIM-APDF-clsF | relayed x64 | DirectWhenPossible | 576 |
-| strategy--pair-EDMseq-APDF--EIM-APDF-clsT | direct:predA x16, relayed x32 | none | 944 |
+| strategy--pair-EDMseq-APDF--EIM-APDF-clsT | direct:bdayA x8, direct:predA x16, relayed x16 | none | 1088 |
 | strategy--pair-EDMseq-APDF--EIM-EIF-clsF | direct:plain x32 | none | 752 |
 | strategy--pair-EDMseq-APDF--EIM-EIF-clsT | direct:plain x32 | none | 752 |
 | strategy--pair-EIM-ADF--EDMrand-APDF-clsF | direct:plain x32 | none | 752 |
@@ -73,9 +77,9 @@
 | strategy--pair-EIM-APDF--EDMrand-EIF-clsF | direct:bdayB x16, direct:plain x32, relayed x32 | none | 1472 |
 | strategy--pair-EIM-APDF--EDMrand-EIF-clsT | direct:bdayB x16, direct:plain x32, relayed x32 | none | 1472 |
 | strategy--pair-EIM-APDF--EDMseq-APDF-clsF | relayed x64 | DirectWhenPossible | 576 |
-| strategy--pair-EIM-APDF--EDMseq-APDF-clsT | direct:predB x16, relayed x32 | none | 944 |
-| strategy--pair-EIM-APDF--EDMseq-EIF-clsF | direct:plain x32, direct:predB x16, relayed x32 | none | 1552 |
-| strategy--pair-EIM-APDF--EDMseq-EIF-clsT | direct:plain x32, direct:predB x16, relayed x32 | none | 1552 |
+| strategy--pair-EIM-APDF--EDMseq-APDF-clsT | direct:bdayB x8, direct:predB x16, relayed x16 | none | 1088 |
+| strategy--pair-EIM-APDF--EDMseq-EIF-clsF | direct:bdayB x8, direct:plain x32, direct:predB x16, relayed x16 | none | 1696 |
+| strategy--pair-EIM-APDF--EDMseq-EIF-clsT | direct:bdayB x8, direct:plain x32, direct:predB x16, relayed x16 | none | 1696 |
 | strategy--pair-EIM-APDF--EIM-APDF-clsF | direct:plain x32 | none | 576 |
 | strategy--pair-EIM-APDF--EIM-APDF-clsT | direct:plain x32 | none | 576 |
 | strategy--pair-EIM-APDF--EIM-EIF-clsF | direct:plain x32 | none | 576 |
@@ -93,7 +97,7 @@
 | strategy--samecgn-nocand-nohairpin | relayed x64 | none | 576 |
 | strategy--samelan-hairpin | direct:lan x32 | none | 576 |
 | strategy--samelan-nohairpin | direct:lan x32 | none | 576 |
-| strategy--seq-unclassified-eif | direct:plain x32, direct:predB x16, relayed x32 | none | 1552 |
+| strategy--seq-unclassified-eif | direct:bdayB x8, direct:plain x32, direct:predB x16, relayed x16 | none | 1696 |
 | strategy--seq-vs-random | relayed x64 | none | 576 |
 | strategy--seqseq-mac | direct:predAB x16, relayed x32 | none | 864 |
 | strategy--seqseq-mac-bothstrict | relayed x64 | none | 864 |
@@ -125,7 +129,7 @@
 | today--fault-net-lossy-hard | direct:bdayB x144, relayed x672 | OneTechnique, UsesEvidence | 4704 |
 | today--fault-relay-lossy | direct:plain x768, relayed x2240 | none | 23904 |
 | today--fault-relay-lossy-hard | direct:bdayB x384, relayed x1328 | OneTechnique, UsesEvidence | 14048 |
-| today--gate-deny-a-seq | relayed x320 | NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 2496 |
+| today--gate-deny-a-seq | relayed x320 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 2496 |
 | today--gate-deny-b-hard | relayed x320 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 2496 |
 | today--hard-filtknown | direct:bdayB x48, relayed x288 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction | 2368 |
 | today--hard-unclassified-eif | direct:plain x96, relayed x320 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3520 |
@@ -136,6 +140,10 @@
 | today--learn-pathloss | direct:plain x384, relayed x288 | none | 5248 |
 | today--learn-pathloss-hard | direct:bdayB x48, relayed x672 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 4720 |
 | today--learn-three-attempts-hard | direct:bdayB x48, relayed x672 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 5696 |
+| today--misread-bothrandom | relayed x576 | AttemptCost, EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
+| today--misread-hard | direct:bdayB x48, relayed x288 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 2368 |
+| today--misread-hard-budget1 | relayed x640 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 4768 |
+| today--misread-hard-one-attempt | direct:bdayB x48, relayed x64 | NoSpam, OneTechnique, UsesEvidence | 928 |
 | today--pair-EDMrand-ADF--EDMrand-APDF-clsF | relayed x576 | EscPerAttempt, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMrand-ADF--EDMrand-APDF-clsT | relayed x576 | EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMrand-ADF--EDMseq-APDF-clsF | relayed x576 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
@@ -157,19 +165,19 @@
 | today--pair-EDMseq-ADF--EDMrand-APDF-clsF | relayed x576 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMseq-ADF--EDMrand-APDF-clsT | relayed x576 | EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMseq-ADF--EDMseq-APDF-clsF | relayed x320 | NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 2496 |
-| today--pair-EDMseq-ADF--EDMseq-APDF-clsT | relayed x576 | EscPerAttempt, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
+| today--pair-EDMseq-ADF--EDMseq-APDF-clsT | relayed x576 | AttemptCost, EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMseq-ADF--EIM-APDF-clsF | relayed x320 | DirectWhenPossible, NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 2496 |
-| today--pair-EDMseq-ADF--EIM-APDF-clsT | direct:predA x48, relayed x160 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 1952 |
+| today--pair-EDMseq-ADF--EIM-APDF-clsT | direct:bdayA x336, direct:predA x384, relayed x144 | Agreement, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 5344 |
 | today--pair-EDMseq-APDF--EDMrand-APDF-clsF | relayed x576 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMseq-APDF--EDMrand-APDF-clsT | relayed x576 | EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMseq-APDF--EDMrand-EIF-clsF | direct:plain x96 | none | 928 |
 | today--pair-EDMseq-APDF--EDMrand-EIF-clsT | direct:plain x96 | none | 928 |
 | today--pair-EDMseq-APDF--EDMseq-APDF-clsF | relayed x320 | NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 2496 |
-| today--pair-EDMseq-APDF--EDMseq-APDF-clsT | relayed x576 | EscPerAttempt, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
+| today--pair-EDMseq-APDF--EDMseq-APDF-clsT | relayed x576 | AttemptCost, EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--pair-EDMseq-APDF--EDMseq-EIF-clsF | direct:plain x96 | none | 928 |
 | today--pair-EDMseq-APDF--EDMseq-EIF-clsT | direct:plain x96 | none | 928 |
 | today--pair-EDMseq-APDF--EIM-APDF-clsF | relayed x320 | DirectWhenPossible, NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 2496 |
-| today--pair-EDMseq-APDF--EIM-APDF-clsT | direct:predA x48, relayed x160 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 1952 |
+| today--pair-EDMseq-APDF--EIM-APDF-clsT | direct:bdayA x336, direct:predA x384, relayed x144 | Agreement, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 5344 |
 | today--pair-EDMseq-APDF--EIM-EIF-clsF | direct:plain x96 | none | 928 |
 | today--pair-EDMseq-APDF--EIM-EIF-clsT | direct:plain x96 | none | 928 |
 | today--pair-EIM-ADF--EDMrand-APDF-clsF | direct:plain x96 | none | 928 |
@@ -183,9 +191,9 @@
 | today--pair-EIM-APDF--EDMrand-EIF-clsF | direct:plain x96, relayed x320 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3520 |
 | today--pair-EIM-APDF--EDMrand-EIF-clsT | direct:plain x96, relayed x320 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3520 |
 | today--pair-EIM-APDF--EDMseq-APDF-clsF | relayed x320 | DirectWhenPossible, NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 2496 |
-| today--pair-EIM-APDF--EDMseq-APDF-clsT | direct:predB x48, relayed x160 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 1952 |
+| today--pair-EIM-APDF--EDMseq-APDF-clsT | direct:bdayB x336, direct:predB x384, relayed x144 | Agreement, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 5344 |
 | today--pair-EIM-APDF--EDMseq-EIF-clsF | direct:plain x96, relayed x320 | DirectWhenPossible, NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 3520 |
-| today--pair-EIM-APDF--EDMseq-EIF-clsT | direct:plain x96, direct:predB x48, relayed x160 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 2944 |
+| today--pair-EIM-APDF--EDMseq-EIF-clsT | direct:plain x96, direct:predB x48, relayed x160 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 2944 |
 | today--pair-EIM-APDF--EIM-APDF-clsF | direct:plain x96 | none | 928 |
 | today--pair-EIM-APDF--EIM-APDF-clsT | direct:plain x96 | none | 928 |
 | today--pair-EIM-APDF--EIM-EIF-clsF | direct:plain x96 | none | 928 |
@@ -203,9 +211,9 @@
 | today--samelan-nohairpin | direct:lan x96 | OneTechnique, UsesEvidence | 928 |
 | today--seq-unclassified-eif | direct:plain x96, relayed x320 | DirectWhenPossible, NoSpam, NotRetriedSameWay, RetryIsEvidenceFunction | 3520 |
 | today--seq-vs-random | relayed x576 | EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
-| today--seqseq-mac | relayed x576 | DirectWhenPossible, EscPerAttempt, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
-| today--seqseq-mac-bothstrict | relayed x576 | EscPerAttempt, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
-| today--seqseq-raw | relayed x576 | EscPerAttempt, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
+| today--seqseq-mac | relayed x576 | AttemptCost, DirectWhenPossible, EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
+| today--seqseq-mac-bothstrict | relayed x576 | AttemptCost, EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
+| today--seqseq-raw | relayed x576 | AttemptCost, EscPerAttempt, NoNegligibleRow, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 3712 |
 | today--shaped-hard | direct:bdayB x48, relayed x288 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 2368 |
 | today--stranger-hard | direct:bdayB x96, relayed x576 | NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 4544 |
 | today--tranches-hard | direct:bdayB x48, relayed x2016 | DirectWhenPossible, NoFalseAbort, NoSpam, NotRetriedSameWay, OneTechnique, RetryIsEvidenceFunction, UsesEvidence | 16064 |
