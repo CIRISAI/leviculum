@@ -273,7 +273,11 @@ impl DirectLinkOutcome {
         match failure {
             // The peer's verdict on its own punch, not a refusal.
             Failure::Rejected(super::wire::REJECT_PUNCH_FAILED) => DirectLinkOutcome::PunchFailed,
-            Failure::Rejected(reason) => DirectLinkOutcome::Refused(reason),
+            // Ended by a host's own word mid-attempt, this one's or the peer's:
+            // a decision, not a punch that failed.
+            Failure::Rejected(reason) | Failure::Ended(reason) => {
+                DirectLinkOutcome::Refused(reason)
+            }
             Failure::ProbeFailed => DirectLinkOutcome::ProbeFailed,
             Failure::Timeout => DirectLinkOutcome::TimedOut,
             Failure::PunchFailed => DirectLinkOutcome::PunchFailed,
