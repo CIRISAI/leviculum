@@ -58,7 +58,7 @@ board against the clock seed (`refresh_after_calendar_jump`,
 reference counterpart because the reference always has a calendar);
 the inbound `/offer` gate in the reference's order — sequential
 validation, concurrent syncs, per-peer throttle, static-only
-(`InboundGate::admit`, `leviculum-lxmf/src/peering.rs:1644`, against
+(`InboundGate::admit`, `leviculum-lxmf/src/peering.rs:1639`, against
 `reference/LXMF/LXMF/LXMRouter.py:2274-2295`); the 180 s
 invalid-stamp throttle (`PN_STAMP_THROTTLE_SECS`,
 `leviculum-lxmf/src/peering.rs:91`, applied at
@@ -133,7 +133,7 @@ more candidates pressing on the 16-slot table (D1).
 Test: an mvr driving `handle_announce` at hops 5-6 asserting
 `Added`, board config — one assertion beside lnpnd's
 `a_sync_from_a_client_or_from_beyond_the_depth_peers_nobody`
-(`lnpnd/src/engine.rs:3536`).
+(`lnpnd/src/engine.rs:3708`).
 **Fixed in d2a9dcfb**: the board builds its table from
 `board_peering_config` (`leviculum-nrf/pn-store`), whose
 `BOARD_AUTOPEER_MAXDEPTH` is 6 with lxmd's generated config as its
@@ -274,7 +274,7 @@ Price to adopt: 0 B — the link is still up when
 `on_inbound_resource` runs on the board's synchronous event path, so
 its hop count is a read, not a new field.
 Test: the lnpnd rule's test shape
-(`lnpnd/src/engine.rs:3685-3692`) replayed through the board engine.
+(`lnpnd/src/engine.rs:3857-3864`) replayed through the board engine.
 **Fixed in 00ac770b**: the board reads the link's hop count at the
 resource advertisement, while the link certainly exists, into one slot
 (`AdvertisedHops`, `leviculum-nrf/sync-batch`; one because D14 admits
@@ -408,7 +408,7 @@ flexibility 3 (`PROPAGATION_COST`,
 `reference/LXMF/LXMF/LXMRouter.py:54`), so it takes only value ≥ 13;
 the offering side drops lower-valued ids permanently —
 `build_offer` steps the cursor past them
-(`leviculum-lxmf/src/peering.rs:1781-1784`, the reference's own
+(`leviculum-lxmf/src/peering.rs:1776-1779`, the reference's own
 never-retry at `reference/LXMF/LXMF/LXMPeer.py:340`). When a
 demanding peer later joins, `set_compute_stamp_value(true)` (from
 `on_pn_announce` as audited; the calls are gone with the fix) prices
@@ -548,10 +548,10 @@ planned against the live link's MDU
 (`offer_budget_for_mdu`, `leviculum-lxmf/src/peering.rs:182`, ten
 ids on a LoRa link); the cursor replacing the reference's per-peer
 sets, with its documented offer-order deviation
-(`build_offer`, `leviculum-lxmf/src/peering.rs:1855`); offer
+(`build_offer`, `leviculum-lxmf/src/peering.rs:1850`); offer
 responses, unpeer-on-`NO_ACCESS`, throttle backoff and key re-mining
 all through the shared `offer_reply`
-(`leviculum-lxmf/src/peering.rs:1955`, against
+(`leviculum-lxmf/src/peering.rs:1950`, against
 `reference/LXMF/LXMF/LXMPeer.py:400-452`); and the inbound drain
 through the same accept path as uploads, one message per settle
 pass, batch outliving its link exactly as the reference's sender
@@ -636,7 +636,7 @@ links reading `no_data_for_ms`, the lnpnd loop transplanted; a few
 hundred bytes of flash.
 Test: lnpnd's
 `an_idle_inbound_link_is_torn_down_after_the_reference_bound`
-(`lnpnd/src/engine.rs:4173`) through the board engine.
+(`lnpnd/src/engine.rs:4345`) through the board engine.
 **Fixed in 5c82832d**: one rule for both stacks, `link_idle_past_bound`
 (`leviculum-lxmf`), used by lnpnd's `close_idle_links` and by the
 board's sweep in `settle` (`tick_idle_links`, at most 15 s late on a
