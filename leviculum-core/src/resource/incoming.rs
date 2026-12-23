@@ -2257,6 +2257,50 @@ mod tests {
             "proof hash must equal full_hash(assembled-with-metadata + h)"
         );
     }
+
+    /// Bound decoder reservations by the input length (LV-1647): the part
+    /// tables are accepted exactly up to the caller's `max_size` and refused
+    /// one byte below it, and every SDU a real link can negotiate stays
+    /// within an 8 KiB cap.
+    #[test]
+    fn part_table_bound_is_exact_and_admits_real_links() {
+        use crate::constants::LINK_MTU_MIN;
+        use crate::resource::resource_sdu;
+        use core::mem::size_of;
+
+        let slot = size_of::<Option<Vec<u8>>>() + size_of::<Option<[u8; RESOURCE_HASHMAP_LEN]>>();
+
+        let mut adv = make_test_adv(1, Vec::new());
+        adv.transfer_size = 4;
+        let at_limit = |max_size: usize| {
+            IncomingResource::from_advertisement(&adv, 431, 1, 100, max_size, WindowPolicy::Current)
+        };
+        let (incoming, _) = at_limit(4 * slot).expect("exact limit is accepted");
+        assert_eq!(incoming.heap_bytes(), 4 * slot);
+        assert!(matches!(
+            at_limit(4 * slot - 1),
+            Err(ResourceError::InvalidAdvertisement)
+        ));
+
+        let mut adv = make_test_adv(1, Vec::new());
+        adv.transfer_size = 8192;
+        for sdu in resource_sdu(LINK_MTU_MIN)..=464 {
+            let (incoming, _) = IncomingResource::from_advertisement(
+                &adv,
+                431,
+                sdu,
+                100,
+                8192,
+                WindowPolicy::Current,
+            )
+            .unwrap_or_else(|e| panic!("sdu {sdu} refused: {e:?}"));
+            assert!(
+                incoming.heap_bytes() <= 8192,
+                "sdu {sdu}: {} bytes",
+                incoming.heap_bytes()
+            );
+        }
+    }
 }
 
 /// The largest single allocation `from_advertisement` makes, measured
