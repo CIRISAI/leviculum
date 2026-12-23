@@ -23,6 +23,8 @@ NAT kinds, as Linux implements them (filtering is address+port dependent:
 conntrack lets only replies in):
     cone  MASQUERADE: endpoint-independent, port-preserving mapping
     sym   MASQUERADE --random-fully: a fresh random port per destination
+    near  the same within a few hundred ports: a fresh port per destination,
+          a small step from the last one and in no pattern (leviculum#128)
 
 The WITNESS is the classification: a `cone` host must read
 endpoint-independent and a `sym` host endpoint-dependent, every trial. The
@@ -48,8 +50,12 @@ TCP_PORT = 4242
 FAC_PORT = 3478
 SRV2_PORT = 3479
 NS = ["inet", "srv2", "rA", "rB", "hA", "hB"]
-EXPECTED = {"cone": "endpoint-independent", "sym": "endpoint-dependent"}
-SCENARIOS = [("cone", "cone"), ("sym", "cone"), ("cone", "sym"), ("sym", "sym")]
+EXPECTED = {"cone": "endpoint-independent", "sym": "endpoint-dependent",
+            "near": "endpoint-dependent"}
+MASQUERADE = {"cone": "MASQUERADE", "sym": "MASQUERADE --random-fully",
+              "near": "MASQUERADE --to-ports 40000-40399 --random-fully"}
+SCENARIOS = [("cone", "cone"), ("sym", "cone"), ("cone", "sym"), ("sym", "sym"),
+             ("near", "cone"), ("cone", "near")]
 
 
 def sh(cmd, check=True):
@@ -96,8 +102,9 @@ def setup(kind_a, kind_b):
         nsx(h, "ip link set eth0 up")
         nsx(h, f"ip route add default via {lan}.1")
         nsx(r, "sysctl -qw net.ipv4.ip_forward=1")
-        masq = "MASQUERADE --random-fully" if kind == "sym" else "MASQUERADE"
-        nsx(r, f"iptables -t nat -A POSTROUTING -o wan{side} -j {masq}")
+        # `--to-ports` needs a protocol; the relay's TCP is mapped as usual.
+        nsx(r, f"iptables -t nat -A POSTROUTING -o wan{side} -p udp -j {MASQUERADE[kind]}")
+        nsx(r, f"iptables -t nat -A POSTROUTING -o wan{side} -j MASQUERADE")
         # A home router drops unsolicited inbound silently (no ICMP).
         nsx(r, f"iptables -A INPUT -i wan{side} -p udp -j DROP")
         nsx(r, f"iptables -A FORWARD -i wan{side} -m conntrack --ctstate NEW -j DROP")
