@@ -101,6 +101,12 @@ pub const SYNC_LIMIT_KB: u64 = PROPAGATION_LIMIT_KB * 40;
 /// (`reference/LXMF/LXMF/LXMPeer.py:462`); a stored message carries a
 /// stamp (`LXMRouter.py:2512`, `LXStamper.py:86`).
 pub const MIN_PROPAGATED_MESSAGE_SIZE: usize = LXMF_OVERHEAD;
+/// Bound decoder reservations by the input length (LV-1647). The
+/// board's per-decode budget, in bytes: an input of at most this size
+/// reserves at most this much for a list of messages. Above it, the
+/// count rule is relative to the input: at most one message of
+/// [`MIN_PROPAGATED_MESSAGE_SIZE`] per that many bytes left.
+pub const DECODE_BUDGET: usize = 8192;
 /// Bytes a transient id takes on the wire: a 32-byte full hash
 /// (`reference/LXMF/LXMF/LXMRouter.py:2494`) behind a two-byte `bin 8`
 /// header.

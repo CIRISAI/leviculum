@@ -1599,12 +1599,7 @@ impl PeerSyncEnvelope {
         }
         let timestamp = msgpack::read_number_f64(bytes, &mut position)?;
         let count = msgpack::array_len(bytes, &mut position)?;
-        crate::propagation::element_count_guard(
-            bytes,
-            position,
-            count,
-            crate::constants::MIN_PROPAGATED_MESSAGE_SIZE,
-        )?;
+        crate::propagation::message_count_guard(bytes, position, count)?;
         let mut messages = Vec::with_capacity(count);
         for _ in 0..count {
             messages.push(msgpack::read_bin(bytes, &mut position)?.to_vec());

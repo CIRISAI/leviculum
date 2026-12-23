@@ -6,8 +6,8 @@ use std::cell::Cell;
 use leviculum_lxmf::constants::{FIELD_FILE_ATTACHMENTS, LXMF_OVERHEAD};
 use leviculum_lxmf::{
     msgpack, DeliveryMethod, Field, FileAttachment, Message, MessageAttachments, MessageGetRequest,
-    MessageListResponse, OfferResponse, PeerOffer, PeerSyncEnvelope, PropagationNodeAnnounce,
-    TransientId,
+    MessageGetResponse, MessageListResponse, OfferResponse, PeerOffer, PeerSyncEnvelope,
+    PropagationNodeAnnounce, TransientId,
 };
 
 struct Counting;
@@ -248,4 +248,90 @@ fn message_list_response_decode_stays_within_the_budget() {
     assert_within_budget("message list response", || {
         MessageListResponse::decode(&worst).is_err()
     });
+}
+
+#[test]
+fn message_get_response_decode_stays_within_the_budget() {
+    let response = MessageGetResponse::Messages(messages(71));
+    let encoded = response.encode().unwrap();
+    assert_near_budget("message get response", &encoded);
+    let decoded = decode_legitimate("MessageGetResponse", || {
+        MessageGetResponse::decode(&encoded)
+    });
+    assert_eq!(decoded.unwrap(), response);
+
+    let worst = largest_count(&[], 0xdd);
+    assert_within_budget("message get response", || {
+        MessageGetResponse::decode(&worst).is_err()
+    });
+}
+
+#[test]
+fn audit_metadata_entry_cap_is_what_bounds_the_announce() {
+    let announce = |count: u16| {
+        let mut out = vec![0x97, 0xc2, 0x00, 0xc2, 0x00, 0x00, 0x93, 0x00, 0x00, 0x00];
+        out.push(0xde);
+        out.extend_from_slice(&count.to_be_bytes());
+        for _ in 0..count {
+            out.extend_from_slice(&[0x01, 0x00]);
+        }
+        out
+    };
+    let at_cap = announce(250);
+    let (decoded, largest) = largest_during(|| PropagationNodeAnnounce::decode(&at_cap));
+    assert_eq!(decoded.unwrap().metadata.len(), 250);
+    assert!(largest <= BUDGET, "at the cap: {largest} bytes");
+
+    for count in [251u16, 4000] {
+        let over = announce(count);
+        assert!(over.len() <= BUDGET);
+        let (decoded, largest) = largest_during(|| PropagationNodeAnnounce::decode(&over));
+        assert!(largest <= BUDGET, "{count} entries: {largest} bytes");
+        assert!(decoded.is_err(), "{count} entries must be refused");
+    }
+}
+
+/// Bound decoder reservations by the input length (LV-1647): the count
+/// limit of a list of messages in an input of at most `BUDGET` bytes.
+fn counted(prefix: &[u8], count: u32) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    out.push(0xdd);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.resize(BUDGET, 0xc1);
+    out
+}
+
+#[test]
+fn message_list_count_limit_stays_within_the_budget() {
+    let limit = BUDGET / std::mem::size_of::<Vec<u8>>();
+    let mut envelope = vec![0x92, 0xcb];
+    envelope.extend_from_slice(&1_700_000_000f64.to_be_bytes());
+    for count in [limit, limit + 1] {
+        let count = u32::try_from(count).unwrap();
+        let response = counted(&[], count);
+        let (refused, largest) = largest_during(|| MessageGetResponse::decode(&response).is_err());
+        eprintln!("message get response, count {count}: largest allocation {largest} bytes");
+        assert!(refused);
+        assert!(largest <= BUDGET, "{count}: {largest} bytes");
+
+        let sync = counted(&envelope, count);
+        let (refused, envelope_largest) =
+            largest_during(|| PeerSyncEnvelope::decode(&sync).is_err());
+        eprintln!("peer sync envelope, count {count}: largest allocation {envelope_largest} bytes");
+        assert!(refused);
+        assert!(
+            envelope_largest <= BUDGET,
+            "{count}: {envelope_largest} bytes"
+        );
+
+        // At the limit the reservation is made, one over it is refused
+        // before any reservation.
+        let reserved = usize::try_from(count).unwrap() * std::mem::size_of::<Vec<u8>>();
+        let expected = if count as usize == limit { reserved } else { 0 };
+        assert_eq!(largest, expected, "message get response, count {count}");
+        assert_eq!(
+            envelope_largest, expected,
+            "peer sync envelope, count {count}"
+        );
+    }
 }

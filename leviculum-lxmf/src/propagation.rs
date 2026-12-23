@@ -683,6 +683,28 @@ pub(crate) fn element_count_guard(
     }
 }
 
+/// Bound decoder reservations by the input length (LV-1647), for a
+/// list of messages: at most one per byte left, and at most
+/// [`crate::constants::DECODE_BUDGET`] bytes of reservation or one per
+/// [`crate::constants::MIN_PROPAGATED_MESSAGE_SIZE`] bytes left,
+/// whichever is larger.
+pub(crate) fn message_count_guard(
+    bytes: &[u8],
+    position: usize,
+    count: usize,
+) -> Result<(), PropagationError> {
+    let remaining = bytes.len().saturating_sub(position);
+    let limit = core::cmp::max(
+        crate::constants::DECODE_BUDGET / core::mem::size_of::<Vec<u8>>(),
+        remaining / crate::constants::MIN_PROPAGATED_MESSAGE_SIZE,
+    );
+    if count > remaining || count > limit {
+        Err(PropagationError::InvalidLength)
+    } else {
+        Ok(())
+    }
+}
+
 fn encode_ids(output: &mut Vec<u8>, ids: &[TransientId]) {
     msgpack::array(output, ids.len());
     for id in ids {
@@ -746,7 +768,7 @@ fn decode_binary_list(
     position: &mut usize,
 ) -> Result<Vec<Vec<u8>>, PropagationError> {
     let count = msgpack::array_len(bytes, position)?;
-    element_count_guard(bytes, *position, count, 1)?;
+    message_count_guard(bytes, *position, count)?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         values.push(msgpack::read_bin(bytes, position)?.to_vec());
