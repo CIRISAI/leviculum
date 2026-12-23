@@ -1048,6 +1048,12 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "LXMF_RX_UNDECRYPTABLE",
         required_keys: &["dst", "len", "ratchets", "count"],
     },
+    // An LXMF decoder refused a list above its cap (LV-1647): `decoder`
+    // is `fields` or `files`, `count` the count read, `cap` the cap.
+    EventSchema {
+        name: "LXMF_DECODE_REFUSED",
+        required_keys: &["decoder", "count", "cap"],
+    },
     // lnpnd propagation-node events (Codeberg #384 part 1), one line per
     // accepted upload, per `/get`, per eviction. `tid` is the first 16 hex
     // chars of the transient ID, the same shortening the journey contract

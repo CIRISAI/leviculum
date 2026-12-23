@@ -313,6 +313,18 @@ fn decode_payload(d: &[u8]) -> Result<Payload, MessageError> {
     let title = msgpack::read_bin(d, &mut p)?.to_vec();
     let content = msgpack::read_bin(d, &mut p)?.to_vec();
     let count = msgpack::map_len(d, &mut p)?;
+    // Bound decoder reservations by the input length (LV-1647): at most
+    // `DECODE_BUDGET` bytes of fields.
+    let cap = crate::constants::DECODE_BUDGET / core::mem::size_of::<Field>();
+    if count > cap {
+        crate::tracing::debug!(
+            event = "LXMF_DECODE_REFUSED",
+            decoder = "fields",
+            count = count,
+            cap = cap,
+        );
+        return Err(MessageError::InvalidFormat);
+    }
     // Bound decoder reservations by the input length (LV-1647): an entry
     // takes at least two input bytes, a key and a value.
     let mut fields = Vec::with_capacity(count.min(d.len().saturating_sub(p) / 2));

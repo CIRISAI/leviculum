@@ -338,6 +338,121 @@ fn message_list_count_limit_stays_within_the_budget() {
     }
 }
 
+/// Bound decoder reservations by the input length (LV-1647): a message
+/// whose fields map is `entries`.
+fn message_with_fields(entries: &[u8]) -> Vec<u8> {
+    wire(entries)
+}
+
+#[test]
+fn message_fields_decode_stays_within_the_budget() {
+    let mut fields = vec![0x83];
+    for key in 1u8..=3 {
+        fields.extend_from_slice(&[key, 0xc4, 0x01, key]);
+    }
+    let honest = message_with_fields(&fields);
+    let decoded = decode_legitimate("message fields", || {
+        Message::unpack(&honest, None, None, DeliveryMethod::Direct)
+    });
+    assert_eq!(decoded.unwrap().fields.len(), 3);
+
+    let worst = largest_count(&wire(&[]), 0xdf);
+    assert_within_budget("message fields, counted", || {
+        Message::unpack(&worst, None, None, DeliveryMethod::Direct).is_err()
+    });
+
+    let prefix = wire(&[]);
+    let count = (BUDGET - prefix.len() - 5) / 2;
+    let mut filled = prefix;
+    filled.push(0xdf);
+    filled.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+    for _ in 0..count {
+        filled.extend_from_slice(&[0x01, 0xc0]);
+    }
+    assert!(filled.len() <= BUDGET);
+    assert_within_budget("message fields, filled", || {
+        Message::unpack(&filled, None, None, DeliveryMethod::Direct).is_err()
+    });
+}
+
+fn files_value(count: usize, file: &[u8]) -> Vec<u8> {
+    let mut value = vec![0xdd];
+    value.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+    for _ in 0..count {
+        value.extend_from_slice(file);
+    }
+    value
+}
+
+#[test]
+fn file_attachments_decode_stays_within_the_budget() {
+    let honest = vec![(
+        FIELD_FILE_ATTACHMENTS,
+        files_value(3, &[0x92, 0xa1, b'a', 0xc4, 0x01, 0x00]),
+    )];
+    let decoded = decode_legitimate("file attachments", || {
+        MessageAttachments::from_fields(&honest)
+    });
+    assert_eq!(decoded.unwrap().files.len(), 3);
+
+    let worst = vec![(FIELD_FILE_ATTACHMENTS, largest_count(&[], 0xdd))];
+    assert_within_budget("file attachments, counted", || {
+        MessageAttachments::from_fields(&worst).is_err()
+    });
+
+    let file = [0x92, 0xa0, 0xc4, 0x00];
+    let filled = files_value((BUDGET - 5) / file.len(), &file);
+    assert!(filled.len() <= BUDGET);
+    let filled = vec![(FIELD_FILE_ATTACHMENTS, filled)];
+    assert_within_budget("file attachments, filled", || {
+        MessageAttachments::from_fields(&filled).is_err()
+    });
+}
+
+/// Every field id the reference defines (`reference/LXMF/LXMF/LXMF.py`,
+/// the `FIELD_*` constants).
+const REFERENCE_FIELD_IDS: [u8; 26] = [
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+    0x30, 0x31, 0x40, 0x41, 0x42, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+];
+
+#[test]
+fn reference_fields_and_realistic_attachments_still_decode() {
+    let mut fields = vec![0xde];
+    fields.extend_from_slice(
+        &u16::try_from(REFERENCE_FIELD_IDS.len())
+            .unwrap()
+            .to_be_bytes(),
+    );
+    for id in REFERENCE_FIELD_IDS {
+        msgpack::uint(&mut fields, u64::from(id));
+        msgpack::bin(&mut fields, &[id; 16]);
+    }
+    let message = message_with_fields(&fields);
+    let decoded = decode_legitimate("reference fields", || {
+        Message::unpack(&message, None, None, DeliveryMethod::Direct)
+    })
+    .unwrap();
+    assert_eq!(decoded.fields.len(), REFERENCE_FIELD_IDS.len());
+    for ((key, value), id) in decoded.fields.iter().zip(REFERENCE_FIELD_IDS) {
+        assert_eq!(*key, i64::from(id));
+        assert!(!value.is_empty());
+    }
+
+    let attachments = MessageAttachments {
+        files: (0..10)
+            .map(|i| FileAttachment {
+                name: format!("file-{i}.txt"),
+                data: vec![i as u8; 200],
+            })
+            .collect(),
+        ..MessageAttachments::default()
+    };
+    let fields = attachments.clone().into_fields();
+    let decoded = decode_legitimate("ten files", || MessageAttachments::from_fields(&fields));
+    assert_eq!(decoded.unwrap(), attachments);
+}
+
 #[test]
 fn message_list_count_rule_grows_with_the_input() {
     let response = MessageGetResponse::Messages(messages(400));

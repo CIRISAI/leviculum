@@ -102,10 +102,25 @@ pub const SYNC_LIMIT_KB: u64 = PROPAGATION_LIMIT_KB * 40;
 /// stamp (`LXMRouter.py:2512`, `LXStamper.py:86`).
 pub const MIN_PROPAGATED_MESSAGE_SIZE: usize = LXMF_OVERHEAD;
 /// Bound decoder reservations by the input length (LV-1647). The
-/// board's per-decode budget, in bytes: an input of at most this size
-/// reserves at most this much for a list of messages. Above it, the
-/// count rule is relative to the input: at most one message of
-/// [`MIN_PROPAGATED_MESSAGE_SIZE`] per that many bytes left.
+/// board's per-decode budget, in bytes.
+///
+/// A list of messages may hold the larger of two counts: the entries
+/// this budget allows (`DECODE_BUDGET / size_of::<Vec<u8>>()`), and one
+/// message of [`MIN_PROPAGATED_MESSAGE_SIZE`] per that many bytes left
+/// in the input. So an input of at most this size reserves at most this
+/// much, and above it the first count still decides until the input is
+/// large enough for the second to pass it.
+///
+/// The fields map of a message and the file list of an attachments
+/// field hold at most `DECODE_BUDGET / size_of` of their element: a
+/// larger count is refused with the decoder's format error. This is a
+/// deviation from the reference, which reads any count; it keeps one
+/// decode within the board's budget. The wire format is unchanged, and
+/// it leaves room for every field id the reference defines
+/// (`reference/LXMF/LXMF/LXMF.py:8-27` and `:44-51`, `FIELD_EMBEDDED_LXMS`
+/// 0x01 to `FIELD_RENDERER` 0x0F, `FIELD_REPLY_TO` 0x30 to
+/// `FIELD_CONTINUATION` 0x42, `FIELD_CUSTOM_TYPE` 0xFB to `FIELD_DEBUG`
+/// 0xFF) many times over: 256 fields and 170 files on a 64-bit host.
 pub const DECODE_BUDGET: usize = 8192;
 /// Bytes a transient id takes on the wire: a 32-byte full hash
 /// (`reference/LXMF/LXMF/LXMRouter.py:2494`) behind a two-byte `bin 8`
