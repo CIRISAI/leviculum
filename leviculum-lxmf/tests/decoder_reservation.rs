@@ -62,7 +62,7 @@ fn reservation_is_bounded_by_the_input_measured() {
     let read = MessageAttachments::from_fields(&files).expect("honest files");
     assert_eq!(read.files.len(), 1);
 
-    // A forged fields count.
+    // Bound decoder reservations by the input length (LV-1647).
     let mut forged = vec![0xdf, 0xff, 0xff, 0xff, 0xff];
     forged.extend_from_slice(&[0xc1; TAIL]);
     let forged = wire(&forged);
@@ -72,7 +72,7 @@ fn reservation_is_bounded_by_the_input_measured() {
     let bound = TAIL / 2 * std::mem::size_of::<Field>();
     assert!(largest <= bound, "fields: {largest} over {bound}");
 
-    // A forged file count.
+    // Bound decoder reservations by the input length (LV-1647).
     let mut forged = vec![0xdd, 0xff, 0xff, 0xff, 0xff];
     forged.extend_from_slice(&[0xc1; TAIL]);
     let forged = vec![(FIELD_FILE_ATTACHMENTS, forged)];
