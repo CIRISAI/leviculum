@@ -22,6 +22,28 @@ Mechanism changes (sockets, tokens, filters, the facilitator) go to
 `DirectLinkPunch.tla` first, as before. Then `run_strategy.py --oracle`
 reruns, because the strategy's oracle rests on that mechanism.
 
+## What the code does today
+
+The planner (step 2 below) is **not built**: no function picks one technique
+from the evidence. The punch still runs phases on a clock. Since
+0.35.0+ciris.4 the phases follow `Row`'s order and act on the evidence the
+probes already gather:
+
+| row | in the code | still different from the model |
+|---|---|---|
+| R1 same network | first, alone for `Stop` | goes on being punched after its turn; carrier-side candidates are not told apart (step 11) |
+| R2 both IPv6 | second, alone for `Stop` | as R1 |
+| R3b one side reachable | reversal, on a router's port, no NAT, or the filtering test's word | needs an observer with a second IP to see open filtering |
+| R4 plain | the public address after R1 and R2 | also run where the classes say it cannot work |
+| R5 a router maps | asked beside the probe, only with the host's switch on | not a step of its own: the port is one more address in the same attempt |
+| R6 one sequential | after 1.5 s of silence | the model starts it at once on the class |
+| R7 one random | after 1 s (two observers) or 1.5 s, 64 sockets every 500 ms up to 256 | the model runs one tranche per attempt |
+| R8 nothing above the floor | not decided: a pair with two random NATs spends the whole window | both ends would have to know both classes (step 4) |
+| learning | the host's: CIRISEdge tries again only where the evidence says another try can go otherwise | per-technique history (step 8) |
+
+The gain left in the planner is mostly cost (no sprays that cannot work, no
+silence to wait out), as GAP_REVIEW.md ranks it (G9).
+
 ## The single planner function
 
 ```rust

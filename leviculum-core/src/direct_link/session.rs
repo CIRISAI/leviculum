@@ -74,6 +74,12 @@ pub const ESCALATED_PUNCH_WINDOW_MS: u64 = 13_000;
 /// the node computes it from the link's RTT and caps it here, so a slow
 /// relay never eats the plain punch's window (10 s) that follows.
 pub const REVERSAL_HOLD_MAX_MS: u64 = 3_000;
+
+/// +ciris (strategy order): the longest one kind of address (the same network,
+/// then IPv6) is punched alone before the next joins. Two of them, the
+/// escalation's silence and the whole spray still end inside
+/// [`ESCALATED_PUNCH_WINDOW_MS`].
+pub const HEAD_START_MAX_MS: u64 = 1_000;
 /// +ciris (gap 1): `Stop`'s floor (`Strategy.tla`, STRATEGY.md section 5).
 pub const REVERSAL_HOLD_MIN_MS: u64 = 600;
 
@@ -551,8 +557,9 @@ impl Session {
     /// +ciris (gap 1): where this node's session socket is reachable from
     /// anywhere (its router's mapping of it, or its own address on no NAT),
     /// as the driver found it while probing. Sent as `"e"` in REQUEST or
-    /// READY. Set before the probe answers; `None` (the default, and always
-    /// while the host has punch port mapping off) sends nothing.
+    /// READY. Set before the probe answers; `None` (the default) sends
+    /// nothing. +ciris (strategy R3b): also a NAT the filtering test saw let
+    /// anyone in, and whatever the host's port-mapping switch says.
     pub fn set_own_reachable(&mut self, reachable: Option<SocketAddr>) {
         self.own_reachable = reachable;
     }

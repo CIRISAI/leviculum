@@ -1650,7 +1650,7 @@ async fn tcp_interface_task(
                 }
             } => {
                 tracing::debug!("TCP interface {} closed by admission control", name);
-                return (outgoing_rx, ServeEnd::Lost);
+                return (outgoing_rx, ServeEnd::Lost("closed by admission control".into()));
             }
 
             // Read path: wait for socket readability, then try_read + deframe

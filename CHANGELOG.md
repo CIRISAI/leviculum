@@ -32,6 +32,37 @@ lists it. What each side changed in the other:
 - Windows names its keepalive probe interval from
   `tcp_keepalive_interval_secs` (2 s by default) instead of a constant.
 
+The punch follows `Strategy.tla`'s order and uses what the probes found
+(docs/direct_link/CONFORMANCE.md, "What the code does today"). Nothing on the
+wire changes; an older peer sees a punch that starts a little later on its
+public address when a better one exists.
+
+- **Better addresses go first.** The same network (R1), then IPv6 where both
+  ends have it (R2), then the public address (R3 to R7), each kind alone for
+  `max(600 ms, 2 x relay RTT)`, at most 1 s. All were punched at once, and the
+  first to answer became the path, often the way out through the router and
+  back. The reversal hold and the escalation's silence count from the public
+  address's turn. A pair with neither kind starts as before.
+- **The NAT-type probe drives the punch.** #100's verdict, from servers and
+  live direct peers at other IPs, was only logged. It now completes what two
+  ports of one facilitator cannot tell, so an address-dependent NAT predicts
+  its ports or opens birthday sockets instead of failing silently.
+- **A side anyone can reach says so** (`"e"`, connection reversal, R3b): no
+  NAT and no firewall seen, or an endpoint-independent NAT that the filtering
+  test saw let a stranger in. It was told only with punch port mapping on.
+- A session whose facilitator is on this machine asks no router for a port.
+
+### Added
+
+- `ReticulumNode::set_punch_port_mapping`: the switch on a live node, as
+  `set_port_mapping` is for the listeners. Off deletes every port a direct
+  link holds, at once.
+
+### Fixed
+
+- An attempt this node's host ended counts as refused in
+  `direct_link_outcomes`.
+
 ## [0.35.0+ciris.3] — CIRIS fork
 
 One line again: the 0.34 punch line (v0.34.0+ciris.4 and .5), NAT gaps 5

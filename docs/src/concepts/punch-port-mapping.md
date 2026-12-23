@@ -13,7 +13,9 @@ the NAT is open for that socket.
 
 `[reticulum] punch_port_mapping = yes`, or
 `DirectLinkSettings::punch_port_mapping = true`. It is **off by default**,
-because it opens a port on the user's router. Words other than yes and no
+because it opens a port on the user's router: the host asks the user.
+`ReticulumNode::set_punch_port_mapping` turns it on or off on a running
+node. Words other than yes and no
 are a config error. On without the `port-mapping` cargo feature (on by
 default) is refused at build.
 
@@ -30,8 +32,10 @@ default) is refused at build.
    mapping that showed it is deleted.
 3. The probe waits for the job until 2 s after the probe's start
    (`MAP_WAIT`). A grant in time becomes the session's reachable address.
-   With no grant and NAT class `no_nat`, the socket's public address is
-   the reachable address. `NodeCore::note_direct_link_reachable` hands it
+   With no grant, a socket anyone can reach is reachable at its public
+   address: NAT class `no_nat` with no firewall seen, or an
+   endpoint-independent NAT that the filtering test saw let a stranger in.
+   That needs no router, so it holds with the switch off too. `NodeCore::note_direct_link_reachable` hands it
    to the session before REQUEST or READY is sent.
 4. REQUEST and READY carry `"e"` (reachable endpoint) and `"w"` (reversal
    understood). `"w"` is sent by every build, so a node with the switch off

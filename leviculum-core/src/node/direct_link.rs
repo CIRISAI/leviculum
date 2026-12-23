@@ -329,6 +329,14 @@ pub enum DirectLinkJob {
         /// [`crate::direct_link::session::REVERSAL_HOLD_MAX_MS`]. Zero
         /// otherwise.
         reversal_hold_ms: u64,
+        /// +ciris (strategy order): how long each better kind of address is
+        /// punched alone before the next joins: the same network first (R1),
+        /// then IPv6 (R2), then the public address (R3 to R7). `Strategy.tla`'s
+        /// `Stop`, capped at
+        /// [`crate::direct_link::session::HEAD_START_MAX_MS`]. The driver skips a kind
+        /// this pair does not have, so a pair with neither starts on the
+        /// public address at once, as before.
+        head_start_ms: u64,
     },
     /// The session is over: drop its socket and any task still running.
     Release { session: SessionId },
@@ -345,6 +353,14 @@ pub(crate) fn reversal_hold_ms(rtt_us: Option<u64>) -> u64 {
     rtt_us
         .map_or(0, |us| us.saturating_mul(2) / 1_000)
         .clamp(REVERSAL_HOLD_MIN_MS, REVERSAL_HOLD_MAX_MS)
+}
+
+/// +ciris (strategy order): `Strategy.tla`'s `Stop` for a plain technique,
+/// `max(600 ms, 2 x relay RTT)`, at most
+/// [`crate::direct_link::session::HEAD_START_MAX_MS`].
+#[must_use]
+pub(crate) fn head_start_ms(rtt_us: Option<u64>) -> u64 {
+    reversal_hold_ms(rtt_us).min(crate::direct_link::session::HEAD_START_MAX_MS)
 }
 
 /// +ciris (leviculum#96): `wait_ms` plus up to a quarter of it, taken from
@@ -1984,6 +2000,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         peer_reachable,
                         reversal,
                         reversal_hold_ms,
+                        head_start_ms: head_start_ms(rtt_us),
                     });
                 }
                 // The attach already happened in `direct_link_punched`,

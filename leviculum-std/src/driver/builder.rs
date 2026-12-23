@@ -1399,6 +1399,9 @@ impl ReticulumNodeBuilder {
             node.max_assembled_resource_size = bytes;
         }
         node.facilitators = facilitators;
+        node.punch_switch = Arc::new(crate::port_mapping::session::Switch::new(
+            direct_link.punch_port_mapping,
+        ));
         node.direct_link = direct_link;
         // +ciris (leviculum#99, #100): the host's direct-link keepalive
         // (refused when the interval is zero or not below the silence bound)

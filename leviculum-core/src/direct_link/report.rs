@@ -37,7 +37,8 @@ impl NatClass {
 /// request (RFC 5780 4.4, RFC 4787 5): whether an answer sent from another
 /// port, and from another IP, of the facilitator reached the session socket,
 /// which had sent only to the facilitator's own address and port. Evidence
-/// for the strategy planner; the shipped punch does not act on it.
+/// for the strategy planner; the shipped punch acts on it where it shows this
+/// side can be dialled by anyone (connection reversal, R3b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NatFiltering {
     /// An answer from another IP got in: endpoint-independent filtering.
