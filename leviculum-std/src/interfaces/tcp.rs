@@ -83,8 +83,9 @@ pub(crate) const TCP_DEFAULT_BUFFER_SIZE: usize = 256;
 /// idle connection keeps the modem awake for good, and a server's probes
 /// reach a phone even while it sleeps (1176).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// Off Linux, Android and Apple only `idle` reaches the socket (see
-// `apply_liveness_sockref`); the rest is still parsed and range-checked.
+// Off Linux, Android and Apple only `idle` reaches the socket, and on
+// Windows `interval` too (see `apply_liveness_sockref`); the rest is still
+// parsed and range-checked.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "android", target_vendor = "apple")),
     allow(dead_code)
@@ -270,7 +271,7 @@ pub(crate) fn apply_liveness_options<S: std::os::windows::io::AsSocket>(
 /// the idle keepalive, which leaves a dead socket for minutes after a
 /// Wi-Fi/cellular switch). Other platforms get the universal idle-keepalive
 /// and fall back to kernel-default dead-peer detection (best-effort by
-/// contract).
+/// contract); Windows also gets the probe interval.
 fn apply_liveness_sockref(sock: socket2::SockRef<'_>, liveness: &TcpLiveness) -> io::Result<()> {
     use socket2::TcpKeepalive;
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -287,10 +288,22 @@ fn apply_liveness_sockref(sock: socket2::SockRef<'_>, liveness: &TcpLiveness) ->
             set_rxt_conndroptime(&sock, after)?;
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    {
-        sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(liveness.idle))?;
-    }
+    // Windows takes the idle time and the probe interval in one call, and an
+    // interval left unset goes to it as 0 ms, not as its default: name it. The
+    // probe count stays the system's.
+    #[cfg(windows)]
+    sock.set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(liveness.idle)
+            .with_interval(liveness.interval),
+    )?;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    )))]
+    sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(liveness.idle))?;
     Ok(())
 }
 
@@ -1364,6 +1377,7 @@ async fn tcp_client_reconnect_loop(
                 // Packets queued in outgoing_rx during disconnect will be sent on
                 // the new stream. If the channel overflowed (capacity limited),
                 // excess packets were dropped by the event loop (BufferFull).
+                let served = std::time::Instant::now();
                 let (rx, end) = tcp_interface_task(
                     name.clone(),
                     stream,
@@ -1377,8 +1391,13 @@ async fn tcp_client_reconnect_loop(
                 .await;
                 outgoing_rx = rx;
                 match end {
-                    ServeEnd::Lost => {
-                        tracing::warn!("{}: connection lost, will reconnect", name);
+                    ServeEnd::Lost(why) => {
+                        tracing::warn!(
+                            "{}: connection lost, will reconnect ({}; it had lasted {} s)",
+                            name,
+                            why,
+                            served.elapsed().as_secs()
+                        );
                     }
                     // The host said the network changed (leviculum#84): the
                     // socket is already dropped. Dial again now, with no
@@ -1475,11 +1494,30 @@ async fn tcp_client_reconnect_loop(
 
 /// Why a served connection ended.
 enum ServeEnd {
-    /// EOF, an I/O error, or a closed channel: the ordinary loss.
-    Lost,
+    /// EOF, an I/O error, or a closed channel: the ordinary loss, with its
+    /// reason for the log line. The reason never carries an address.
+    Lost(String),
     /// The host asked for a reconnect (leviculum#84); the socket was dropped
     /// on purpose.
     Kicked,
+}
+
+/// The reason line for an I/O error: which side of the socket met it, its kind,
+/// and the system's code, which tells a reset from a timeout on every platform
+/// and in every system language.
+fn lost_by(side: &str, e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("{side}: {:?}, os error {code}", e.kind()),
+        None => format!("{side}: {:?}", e.kind()),
+    }
+}
+
+/// `why`, with how long the far end had sent nothing.
+fn quiet(why: String, heard: std::time::Instant) -> String {
+    format!(
+        "{why}, nothing received for {} s",
+        heard.elapsed().as_secs()
+    )
 }
 
 /// Perform a SOCKS5 CONNECT handshake to `host:port` over an established stream.
@@ -1589,6 +1627,9 @@ async fn tcp_interface_task(
         Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER)
     };
     let mut corrupt_rng = Xorshift64::from_entropy();
+    // When the far end last sent anything: a loss line says how long it had
+    // been quiet.
+    let mut heard = std::time::Instant::now();
 
     loop {
         tokio::select! {
@@ -1621,9 +1662,10 @@ async fn tcp_interface_task(
                             match reader.try_read(&mut read_buf) {
                                 Ok(0) => {
                                     tracing::debug!("TCP interface {} disconnected (EOF)", name);
-                                    return (outgoing_rx, ServeEnd::Lost);
+                                    return (outgoing_rx, ServeEnd::Lost(quiet("closed by the far end".into(), heard)));
                                 }
                                 Ok(n) => {
+                                    heard = std::time::Instant::now();
                                     counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                                     let results = deframer
                                         .get_or_insert_with(|| Deframer::with_max_frame(TCP_HW_MTU as usize))
@@ -1648,7 +1690,7 @@ async fn tcp_interface_task(
                                         if let DeframeResult::Frame(data) = r {
                                             if incoming_tx.send(IncomingPacket { data, peer: None, radio: None }).await.is_err() {
                                                 // Event loop dropped its receiver
-                                                return (outgoing_rx, ServeEnd::Lost);
+                                                return (outgoing_rx, ServeEnd::Lost("node stopping".into()));
                                             }
                                         }
                                     }
@@ -1659,14 +1701,14 @@ async fn tcp_interface_task(
                                 }
                                 Err(e) => {
                                     tracing::debug!("TCP interface {} read error: {}", name, e);
-                                    return (outgoing_rx, ServeEnd::Lost);
+                                    return (outgoing_rx, ServeEnd::Lost(quiet(lost_by("read", &e), heard)));
                                 }
                             }
                         }
                     }
                     Err(e) => {
                         tracing::debug!("TCP interface {} readability error: {}", name, e);
-                        return (outgoing_rx, ServeEnd::Lost);
+                        return (outgoing_rx, ServeEnd::Lost(quiet(lost_by("read", &e), heard)));
                     }
                 }
             }
@@ -1698,13 +1740,13 @@ async fn tcp_interface_task(
                         counters.tx_bytes.fetch_add(frame_buf.len() as u64, Ordering::Relaxed);
                         if let Err(e) = writer.write_all(&frame_buf).await {
                             tracing::debug!("TCP interface {} write error: {}", name, e);
-                            return (outgoing_rx, ServeEnd::Lost);
+                            return (outgoing_rx, ServeEnd::Lost(quiet(lost_by("write", &e), heard)));
                         }
                     }
                     None => {
                         // Event loop dropped its sender, shut down
                         tracing::debug!("TCP interface {} outgoing channel closed", name);
-                        return (outgoing_rx, ServeEnd::Lost);
+                        return (outgoing_rx, ServeEnd::Lost("node stopping".into()));
                     }
                 }
             }
@@ -1840,6 +1882,18 @@ mod tests {
         assert_eq!(sock.tcp_keepalive_retries().unwrap(), 3);
         assert_eq!(sock.tcp_user_timeout().unwrap(), None);
         drop(handle);
+    }
+
+    #[test]
+    fn a_lost_connection_names_its_kind_and_code() {
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(lost_by("read", &reset), "read: ConnectionReset");
+        let raw = io::Error::from_raw_os_error(1);
+        let line = lost_by("write", &raw);
+        assert!(
+            line.starts_with("write: ") && line.ends_with("os error 1"),
+            "{line}"
+        );
     }
 
     /// The hook fires once, with a real fd, before the connect socket dials.
@@ -2588,7 +2642,12 @@ mod tests {
 
     /// A connected loopback socket with the liveness options applied, plus
     /// its peer (kept open for the duration of a witness).
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    ))]
     fn liveness_socket() -> (std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2629,6 +2688,17 @@ mod tests {
         assert_eq!(sock.tcp_keepalive_interval().unwrap(), want.interval);
         assert_eq!(sock.tcp_keepalive_retries().unwrap(), want.probes);
         assert_eq!(sock.tcp_user_timeout().unwrap(), want.user_timeout);
+    }
+
+    /// The Windows part of the same table. The idle time and the probe interval
+    /// go in one call there, so this witnesses that the system takes them.
+    /// socket2 has no way to read either back on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_sockets_take_the_liveness_options() {
+        let (client, _peer) = liveness_socket();
+        let sock = socket2::SockRef::from(&client);
+        assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE");
     }
 
     /// A reconnecting TCP client for the leviculum#84 tests: a long base

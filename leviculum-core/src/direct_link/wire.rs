@@ -44,7 +44,7 @@ pub fn is_signal_msgtype(msgtype: u16) -> bool {
 pub const REJECT_POLICY: u8 = 0x01;
 /// The responder already has an upgrade running on this link.
 pub const REJECT_BUSY: u8 = 0x02;
-/// The responder cannot take part (here: its probe of the facilitator failed).
+/// The responder cannot take part (here: it has no facilitator configured).
 pub const REJECT_UNSUPPORTED: u8 = 0x03;
 
 /// +ciris: the most host candidates a signal carries or a decoder keeps.
@@ -94,6 +94,50 @@ pub const REJECT_GLARE: u8 = 0x11;
 /// a peer on the two-sided commit, which by then holds no session, so one
 /// that does not know the reason ignores it.
 pub const REJECT_HOLDING: u8 = 0x12;
+
+/// +ciris: REJECT reason of a host that cannot say yes yet: whoever decides
+/// there has not decided about this peer. Not a no. The proposal cooldown is
+/// lifted for it at both ends, so whichever end learns the yes first can
+/// propose at once; how often is bounded
+/// ([`MAX_NOT_YET_LIFTS`](crate::node::MAX_NOT_YET_LIFTS)).
+pub const REJECT_NOT_YET: u8 = 0x13;
+
+/// +ciris: REJECT reason of a proposal that came inside the cooldown of the
+/// last one on the link: not now.
+pub const REJECT_COOLING_DOWN: u8 = 0x14;
+
+/// +ciris: REJECT reason of a node whose facilitator is configured but not
+/// resolved yet (startup, a DNS outage): not now. One with none configured
+/// refuses [`REJECT_UNSUPPORTED`].
+pub const REJECT_NO_FACILITATOR_YET: u8 = 0x15;
+
+/// +ciris: REJECT reason of a host that holds as many undecided requests as it
+/// takes: not now.
+pub const REJECT_TOO_MANY: u8 = 0x16;
+
+/// +ciris: REJECT reason of a request the host did not answer in time
+/// ([`ASK_HOST_TIMEOUT_MS`](crate::node::ASK_HOST_TIMEOUT_MS)): not now.
+pub const REJECT_NO_ANSWER: u8 = 0x17;
+
+/// +ciris: REJECT reason of a responder that accepted and then got no answer
+/// from its own facilitator: not now.
+pub const REJECT_PROBE_FAILED: u8 = 0x18;
+
+/// +ciris: whether a REJECT reason says "not now" rather than "no": what it
+/// names passes by itself, so a later proposal may be taken.
+pub const fn reject_is_not_now(reason: u8) -> bool {
+    matches!(
+        reason,
+        REJECT_BUSY
+            | REJECT_PUNCH_FAILED
+            | REJECT_NOT_YET
+            | REJECT_COOLING_DOWN
+            | REJECT_NO_FACILITATOR_YET
+            | REJECT_TOO_MANY
+            | REJECT_NO_ANSWER
+            | REJECT_PROBE_FAILED
+    )
+}
 
 /// HKDF `info` for the punch token. Shared with rns-rs; a different label
 /// would make every punch frame fail the other side's check.

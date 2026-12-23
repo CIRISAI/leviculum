@@ -10,6 +10,28 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.35.0+ciris.4] — CIRIS fork
+
+v0.34.0+ciris.6 and .7 land on 0.35 by merge, so CIRISEdge can pin 0.35.
+ciris.6 was 0.35's own port mapping carried back, so 0.35's tree is kept
+whole. ciris.7's direct-link work is joined to 0.35's; its section below
+lists it. What each side changed in the other:
+
+### Changed
+
+- A session's first probe is one probe for both: 0.34.7's stand-in
+  facilitators, and gap 5's filtering test beside the first of them. The
+  filtering test holds only while the session socket has sent to nothing
+  but the first facilitator, so once a stand-in was asked it reports
+  `NatFiltering::Unknown`.
+- `facilitator2` and the other facilitators a node lists are both stand-ins
+  and observers; `probe_observers` are asked beside them, at most
+  `MAX_OBSERVERS` in all. The separate second-observer cache is gone.
+- `confirm_address` also covers `"e"`, gap 1's reachable address: it rides
+  the REQUEST and READY the host's word holds back.
+- Windows names its keepalive probe interval from
+  `tcp_keepalive_interval_secs` (2 s by default) instead of a constant.
+
 ## [0.35.0+ciris.3] — CIRIS fork
 
 One line again: the 0.34 punch line (v0.34.0+ciris.4 and .5), NAT gaps 5
@@ -305,6 +327,52 @@ A patch for CIRISEdge's 45.1.x line, on v0.34.0+ciris.3. No API or wire break.
 
 - For #103, set `resource_window_policy(WindowPolicy::ByMedium)` on the
   builder; it shipped opt-in in v0.34.0+ciris.1 and needs no new release.
+
+## [0.34.0+ciris.7] — CIRIS fork
+
+### Added
+
+- Every refusal of a direct link has its own REJECT reason:
+  `REJECT_NOT_YET` 0x13 (whoever decides has not decided yet),
+  `REJECT_COOLING_DOWN` 0x14, `REJECT_NO_FACILITATOR_YET` 0x15,
+  `REJECT_TOO_MANY` 0x16, `REJECT_NO_ANSWER` 0x17, `REJECT_PROBE_FAILED` 0x18.
+  They were sent as BUSY, POLICY or UNSUPPORTED. `wire::reject_is_not_now`
+  tells them from a no. `reject_direct_link_as` (node and core) takes a
+  `DirectLinkRefusal`; `reject_direct_link` is still POLICY.
+- A NOT_YET lifts the 60 s proposal cooldown on the link at the end that
+  proposed, for both ends' next proposal, at most `MAX_NOT_YET_LIFTS` (3) times
+  per cooldown.
+- `DirectLinkSettings::facilitators` and
+  `ReticulumNode::set_direct_link_facilitators`: up to four of this node's own
+  facilitators, replaceable while it runs. The next is asked from the same
+  socket after a second of silence, the first answer wins, and the whole takes
+  no longer than one silent facilitator did. An empty list is `facilitator` and
+  `facilitator2` as before; `facilitator2` now stands in too.
+- `DirectLinkSettings::confirm_address` (and `DirectLinkConfig`), off by
+  default: right before this node's address goes to the peer, whichever end
+  proposed, `NodeEvent::DirectLinkAddressDue` asks the host once more.
+  `show_direct_link_address` sends it; no answer within
+  `ASK_ADDRESS_TIMEOUT_MS` (2 s) ends the attempt.
+- `end_direct_link_attempt` ends a running attempt at any point before the link
+  is direct, the probe included. The peer hears the reason, and a peer still
+  deciding or probing stops too. `Failure::Ended` says so locally.
+- With no facilitator answering, a node with a global IPv6 address goes on with
+  that address instead of failing the attempt.
+
+### Fixed
+
+- A link that falls back from a direct path to its relay no longer takes its
+  channel timeouts from the direct path: with a direct round trip of a few
+  milliseconds all five tries went out in 1.3 s, so a relay slower than that (or
+  silent for that long) ended the link.
+- Windows: a TCP connection's keepalive names its probe interval (2 s, as on
+  Linux). Left unset it went to the system as 0 ms. On a hosted Windows machine
+  that did not drop a quiet connection, so this is not a known cause of one.
+- "connection lost, will reconnect" names the reason (closed by the far end, or
+  the I/O error's kind and system code), how long the far end had been quiet and
+  how long the connection had lasted.
+  It carries no address.
+- `url` 2.5.9 and `serde_json` 1.0.157, for their published advisories.
 
 ## [0.34.0+ciris.5] — CIRIS fork
 

@@ -15083,9 +15083,10 @@ pub use telemetry::{
 // moves no line an upstream citation points at.
 mod direct_link;
 pub use direct_link::{
-    DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, ASK_HOST_TIMEOUT_MS,
-    DEFERRED_MOVE_TIMEOUT_MS, DIRECT_LINK_DIAG_TARGET, FALLBACK_GRACE_MS, MAX_DEFAULT_ESCALATIONS,
-    PROPOSAL_COOLDOWN_MS, RESPONDER_START_DELAY_MAX_MS, RETRY_BACKOFF_MS, UNSUPPORTED_RETRY_MS,
+    DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, DirectLinkRefusal,
+    ASK_ADDRESS_TIMEOUT_MS, ASK_HOST_TIMEOUT_MS, DEFERRED_MOVE_TIMEOUT_MS, DIRECT_LINK_DIAG_TARGET,
+    FALLBACK_GRACE_MS, MAX_DEFAULT_ESCALATIONS, MAX_NOT_YET_LIFTS, PROPOSAL_COOLDOWN_MS,
+    RESPONDER_START_DELAY_MAX_MS, RETRY_BACKOFF_MS, UNSUPPORTED_RETRY_MS,
 };
 #[cfg(test)]
 mod mvr_direct_link;

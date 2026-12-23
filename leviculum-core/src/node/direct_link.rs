@@ -26,7 +26,10 @@ use rand_core::CryptoRngCore;
 
 use crate::constants::TRUNCATED_HASHBYTES;
 use crate::direct_link::session::Phase;
-use crate::direct_link::wire::{self, REJECT_BUSY, REJECT_GLARE, REJECT_HOLDING, REJECT_POLICY};
+use crate::direct_link::wire::{
+    self, REJECT_BUSY, REJECT_COOLING_DOWN, REJECT_GLARE, REJECT_HOLDING, REJECT_NOT_YET,
+    REJECT_NO_ANSWER, REJECT_NO_FACILITATOR_YET, REJECT_POLICY, REJECT_TOO_MANY,
+};
 use crate::direct_link::{Failure, ProbeProtocol, Role, Session, SessionId, Signal, Step};
 use crate::hex_fmt::HexShort;
 use crate::link::channel::ChannelError;
@@ -40,6 +43,12 @@ use super::NodeCore;
 /// Minimum spacing between two proposals on the same link, so a caller
 /// retrying in a loop cannot keep a peer probing its facilitator.
 pub const PROPOSAL_COOLDOWN_MS: u64 = 60_000;
+
+/// +ciris: how often, in one [`PROPOSAL_COOLDOWN_MS`], a refusal
+/// [`wire::REJECT_NOT_YET`] lifts the cooldown on a link. Past it the cooldown
+/// holds, so two hosts whose answers alternate between yes and not yet propose
+/// at most this often and once more.
+pub const MAX_NOT_YET_LIFTS: u8 = 3;
 
 /// +ciris: when a node's own proposal fails for a reason worth trying
 /// again (the punch, a timeout, the probe, a peer that was busy or won a
@@ -91,6 +100,11 @@ pub const DEFERRED_MOVE_TIMEOUT_MS: u64 = 120_000;
 /// never answers is heard as a REJECT, not as a timeout.
 pub const ASK_HOST_TIMEOUT_MS: u64 = 5_000;
 
+/// +ciris: how long an address waits for the host's last word
+/// ([`DirectLinkConfig::confirm_address`]) before the attempt ends without it.
+/// Short: the peer waits 10 s for READY, and the probe may have taken 6 of them.
+pub const ASK_ADDRESS_TIMEOUT_MS: u64 = 2_000;
+
 /// Signals waiting on a link's channel window, at most. An upgrade needs two
 /// or three; anything beyond that is a peer misbehaving.
 const OUTBOX_MAX: usize = 8;
@@ -114,8 +128,8 @@ pub enum DirectLinkPolicy {
     /// raises [`NodeEvent::DirectLinkRequested`] and is held: nothing is
     /// probed and no address leaves this node until the host calls
     /// [`NodeCore::accept_direct_link`]. [`NodeCore::reject_direct_link`], or
-    /// no answer within [`ASK_HOST_TIMEOUT_MS`], refuses it (REJECT, reason
-    /// POLICY). For a host whose rule is narrower than "any identified peer"
+    /// no answer within [`ASK_HOST_TIMEOUT_MS`], refuses it, each with its own
+    /// REJECT reason. For a host whose rule is narrower than "any identified peer"
     /// (only peers it shares a room with, say).
     AskHost,
 }
@@ -137,9 +151,14 @@ pub struct DirectLinkConfig {
     pub protocol: ProbeProtocol,
     /// +ciris (fourth review item 1): a facilitator is CONFIGURED, whether
     /// or not it has resolved yet. Configured but unresolved (startup, a DNS
-    /// outage), a peer's proposal is refused BUSY, which the peer retries;
+    /// outage), a peer's proposal is refused NO_FACILITATOR_YET, which the
+    /// peer retries;
     /// only a node with none configured refuses UNSUPPORTED.
     pub facilitator_configured: bool,
+    /// +ciris: ask the host once more right before this node's address goes to
+    /// the peer, whichever end proposed. The probe takes seconds, and the
+    /// host's yes may have ended meanwhile. Off by default.
+    pub confirm_address: bool,
 }
 
 impl DirectLinkConfig {
@@ -155,13 +174,44 @@ impl DirectLinkConfig {
             facilitator,
             protocol,
             facilitator_configured: facilitator.is_some(),
+            confirm_address: false,
         }
+    }
+
+    /// +ciris: whether the host is asked before an address goes out
+    /// ([`Self::confirm_address`]).
+    pub fn with_confirm_address(mut self, confirm: bool) -> Self {
+        self.confirm_address = confirm;
+        self
     }
 
     /// Whether a facilitator is configured (it may resolve later).
     pub fn with_facilitator_configured(mut self, configured: bool) -> Self {
         self.facilitator_configured = configured;
         self
+    }
+}
+
+/// +ciris: why a host refuses a peer's held request. Each has its own REJECT
+/// reason on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectLinkRefusal {
+    /// A no.
+    #[default]
+    Policy,
+    /// Whoever decides has not decided about this peer yet.
+    NotYet,
+    /// The host holds as many undecided requests as it takes.
+    TooMany,
+}
+
+impl DirectLinkRefusal {
+    const fn reason(self) -> u8 {
+        match self {
+            DirectLinkRefusal::Policy => REJECT_POLICY,
+            DirectLinkRefusal::NotYet => REJECT_NOT_YET,
+            DirectLinkRefusal::TooMany => REJECT_TOO_MANY,
+        }
     }
 }
 
@@ -187,6 +237,9 @@ pub enum DirectLinkError {
     /// carrying it would not fit the link's channel MDU (+ciris,
     /// leviculum#88).
     PayloadTooLarge,
+    /// +ciris: no attempt runs on the link, or none whose address waits for
+    /// the host's word.
+    NoAttempt,
 }
 
 impl core::fmt::Display for DirectLinkError {
@@ -200,6 +253,7 @@ impl core::fmt::Display for DirectLinkError {
             DirectLinkError::NoPendingRequest => "no direct-link request awaits an answer",
             DirectLinkError::NotDirect => "the link is not on a direct interface",
             DirectLinkError::PayloadTooLarge => "the host payload does not fit the proposal",
+            DirectLinkError::NoAttempt => "no direct-link attempt is running on the link",
         })
     }
 }
@@ -335,6 +389,27 @@ struct PendingRequest {
     reverses: bool,
 }
 
+/// +ciris: what the probe of `session` found, waiting for the host's last word
+/// before it is sent to the peer. No `Debug`: it holds this node's addresses.
+#[derive(Clone)]
+struct HeldAddress {
+    session: SessionId,
+    public: SocketAddr,
+    local: Vec<SocketAddr>,
+    predicted: Vec<u16>,
+    birthday: bool,
+    asked_at_ms: u64,
+}
+
+impl core::fmt::Debug for HeldAddress {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldAddress")
+            .field("session", &self.session)
+            .field("asked_at_ms", &self.asked_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 /// +ciris: a link this node proposed on, for proposing again.
 #[derive(Debug, Clone)]
 pub(super) struct Retry {
@@ -385,6 +460,9 @@ pub(crate) struct DirectLinks {
     pub(super) sessions: BTreeMap<LinkId, Session>,
     /// When each link last proposed, for the cooldown.
     last_proposal_ms: BTreeMap<LinkId, u64>,
+    /// +ciris: the cooldowns a "not yet" lifted on each link: since when, and
+    /// how many ([`MAX_NOT_YET_LIFTS`]).
+    not_yet_lifts: BTreeMap<LinkId, (u64, u8)>,
     /// Established direct interfaces, by interface index.
     attached: BTreeMap<usize, Attachment>,
     /// Signals the channel could not take yet (window full or pacing), per
@@ -402,6 +480,9 @@ pub(crate) struct DirectLinks {
     peer_holding: BTreeMap<LinkId, u64>,
     /// Peer requests waiting for the host's answer (`AskHost`), by link.
     pending: BTreeMap<LinkId, PendingRequest>,
+    /// +ciris: addresses waiting for the host's last word
+    /// ([`DirectLinkConfig::confirm_address`]), by link.
+    showing: BTreeMap<LinkId, HeldAddress>,
     /// +ciris (leviculum#89): punched links whose own punch succeeded,
     /// waiting for the peer's COMPLETE before they move: (session, direct
     /// interface, proposed). Nothing is sent on the interface meanwhile.
@@ -439,6 +520,25 @@ pub(crate) struct DirectLinks {
 }
 
 impl DirectLinks {
+    /// +ciris: the peer's host has not decided yet. The next proposal on the
+    /// link, from either end, does not wait out the cooldown of this one, at
+    /// most [`MAX_NOT_YET_LIFTS`] times per cooldown.
+    fn lift_cooldown_for_not_yet(&mut self, link_id: LinkId, now_ms: u64) {
+        let lifts = self.not_yet_lifts.entry(link_id).or_insert((now_ms, 0));
+        if now_ms.saturating_sub(lifts.0) >= PROPOSAL_COOLDOWN_MS {
+            *lifts = (now_ms, 0);
+        }
+        if lifts.1 < MAX_NOT_YET_LIFTS {
+            lifts.1 += 1;
+            self.last_proposal_ms.remove(&link_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_proposal_for_test(&mut self, link_id: LinkId, now_ms: u64) {
+        self.last_proposal_ms.insert(link_id, now_ms);
+    }
+
     pub(super) fn link_of_session(&self, session: &SessionId) -> Option<LinkId> {
         self.sessions
             .iter()
@@ -837,6 +937,114 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// random (`birthday`: the peer is asked to spray, see
     /// [`wire::MAX_SPRAY_PORTS`]).
     pub fn direct_link_probed_with_candidates(
+        &mut self,
+        session: &SessionId,
+        public: Option<SocketAddr>,
+        local: Vec<SocketAddr>,
+        predicted: Vec<u16>,
+        birthday: bool,
+    ) -> crate::transport::TickOutput {
+        let waiting = self.direct_links.link_of_session(session).and_then(|l| {
+            let s = self.direct_links.sessions.get(&l)?;
+            (s.phase() == Phase::Discovering).then_some((l, s.role()))
+        });
+        if let (true, Some((link_id, role)), Some(public)) =
+            (self.direct_links.config.confirm_address, waiting, public)
+        {
+            let asked_at_ms = self.transport.clock().now_ms();
+            self.direct_links.showing.insert(
+                link_id,
+                HeldAddress {
+                    session: *session,
+                    public,
+                    local,
+                    predicted,
+                    birthday,
+                    asked_at_ms,
+                },
+            );
+            self.events.push(NodeEvent::DirectLinkAddressDue {
+                link_id,
+                proposed: role == Role::Initiator,
+            });
+            return self.process_events_and_actions();
+        }
+        self.direct_link_probe_done(session, public, local, predicted, birthday)
+    }
+
+    /// +ciris: the host's yes to a [`NodeEvent::DirectLinkAddressDue`]: the
+    /// address goes to the peer and the attempt goes on.
+    ///
+    /// # Errors
+    /// [`DirectLinkError::NoAttempt`] when no address waits on the link (the
+    /// attempt ended, or the answer came too late); nothing is sent.
+    pub fn show_direct_link_address(
+        &mut self,
+        link_id: &LinkId,
+    ) -> Result<crate::transport::TickOutput, DirectLinkError> {
+        let link_id = self.resolve_link_id(link_id);
+        let h = self
+            .direct_links
+            .showing
+            .remove(&link_id)
+            .ok_or(DirectLinkError::NoAttempt)?;
+        Ok(self.direct_link_probe_done(
+            &h.session,
+            Some(h.public),
+            h.local,
+            h.predicted,
+            h.birthday,
+        ))
+    }
+
+    /// +ciris: end whatever attempt runs on `link_id` now, at any point before
+    /// the link is on its direct path: a held request, the probe, an address
+    /// waiting to go out or queued on the channel, the punch, a move held for a
+    /// transfer. The peer hears `refusal` as a REJECT where it knows of the
+    /// attempt, and [`NodeEvent::DirectLinkFailed`] says [`Failure::Ended`].
+    /// For a link already on its direct path see [`Self::retire_direct_link`].
+    ///
+    /// # Errors
+    /// [`DirectLinkError::NoAttempt`] when nothing runs on the link.
+    pub fn end_direct_link_attempt(
+        &mut self,
+        link_id: &LinkId,
+        refusal: DirectLinkRefusal,
+    ) -> Result<crate::transport::TickOutput, DirectLinkError> {
+        let link_id = self.resolve_link_id(link_id);
+        let now_ms = self.transport.clock().now_ms();
+        if let Some(request) = self.direct_links.pending.remove(&link_id) {
+            let reason = refusal.reason();
+            self.refuse_held_request(link_id, request, reason, "the host ended it", now_ms);
+        } else if self.direct_links.sessions.contains_key(&link_id) {
+            self.end_attempt(link_id, refusal.reason(), now_ms);
+        } else if let Some(held) = self.direct_links.deferred.remove(&link_id) {
+            let reason = refusal.reason();
+            self.give_up_held_move(link_id, held, Failure::Ended(reason), true, now_ms);
+            if !wire::reject_is_not_now(reason) {
+                self.direct_links.retries.remove(&link_id);
+            }
+        } else {
+            return Err(DirectLinkError::NoAttempt);
+        }
+        Ok(self.process_events_and_actions())
+    }
+
+    /// End the running session of `link_id` for this node's host, telling the
+    /// peer if it knows of the session: a proposer still probing has sent
+    /// nothing yet.
+    fn end_attempt(&mut self, link_id: LinkId, reason: u8, now_ms: u64) {
+        let Some(s) = self.direct_links.sessions.get(&link_id) else {
+            return;
+        };
+        let session = *s.id();
+        if s.role() == Role::Responder || s.phase() != Phase::Discovering {
+            self.send_direct_link_signal(&link_id, &Signal::Reject { session, reason }, now_ms);
+        }
+        self.end_direct_link_session(link_id, Some(Failure::Ended(reason)));
+    }
+
+    fn direct_link_probe_done(
         &mut self,
         session: &SessionId,
         public: Option<SocketAddr>,
@@ -1334,6 +1542,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     );
                 }
             }
+            // +ciris: the peer took back a request the host has not answered.
+            if let Signal::Reject { session, .. } = &signal {
+                let held = self.direct_links.pending.get(&link_id);
+                if held.is_some_and(|p| &p.session == session) {
+                    self.direct_links.pending.remove(&link_id);
+                    return;
+                }
+            }
             let steps = match self.direct_links.sessions.get_mut(&link_id) {
                 Some(s) => s.signal(&signal, now_ms),
                 None => Vec::new(),
@@ -1384,22 +1600,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .is_some_and(Session::is_crossable);
         let keep_ours = crossing && link.is_initiator();
         let give_way = crossing && !keep_ours;
-        let busy = taken
-            || self.direct_links.sessions.contains_key(&link_id)
-            // The cooldown binds the peer's proposals too, or one that keeps
-            // asking keeps this node binding sockets and probing (Codex
-            // review on #78).
-            || self
-                .direct_links
-                .last_proposal_ms
-                .get(&link_id)
-                .is_some_and(|last| now_ms.saturating_sub(*last) < PROPOSAL_COOLDOWN_MS);
+        let busy = taken || self.direct_links.sessions.contains_key(&link_id);
+        // The cooldown binds the peer's proposals too, or one that keeps
+        // asking keeps this node binding sockets and probing (Codex
+        // review on #78).
+        let cooling = self
+            .direct_links
+            .last_proposal_ms
+            .get(&link_id)
+            .is_some_and(|last| now_ms.saturating_sub(*last) < PROPOSAL_COOLDOWN_MS);
         let reject = if !allowed {
             Some(REJECT_POLICY)
         } else if keep_ours {
             Some(REJECT_GLARE)
         } else if busy && !give_way {
             Some(REJECT_BUSY)
+        } else if cooling && !give_way {
+            Some(REJECT_COOLING_DOWN)
         } else {
             None
         };
@@ -1491,7 +1708,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 &Signal::Reject {
                     session: request.session,
                     reason: if configured {
-                        REJECT_BUSY
+                        REJECT_NO_FACILITATOR_YET
                     } else {
                         wire::REJECT_UNSUPPORTED
                     },
@@ -1564,17 +1781,29 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         Ok(self.process_events_and_actions())
     }
 
+    /// [`Self::reject_direct_link_as`] with [`DirectLinkRefusal::Policy`].
+    ///
+    /// # Errors
+    /// As [`Self::reject_direct_link_as`].
+    pub fn reject_direct_link(
+        &mut self,
+        link_id: &LinkId,
+    ) -> Result<crate::transport::TickOutput, DirectLinkError> {
+        self.reject_direct_link_as(link_id, DirectLinkRefusal::Policy)
+    }
+
     /// Refuse the peer's held upgrade request on `link_id`
     /// ([`DirectLinkPolicy::AskHost`], +ciris leviculum#82): the peer gets a
-    /// REJECT (reason POLICY) and its proposal ends `Rejected`. Nothing about
-    /// this node's address was probed or sent.
+    /// REJECT naming `refusal` and its proposal ends `Rejected` with that
+    /// reason. Nothing about this node's address was probed or sent.
     ///
     /// # Errors
     /// [`DirectLinkError::NoPendingRequest`] when no request awaits an answer
     /// on the link.
-    pub fn reject_direct_link(
+    pub fn reject_direct_link_as(
         &mut self,
         link_id: &LinkId,
+        refusal: DirectLinkRefusal,
     ) -> Result<crate::transport::TickOutput, DirectLinkError> {
         let link_id = self.resolve_link_id(link_id);
         let request = self
@@ -1583,7 +1812,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .remove(&link_id)
             .ok_or(DirectLinkError::NoPendingRequest)?;
         let now_ms = self.transport.clock().now_ms();
-        self.refuse_held_request(link_id, request, "the host refused", now_ms);
+        self.refuse_held_request(
+            link_id,
+            request,
+            refusal.reason(),
+            "the host refused",
+            now_ms,
+        );
         Ok(self.process_events_and_actions())
     }
 
@@ -1591,19 +1826,21 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         &mut self,
         link_id: LinkId,
         request: PendingRequest,
+        reason: u8,
         why: &str,
         now_ms: u64,
     ) {
         crate::tracing::info!(
             link = %HexShort(link_id.as_bytes()),
             session = %HexShort(&request.session),
+            reason,
             "direct link: refusing a peer's proposal ({why})"
         );
         self.send_direct_link_signal(
             &link_id,
             &Signal::Reject {
                 session: request.session,
-                reason: REJECT_POLICY,
+                reason,
             },
             now_ms,
         );
@@ -1792,10 +2029,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         };
         self.direct_links.default_escalating.remove(&link_id);
+        self.direct_links.showing.remove(&link_id);
         // +ciris (review pass 5, item 1): a commit wait that ran out after
         // this side's COMPLETE: the peer's may still come (see
         // direct_link_late_complete).
-        if failure == Some(Failure::Timeout) && session.phase() == Phase::Committing {
+        if matches!(failure, Some(Failure::Timeout | Failure::Ended(_)))
+            && session.phase() == Phase::Committing
+        {
             self.direct_links
                 .committing_aborted
                 .insert(link_id, (*session.id(), session.own_complete_mtu()));
@@ -1860,6 +2100,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             if failure == Failure::Glare {
                 self.direct_links.last_proposal_ms.remove(&link_id);
             }
+            if matches!(
+                failure,
+                Failure::Rejected(REJECT_NOT_YET) | Failure::Ended(REJECT_NOT_YET)
+            ) {
+                let now_ms = self.transport.clock().now_ms();
+                self.direct_links.lift_cooldown_for_not_yet(link_id, now_ms);
+            }
             if session.role() == Role::Initiator {
                 if failure == Failure::Rejected(wire::REJECT_UNSUPPORTED) {
                     // +ciris (fourth review item 1): the peer has no
@@ -1869,10 +2116,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     self.schedule_direct_link_retry_after(link_id, now_ms, UNSUPPORTED_RETRY_MS);
                 } else if matches!(
                     failure,
-                    Failure::Rejected(r) if r != REJECT_BUSY && r != wire::REJECT_PUNCH_FAILED
+                    Failure::Rejected(r) | Failure::Ended(r) if !wire::reject_is_not_now(r)
                 ) {
-                    // The peer said no; asking again changes nothing. BUSY
-                    // is not a no: it says "not now". +ciris (strategy model):
+                    // The peer said no; asking again changes nothing. A
+                    // "not now" is not a no. +ciris (strategy model):
                     // nor is PUNCH_FAILED, the peer's verdict on a miss: it
                     // and this side's own PunchFailed are one miss, whichever
                     // lands first, and a miss is retried.
@@ -2027,8 +2274,24 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .collect();
         for link_id in expired {
             if let Some(request) = self.direct_links.pending.remove(&link_id) {
-                self.refuse_held_request(link_id, request, "the host did not answer", now_ms);
+                self.refuse_held_request(
+                    link_id,
+                    request,
+                    REJECT_NO_ANSWER,
+                    "the host did not answer",
+                    now_ms,
+                );
             }
+        }
+        let unsaid: Vec<LinkId> = self
+            .direct_links
+            .showing
+            .iter()
+            .filter(|(_, h)| now_ms.saturating_sub(h.asked_at_ms) >= ASK_ADDRESS_TIMEOUT_MS)
+            .map(|(link_id, _)| *link_id)
+            .collect();
+        for link_id in unsaid {
+            self.end_attempt(link_id, REJECT_NO_ANSWER, now_ms);
         }
         let ready: Vec<LinkId> = self
             .direct_links
@@ -2074,6 +2337,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .pending
             .values()
             .map(|p| p.asked_at_ms.saturating_add(ASK_HOST_TIMEOUT_MS));
+        let unsaid = self
+            .direct_links
+            .showing
+            .values()
+            .map(|h| h.asked_at_ms.saturating_add(ASK_ADDRESS_TIMEOUT_MS));
         let retries = self.direct_links.retries.values().filter_map(|r| r.due_ms);
         let moves = self
             .direct_links
@@ -2085,6 +2353,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .values()
             .filter_map(Session::deadline_ms)
             .chain(held)
+            .chain(unsaid)
             .chain(retries)
             .chain(moves)
             .min()
@@ -2120,6 +2389,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let outbox: usize = d.outbox.values().map(hc::vec_deque_bytes).sum();
         hc::btree_map_bytes(&d.sessions)
             + hc::btree_map_bytes(&d.last_proposal_ms)
+            + hc::btree_map_bytes(&d.not_yet_lifts)
             + hc::btree_map_bytes(&d.attached)
             + hc::btree_map_bytes(&d.deferred)
             + hc::btree_map_bytes(&d.peer_holding)
@@ -2132,6 +2402,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .map(alloc::vec::Vec::capacity)
                 .sum::<usize>()
             + hc::btree_map_bytes(&d.pending)
+            + hc::btree_map_bytes(&d.showing)
             + hc::btree_map_bytes(&d.escalation_trust)
             + hc::btree_set_bytes(&d.default_escalating)
             + hc::btree_map_bytes(&d.committing_aborted)
@@ -2158,6 +2429,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             });
         }
         self.direct_links.last_proposal_ms.remove(link_id);
+        self.direct_links.not_yet_lifts.remove(link_id);
         self.direct_links.escalation_trust.remove(link_id);
         self.direct_links.default_escalating.remove(link_id);
         self.direct_links.punch_counts.remove(link_id);
@@ -2167,6 +2439,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.retries.remove(link_id);
         self.direct_links.outbox.remove(link_id);
         self.direct_links.pending.remove(link_id);
+        self.direct_links.showing.remove(link_id);
         if let Some(index) = self.direct_links.interface_of_link(link_id) {
             self.direct_links.attached.remove(&index);
             self.direct_links
@@ -2552,6 +2825,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.jobs.clear();
         self.direct_links.outbox.clear();
         self.direct_links.pending.clear();
+        self.direct_links.showing.clear();
         let sessions = core::mem::take(&mut self.direct_links.sessions);
         for (link_id, session) in sessions {
             let punch = self.take_punch_counts(&link_id);
