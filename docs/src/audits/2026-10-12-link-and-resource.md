@@ -410,7 +410,7 @@ stream cut at the resource SDU, sent raw in RESOURCE context
 against the RESOURCE arm of Packet.pack,
 `reference/Reticulum/RNS/Packet.py:202-204`); the REQ wire format is
 `[flag][last_map_hash?][resource_hash][N×4 map hashes]`
-(`build_request`, `leviculum-core/src/resource/incoming.rs:400`,
+(`build_request`, `leviculum-core/src/resource/incoming.rs:398`,
 against `request_next`, `reference/Reticulum/RNS/Resource.py:931`);
 `HASHMAP_MAX_LEN` is 74, derived from the *standard* link MDU and not
 the negotiated one (`HASHMAP_MAX_LEN`,
@@ -420,15 +420,15 @@ the negotiated one (`HASHMAP_MAX_LEN`,
 against `reference/Reticulum/RNS/Resource.py:1237`); the HMU is
 `resource_hash + msgpack([segment, hashmap])` with checked segment
 arithmetic on our side (`handle_hashmap_update`,
-`leviculum-core/src/resource/incoming.rs:656`, against
+`leviculum-core/src/resource/incoming.rs:654`, against
 `hashmap_update_packet`, `reference/Reticulum/RNS/Resource.py:483`);
 the part count is derived from the advertised transfer size, never
 from the peer's `n` (`from_advertisement`,
 `leviculum-core/src/resource/incoming.rs:245`, the derive at
-`leviculum-core/src/resource/incoming.rs:294`, against
+`leviculum-core/src/resource/incoming.rs:292`, against
 `reference/Reticulum/RNS/Resource.py:187`); the proof is
 `resource_hash + full_hash(data + resource_hash)`
-(`build_proof`, `leviculum-core/src/resource/incoming.rs:902`, against
+(`build_proof`, `leviculum-core/src/resource/incoming.rs:899`, against
 `prove`, `reference/Reticulum/RNS/Resource.py:752`), cached and
 re-served on an unencrypted CACHE_REQUEST (`handle_cache_request`,
 `leviculum-core/src/node/link_management.rs:2769`, against the
@@ -445,7 +445,7 @@ next-segment-on-proof (`OutgoingSegmentPlan`,
 `validate_proof` advertising `next_segment`,
 `reference/Reticulum/RNS/Resource.py:804-821`); metadata as the 3-byte
 length prefix, stripped on segment 1 only
-(`leviculum-core/src/resource/incoming.rs:857`, against
+(`leviculum-core/src/resource/incoming.rs:854`, against
 `reference/Reticulum/RNS/Resource.py:696-704`); and the salted
 `original_hash` (never a content hash — Codeberg #165;
 `leviculum-core/src/resource/outgoing.rs:885`, against
@@ -511,8 +511,8 @@ refuses any ADV whose `t` exceeds `max_incoming_resource_size`
 stock Python sender can emit — `leviculum-core/src/resource/mod.rs:97`)
 *before allocating*, and bounds `d` against `l × MAX_EFFICIENT_SIZE`
 (`from_advertisement`, `leviculum-core/src/resource/incoming.rs:245`,
-the checks at `leviculum-core/src/resource/incoming.rs:257` and
-`leviculum-core/src/resource/incoming.rs:278-282`). Python allocates
+the checks at `leviculum-core/src/resource/incoming.rs:255` and
+`leviculum-core/src/resource/incoming.rs:276-280`). Python allocates
 `parts`/`hashmap` straight from the
 advertisement (`reference/Reticulum/RNS/Resource.py:190`, `:210`).
 Class: **deviation ours (deliberate)** — DoS hardening, interop-neutral
@@ -552,7 +552,7 @@ lacks.** On top of the reference's policy wait (ours:
 `part_policy_wait_ms`, `leviculum-core/src/resource/mod.rs:207`,
 mirroring `reference/Reticulum/RNS/Resource.py:604-606` with the same
 4→2 factor switch and per-retry delay), `part_timeout_ms`
-(`leviculum-core/src/resource/incoming.rs:974`) floors the wait at
+(`leviculum-core/src/resource/incoming.rs:971`) floors the wait at
 (a) what the attached interface says a window costs on the air —
 `window × frame_turnaround + acquisition + rtt` (#36/#374) — and
 (b) the observed median inter-part gap × window, bounded by the
@@ -576,7 +576,7 @@ REQ retry (`advertisement_windows`,
 `leviculum-core/src/resource/outgoing.rs:340`), and our *receiver*
 answers a repeated ADV of the in-flight resource with a fresh REQ
 instead of ignoring it (`request_again_for_readvertisement`,
-`leviculum-core/src/resource/incoming.rs:380`; Python ignores the
+`leviculum-core/src/resource/incoming.rs:378`; Python ignores the
 repeat, `reference/Reticulum/RNS/Resource.py:237-239`). Both are plain
 wire a Python peer already handles — a REQ is what its sender waits
 for. Class: **deviation ours (deliberate), timing** (#404).
@@ -751,7 +751,7 @@ LoRa, it does so through two numbers the *interface* declares —
 `frame_turnaround_ms` and `acquisition_max_ms` — stored on the link as
 plain figures (`note_frame_turnaround_ms`,
 `leviculum-core/src/link/mod.rs:1305`) and consumed as timeout floors
-(`part_timeout_ms`, `leviculum-core/src/resource/incoming.rs:974`).
+(`part_timeout_ms`, `leviculum-core/src/resource/incoming.rs:971`).
 What the medium changes is which divergences carry weight. On TCP, D5,
 D6 and D19 are noise. On a half-duplex carrier, timing *is* the
 protocol: the receiver's part timeout must exceed what the sender's
@@ -784,11 +784,11 @@ live lines; the locations below are where the comments sit now.
    1.0` is at "Resource.py:132"; it is at
    `reference/Reticulum/RNS/Resource.py:133` (132 is
    `SENDER_GRACE_TIME`).
-3. `leviculum-core/src/resource/incoming.rs:267` cited the
+3. `leviculum-core/src/resource/incoming.rs:265` cited the
    `total_segments` formula at "Resource.py:296"; line 296 is inside
    the commented-out block above it, the live formula is at
    `reference/Reticulum/RNS/Resource.py:299`.
-4. `leviculum-core/src/resource/incoming.rs:270` cited
+4. `leviculum-core/src/resource/incoming.rs:268` cited
    `if adv.l > 1` at "Resource.py:203"; the line is
    `reference/Reticulum/RNS/Resource.py:204`.
 

@@ -250,10 +250,8 @@ impl IncomingResource {
         max_size: usize,
         window_policy: WindowPolicy,
     ) -> Result<(Self, Vec<u8>), ResourceError> {
-        // Reject oversized resources before allocating. The comparison runs
-        // on the wire value: on a 32-bit target a narrowing cast would drop
-        // its upper bits before the bound saw them (LV-1647). Every later use
-        // of the size works from `transfer_size`, which is at most `max_size`.
+        // Reject oversized resources before allocating. Bound decoder
+        // reservations by the input length (LV-1647).
         let transfer_size = usize::try_from(adv.transfer_size)
             .ok()
             .filter(|&size| size <= max_size)
@@ -787,9 +785,8 @@ impl IncomingResource {
         if self.parts.iter().any(|p| p.is_none()) {
             return Err(ResourceError::HashMismatch);
         }
-        // `from_advertisement` admitted `transfer_size` only after it fit in
-        // `usize` and stayed within `max_size`, so this conversion cannot fail;
-        // it is checked rather than narrowed all the same (LV-1647).
+        // Bound decoder reservations by the input length (LV-1647); the check
+        // is in `from_advertisement`.
         let capacity =
             usize::try_from(self.transfer_size).map_err(|_| ResourceError::ResourceTooLarge)?;
         let mut stream = Vec::with_capacity(capacity);
@@ -1875,8 +1872,7 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got Err");
     }
 
-    /// Bound decoder reservations by the input length (LV-1647). The size
-    /// bound must hold on every target width, the 32-bit boards included.
+    /// Bound decoder reservations by the input length (LV-1647).
     #[test]
     fn advertised_size_is_compared_at_its_wire_width() {
         let mut adv = make_test_adv(1, vec![0u8; RESOURCE_HASHMAP_LEN]);
