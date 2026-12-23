@@ -50,7 +50,10 @@ public address when a better one exists.
 - **A side anyone can reach says so** (`"e"`, connection reversal, R3b): no
   NAT and no firewall seen, or an endpoint-independent NAT that the filtering
   test saw let a stranger in. It was told only with punch port mapping on.
-- A session whose facilitator is on this machine asks no router for a port.
+- A session whose facilitator is on this machine asks no router for a port,
+  and neither does a host with a public address of its own, listeners
+  included: no PCP, no NAT-PMP and no multicast search on a data centre's
+  network. A gateway named in the config is still asked.
 
 ### Added
 

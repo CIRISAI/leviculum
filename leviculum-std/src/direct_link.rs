@@ -8107,8 +8107,8 @@ mod tests {
         );
     }
 
-    /// +ciris (gap 5): the host's observers are probed at most
-    /// MAX_OBSERVERS, each once, the second observer first.
+    /// +ciris (gap 5): at most MAX_OBSERVERS are probed beside the facilitator
+    /// that answered, each once, this node's own facilitators first.
     #[tokio::test]
     async fn the_observers_are_capped_and_deduplicated() {
         let (tx, _rx) = mpsc::channel(4);
@@ -8125,9 +8125,16 @@ mod tests {
             .chain([None])
             .collect();
         let got = rt.observers_cached();
-        assert_eq!(got.len(), MAX_OBSERVERS);
+        assert_eq!(got.len(), MAX_OBSERVERS + 1, "one of them is the answerer");
         assert_eq!(got[0].0, a);
         assert_eq!(got.iter().filter(|(o, _)| *o == a).count(), 1);
+        // As a session takes them, whichever facilitator answered.
+        let beside = got
+            .iter()
+            .filter(|(o, _)| second_observer_usable(a, *o))
+            .take(MAX_OBSERVERS)
+            .count();
+        assert_eq!(beside, MAX_OBSERVERS);
     }
 
     // +ciris (gap 1): connection reversal on loopback.
