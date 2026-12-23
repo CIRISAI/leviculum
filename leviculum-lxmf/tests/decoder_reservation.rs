@@ -410,7 +410,8 @@ fn file_attachments_decode_stays_within_the_budget() {
 }
 
 /// Every field id the reference defines (`reference/LXMF/LXMF/LXMF.py`,
-/// the `FIELD_*` constants).
+/// the `FIELD_*` constants), plus 0x10, which the reference does not
+/// define.
 const REFERENCE_FIELD_IDS: [u8; 26] = [
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
     0x30, 0x31, 0x40, 0x41, 0x42, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
@@ -495,4 +496,95 @@ fn message_list_count_rule_grows_with_the_input() {
         assert!(refused, "{name}: count {over} must be refused");
         assert_eq!(largest, 0, "{name}");
     }
+}
+
+/// Bound decoder reservations by the input length (LV-1647): a Direct
+/// message with `content` and no fields, its timestamp as float64 or
+/// float32, with or without a 32-byte stamp.
+fn direct_message(content: &[u8], float32: bool, stamped: bool) -> Vec<u8> {
+    let mut input = vec![0u8; 96];
+    msgpack::array(&mut input, if stamped { 5 } else { 4 });
+    if float32 {
+        input.push(0xca);
+        input.extend_from_slice(&1_700_000_000f32.to_be_bytes());
+    } else {
+        msgpack::f64(&mut input, 1_700_000_000.0);
+    }
+    msgpack::bin(&mut input, b"Hi");
+    msgpack::bin(&mut input, content);
+    msgpack::map(&mut input, 0);
+    if stamped {
+        msgpack::bin(&mut input, &[7; 32]);
+    }
+    input
+}
+
+#[test]
+fn whole_message_decode_stays_within_the_corrected_bound() {
+    for (stamped, float32, name) in [
+        (false, false, "unstamped"),
+        (true, false, "stamped"),
+        (true, true, "stamped, float32 timestamp"),
+    ] {
+        let overhead = direct_message(&[b'x'; 5000], float32, stamped).len() - 5000;
+        for content_len in [5000, BUDGET - overhead] {
+            let content = vec![b'x'; content_len];
+            let input = direct_message(&content, float32, stamped);
+            if content_len != 5000 {
+                assert_eq!(input.len(), BUDGET);
+            }
+            let (decoded, largest) =
+                largest_during(|| Message::unpack(&input, None, None, DeliveryMethod::Direct));
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.content, content);
+            assert_eq!(decoded.stamp.is_some(), stamped);
+            let bound = 2 * input.len() + DECODE_BUDGET;
+            eprintln!(
+                "{name}, content {content_len} bytes, input {} bytes: largest allocation {largest} bytes, bound {bound}",
+                input.len()
+            );
+            assert!(largest <= bound, "{name}: {largest} bytes over {bound}");
+        }
+    }
+}
+
+fn fields_input(count: usize) -> Vec<u8> {
+    let mut entries = vec![0xde];
+    entries.extend_from_slice(&u16::try_from(count).unwrap().to_be_bytes());
+    for _ in 0..count {
+        entries.extend_from_slice(&[0x01, 0xc0]);
+    }
+    wire(&entries)
+}
+
+#[test]
+fn fields_cap_holds_at_its_limit() {
+    let cap = DECODE_BUDGET / std::mem::size_of::<Field>();
+    let at_cap = fields_input(cap);
+    let (decoded, largest) =
+        largest_during(|| Message::unpack(&at_cap, None, None, DeliveryMethod::Direct));
+    eprintln!("fields at the cap {cap}: largest allocation {largest} bytes");
+    assert_eq!(decoded.unwrap().fields.len(), cap);
+    assert!(largest <= BUDGET, "fields at the cap: {largest} bytes");
+    let over = fields_input(cap + 1);
+    assert_eq!(
+        Message::unpack(&over, None, None, DeliveryMethod::Direct).unwrap_err(),
+        leviculum_lxmf::MessageError::InvalidFormat
+    );
+}
+
+#[test]
+fn files_cap_holds_at_its_limit() {
+    let file = [0x92, 0xa0, 0xc4, 0x00];
+    let cap = DECODE_BUDGET / std::mem::size_of::<FileAttachment>();
+    let at_cap = vec![(FIELD_FILE_ATTACHMENTS, files_value(cap, &file))];
+    let (decoded, largest) = largest_during(|| MessageAttachments::from_fields(&at_cap));
+    eprintln!("files at the cap {cap}: largest allocation {largest} bytes");
+    assert_eq!(decoded.unwrap().files.len(), cap);
+    assert!(largest <= BUDGET, "files at the cap: {largest} bytes");
+    let over = vec![(FIELD_FILE_ATTACHMENTS, files_value(cap + 1, &file))];
+    assert_eq!(
+        MessageAttachments::from_fields(&over).unwrap_err(),
+        leviculum_lxmf::AttachmentError::InvalidFormat
+    );
 }
