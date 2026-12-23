@@ -61,7 +61,7 @@ pub struct DirectLinkSettings {
     /// How this node answers a peer's upgrade request.
     pub policy: DirectLinkPolicy,
     /// The facilitator this node probes when it proposes, as `host:port`.
-    /// Resolved at each proposal, so a DNS change is picked up.
+    /// Kept resolved in the background, so a DNS change is picked up.
     pub facilitator: Option<String>,
     /// How to probe `facilitator`.
     pub protocol: ProbeProtocol,
@@ -76,6 +76,17 @@ pub struct DirectLinkSettings {
     pub facilitator2: Option<String>,
     /// How to probe `facilitator2`.
     pub protocol2: ProbeProtocol,
+    /// +ciris: this node's own facilitators (`host:port`, RNSP), in the order
+    /// they are asked: the next is asked only when the ones before it stay
+    /// silent, and the one after the first that answers is the second
+    /// observer. At most [`MAX_FACILITATORS`]. Empty: `facilitator` and
+    /// `facilitator2`. Replaceable on a running node
+    /// ([`crate::ReticulumNode::set_direct_link_facilitators`]).
+    pub facilitators: Vec<String>,
+    /// +ciris: ask the host once more right before this node's address goes to
+    /// a peer (`DirectLinkConfig::confirm_address`). Off unless the host sets
+    /// it: one that does not answer gets no direct link.
+    pub confirm_address: bool,
     /// +ciris (review item 6): a node running a facilitator also answers
     /// probes on the next UDP port (`facilitator_port + 1`): the second
     /// observer probers derive from its dial. UDP and probes only. Off by
@@ -155,6 +166,8 @@ impl DirectLinkSettings {
                 .filter(|s| !s.is_empty()),
             protocol,
             facilitator_port: config.direct_link.probe_port,
+            facilitators: Vec::new(),
+            confirm_address: false,
             facilitator2: config
                 .direct_link
                 .probe_addr2
@@ -234,7 +247,9 @@ impl DirectLinkSettings {
     /// facilitator) or accepts (policy other than reject). When false the
     /// event loop never looks for direct-link work.
     pub fn active(&self) -> bool {
-        self.facilitator.is_some() || self.policy != DirectLinkPolicy::Reject
+        self.facilitator.is_some()
+            || !self.facilitators.is_empty()
+            || self.policy != DirectLinkPolicy::Reject
     }
 
     /// +ciris (gap 1): refuse settings this build cannot honour.
@@ -393,6 +408,123 @@ pub(crate) async fn resolve_facilitator(addr: &str) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the facilitator has no address"))
 }
 
+/// +ciris: the most facilitators a node asks.
+pub const MAX_FACILITATORS: usize = 4;
+
+/// +ciris: the facilitators this node asks, shared between the node, which
+/// replaces them, the resolver task and the probes.
+#[derive(Debug)]
+pub(crate) struct Facilitators {
+    /// `facilitator` and `facilitator2`, in force while the list is empty.
+    fixed: Vec<(String, ProbeProtocol)>,
+    wanted: tokio::sync::watch::Sender<Vec<(String, ProbeProtocol)>>,
+    /// What the names resolved to last, in the same order.
+    resolved: std::sync::Mutex<Vec<(SocketAddr, ProbeProtocol)>>,
+}
+
+impl Facilitators {
+    pub(crate) fn new(settings: &DirectLinkSettings) -> Arc<Self> {
+        let fixed: Vec<_> = settings
+            .facilitator
+            .iter()
+            .map(|a| (a.clone(), settings.protocol))
+            .chain(
+                settings
+                    .facilitator2
+                    .iter()
+                    .map(|a| (a.clone(), settings.protocol2)),
+            )
+            .collect();
+        let this = Facilitators {
+            wanted: tokio::sync::watch::Sender::new(fixed.clone()),
+            fixed,
+            resolved: std::sync::Mutex::new(Vec::new()),
+        };
+        this.replace(&settings.facilitators);
+        Arc::new(this)
+    }
+
+    /// Ask these from now on; none: the two of the settings. Names the list
+    /// already holds keep what they resolved to until they resolve again.
+    pub(crate) fn replace(&self, list: &[String]) {
+        let mut next: Vec<(String, ProbeProtocol)> = Vec::new();
+        for addr in list.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+            if next.len() < MAX_FACILITATORS && !next.iter().any(|(a, _)| a == addr) {
+                next.push((addr.to_string(), ProbeProtocol::Rnsp));
+            }
+        }
+        if next.is_empty() {
+            next.clone_from(&self.fixed);
+        }
+        self.wanted.send_if_modified(|now| {
+            let changed = *now != next;
+            if changed {
+                *now = next;
+            }
+            changed
+        });
+    }
+
+    pub(crate) fn configured(&self) -> bool {
+        !self.wanted.borrow().is_empty()
+    }
+
+    pub(crate) fn resolved(&self) -> Vec<(SocketAddr, ProbeProtocol)> {
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_resolved(&self, list: Vec<(SocketAddr, ProbeProtocol)>) {
+        *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    /// Resolve the names now, each lookup bounded, all at once. Returns whether
+    /// every one resolved.
+    pub(crate) async fn resolve(&self) -> bool {
+        let names = self.wanted.borrow().clone();
+        let mut tasks = Vec::new();
+        for (addr, protocol) in names.iter().cloned() {
+            tasks.push((
+                protocol,
+                tokio::spawn(async move { resolve_facilitator(&addr).await }),
+            ));
+        }
+        let mut out: Vec<(SocketAddr, ProbeProtocol)> = Vec::new();
+        let mut all = true;
+        for (protocol, task) in tasks {
+            match task.await {
+                Ok(Ok(addr)) if !out.iter().any(|(a, _)| *a == addr) => out.push((addr, protocol)),
+                Ok(Ok(_)) => {}
+                _ => all = false,
+            }
+        }
+        // Replaced meanwhile: these are not what is asked any more.
+        if *self.wanted.borrow() == names {
+            self.set_resolved(out);
+        }
+        all
+    }
+
+    /// Keep the list resolved: at once, whenever it is replaced, every
+    /// [`RESOLVE_REFRESH`], and every [`RESOLVE_RETRY`] while a name does not
+    /// resolve. `told` hears of each pass.
+    pub(crate) async fn keep_resolved(&self, told: impl Fn(&Self)) {
+        let mut wanted = self.wanted.subscribe();
+        loop {
+            wanted.mark_unchanged();
+            let all = self.resolve().await;
+            told(self);
+            let wait = if all { RESOLVE_REFRESH } else { RESOLVE_RETRY };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = wanted.changed() => {}
+            }
+        }
+    }
+}
+
 /// +ciris (re-review items 8, A): how long one facilitator lookup may take.
 pub(crate) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// +ciris (re-review items 8, A): how often a resolved facilitator (and the
@@ -437,6 +569,10 @@ const FILTER_ROUNDS: usize = 2;
 /// +ciris (gap 5): observers probed per discovery, the second observer
 /// included.
 pub const MAX_OBSERVERS: usize = 4;
+
+/// +ciris: how long the facilitators asked so far may stay silent before the
+/// next is asked too.
+pub(crate) const NEXT_FACILITATOR_AFTER: Duration = Duration::from_secs(1);
 
 /// One probe request and what identifies its answer.
 enum ProbeAttempt {
@@ -621,66 +757,123 @@ pub(crate) fn classify_filtering(seen: FilterSeen) -> NatFiltering {
     }
 }
 
-/// +ciris (gap 5): the session socket's main probe, with the filtering test
-/// beside it: with each of the first [`FILTER_ROUNDS`] attempts (RNSP only)
-/// a change request goes to the same facilitator address, so the socket
-/// sends to nothing else until the test is over. Once the main probe is
-/// answered, the test waits [`FILTER_GRACE`] for the changed answers (a
-/// round trip more for a request re-sent after a confirmation whose changed
-/// answers did not all come), unless the answer came past
-/// `extras_until` (a late probe keeps only what already arrived). Never
-/// past `deadline`. Returns the answer, the test, and whether it was late.
+/// +ciris (gap 5, and 0.34.7's stand-ins): the session socket's main probe,
+/// asked of `servers` in order, with the filtering test beside it.
+///
+/// * **Stand-ins.** The first server is asked at once, each next only after
+///   [`NEXT_FACILITATOR_AFTER`] more of silence (or at once when the one
+///   before cannot be sent to). The first answer wins, whoever it is from,
+///   also one to an earlier attempt: it names the same socket. Each is asked
+///   up to [`PROBE_ATTEMPTS`] times, [`PROBE_WAIT`] apart, and the whole takes
+///   no longer than one server's attempts do.
+/// * **The filtering test.** With each of the first server's first
+///   [`FILTER_ROUNDS`] attempts (RNSP only) a change request goes to the same
+///   address. It holds only while the socket has sent to nothing else, so
+///   once a stand-in was asked it says nothing ([`NatFiltering::Unknown`]).
+///   Once the first server answered, the test waits [`FILTER_GRACE`] for the
+///   changed answers (a round trip more for a request re-sent after a
+///   confirmation whose changed answers did not all come), unless the answer
+///   came past `extras_until` (a late probe keeps only what already
+///   arrived). Never past `deadline`.
+///
+/// Returns the answer with which server gave it, the test, and whether it
+/// was late.
 pub(crate) async fn probe_session(
     socket: &UdpSocket,
-    server: SocketAddr,
-    protocol: ProbeProtocol,
+    servers: &[(SocketAddr, ProbeProtocol)],
     extras_until: tokio::time::Instant,
     deadline: tokio::time::Instant,
-) -> (Option<(SocketAddr, ProbeStats)>, FilterSeen, bool) {
-    let filter = protocol == ProbeProtocol::Rnsp;
+) -> (Option<(SocketAddr, usize, ProbeStats)>, FilterSeen, bool) {
+    struct Asked {
+        due: Option<tokio::time::Instant>,
+        sent: Vec<(ProbeAttempt, tokio::time::Instant)>,
+    }
+    let mut seen = FilterSeen::default();
+    let Some(&(first, first_protocol)) = servers.first() else {
+        return (None, seen, false);
+    };
+    let filter = first_protocol == ProbeProtocol::Rnsp;
+    let target = on_socket(socket, first);
     let mut rng = rand_core::OsRng;
     let mut buf = [0u8; 576];
-    let mut seen = FilterSeen::default();
     let mut nonces: Vec<[u8; 16]> = Vec::new();
-    let target = on_socket(socket, server);
+    // Whether the socket has sent to anything but the first server.
+    let mut stood_in = false;
+    let start = tokio::time::Instant::now();
+    let end = start + PROBE_WAIT * PROBE_ATTEMPTS;
+    let mut asked: Vec<Asked> = (0u32..)
+        .zip(servers)
+        .map(|(i, _)| Asked {
+            due: Some(start + NEXT_FACILITATOR_AFTER * i),
+            sent: Vec::new(),
+        })
+        .collect();
     let mut found = None;
-    'attempts: for attempt_no in 1..=PROBE_ATTEMPTS {
-        let attempt = ProbeAttempt::new(protocol, &mut rng);
-        if socket.send_to(&attempt.request(), target).await.is_err() {
+    'probe: loop {
+        let now = tokio::time::Instant::now();
+        if now >= end {
             break;
         }
-        let sent_at = tokio::time::Instant::now();
-        if filter && nonces.len() < FILTER_ROUNDS {
-            let mut nonce = [0u8; 16];
-            rng.fill_bytes(&mut nonce);
-            let request = wire::rnsp_change_request(&nonce, wire::RNSP_CHANGE_ALL);
-            if socket.send_to(&request, target).await.is_ok() {
-                nonces.push(nonce);
+        let mut refused = false;
+        for (i, (a, (server, protocol))) in asked.iter_mut().zip(servers).enumerate() {
+            if !a.due.is_some_and(|d| d <= now || refused) {
+                continue;
+            }
+            refused = false;
+            let attempt = ProbeAttempt::new(*protocol, &mut rng);
+            let sent = socket
+                .send_to(&attempt.request(), on_socket(socket, *server))
+                .await;
+            if let Err(e) = sent {
+                tracing::debug!("direct link: probe send error: {e}");
+                a.due = None;
+                refused = a.sent.is_empty();
+                continue;
+            }
+            stood_in |= i > 0;
+            a.sent.push((attempt, now));
+            a.due = (a.sent.len() < PROBE_ATTEMPTS as usize).then_some(now + PROBE_WAIT);
+            if i == 0 && filter && !stood_in && nonces.len() < FILTER_ROUNDS {
+                let mut nonce = [0u8; 16];
+                rng.fill_bytes(&mut nonce);
+                let request = wire::rnsp_change_request(&nonce, wire::RNSP_CHANGE_ALL);
+                if socket.send_to(&request, target).await.is_ok() {
+                    nonces.push(nonce);
+                }
             }
         }
-        let until = sent_at + PROBE_WAIT;
-        loop {
-            match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
-                Err(_) | Ok(Err(_)) => break,
-                Ok(Ok((len, src))) => {
-                    let data = &buf[..len];
-                    if let Some((_, kind)) = nonces
-                        .iter()
-                        .find_map(|n| wire::parse_rnsp_change_response(data, n))
-                    {
-                        seen.note(src, server, kind);
+        if asked.iter().all(|a| a.due.is_none() && a.sent.is_empty()) {
+            break;
+        }
+        let until = asked
+            .iter()
+            .filter_map(|a| a.due)
+            .fold(end, |t, d| t.min(d));
+        match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+            Err(_) => {}
+            Ok(Err(e)) => tracing::debug!("direct link: probe recv error: {e}"),
+            Ok(Ok((len, src))) => {
+                let data = &buf[..len];
+                if let Some((_, kind)) = nonces
+                    .iter()
+                    .find_map(|n| wire::parse_rnsp_change_response(data, n))
+                {
+                    seen.note(src, first, kind);
+                    continue;
+                }
+                for (i, (a, (server, _))) in asked.iter().zip(servers).enumerate() {
+                    if canonical(src) != canonical(*server) {
                         continue;
                     }
-                    if canonical(src) != canonical(server) {
-                        continue;
-                    }
-                    if let Some(public) = attempt.answer(data) {
-                        let stats = ProbeStats {
-                            attempts: attempt_no,
-                            rtt_ms: sent_at.elapsed().as_millis() as u64,
-                        };
-                        found = Some((public, stats));
-                        break 'attempts;
+                    for (n, (attempt, sent_at)) in (1u32..).zip(&a.sent) {
+                        if let Some(public) = attempt.answer(data) {
+                            let stats = ProbeStats {
+                                attempts: n,
+                                rtt_ms: sent_at.elapsed().as_millis() as u64,
+                            };
+                            found = Some((public, i, stats));
+                            break 'probe;
+                        }
                     }
                 }
             }
@@ -688,7 +881,12 @@ pub(crate) async fn probe_session(
     }
     let now = tokio::time::Instant::now();
     let late = now > extras_until;
-    let Some((_, stats)) = found else {
+    if stood_in {
+        // The socket sent elsewhere: a changed answer that came, or did not,
+        // no longer says what this NAT lets in unasked.
+        return (found, FilterSeen::default(), late);
+    }
+    let Some((_, _, stats)) = found else {
         return (None, seen, late);
     };
     if nonces.is_empty() || late {
@@ -709,7 +907,7 @@ pub(crate) async fn probe_session(
                     .iter()
                     .find_map(|n| wire::parse_rnsp_change_response(data, n))
                 {
-                    seen.note(src, server, kind);
+                    seen.note(src, first, kind);
                 }
             }
             Ok(Err(_)) => break,
@@ -847,6 +1045,51 @@ pub(crate) fn classify_observed(
     out
 }
 
+/// +ciris (strategy P1): `c`, completed by the NAT-type probe's verdict
+/// (leviculum#100), which only ever comes from servers at two or more IPs. A
+/// moved mapping seen there is an endpoint-dependent NAT whatever two ports of
+/// one facilitator saw; an unmoved one makes an equal mapping hold for every
+/// address. What the observers here saw for themselves is never overruled.
+pub(crate) fn with_nat_type(
+    mut c: Classification,
+    seen: Option<leviculum_core::direct_link::NatMapping>,
+) -> Classification {
+    use leviculum_core::direct_link::NatMapping as M;
+    let settled = c.distinct_ip || matches!(c.class, NatClass::NoNat | NatClass::EndpointDependent);
+    if settled {
+        return c;
+    }
+    match seen {
+        Some(M::EndpointDependent) => {
+            c.class = NatClass::EndpointDependent;
+            c.distinct_ip = true;
+        }
+        Some(M::EndpointIndependent) => {
+            c.class = NatClass::EndpointIndependent;
+            c.distinct_ip = true;
+        }
+        Some(M::NoNat | M::Unknown(_)) | None => {}
+    }
+    c
+}
+
+/// +ciris (strategy R3b): whether anyone can reach this session's public
+/// address: no NAT, and no firewall seen to refuse a stranger; or one mapping
+/// for every destination, let through from an IP never sent to. An unproven
+/// one says no: the peer would wait for a dial that cannot arrive.
+pub(crate) fn open_to_all(c: Classification, filtering: NatFiltering) -> bool {
+    match c.class {
+        NatClass::NoNat => !matches!(
+            filtering,
+            NatFiltering::AddressDependent | NatFiltering::AddressAndPortDependent
+        ),
+        NatClass::EndpointIndependent => {
+            c.distinct_ip && filtering == NatFiltering::EndpointIndependent
+        }
+        NatClass::EndpointDependent | NatClass::Unknown => false,
+    }
+}
+
 /// +ciris (gap 5): [`decide`] on a [`Classification`]. An equal mapping seen
 /// only from the facilitator's own IP does not rule out an address-dependent
 /// one, so it leaves the node on its own evidence (the fallback) as no
@@ -870,6 +1113,19 @@ pub(crate) fn decide_classified(
 pub(crate) fn extra_wait(rtt: Option<Duration>) -> Duration {
     let floor = ALLOCATION_DEADLINE / 2;
     rtt.map_or(floor, |r| (r * 2).clamp(floor, PROBE_WAIT))
+}
+
+/// +ciris: [`probe_session`] for its answer alone, as the stand-in tests ask.
+#[cfg(test)]
+async fn probe_first(
+    socket: &UdpSocket,
+    servers: &[(SocketAddr, ProbeProtocol)],
+) -> io::Result<(SocketAddr, usize, ProbeStats)> {
+    let far = tokio::time::Instant::now() + PROBE_WAIT * PROBE_ATTEMPTS;
+    probe_session(socket, servers, far, far)
+        .await
+        .0
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no facilitator answered"))
 }
 
 // Punch
@@ -1027,6 +1283,7 @@ pub(crate) async fn punch_with_counted(
             window: plan.window,
             nomination: plan.nomination,
             listen_hold: plan.listen_hold,
+            head_start: plan.head_start,
         },
     )
     .await
@@ -1063,6 +1320,8 @@ pub(crate) struct PunchPlan {
     /// long it punches only sources it heard from (and escalates no
     /// sooner). Zero: punch every target from the start.
     pub(crate) listen_hold: Duration,
+    /// +ciris (strategy order): see [`HeadStart`].
+    pub(crate) head_start: HeadStart,
 }
 
 impl PunchPlan {
@@ -1080,6 +1339,7 @@ impl PunchPlan {
             nomination: None,
             nomination_secret: None,
             listen_hold: Duration::ZERO,
+            head_start: HeadStart::NONE,
         }
     }
 }
@@ -1091,6 +1351,115 @@ pub(crate) struct PunchShape {
     pub(crate) nomination: Option<Role>,
     /// +ciris (gap 1): see [`PunchPlan::listen_hold`].
     pub(crate) listen_hold: Duration,
+    /// +ciris (strategy order): see [`HeadStart`].
+    pub(crate) head_start: HeadStart,
+}
+
+/// +ciris (strategy order): the better kinds of address go first.
+/// `Strategy.tla`'s `Row` tries the same network (R1), then IPv6 (R2), then the
+/// public address (R3 to R7), because a path inside the home, or one with no
+/// translator on it, is shorter, needs no keepalive to hold a mapping open and
+/// survives the router's restart. Punched all at once, whichever answered
+/// first became the path, often the way out through the router and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeadStart {
+    /// How long each kind is punched alone; zero: no order.
+    pub(crate) each: Duration,
+    /// This end has a global IPv6 address too: without one the peer's is no
+    /// path, and waiting on it would cost the head start for nothing.
+    pub(crate) own_v6: bool,
+}
+
+impl HeadStart {
+    /// Every target from the start.
+    #[cfg(test)]
+    pub(crate) const NONE: HeadStart = HeadStart {
+        each: Duration::ZERO,
+        own_v6: false,
+    };
+}
+
+/// +ciris (strategy order): what kind of path a target is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The peer's address on the network both ends are on.
+    SameNetwork,
+    /// The peer's global IPv6 address.
+    Ipv6,
+    /// Its public or router-mapped address, and every source learned on the
+    /// way.
+    Public,
+}
+
+/// +ciris (strategy order): when each kind of target is first punched.
+#[derive(Debug, Clone)]
+pub(crate) struct Order {
+    /// The peer's advertised addresses, as [`alloc_targets`] lists them.
+    kinds: Vec<(SocketAddr, Kind)>,
+    ipv6_from: tokio::time::Instant,
+    public_from: tokio::time::Instant,
+}
+
+impl Order {
+    fn new(targets: &[SocketAddr], head: HeadStart, now: tokio::time::Instant) -> Order {
+        let kinds: Vec<(SocketAddr, Kind)> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let a = canonical(*t);
+                let kind = match a.ip() {
+                    IpAddr::V6(ip) if leviculum_core::direct_link::session::is_global_v6(&ip) => {
+                        Kind::Ipv6
+                    }
+                    // The first target is the address the peer's facilitator
+                    // saw, a private one only where no NAT stands between.
+                    IpAddr::V4(ip) if i > 0 && is_inside_v4(ip) => Kind::SameNetwork,
+                    _ => Kind::Public,
+                };
+                (a, kind)
+            })
+            .collect();
+        let has = |k: Kind| kinds.iter().any(|(_, x)| *x == k);
+        let mut from = now;
+        if has(Kind::SameNetwork) {
+            from += head.each;
+        }
+        let ipv6_from = from;
+        if has(Kind::Ipv6) && head.own_v6 {
+            from += head.each;
+        }
+        Order {
+            kinds,
+            ipv6_from,
+            public_from: from,
+        }
+    }
+
+    fn kind(&self, target: SocketAddr) -> Kind {
+        self.kinds
+            .iter()
+            .find(|(a, _)| *a == target)
+            .map_or(Kind::Public, |(_, k)| *k)
+    }
+
+    /// Whether `target`'s turn has come.
+    fn due(&self, target: SocketAddr, now: tokio::time::Instant) -> bool {
+        match self.kind(target) {
+            Kind::SameNetwork => true,
+            Kind::Ipv6 => now >= self.ipv6_from,
+            Kind::Public => now >= self.public_from,
+        }
+    }
+}
+
+/// +ciris: an IPv4 address used inside a network: private, link-local, a
+/// carrier's shared space, or this machine's own.
+fn is_inside_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (o[0] == 100 && (64..128).contains(&o[1]))
 }
 
 impl PunchShape {
@@ -1101,6 +1470,7 @@ impl PunchShape {
             window: PUNCH_WINDOW,
             nomination: None,
             listen_hold: Duration::ZERO,
+            head_start: HeadStart::NONE,
         }
     }
 }
@@ -1545,11 +1915,20 @@ pub(crate) async fn punch_with_ports_counted(
         Duration::ZERO
     };
     let deadline = now + punch_span(shape.window) + grace;
+    // +ciris (strategy order): the clocks of the public address (the hold and
+    // the escalation's silence) start when it is first punched: before that
+    // its silence says nothing.
+    let order = Order::new(targets, shape.head_start, now);
+    let public_from = order.public_from;
+    diag.order = Some(order);
+    let mut esc = esc.clone();
+    esc.birthday_after += public_from.saturating_duration_since(now);
+    let esc = &esc;
     // +ciris (gap 1): a reversal listener escalates no sooner than its hold
     // ends: until then the peer is dialling an address that should work.
-    let escalate_at = now + ESCALATE_AFTER.max(shape.listen_hold);
+    let escalate_at = public_from + ESCALATE_AFTER.max(shape.listen_hold);
     if !shape.listen_hold.is_zero() {
-        diag.listen_until = Some(now + shape.listen_hold);
+        diag.listen_until = Some(public_from + shape.listen_hold);
     }
     let result = match extras {
         None => punch_inner(
@@ -2191,11 +2570,15 @@ async fn punch_inner(
                 // +ciris (gap 1): a reversal listener punches only what it
                 // heard from until its hold ends (RFC 5128 section 3.2): the
                 // peer dials this side's reachable address.
-                let holding = diag
-                    .listen_until
-                    .is_some_and(|until| tokio::time::Instant::now() < until);
+                // Its same-network and IPv6 addresses are no part of that:
+                // an IPv6 firewall opens only to a send from inside.
+                let now = tokio::time::Instant::now();
+                let holding = diag.listen_until.is_some_and(|until| now < until);
                 for (index, target) in targets.iter().enumerate() {
-                    if holding && !heard.contains(target) {
+                    let waits = diag.order.as_ref().is_some_and(|o| {
+                        !o.due(*target, now) || (holding && o.kind(*target) == Kind::Public)
+                    });
+                    if waits && !heard.contains(target) {
                         continue;
                     }
                     let frame = wire::punch_frame(
@@ -2804,6 +3187,8 @@ pub(crate) struct PunchDiag {
     pub(crate) birthday_quota: Arc<std::sync::atomic::AtomicBool>,
     /// +ciris (gap 1): a reversal listener's hold ends here.
     pub(crate) listen_until: Option<tokio::time::Instant>,
+    /// +ciris (strategy order): when each target's turn comes.
+    pub(crate) order: Option<Order>,
     /// +ciris (gap 1): a punch was heard inside the hold.
     pub(crate) heard_in_hold: bool,
 }
@@ -2868,6 +3253,7 @@ impl PunchDiag {
             birthday_tranches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             birthday_quota: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listen_until: None,
+            order: None,
             heard_in_hold: false,
         }
     }
@@ -3387,6 +3773,19 @@ pub(crate) fn nat_probed(
 /// never delays a READY by more than this.
 const NAT_REPORT_WAIT: Duration = Duration::from_millis(500);
 
+/// +ciris: this socket's global IPv6 address among its own candidates: the one
+/// address a peer elsewhere can reach that no facilitator has to name. Never a
+/// local-network address, which says nothing to a peer elsewhere.
+fn global_v6_of(local: &[SocketAddr]) -> Option<SocketAddr> {
+    local
+        .iter()
+        .find(|a| match canonical(**a).ip() {
+            std::net::IpAddr::V6(ip) => leviculum_core::direct_link::session::is_global_v6(&ip),
+            std::net::IpAddr::V4(_) => false,
+        })
+        .copied()
+}
+
 // Facilitator
 
 /// Answer RNSP and STUN Binding requests on `port`, telling each prober the
@@ -3683,6 +4082,8 @@ pub(crate) struct PunchJobPlan {
     peer_reachable: Option<SocketAddr>,
     reversal: Reversal,
     reversal_hold: Duration,
+    /// +ciris (strategy order): see [`HeadStart::each`].
+    head_start: Duration,
 }
 
 /// +ciris (gap 5): the host's observers, one slot each, filled as each
@@ -3734,13 +4135,12 @@ pub(crate) struct DirectLinkRuntime {
     /// +ciris: sessions whose own NAT allocates at random, from the probe:
     /// their punch holds birthday sockets open.
     birthday: HashMap<SessionId, EdmEvidence>,
-    /// +ciris (review item 6, re-review 8): the second observer the session
-    /// socket also probes, resolved in the background and cached. `None`
-    /// until it resolves (or none configured): the fallback decides alone.
-    observer2: Arc<std::sync::Mutex<Option<(SocketAddr, ProbeProtocol)>>>,
-    observer2_resolver: Option<AbortOnDrop>,
+    /// +ciris (review item 6, re-review 8): this node's facilitators,
+    /// resolved in the background: the stand-ins for the one a job names, and
+    /// observers the session socket also probes.
+    facilitators: Arc<Facilitators>,
     /// +ciris (gap 5): the host's observers at other IPs, each resolved in
-    /// the background like the second observer; a slot stays `None` until
+    /// the background; a slot stays `None` until
     /// its observer resolves.
     observers: ObserverSlots,
     observer_resolvers: Vec<AbortOnDrop>,
@@ -3758,7 +4158,7 @@ pub(crate) struct DirectLinkRuntime {
 }
 
 impl DirectLinkRuntime {
-    pub(crate) fn new(outcomes: mpsc::Sender<Outcome>) -> Self {
+    pub(crate) fn new(outcomes: mpsc::Sender<Outcome>, facilitators: Arc<Facilitators>) -> Self {
         DirectLinkRuntime {
             outcomes,
             sockets: HashMap::new(),
@@ -3777,8 +4177,7 @@ impl DirectLinkRuntime {
             settings: DirectLinkSettings::default(),
             reprobe: nat::Reprobe::new(std::time::Instant::now()),
             birthday: HashMap::new(),
-            observer2: Arc::new(std::sync::Mutex::new(None)),
-            observer2_resolver: None,
+            facilitators,
             observers: Arc::new(std::sync::Mutex::new(Vec::new())),
             observer_resolvers: Vec::new(),
             port_map: None,
@@ -3902,8 +4301,10 @@ impl DirectLinkRuntime {
         }
     }
 
-    /// +ciris (gap 5): every observer resolved so far, the second observer
-    /// first, each once, at most [`MAX_OBSERVERS`].
+    /// +ciris (gap 5): every observer resolved so far: this node's
+    /// facilitators first (the one that answers is left out where they are
+    /// used), then the host's observers, each once, at most
+    /// [`MAX_OBSERVERS`] beside the one that answers.
     fn observers_cached(&self) -> Vec<(SocketAddr, ProbeProtocol)> {
         let mut out: Vec<(SocketAddr, ProbeProtocol)> = Vec::new();
         let rest = self
@@ -3912,11 +4313,12 @@ impl DirectLinkRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         for o in self
-            .observer2_cached()
+            .facilitators
+            .resolved()
             .into_iter()
             .chain(rest.into_iter().flatten())
         {
-            if out.len() < MAX_OBSERVERS
+            if out.len() <= MAX_OBSERVERS
                 && !out.iter().any(|(a, _)| canonical(*a) == canonical(o.0))
             {
                 out.push(o);
@@ -3971,6 +4373,24 @@ impl DirectLinkRuntime {
         let _ = identity_hash;
     }
 
+    /// +ciris: the host's switch moved while this run goes on. Off deletes
+    /// every mapping it holds without holding up the event loop for the
+    /// router's answers.
+    pub(crate) fn switch_port_mapping(&mut self, enabled: bool, identity_hash: &[u8]) {
+        if enabled == self.port_map.is_some() {
+            return;
+        }
+        if let Some(old) = self.port_map.take() {
+            tokio::spawn(async move {
+                old.shutdown(crate::port_mapping::session::STOP_BOUND).await;
+            });
+            self.mappings.clear();
+            self.iface_mappings.clear();
+            tracing::info!("direct link: punch port mapping is off");
+        }
+        self.set_port_mapping(enabled, identity_hash);
+    }
+
     /// +ciris (gap 1): the clean stop: delete every mapping this run holds,
     /// bounded.
     pub(crate) async fn release_port_mappings(&mut self) {
@@ -3981,38 +4401,6 @@ impl DirectLinkRuntime {
         }
         self.mappings.clear();
         self.iface_mappings.clear();
-    }
-
-    /// +ciris (review item 6, re-review 8): the second observer, from the
-    /// settings: resolved now and every RESOLVE_REFRESH (RESOLVE_RETRY while
-    /// it does not resolve), each lookup bounded.
-    pub(crate) fn set_second_observer(&mut self, observer: Option<(String, ProbeProtocol)>) {
-        self.observer2_resolver = None;
-        *self.observer2.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let Some((addr, protocol)) = observer else {
-            return;
-        };
-        let cache = Arc::clone(&self.observer2);
-        self.observer2_resolver = Some(AbortOnDrop(
-            tokio::spawn(async move {
-                loop {
-                    let wait = match resolve_facilitator(&addr).await {
-                        Ok(server2) => {
-                            *cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some((server2, protocol));
-                            RESOLVE_REFRESH
-                        }
-                        Err(_) => RESOLVE_RETRY,
-                    };
-                    tokio::time::sleep(wait).await;
-                }
-            })
-            .abort_handle(),
-        ));
-    }
-
-    fn observer2_cached(&self) -> Option<(SocketAddr, ProbeProtocol)> {
-        *self.observer2.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Start (or stop) whatever a node job asks for.
@@ -4041,6 +4429,7 @@ impl DirectLinkRuntime {
                 peer_reachable,
                 reversal,
                 reversal_hold_ms,
+                head_start_ms,
                 ..
             } => {
                 self.fast_liveness.insert(session, fast_liveness);
@@ -4062,6 +4451,7 @@ impl DirectLinkRuntime {
                         peer_reachable,
                         reversal,
                         reversal_hold: Duration::from_millis(reversal_hold_ms),
+                        head_start: Duration::from_millis(head_start_ms),
                     },
                 )
             }
@@ -4127,7 +4517,8 @@ impl DirectLinkRuntime {
         // +ciris (gap 1): the router is asked while the facilitator is
         // probed, from the same socket's port.
         let mapping = match (&self.port_map, socket.local_addr()) {
-            (Some(mapper), Ok(local)) => {
+            // A facilitator on this machine: no router stands between the ends.
+            (Some(mapper), Ok(local)) if !canonical(server).ip().is_loopback() => {
                 let m = mapper.map(local.port());
                 let watch = m.watch();
                 self.mappings.insert(session, m);
@@ -4136,35 +4527,62 @@ impl DirectLinkRuntime {
             _ => None,
         };
         let counters = Arc::clone(&self.port_map_counters);
+        // The facilitators in the order they are asked: the one the job
+        // names first, the others as its stand-ins.
+        let mut servers = vec![(server, protocol)];
+        for (addr, p) in self.facilitators.resolved() {
+            if !servers
+                .iter()
+                .any(|(a, _)| canonical(*a) == canonical(addr))
+            {
+                servers.push((addr, p));
+            }
+        }
         let task = tokio::spawn(async move {
             let probe_start = tokio::time::Instant::now();
             let deadline = probe_start + DISCOVERY_DEADLINE;
             // +ciris (gap 5): the main probe and, beside it, the filtering
-            // test, before the socket sends to anything else.
+            // test, before the socket sends to anything else; a silent
+            // facilitator is stood in for by the next.
             let (found, filter_seen, late) = probe_session(
                 &socket,
-                server,
-                protocol,
+                &servers,
                 probe_start + DISCOVERY_EXTRAS_UNTIL,
                 deadline,
             )
             .await;
-            let (public, stats) = match found {
-                Some((public, stats)) => {
-                    tracing::info!("direct link: the facilitator answered the probe");
-                    (Some(public), Some(stats))
+            let (answered, which, stats) = match found {
+                Some((public, which, stats)) => {
+                    tracing::info!(
+                        stand_in = which > 0,
+                        "direct link: the facilitator answered the probe"
+                    );
+                    (Some(public), which, Some(stats))
                 }
                 None => {
-                    tracing::info!("direct link: probe failed: the facilitator did not answer");
-                    (None, None)
+                    tracing::info!("direct link: probe failed: no facilitator answered");
+                    (None, 0, None)
                 }
             };
+            // Whoever answered is the first observer.
+            let (server, protocol) = servers[which];
             let filtering = classify_filtering(filter_seen);
             let wait = extra_wait(stats.map(|s| Duration::from_millis(s.rtt_ms)));
             let local = host_candidates(&socket, server);
+            // +ciris: no facilitator answers, but a global IPv6 address needs
+            // none to be known: it is where the peer can reach this socket. It
+            // goes where the answer would have gone, to a peer the host let
+            // this session start with.
+            let public = answered.or_else(|| {
+                let v6 = global_v6_of(&local);
+                if v6.is_some() {
+                    tracing::info!("direct link: no facilitator answered, going on with IPv6");
+                }
+                v6
+            });
             // +ciris (review item 6, gap 5): the same session socket toward
-            // the observers (the facilitator's second probe port, and those
-            // the host supplied at other IPs); never a third party chosen
+            // the observers (this node's other facilitators or the second
+            // probe port, and those the host supplied at other IPs); never a third party chosen
             // here. Only the facilitator's address family, and other
             // endpoints (re-review 6). +ciris (fourth review F): a responder's
             // READY must beat the initiator's READY_TIMEOUT (10 s), so a main
@@ -4172,9 +4590,10 @@ impl DirectLinkRuntime {
             let usable: Vec<(SocketAddr, ProbeProtocol)> = observers
                 .into_iter()
                 .filter(|(o, _)| second_observer_usable(server, *o))
+                .take(MAX_OBSERVERS)
                 .collect();
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let answers = match public {
+            let answers = match answered {
                 Some(_) if !late && !usable.is_empty() && left >= MIN_EXTRA_BUDGET => {
                     tokio::time::timeout(left, probe_observers(&socket, &usable, 2, wait))
                         .await
@@ -4182,7 +4601,22 @@ impl DirectLinkRuntime {
                 }
                 _ => Vec::new(),
             };
-            let c = classify_observed(server, public, &answers, &local);
+            // +ciris (strategy P1): the NAT-type probe that ran beside this one
+            // asked the host's servers and every live direct peer, at their own
+            // IPs. Its verdict was only logged; it now says what the observers
+            // here could not.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let nat = tokio::time::timeout(NAT_REPORT_WAIT.min(left), nat_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .map(Box::new);
+            drop(nat_abort);
+            let c = with_nat_type(
+                classify_observed(server, public, &answers, &local),
+                nat.as_ref().map(|r| r.mapping),
+            );
             // Our own allocation steps: on EDM, and as the fallback's
             // evidence when no observer at another IP could tell (a NAT that
             // did not keep the port and is not "no NAT"). +ciris (gap 5): a
@@ -4220,9 +4654,8 @@ impl DirectLinkRuntime {
             // on a late probe, leaves this node where a node with none is.
             let (predicted, birthday, evidence) = decide_classified(c, steps);
             // +ciris (gap 1): wait for the router no longer than MAP_WAIT
-            // from the probe's start; a node on no NAT is reachable at its
-            // own address. Only with the switch on.
-            let reachable = match mapping {
+            // from the probe's start.
+            let mapped = match mapping {
                 Some(mut watch) => {
                     let mapped = watch.external_by(probe_start + MAP_WAIT).await;
                     if mapped.is_none()
@@ -4230,14 +4663,14 @@ impl DirectLinkRuntime {
                     {
                         crate::port_mapping::session::Counters::bump(&counters.late);
                     }
-                    mapped.or(if c.class == NatClass::NoNat {
-                        public
-                    } else {
-                        None
-                    })
+                    mapped
                 }
                 None => None,
             };
+            // +ciris (strategy R3b): a side anyone can reach says so, whether
+            // its router forwards a port, it has no NAT, or its NAT was seen to
+            // let anyone in. The tests were run and this was not told.
+            let reachable = mapped.or(public.filter(|_| open_to_all(c, filtering)));
             if reachable.is_some() && public.is_some() {
                 crate::port_mapping::session::Counters::bump(&counters.advertised);
             }
@@ -4263,13 +4696,6 @@ impl DirectLinkRuntime {
                 answered = public.is_some(),
                 "direct link: facilitator probed"
             );
-            let nat = tokio::time::timeout(NAT_REPORT_WAIT, nat_task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .map(Box::new);
-            drop(nat_abort);
             let _ = outcomes
                 .send(Outcome::Probed {
                     session,
@@ -4306,7 +4732,7 @@ impl DirectLinkRuntime {
         let evidence = self.birthday.remove(&session).unwrap_or(EdmEvidence::None);
         let birthday = evidence != EdmEvidence::None;
         let spray = job.spray;
-        let plan = PunchPlan {
+        let mut plan = PunchPlan {
             birthday,
             spray,
             escalate: job.escalate,
@@ -4330,6 +4756,10 @@ impl DirectLinkRuntime {
                 job.reversal_hold
             } else {
                 Duration::ZERO
+            },
+            head_start: HeadStart {
+                each: job.head_start,
+                own_v6: false,
             },
         };
         // +ciris (gap 1): the peer side is counted with the switch off too.
@@ -4370,6 +4800,8 @@ impl DirectLinkRuntime {
                 tokio::time::sleep(start_delay).await;
             }
             let targets = alloc_targets(peer, &alternates);
+            // An IPv6 path needs an address at both ends.
+            plan.head_start.own_v6 = global_v6_of(&host_candidates(&socket, peer)).is_some();
             // Counts only: no address in a log line (review item 9). +ciris
             // (leviculum#100): the link and the peer's hash name the session.
             let tag = hex_short(&session);
@@ -4726,7 +5158,8 @@ mod tests {
     #[test]
     fn a_host_set_keepalive_is_the_fast_timing() {
         let (tx, _rx) = mpsc::channel(1);
-        let mut runtime = DirectLinkRuntime::new(tx);
+        let mut runtime =
+            DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
         assert_eq!(runtime.fast_timing.keepalive, Duration::from_secs(5));
         assert_eq!(runtime.fast_timing.inactivity, Duration::from_secs(15));
         runtime.set_fast_timing(Duration::from_secs(25), Duration::from_secs(80));
@@ -4922,6 +5355,140 @@ mod tests {
             assert_eq!(public, socket.local_addr().unwrap(), "{protocol:?}");
         }
         task.abort();
+    }
+
+    /// A silent facilitator costs a second, not the attempt: the next is asked
+    /// from the same socket, so the address it names is the one that is punched
+    /// from. Would catch one dead facilitator keeping every pair relayed.
+    #[tokio::test]
+    async fn a_silent_facilitator_is_stood_in_for_by_the_next() {
+        let silent = loopback().await;
+        let facilitator = loopback().await;
+        let servers = [
+            (silent.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (facilitator.local_addr().unwrap(), ProbeProtocol::Rnsp),
+        ];
+        let task = AbortOnDrop(serve_facilitator(facilitator));
+        let socket = loopback().await;
+        let t0 = tokio::time::Instant::now();
+        let (public, which, _) = probe_first(&socket, &servers).await.unwrap();
+        let took = t0.elapsed();
+        assert_eq!((public, which), (socket.local_addr().unwrap(), 1));
+        assert!(
+            (NEXT_FACILITATOR_AFTER..NEXT_FACILITATOR_AFTER * 2).contains(&took),
+            "{took:?}"
+        );
+        drop(task);
+    }
+
+    /// The first facilitator is silent on IPv4 and the next has only IPv6: one
+    /// dual-stack socket asks both, and learns the IPv6 address it is seen
+    /// from. Would catch a stand-in asked only in the first one's family.
+    #[tokio::test]
+    async fn a_silent_ipv4_facilitator_is_stood_in_for_by_an_ipv6_one() {
+        let Ok(facilitator) = UdpSocket::bind("[::1]:0").await else {
+            eprintln!("no IPv6 loopback here: not tested");
+            return;
+        };
+        let silent = loopback().await;
+        let servers = [
+            (silent.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (facilitator.local_addr().unwrap(), ProbeProtocol::Rnsp),
+        ];
+        let _task = AbortOnDrop(serve_facilitator(facilitator));
+        let socket = UdpSocket::from_std(bind_session_socket(servers[0].0).unwrap()).unwrap();
+        let (public, which, stats) = probe_first(&socket, &servers).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        assert_eq!(public, format!("[::1]:{port}").parse().unwrap());
+        assert_eq!((which, stats.attempts), (1, 1));
+        let mut buf = [0u8; 64];
+        let asked = tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut buf)).await;
+        assert!(asked.is_ok(), "the first was asked too");
+    }
+
+    /// The next is not told of an attempt the first answers.
+    #[tokio::test]
+    async fn the_next_facilitator_hears_nothing_while_the_first_answers() {
+        let first = loopback().await;
+        let next = loopback().await;
+        let servers = [
+            (first.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (next.local_addr().unwrap(), ProbeProtocol::Rnsp),
+        ];
+        let _task = AbortOnDrop(serve_facilitator(first));
+        let socket = loopback().await;
+        let (_, which, stats) = probe_first(&socket, &servers).await.unwrap();
+        assert_eq!((which, stats.attempts), (0, 1));
+        let mut buf = [0u8; 64];
+        let heard =
+            tokio::time::timeout(NEXT_FACILITATOR_AFTER * 2, next.recv_from(&mut buf)).await;
+        assert!(heard.is_err(), "the stand-in was asked for nothing");
+    }
+
+    /// All silent: the attempt ends when one facilitator's attempts would,
+    /// inside the peer's wait.
+    #[tokio::test(start_paused = true)]
+    async fn all_silent_facilitators_take_no_longer_than_one() {
+        let mut silent = Vec::new();
+        for _ in 0..MAX_FACILITATORS {
+            silent.push(loopback().await);
+        }
+        let servers: Vec<_> = silent
+            .iter()
+            .map(|s| (s.local_addr().unwrap(), ProbeProtocol::Rnsp))
+            .collect();
+        let socket = loopback().await;
+        let t0 = tokio::time::Instant::now();
+        assert!(probe_first(&socket, &servers).await.is_err());
+        assert_eq!(t0.elapsed(), PROBE_WAIT * PROBE_ATTEMPTS);
+    }
+
+    /// With no facilitator only a global IPv6 address may stand for the public
+    /// one. Would catch a local-network address, or an IPv4 one written as
+    /// IPv6, sent to a peer as the address to reach.
+    #[test]
+    fn only_a_global_ipv6_address_stands_in_for_the_facilitators_answer() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let v6 = a("[2001:4860:4860::8888]:7");
+        assert_eq!(global_v6_of(&[a("192.168.1.2:7"), v6]), Some(v6));
+        for other in [
+            "192.168.1.2:7",
+            "[::ffff:192.168.1.2]:7",
+            "[fe80::1]:7",
+            "[fd00::1]:7",
+            "[::1]:7",
+        ] {
+            assert_eq!(global_v6_of(&[a(other)]), None, "{other}");
+        }
+        assert_eq!(global_v6_of(&[]), None);
+    }
+
+    /// The list is replaced while the node runs: bounded, without repeats, and
+    /// an empty one brings the two of the settings back.
+    #[tokio::test]
+    async fn the_facilitators_are_replaced_at_run_time() {
+        let settings = DirectLinkSettings {
+            facilitator: Some("127.0.0.1:1001".into()),
+            facilitator2: Some("127.0.0.1:1002".into()),
+            ..Default::default()
+        };
+        let f = Facilitators::new(&settings);
+        let ports =
+            |f: &Facilitators| -> Vec<u16> { f.resolved().iter().map(|(a, _)| a.port()).collect() };
+        assert!(f.configured());
+        assert!(f.resolve().await);
+        assert_eq!(ports(&f), [1001, 1002]);
+        let list: Vec<String> = [1, 2, 1, 3, 4, 5]
+            .iter()
+            .map(|p| format!("127.0.0.1:{p}"))
+            .collect();
+        f.replace(&list);
+        assert!(f.resolve().await);
+        assert_eq!(ports(&f), [1, 2, 3, 4]);
+        f.replace(&[]);
+        assert!(f.resolve().await);
+        assert_eq!(ports(&f), [1001, 1002]);
+        assert!(!Facilitators::new(&DirectLinkSettings::default()).configured());
     }
 
     #[test]
@@ -5849,8 +6416,9 @@ mod tests {
             })
         };
         let (tx, mut rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx);
-        *rt.observer2.lock().unwrap() = Some((second_addr, ProbeProtocol::Rnsp));
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        facilitators.set_resolved(vec![(second_addr, ProbeProtocol::Rnsp)]);
+        let mut rt = DirectLinkRuntime::new(tx, facilitators);
         rt.run(DirectLinkJob::Probe {
             session: [31u8; 16],
             server: first_addr,
@@ -6286,6 +6854,7 @@ mod tests {
             window: Duration::from_secs(4),
             nomination: nominate.then_some(role),
             listen_hold: Duration::ZERO,
+            head_start: HeadStart::NONE,
         };
         let (ra, rb) = tokio::join!(
             punch_with_ports(
@@ -6433,6 +7002,7 @@ mod tests {
             window: PUNCH_WINDOW,
             nomination: Some(role),
             listen_hold: Duration::ZERO,
+            head_start: HeadStart::NONE,
         };
         let (ra, rb) = tokio::join!(
             punch_with_ports(
@@ -6494,6 +7064,7 @@ mod tests {
             window: Duration::from_millis(1_500),
             nomination: Some(Role::Responder),
             listen_hold: Duration::ZERO,
+            head_start: HeadStart::NONE,
         };
         let (r, _) = tokio::join!(
             punch_with_ports(
@@ -6558,6 +7129,7 @@ mod tests {
             window: Duration::from_millis(1_500),
             nomination: Some(Role::Responder),
             listen_hold: Duration::ZERO,
+            head_start: HeadStart::NONE,
         };
         let (r, _) = tokio::join!(
             punch_with_ports(
@@ -6890,7 +7462,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_direct_interface_announces_again_while_it_lives() {
         let (tx, _rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx);
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        let mut rt = DirectLinkRuntime::new(tx, facilitators);
         let live = InterfaceId(41);
         let gone = InterfaceId(42);
         for id in [live, gone] {
@@ -6954,6 +7527,8 @@ mod tests {
                 facilitator_port: Some(4343),
                 facilitator2: Some("rns2.example.org:4343".into()),
                 protocol2: ProbeProtocol::Rnsp,
+                facilitators: Vec::new(),
+                confirm_address: false,
                 facilitator_second_port: false,
                 observers: vec![
                     "obs1.example.org:4343".into(),
@@ -7057,10 +7632,14 @@ mod tests {
         session: SessionId,
     ) -> (bool, EdmEvidence, NatClass, bool) {
         let (tx, mut rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx);
-        if let Some(o) = observer2 {
-            *rt.observer2.lock().unwrap() = Some((o, ProbeProtocol::Rnsp));
-        }
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        facilitators.set_resolved(
+            observer2
+                .iter()
+                .map(|o| (*o, ProbeProtocol::Rnsp))
+                .collect(),
+        );
+        let mut rt = DirectLinkRuntime::new(tx, facilitators);
         rt.run(DirectLinkJob::Probe {
             session,
             server,
@@ -7077,6 +7656,35 @@ mod tests {
             })) => (birthday, evidence, class, second_answered),
             other => panic!("no probe outcome: {other:?}"),
         }
+    }
+
+    /// +ciris: a stand-in answers for a silent facilitator, and gap 5's
+    /// filtering test then says nothing: the session socket had sent to the
+    /// stand-in too. Would catch a class read from a socket that asked
+    /// elsewhere, and a probe that gives up on the first one's silence.
+    #[tokio::test]
+    async fn a_stand_in_answers_and_voids_the_filtering_test() {
+        let silent = loopback().await;
+        let (stand_in, _f) = random_nat_facilitator(Duration::ZERO).await;
+        let socket = loopback().await;
+        let now = tokio::time::Instant::now();
+        let servers = [
+            (silent.local_addr().unwrap(), ProbeProtocol::Rnsp),
+            (stand_in, ProbeProtocol::Rnsp),
+        ];
+        let (found, seen, late) = probe_session(
+            &socket,
+            &servers,
+            now + DISCOVERY_EXTRAS_UNTIL,
+            now + DISCOVERY_DEADLINE,
+        )
+        .await;
+        let (_, which, _) = found.expect("the stand-in answered");
+        assert_eq!(which, 1);
+        assert!(!late, "a second of silence, not three attempts");
+        assert_eq!(seen, FilterSeen::default());
+        assert_eq!(classify_filtering(seen), NatFiltering::Unknown);
+        drop(silent);
     }
 
     /// +ciris (GAP 2): a second observer that is configured but never
@@ -7312,8 +7920,7 @@ mod tests {
             let now = tokio::time::Instant::now();
             let (found, seen, late) = probe_session(
                 &socket,
-                server,
-                ProbeProtocol::Rnsp,
+                &[(server, ProbeProtocol::Rnsp)],
                 now + DISCOVERY_EXTRAS_UNTIL,
                 now + DISCOVERY_DEADLINE,
             )
@@ -7329,8 +7936,7 @@ mod tests {
             // STUN probes run no filtering test.
             let (found, seen, _) = probe_session(
                 &socket,
-                "127.0.0.1:9".parse().unwrap(),
-                ProbeProtocol::Stun,
+                &[("127.0.0.1:9".parse().unwrap(), ProbeProtocol::Stun)],
                 now,
                 now + Duration::from_millis(10),
             )
@@ -7399,8 +8005,7 @@ mod tests {
             let now = tokio::time::Instant::now();
             let (found, seen, _) = probe_session(
                 &socket,
-                server,
-                ProbeProtocol::Rnsp,
+                &[(server, ProbeProtocol::Rnsp)],
                 now + DISCOVERY_EXTRAS_UNTIL,
                 now + DISCOVERY_DEADLINE,
             )
@@ -7423,8 +8028,7 @@ mod tests {
         let now = tokio::time::Instant::now();
         let (found, seen, late) = probe_session(
             &socket,
-            server,
-            ProbeProtocol::Rnsp,
+            &[(server, ProbeProtocol::Rnsp)],
             now, // every answer is past it: late
             now + DISCOVERY_DEADLINE,
         )
@@ -7454,8 +8058,10 @@ mod tests {
         let run = |extra: Option<SocketAddr>, session: SessionId| async move {
             let (server, _f) = random_nat_facilitator(Duration::ZERO).await;
             let (tx, mut rx) = mpsc::channel(4);
-            let mut rt = DirectLinkRuntime::new(tx);
-            *rt.observer2.lock().unwrap() = Some((dial1_addr, ProbeProtocol::Rnsp));
+            let mut rt =
+                DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
+            rt.facilitators
+                .set_resolved(vec![(dial1_addr, ProbeProtocol::Rnsp)]);
             if let Some(o) = extra {
                 *rt.observers.lock().unwrap() = vec![Some((o, ProbeProtocol::Rnsp))];
             }
@@ -7501,14 +8107,14 @@ mod tests {
         );
     }
 
-    /// +ciris (gap 5): the host's observers are probed at most
-    /// MAX_OBSERVERS, each once, the second observer first.
+    /// +ciris (gap 5): at most MAX_OBSERVERS are probed beside the facilitator
+    /// that answered, each once, this node's own facilitators first.
     #[tokio::test]
     async fn the_observers_are_capped_and_deduplicated() {
         let (tx, _rx) = mpsc::channel(4);
-        let rt = DirectLinkRuntime::new(tx);
+        let rt = DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
         let a: SocketAddr = "192.0.2.1:4343".parse().unwrap();
-        *rt.observer2.lock().unwrap() = Some((a, ProbeProtocol::Rnsp));
+        rt.facilitators.set_resolved(vec![(a, ProbeProtocol::Rnsp)]);
         *rt.observers.lock().unwrap() = (0..6u8)
             .map(|i| {
                 Some((
@@ -7519,9 +8125,16 @@ mod tests {
             .chain([None])
             .collect();
         let got = rt.observers_cached();
-        assert_eq!(got.len(), MAX_OBSERVERS);
+        assert_eq!(got.len(), MAX_OBSERVERS + 1, "one of them is the answerer");
         assert_eq!(got[0].0, a);
         assert_eq!(got.iter().filter(|(o, _)| *o == a).count(), 1);
+        // As a session takes them, whichever facilitator answered.
+        let beside = got
+            .iter()
+            .filter(|(o, _)| second_observer_usable(a, *o))
+            .take(MAX_OBSERVERS)
+            .count();
+        assert_eq!(beside, MAX_OBSERVERS);
     }
 
     // +ciris (gap 1): connection reversal on loopback.
@@ -7531,6 +8144,351 @@ mod tests {
             window: PUNCH_WINDOW,
             nomination: None,
             listen_hold: Duration::from_millis(hold_ms),
+            head_start: HeadStart::NONE,
+        }
+    }
+
+    /// The switch on a running node: off drops the mapper and every mapping it
+    /// held, on brings one back, and the gauge follows. No router is asked: no
+    /// session runs.
+    #[cfg(feature = "port-mapping")]
+    #[tokio::test]
+    async fn the_punch_mapping_switch_holds_at_once_both_ways() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut rt = DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
+        let gauge = |rt: &DirectLinkRuntime| rt.port_map_counters.snapshot().enabled;
+        rt.set_port_mapping(false, &[7; 16]);
+        assert!(rt.port_map.is_none() && !gauge(&rt));
+        rt.switch_port_mapping(true, &[7; 16]);
+        assert!(rt.port_map.is_some() && gauge(&rt));
+        rt.switch_port_mapping(true, &[7; 16]);
+        assert!(rt.port_map.is_some(), "the same word again changes nothing");
+        rt.switch_port_mapping(false, &[7; 16]);
+        assert!(rt.port_map.is_none() && !gauge(&rt));
+
+        // A change made before the loop looks is not lost, and setting what
+        // is set wakes nobody.
+        let s = crate::port_mapping::session::Switch::new(false);
+        s.set(true);
+        tokio::time::timeout(Duration::from_secs(1), s.changed())
+            .await
+            .expect("the change is seen");
+        s.set(true);
+        assert!(tokio::time::timeout(Duration::from_millis(50), s.changed())
+            .await
+            .is_err());
+        assert!(s.on());
+    }
+
+    // +ciris (strategy order): the better kinds of address go first.
+
+    fn ordered(each_ms: u64, own_v6: bool, nomination: Option<Role>) -> PunchShape {
+        PunchShape {
+            window: PUNCH_WINDOW,
+            nomination,
+            listen_hold: Duration::ZERO,
+            head_start: HeadStart {
+                each: Duration::from_millis(each_ms),
+                own_v6,
+            },
+        }
+    }
+
+    /// `Strategy.tla` R1, R2, then R3 to R7. A kind the pair does not have
+    /// costs no wait, and neither does the peer's IPv6 address when this end
+    /// has none.
+    #[tokio::test]
+    async fn the_order_is_same_network_then_ipv6_then_public() {
+        let public: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+        let mapped: SocketAddr = "203.0.113.5:9000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.7:4000".parse().unwrap();
+        let v6: SocketAddr = "[2001:4860::7]:4000".parse().unwrap();
+        let now = tokio::time::Instant::now();
+        let ms = Duration::from_millis;
+        let head = |own_v6| HeadStart {
+            each: ms(600),
+            own_v6,
+        };
+        let turn = |targets: &[SocketAddr], own_v6, t: SocketAddr| {
+            let o = Order::new(targets, head(own_v6), now);
+            (0..=20)
+                .map(|i| i * 100)
+                .find(|at| o.due(t, now + ms(*at)))
+                .unwrap()
+        };
+        let all = [public, mapped, v6, lan];
+        assert_eq!(turn(&all, true, lan), 0);
+        assert_eq!(turn(&all, true, v6), 600);
+        assert_eq!(turn(&all, true, public), 1_200);
+        assert_eq!(turn(&all, true, mapped), 1_200, "a mapped port is public");
+        assert_eq!(
+            turn(&all, false, public),
+            600,
+            "no IPv6 here: no wait on it"
+        );
+        assert_eq!(turn(&[public, v6], true, v6), 0);
+        assert_eq!(turn(&[public, v6], true, public), 600);
+        assert_eq!(turn(&[public, v6], false, public), 0);
+        assert_eq!(turn(&[public, mapped], true, public), 0, "as before");
+        // The facilitator was silent: the IPv6 address stands first and alone.
+        assert_eq!(turn(&[v6], true, v6), 0);
+        // A first target inside a network is the pair's only path to try.
+        assert_eq!(turn(&[lan], true, lan), 0);
+        assert!(
+            Order::new(&[lan], head(true), now).public_from == now,
+            "and nothing waits on it"
+        );
+    }
+
+    /// The public address is left alone while a better one has its turn, then
+    /// punched as before.
+    #[tokio::test]
+    async fn the_public_address_waits_for_the_same_network() {
+        let a = Arc::new(loopback().await);
+        let (public, lan) = (loopback().await, loopback().await);
+        let targets = [public.local_addr().unwrap(), lan.local_addr().unwrap()];
+        let punch = {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move {
+                punch_with_ports_counted(
+                    &a,
+                    None,
+                    &targets,
+                    &[],
+                    &[0x71; 16],
+                    &[0x72; 32],
+                    None,
+                    test_budget(),
+                    ordered(800, false, None),
+                )
+                .await
+            })
+        };
+        let mut buf = [0u8; 256];
+        let ms = Duration::from_millis;
+        assert!(
+            tokio::time::timeout(ms(500), lan.recv_from(&mut buf))
+                .await
+                .is_ok(),
+            "the same network at once"
+        );
+        assert!(
+            tokio::time::timeout(ms(200), public.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "the public address not yet"
+        );
+        assert!(
+            tokio::time::timeout(ms(1_500), public.recv_from(&mut buf))
+                .await
+                .is_ok(),
+            "then the public address too"
+        );
+        punch.abort();
+    }
+
+    /// Two nodes in one home, both paths open: they settle inside it, never on
+    /// the way out through the router and back, whichever is listed first.
+    /// With the inside path dead they settle on the way out.
+    #[tokio::test]
+    async fn a_pair_on_one_network_settles_there_and_falls_back_when_it_is_dead() {
+        let (a, b) = (loopback().await, loopback().await);
+        let (a_real, b_real) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let hairpin = PathRelay::new("127.0.0.1:0", a_real, b_real, None, None)
+            .await
+            .unwrap();
+        let lan = PathRelay::new("127.0.0.1:0", a_real, b_real, None, None)
+            .await
+            .unwrap();
+        let dead = (loopback().await, loopback().await);
+        let dead = (dead.0.local_addr().unwrap(), dead.1.local_addr().unwrap());
+        for (lan_b, lan_a, want) in [
+            (lan.to_b, lan.to_a, (lan.to_b, lan.to_a)),
+            (dead.0, dead.1, (hairpin.to_b, hairpin.to_a)),
+        ] {
+            let session = [0x73; 16];
+            let token = [0x74u8; 32];
+            let a_targets = [hairpin.to_b, lan_b];
+            let b_targets = [hairpin.to_a, lan_a];
+            let (ra, rb) = tokio::join!(
+                punch_with_ports(
+                    &a,
+                    None,
+                    &a_targets,
+                    &[],
+                    &session,
+                    &token,
+                    None,
+                    nominating_budget([0x4E; 16]),
+                    ordered(600, false, Some(Role::Initiator)),
+                ),
+                async {
+                    let r = punch_with_ports(
+                        &b,
+                        None,
+                        &b_targets,
+                        &[],
+                        &session,
+                        &token,
+                        None,
+                        nominating_budget([0x4E; 16]),
+                        ordered(600, false, Some(Role::Responder)),
+                    )
+                    .await;
+                    if let Some((p, _)) = &r {
+                        let mut early = Vec::new();
+                        let _ = probe_path_mtu(&b, p.peer, &session, &token, &mut early).await;
+                    }
+                    r
+                }
+            );
+            assert_eq!(
+                (ra.map(|(p, _)| p.peer), rb.map(|(p, _)| p.peer)),
+                (Some(want.0), Some(want.1))
+            );
+        }
+    }
+
+    /// The knocks wait for the public address's own silence: its clock starts
+    /// when it is first punched, not while a better one had its turn.
+    #[tokio::test]
+    async fn the_escalation_counts_silence_from_the_public_addresses_turn() {
+        let a = Arc::new(loopback().await);
+        let (public, lan, predicted) = (loopback().await, loopback().await, loopback().await);
+        let targets = [public.local_addr().unwrap(), lan.local_addr().unwrap()];
+        let knock = [predicted.local_addr().unwrap()];
+        let started = tokio::time::Instant::now();
+        let punch = {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move {
+                punch_with_ports_counted(
+                    &a,
+                    None,
+                    &targets,
+                    &knock,
+                    &[0x75; 16],
+                    &[0x76; 32],
+                    None,
+                    test_budget(),
+                    ordered(700, false, None),
+                )
+                .await
+            })
+        };
+        let mut buf = [0u8; 256];
+        tokio::time::timeout(Duration::from_secs(6), predicted.recv_from(&mut buf))
+            .await
+            .expect("a knock in the end")
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(700) + ESCALATE_AFTER,
+            "{:?}",
+            started.elapsed()
+        );
+        punch.abort();
+    }
+
+    fn seen_as(class: NatClass, distinct_ip: bool) -> Classification {
+        Classification {
+            class,
+            distinct_ip,
+            pooled: false,
+            answered: class != NatClass::Unknown,
+        }
+    }
+
+    /// What servers and peers at other IPs saw completes what two ports of one
+    /// facilitator cannot tell, and overrules nothing the session saw itself.
+    #[test]
+    fn the_nat_type_seen_from_other_ips_drives_the_punch() {
+        use leviculum_core::direct_link::{NatMapping as M, NatUnknown};
+        use NatClass::{EndpointDependent, EndpointIndependent, NoNat, Unknown};
+        for (class, distinct, seen, want) in [
+            (
+                Unknown,
+                false,
+                Some(M::EndpointDependent),
+                (EndpointDependent, true),
+            ),
+            (
+                EndpointIndependent,
+                false,
+                Some(M::EndpointDependent),
+                (EndpointDependent, true),
+            ),
+            (
+                EndpointIndependent,
+                false,
+                Some(M::EndpointIndependent),
+                (EndpointIndependent, true),
+            ),
+            (
+                Unknown,
+                false,
+                Some(M::EndpointIndependent),
+                (EndpointIndependent, true),
+            ),
+            // Settled here already.
+            (
+                EndpointIndependent,
+                true,
+                Some(M::EndpointDependent),
+                (EndpointIndependent, true),
+            ),
+            (
+                EndpointDependent,
+                false,
+                Some(M::EndpointIndependent),
+                (EndpointDependent, false),
+            ),
+            (NoNat, false, Some(M::EndpointDependent), (NoNat, false)),
+            // No verdict adds nothing.
+            (Unknown, false, None, (Unknown, false)),
+            (
+                EndpointIndependent,
+                false,
+                Some(M::Unknown(NatUnknown::OneServer)),
+                (EndpointIndependent, false),
+            ),
+        ] {
+            let got = with_nat_type(seen_as(class, distinct), seen);
+            assert_eq!(
+                (got.class, got.distinct_ip),
+                want,
+                "{class:?} {distinct} {seen:?}"
+            );
+        }
+        // The case it is for: an address-dependent NAT that two ports of one
+        // facilitator read as easy now predicts its ports.
+        let c = with_nat_type(
+            seen_as(EndpointIndependent, false),
+            Some(M::EndpointDependent),
+        );
+        let (predicted, birthday, _) = decide_classified(c, Some(steps(40_000, 40_002, 40_004)));
+        assert!(!predicted.is_empty() && !birthday);
+    }
+
+    /// A side says it can be dialled only where that was seen, or nothing
+    /// stands in the way: a wrong yes costs the pair the listener's hold.
+    #[test]
+    fn a_side_is_open_to_all_only_on_evidence() {
+        use NatClass::{EndpointDependent, EndpointIndependent, NoNat, Unknown};
+        use NatFiltering as F;
+        let open = |class, distinct, f| open_to_all(seen_as(class, distinct), f);
+        assert!(open(NoNat, false, F::Unknown));
+        assert!(open(NoNat, false, F::AtMostAddressDependent));
+        assert!(
+            !open(NoNat, false, F::AddressAndPortDependent),
+            "a firewall"
+        );
+        assert!(!open(NoNat, false, F::AddressDependent));
+        assert!(open(EndpointIndependent, true, F::EndpointIndependent));
+        assert!(!open(EndpointIndependent, false, F::EndpointIndependent));
+        assert!(!open(EndpointIndependent, true, F::Unknown));
+        assert!(!open(EndpointIndependent, true, F::AtMostAddressDependent));
+        for f in [F::EndpointIndependent, F::Unknown] {
+            assert!(!open(EndpointDependent, true, f));
+            assert!(!open(Unknown, false, f));
         }
     }
 

@@ -16,6 +16,33 @@ use super::engine::{
 use super::*;
 use crate::sync_ext::MutexRecover;
 
+/// +ciris: a host with a public address of its own (a server in a data centre)
+/// has no router to ask, so nothing is sent on its provider's network. Behind
+/// any kind of NAT, or with the gateway named by the host, one is asked.
+#[test]
+fn a_host_with_a_public_address_asks_no_router() {
+    let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+    let asks = super::clients::behind_a_router;
+    assert!(!asks(ip("8.8.4.4"), None));
+    for inside in [
+        "192.168.1.20",
+        "10.0.0.5",
+        "172.16.9.9",
+        "100.64.3.4",
+        "169.254.1.1",
+    ] {
+        assert!(asks(ip(inside), None), "{inside}");
+    }
+    assert!(
+        asks(None, None),
+        "no IPv4 address known: nothing says there is none"
+    );
+    assert!(
+        asks(ip("8.8.4.4"), ip("8.8.4.1")),
+        "the host named its gateway"
+    );
+}
+
 // Mocks
 
 type Script = Box<dyn Fn(&MapRequest, usize) -> Result<Lease, MapError> + Send + Sync>;

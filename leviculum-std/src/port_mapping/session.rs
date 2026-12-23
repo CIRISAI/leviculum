@@ -73,6 +73,40 @@ impl MapPhase {
     }
 }
 
+/// +ciris: the host's switch for punch port mapping, shared by the node and
+/// each run's event loop: a user's yes or no holds at once, not at the next
+/// start.
+#[derive(Debug, Default)]
+pub(crate) struct Switch {
+    on: AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+impl Switch {
+    pub(crate) fn new(on: bool) -> Self {
+        Switch {
+            on: AtomicBool::new(on),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    /// Set it, and wake the event loop when that changed anything.
+    pub(crate) fn set(&self, on: bool) {
+        if self.on.swap(on, Ordering::AcqRel) != on {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Resolves once per change; one made before the wait is not lost.
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+}
+
 /// The counters, shared by the mapper, its tasks and the direct-link
 /// runtime.
 #[derive(Debug, Default)]

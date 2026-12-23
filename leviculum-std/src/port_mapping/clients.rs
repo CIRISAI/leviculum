@@ -791,6 +791,13 @@ impl SystemDiscover {
     }
 }
 
+/// +ciris: whether an IPv4 router can stand between this host and the internet:
+/// its own address is not a public one, or the host named a gateway.
+pub(super) fn behind_a_router(local: Option<IpAddr>, named: Option<IpAddr>) -> bool {
+    named.is_some()
+        || !local.is_some_and(|ip| ip.is_ipv4() && netinfo::non_public_reason(ip).is_none())
+}
+
 impl Discover for SystemDiscover {
     fn discover(&self) -> BoxFut<'_, Discovered> {
         Box::pin(async move {
@@ -808,7 +815,14 @@ impl Discover for SystemDiscover {
                     IpAddr::V4(gw4.unwrap_or(Ipv4Addr::new(192, 0, 2, 1))),
                     5351,
                 ));
-                let gw6 = if !want_v6 || !config.ipv6_pinholes {
+                // +ciris: this host has a public address of its own, as a server
+                // in a data centre does: no router stands between it and the
+                // internet, so there is nothing to ask and nothing is sent, not
+                // even the multicast search. A host that names a gateway itself
+                // is taken at its word.
+                let routed = behind_a_router(local4, config.gateway);
+                let (gw4, local4) = if routed { (gw4, local4) } else { (None, None) };
+                let gw6 = if !routed || !want_v6 || !config.ipv6_pinholes {
                     None
                 } else {
                     match config.gateway {

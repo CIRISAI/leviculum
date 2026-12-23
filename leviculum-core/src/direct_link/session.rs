@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::net::SocketAddr;
 
 use super::wire::{
-    ProbeProtocol, SessionId, Signal, REJECT_GLARE, REJECT_PUNCH_FAILED, REJECT_UNSUPPORTED,
+    ProbeProtocol, SessionId, Signal, REJECT_GLARE, REJECT_PROBE_FAILED, REJECT_PUNCH_FAILED,
 };
 
 /// How long each waiting phase may last before the session gives up.
@@ -74,6 +74,12 @@ pub const ESCALATED_PUNCH_WINDOW_MS: u64 = 13_000;
 /// the node computes it from the link's RTT and caps it here, so a slow
 /// relay never eats the plain punch's window (10 s) that follows.
 pub const REVERSAL_HOLD_MAX_MS: u64 = 3_000;
+
+/// +ciris (strategy order): the longest one kind of address (the same network,
+/// then IPv6) is punched alone before the next joins. Two of them, the
+/// escalation's silence and the whole spray still end inside
+/// [`ESCALATED_PUNCH_WINDOW_MS`].
+pub const HEAD_START_MAX_MS: u64 = 1_000;
 /// +ciris (gap 1): `Stop`'s floor (`Strategy.tla`, STRATEGY.md section 5).
 pub const REVERSAL_HOLD_MIN_MS: u64 = 600;
 
@@ -183,6 +189,9 @@ pub enum Failure {
     /// +ciris (leviculum#98): the peer left the direct path while this node
     /// waited on a transfer, so there is nothing to move onto.
     PeerFellBack,
+    /// +ciris: this node's own host ended the attempt, for the reason the
+    /// REJECT byte names: it said no, not yet, or nothing at all.
+    Ended(u8),
 }
 
 /// +ciris — the peer's host candidates worth punching:
@@ -548,8 +557,9 @@ impl Session {
     /// +ciris (gap 1): where this node's session socket is reachable from
     /// anywhere (its router's mapping of it, or its own address on no NAT),
     /// as the driver found it while probing. Sent as `"e"` in REQUEST or
-    /// READY. Set before the probe answers; `None` (the default, and always
-    /// while the host has punch port mapping off) sends nothing.
+    /// READY. Set before the probe answers; `None` (the default) sends
+    /// nothing. +ciris (strategy R3b): also a NAT the filtering test saw let
+    /// anyone in, and whatever the host's port-mapping switch says.
     pub fn set_own_reachable(&mut self, reachable: Option<SocketAddr>) {
         self.own_reachable = reachable;
     }
@@ -729,7 +739,7 @@ impl Session {
         if self.role == Role::Responder {
             steps.push(Step::Send(Signal::Reject {
                 session: self.id,
-                reason: REJECT_UNSUPPORTED,
+                reason: REJECT_PROBE_FAILED,
             }));
         }
         steps.push(Step::Failed(Failure::ProbeFailed));
@@ -809,6 +819,11 @@ impl Session {
                     peer_reachable: self.peer_reachable,
                     reversal: self.reversal(),
                 }]
+            }
+            // +ciris: the peer's host ended the attempt while this node was
+            // still probing: nothing to answer, so no address is sent either.
+            (Role::Responder, Phase::Discovering, Signal::Reject { reason, .. }) => {
+                alloc::vec![Step::Failed(Failure::Rejected(*reason))]
             }
             // +ciris (leviculum#89): the peer's half of the two-sided commit.
             (_, Phase::Punching, Signal::Complete { mtu, .. }) if self.commit => {
@@ -1589,7 +1604,7 @@ mod tests {
             [
                 Step::Send(Signal::Reject {
                     session: ID,
-                    reason: REJECT_UNSUPPORTED
+                    reason: REJECT_PROBE_FAILED
                 }),
                 Step::Failed(Failure::ProbeFailed)
             ]
@@ -1618,14 +1633,20 @@ mod tests {
         };
         assert!(a.signal(&ready, 2).is_empty());
         assert_eq!(a.phase(), Phase::Proposing);
-        // A responder takes no signal at all after the REQUEST.
+        // A responder that is still probing takes a REJECT alone: the peer's
+        // host ended the attempt, so nothing is answered and no address sent.
         let (mut b, _) =
             Session::respond(ID, TOKEN, t(), a_pub(), Vec::new(), ProbeProtocol::Rnsp, 0);
-        let busy = Signal::Reject {
-            session: ID,
+        assert!(b.signal(&Signal::Accept { session: ID }, 1).is_empty());
+        let busy = |session| Signal::Reject {
+            session,
             reason: REJECT_BUSY,
         };
-        assert!(b.signal(&busy, 1).is_empty());
+        assert!(b.signal(&busy(other), 1).is_empty());
+        assert_eq!(
+            b.signal(&busy(ID), 1),
+            [Step::Failed(Failure::Rejected(REJECT_BUSY))]
+        );
     }
 
     #[test]

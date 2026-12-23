@@ -1774,6 +1774,12 @@ pub struct ReticulumNode {
     /// +ciris (gap 1): punch port mapping's counters, shared with each
     /// run's direct-link runtime; kept across runs.
     pub(crate) punch_port_map: Arc<crate::port_mapping::session::Counters>,
+    /// +ciris: whether punch port mapping is on, the settings' word at build
+    /// and the host's since
+    /// ([`set_punch_port_mapping`](ReticulumNode::set_punch_port_mapping)).
+    pub(crate) punch_switch: Arc<crate::port_mapping::session::Switch>,
+    /// +ciris: the facilitators in force.
+    pub(crate) facilitators: Arc<crate::direct_link::Facilitators>,
     /// Merged event receiver for consuming events. `None` either because the
     /// node was built with `without_events()`, or because
     /// `take_event_receiver()` already handed it out.
@@ -1982,6 +1988,10 @@ impl ReticulumNode {
             direct_link: crate::direct_link::DirectLinkSettings::default(),
             direct_link_extras: Default::default(),
             punch_port_map: Arc::default(),
+            punch_switch: Arc::default(),
+            facilitators: crate::direct_link::Facilitators::new(
+                &crate::direct_link::DirectLinkSettings::default(),
+            ),
             event_rx,
             run: Mutex::new(lifecycle::RunState::new(action_dispatch_tx)),
             corrupt_every,
@@ -2553,14 +2563,14 @@ impl ReticulumNode {
         let direct_link = self.direct_link.clone();
         let direct_link_extras = self.direct_link_extras.clone();
         let punch_port_map = Arc::clone(&self.punch_port_map);
+        let punch_switch = Arc::clone(&self.punch_switch);
         // +ciris (gap 1): the gauge reads true from start(), not from when
         // the spawned loop gets to it (the loop builds the mapper).
         punch_port_map.enabled.store(
-            direct_link.active()
-                && direct_link.punch_port_mapping
-                && cfg!(feature = "port-mapping"),
+            direct_link.active() && punch_switch.on() && cfg!(feature = "port-mapping"),
             std::sync::atomic::Ordering::Relaxed,
         );
+        let facilitators = Arc::clone(&self.facilitators);
 
         // Spawn the runner
         let runner_handle = tokio::spawn(async move {
@@ -2605,6 +2615,8 @@ impl ReticulumNode {
                 direct_link,
                 direct_link_extras,
                 punch_port_map,
+                punch_switch,
+                facilitators,
             )
             .await;
         });
@@ -3758,6 +3770,25 @@ impl ReticulumNode {
         self.punch_port_map.snapshot()
     }
 
+    /// +ciris: turn punch port mapping on or off on a live node, as
+    /// [`set_port_mapping`](Self::set_port_mapping) does for the listeners.
+    /// Off deletes every mapping a direct link holds, in the background; a
+    /// link that came in through one falls back to its relay. On holds from
+    /// the next attempt. The setting holds across a later stop and start, and
+    /// calling it with the current one does nothing. The host asks the user
+    /// first. On in a build without the `port-mapping` feature is an error.
+    pub fn set_punch_port_mapping(&self, enabled: bool) -> Result<(), Error> {
+        if enabled && !cfg!(feature = "port-mapping") {
+            return Err(Error::Config(
+                "punch port mapping needs leviculum-std's `port-mapping` feature, which this \
+                 build leaves out"
+                    .to_string(),
+            ));
+        }
+        self.punch_switch.set(enabled);
+        Ok(())
+    }
+
     pub fn identity_hash(&self) -> [u8; 16] {
         *self.inner.lock_recover().identity().hash()
     }
@@ -4441,22 +4472,35 @@ impl ReticulumNode {
         link_id: &LinkId,
         host_payload: Option<Vec<u8>>,
     ) -> Result<(), Error> {
-        let addr = self
-            .direct_link
-            .facilitator
-            .clone()
-            .ok_or(Error::DirectLink(
-                leviculum_core::node::DirectLinkError::NoFacilitator,
-            ))?;
-        let facilitator = crate::direct_link::resolve_facilitator(&addr).await?;
+        let none = || Error::DirectLink(leviculum_core::node::DirectLinkError::NoFacilitator);
+        if !self.facilitators.configured() {
+            return Err(none());
+        }
+        // Kept resolved by the event loop; looked up here only before its
+        // first pass ended.
+        if self.facilitators.resolved().is_empty() {
+            self.facilitators.resolve().await;
+        }
+        let (facilitator, protocol) = *self.facilitators.resolved().first().ok_or_else(none)?;
         dispatch_committed(&self.action_dispatch_tx(), || {
             let mut core = self.inner.lock_recover();
             let mut config = core.direct_link_config();
             config.facilitator = Some(facilitator);
+            config.protocol = protocol;
             core.set_direct_link_config(config);
             Ok(((), core.propose_direct_link_with(link_id, host_payload)?))
         })
         .await
+    }
+
+    /// +ciris: replace this node's own facilitators (`host:port`, RNSP), in the
+    /// order they are asked, on a running node: at most
+    /// [`crate::direct_link::MAX_FACILITATORS`], the rest are left out. An empty
+    /// list brings back the `facilitator` and `facilitator2` of the settings.
+    /// Only ones this node knows itself (CC 5.4.6), never one a peer named.
+    /// Running sessions keep the one they asked.
+    pub fn set_direct_link_facilitators(&self, facilitators: &[String]) {
+        self.facilitators.replace(facilitators);
     }
 
     /// +ciris (leviculum#70): the direct interface a link travels over, if
@@ -4482,6 +4526,55 @@ impl ReticulumNode {
     pub async fn reject_direct_link(&self, link_id: &LinkId) -> Result<(), Error> {
         dispatch_committed(&self.action_dispatch_tx(), || {
             Ok(((), self.inner.lock_recover().reject_direct_link(link_id)?))
+        })
+        .await
+    }
+
+    /// +ciris: [`Self::reject_direct_link`] with the reason the peer is told.
+    pub async fn reject_direct_link_as(
+        &self,
+        link_id: &LinkId,
+        refusal: leviculum_core::node::DirectLinkRefusal,
+    ) -> Result<(), Error> {
+        dispatch_committed(&self.action_dispatch_tx(), || {
+            Ok((
+                (),
+                self.inner
+                    .lock_recover()
+                    .reject_direct_link_as(link_id, refusal)?,
+            ))
+        })
+        .await
+    }
+
+    /// +ciris: the host's yes to a `NodeEvent::DirectLinkAddressDue`
+    /// (`NodeCore::show_direct_link_address`).
+    pub async fn show_direct_link_address(&self, link_id: &LinkId) -> Result<(), Error> {
+        dispatch_committed(&self.action_dispatch_tx(), || {
+            Ok((
+                (),
+                self.inner
+                    .lock_recover()
+                    .show_direct_link_address(link_id)?,
+            ))
+        })
+        .await
+    }
+
+    /// +ciris: end the attempt running on `link_id` now, the probe and an
+    /// address not yet sent included (`NodeCore::end_direct_link_attempt`).
+    pub async fn end_direct_link_attempt(
+        &self,
+        link_id: &LinkId,
+        refusal: leviculum_core::node::DirectLinkRefusal,
+    ) -> Result<(), Error> {
+        dispatch_committed(&self.action_dispatch_tx(), || {
+            Ok((
+                (),
+                self.inner
+                    .lock_recover()
+                    .end_direct_link_attempt(link_id, refusal)?,
+            ))
         })
         .await
     }
@@ -5491,6 +5584,8 @@ async fn run_event_loop(
     direct_link: crate::direct_link::DirectLinkSettings,
     direct_link_extras: crate::direct_link::DirectLinkExtras,
     punch_port_map: Arc<crate::port_mapping::session::Counters>,
+    punch_switch: Arc<crate::port_mapping::session::Switch>,
+    facilitators: Arc<crate::direct_link::Facilitators>,
 ) {
     // A slot rather than the bare box: a panicking hook is detached from
     // inside its own call frame, several `dispatch_output` frames down from
@@ -5538,7 +5633,8 @@ async fn run_event_loop(
     let direct_link_active = direct_link.active();
     let (direct_outcome_tx, mut direct_outcome_rx) =
         mpsc::channel::<crate::direct_link::Outcome>(64);
-    let mut direct_links = crate::direct_link::DirectLinkRuntime::new(direct_outcome_tx);
+    let mut direct_links =
+        crate::direct_link::DirectLinkRuntime::new(direct_outcome_tx, Arc::clone(&facilitators));
     // +ciris (leviculum#99, #100): the host's keepalive, and the servers each
     // session probes beside its facilitator for the NAT type.
     direct_links.configure(&direct_link, direct_link_extras);
@@ -5546,14 +5642,8 @@ async fn run_event_loop(
     direct_links.set_port_map_counters(punch_port_map);
     if direct_link_active {
         let identity_hash = *inner.lock_recover().identity().hash();
-        direct_links.set_port_mapping(direct_link.punch_port_mapping, &identity_hash);
+        direct_links.set_port_mapping(punch_switch.on(), &identity_hash);
     }
-    direct_links.set_second_observer(
-        direct_link
-            .facilitator2
-            .clone()
-            .map(|addr| (addr, direct_link.protocol2)),
-    );
     // +ciris (gap 5): the host's observers at other IPs.
     direct_links.set_observers(
         direct_link.observers.clone(),
@@ -5594,30 +5684,27 @@ async fn run_event_loop(
         }
         _ => None,
     };
-    // +ciris (CC 5.4.6, re-review A): this node's own facilitator, resolved
-    // in the background (bounded), so a node that only ever answers has one
-    // to probe: at start, every RESOLVE_REFRESH, every RESOLVE_RETRY while
-    // it does not resolve.
-    let _facilitator_resolver = direct_link.facilitator.clone().map(|addr| {
+    // +ciris (CC 5.4.6, re-review A): this node's own facilitators, kept
+    // resolved in the background (bounded), so a node that only ever answers
+    // has one to probe.
+    let _facilitator_resolver = direct_link_active.then(|| {
         let inner = Arc::clone(&inner);
         crate::direct_link::AbortOnDrop(
             tokio::spawn(async move {
-                loop {
-                    let wait = match crate::direct_link::resolve_facilitator(&addr).await {
-                        Ok(facilitator) => {
-                            let mut core = inner.lock_recover();
-                            let mut config = core.direct_link_config();
-                            config.facilitator = Some(facilitator);
-                            core.set_direct_link_config(config);
-                            crate::direct_link::RESOLVE_REFRESH
+                facilitators
+                    .keep_resolved(|f| {
+                        let first = f.resolved().first().copied();
+                        if first.is_none() && f.configured() {
+                            tracing::info!("direct link: no facilitator resolved; trying again");
                         }
-                        Err(e) => {
-                            tracing::info!("direct link: {e}; trying again");
-                            crate::direct_link::RESOLVE_RETRY
-                        }
-                    };
-                    tokio::time::sleep(wait).await;
-                }
+                        let mut core = inner.lock_recover();
+                        let mut config = core.direct_link_config();
+                        config.facilitator = first.map(|(addr, _)| addr);
+                        config.protocol = first.map_or(config.protocol, |(_, p)| p);
+                        config.facilitator_configured = f.configured();
+                        core.set_direct_link_config(config);
+                    })
+                    .await;
             })
             .abort_handle(),
         )
@@ -5996,6 +6083,11 @@ async fn run_event_loop(
         };
 
         tokio::select! {
+            // +ciris: the host turned punch port mapping on or off.
+            () = punch_switch.changed(), if direct_link_active => {
+                let identity_hash = *inner.lock_recover().identity().hash();
+                direct_links.switch_port_mapping(punch_switch.on(), &identity_hash);
+            }
             // leviculum#70: a direct-link probe or punch finished. A punch
             // that got through becomes an interface, registered through
             // branch 5 like any spawned one; the node hears about it there,
@@ -12443,6 +12535,10 @@ mod tests {
             crate::direct_link::DirectLinkSettings::default(),
             Default::default(),
             Arc::default(),
+            Arc::default(),
+            crate::direct_link::Facilitators::new(
+                &crate::direct_link::DirectLinkSettings::default(),
+            ),
         ));
 
         FlushLoopHarness {

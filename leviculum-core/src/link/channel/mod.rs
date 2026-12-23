@@ -544,6 +544,13 @@ impl Channel {
         self.old_path_rtt_ms = self.rack.map_or(handshake_rtt_ms, |(_, rtt, _)| rtt);
         self.rack = None;
         self.path_since_ms = Some(self.last_seen_ms);
+        // +ciris: nor does its SRTT, where it is shorter: a
+        // link back on its relay judged by the direct path's few milliseconds
+        // spends all its tries (1.3 s) before a slow relay's first proof can
+        // arrive, and tears itself down. The handshake crossed the relay, so
+        // its RTT is the least a timeout starts from; samples refine it.
+        self.srtt_ms = self.srtt_ms.max(handshake_rtt_ms as f64);
+        self.rttvar_ms = self.rttvar_ms.max(handshake_rtt_ms as f64 / 2.0);
         let pacing_rtt = self.pacing_rtt_ms(handshake_rtt_ms);
         self.recalculate_pacing(pacing_rtt);
         self.pull_in_next_send(true, self.last_seen_ms);
@@ -3150,6 +3157,58 @@ mod tests {
             "5th timeout should tear down link, got {:?}",
             actions[0]
         );
+    }
+
+    /// When the tries for one message go out, from its send to the teardown, on
+    /// a link back on its relay after a fast direct path: nothing answers.
+    /// `from_the_path_left`: timeouts taken from the direct path's round trip.
+    fn tries_after_a_fall_back(relay_rtt: u64, from_the_path_left: bool) -> Vec<u64> {
+        let mut channel = Channel::new();
+        channel.seed_srtt(relay_rtt);
+        for _ in 0..80 {
+            channel.update_srtt(5);
+        }
+        let direct = channel.srtt_ms();
+        assert!(direct < 10.0, "the direct path's RTT is learned");
+        channel.path_changed(relay_rtt);
+        if from_the_path_left {
+            channel.set_srtt_for_test(direct);
+        }
+        let t0 = 10_000;
+        channel
+            .send(&TestMessage { data: vec![1] }, MDU, t0, relay_rtt)
+            .unwrap();
+        let mut at = vec![0];
+        for t in (t0..t0 + 200_000).step_by(10) {
+            for action in channel.poll(t, relay_rtt) {
+                match action {
+                    ChannelAction::Retransmit { .. } => at.push(t - t0),
+                    ChannelAction::TearDownLink => {
+                        at.push(t - t0);
+                        return at;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("never torn down: {at:?}");
+    }
+
+    /// A link falls back from a fast direct path to its slow relay: its tries
+    /// spread out over the relay's round trip. By the direct path's all five are
+    /// spent in about 1.3 s, before the relay's first proof can be back, and the
+    /// link ends with the relay working.
+    #[test]
+    fn a_link_back_on_a_slow_relay_outlasts_the_relays_round_trip() {
+        extern crate std;
+        let relay_rtt = 1_500;
+        let before = tries_after_a_fall_back(relay_rtt, true);
+        let now = tries_after_a_fall_back(relay_rtt, false);
+        std::eprintln!("tries, then the teardown, in ms: before {before:?}, now {now:?}");
+        assert_eq!((before.len(), now.len()), (6, 6), "five tries and the end");
+        assert!((1_200..1_400).contains(&before[5]), "{before:?}");
+        assert!(now[1] > relay_rtt, "nothing is resent too early: {now:?}");
+        assert!(now[5] > 10 * relay_rtt, "{now:?}");
     }
 
     /// Drive one message to its 5th timeout, the given authenticated-inbound
