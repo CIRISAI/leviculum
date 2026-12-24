@@ -2814,6 +2814,11 @@ fn spray_port(rng: &mut impl RngCore) -> u16 {
 /// allocations in between, and a prediction would only spray.
 const MAX_PREDICT_STEP: i32 = 64;
 
+/// +ciris (leviculum#128): steps up to this agree whatever they are: a NAT that
+/// counts up while other hosts allocate too. Past it, one may be at most twice
+/// the other.
+const SMALL_STEP: i32 = 8;
+
 /// How far apart the NAT put three consecutive mappings: the session
 /// socket's (`base`), then two fresh sockets', each toward the facilitator.
 /// Differences only, never a port.
@@ -2989,8 +2994,15 @@ pub(crate) fn decide(
 }
 
 /// What to advertise: predicted ports ("q") only for an endpoint-dependent
-/// NAT that allocates in steady steps, "b" only for one that allocates at
-/// random; neither otherwise (review items 6 and the f46a9da nit).
+/// NAT that allocates in steady steps, "b" for every endpoint-dependent one
+/// that allocates at all; neither otherwise (review items 6 and the f46a9da
+/// nit).
+///
+/// +ciris (leviculum#128): "b" goes with "q" too. Three samples can look steady
+/// by chance, and an attempt that only knocked on wrong predictions is lost;
+/// and the sockets of a NAT that really counts up stand on as many ports as a
+/// random one's. Both are inside one escalation (`ESCALATION_SENDS`), and both
+/// wait for silence (`Strategy.tla`: Misread, TodayB).
 pub(crate) fn advertise(class: NatClass, steps: Option<AllocationSteps>) -> (Vec<u16>, bool) {
     if class != NatClass::EndpointDependent {
         return (Vec::new(), false);
@@ -3003,9 +3015,8 @@ pub(crate) fn advertise(class: NatClass, steps: Option<AllocationSteps>) -> (Vec
             if s.tracks_local {
                 return (Vec::new(), false);
             }
-            let predicted = predict_ports(s);
-            let random = predicted.is_empty() && s.step1 != 0 && s.step2 != 0;
-            (predicted, random)
+            let allocates = s.step1 != 0 && s.step2 != 0;
+            (predict_ports(s), allocates)
         }
     }
 }
@@ -3013,7 +3024,8 @@ pub(crate) fn advertise(class: NatClass, steps: Option<AllocationSteps>) -> (Vec
 /// The ports a NAT that allocates in `steps` will likely give the session
 /// socket's next mapping (toward the peer): the next
 /// [`wire::MAX_PREDICTED_PORTS`] allocations past the last one seen, at the
-/// smaller of the two steps. None when the steps disagree in sign, either is
+/// smaller of the two steps. None when the steps disagree in sign or in size
+/// (two numbers are no progression: a real NAT gave -23 and -64), either is
 /// zero (one mapping: nothing to predict) or past [`MAX_PREDICT_STEP`].
 pub(crate) fn predict_ports(steps: AllocationSteps) -> Vec<u16> {
     let (a, b) = (steps.step1, steps.step2);
@@ -3023,7 +3035,11 @@ pub(crate) fn predict_ports(steps: AllocationSteps) -> Vec<u16> {
     if a.abs() > MAX_PREDICT_STEP || b.abs() > MAX_PREDICT_STEP {
         return Vec::new();
     }
-    let step = a.signum() * a.abs().min(b.abs());
+    let (small, large) = (a.abs().min(b.abs()), a.abs().max(b.abs()));
+    if large > SMALL_STEP && large > 2 * small {
+        return Vec::new();
+    }
+    let step = a.signum() * small;
     let mut out = Vec::new();
     for k in 1..=wire::MAX_PREDICTED_PORTS as i32 {
         let port = i32::from(steps.last) + step * k;
@@ -5585,6 +5601,12 @@ mod tests {
         assert!(predict_ports(steps(40000, 40100, 40200)).is_empty());
         // Steps of opposite sign.
         assert!(predict_ports(steps(40000, 40003, 40001)).is_empty());
+        // Steps that do not agree: what a real NAT gave (leviculum#128).
+        assert!(predict_ports(steps(40100, 40077, 40013)).is_empty());
+        assert!(predict_ports(steps(40000, 40012, 40040)).is_empty());
+        // And that do: another host allocated between the probes.
+        assert!(!predict_ports(steps(40000, 40001, 40008)).is_empty());
+        assert!(!predict_ports(steps(40000, 40020, 40060)).is_empty());
         // Never below 1024, never past 65535.
         assert!(predict_ports(steps(65530, 65532, 65534))
             .iter()
@@ -5718,6 +5740,43 @@ mod tests {
             result.map(|(p, w)| (p.peer, w.is_none())),
             Some((b_addr, true))
         );
+    }
+
+    /// Would catch an attempt spent on a wrong prediction: the peer's steps
+    /// looked steady by chance, so none of its predicted ports is its mapping,
+    /// and the spray finds it in the same attempt (leviculum#128).
+    #[tokio::test]
+    async fn a_wrong_prediction_does_not_cost_the_attempt() {
+        for spray in [true, false] {
+            let a = loopback().await;
+            let b = loopback().await;
+            let b_addr = b.local_addr().unwrap();
+            let advertised = loopback().await.local_addr().unwrap();
+            let (session, token) = ([15u8; 16], [16u8; 32]);
+            let mut wrong = Vec::new();
+            for _ in 0..wire::MAX_PREDICTED_PORTS {
+                wrong.push(loopback().await.local_addr().unwrap());
+            }
+            let peer = tokio::spawn(filtered_peer(b, session, token));
+            let mut ports: Vec<u16> = (0..40u16).map(|i| 50_000 + i).collect();
+            ports.retain(|p| *p != b_addr.port());
+            ports.push(b_addr.port());
+            let result = punch_with_ports(
+                &a,
+                None,
+                std::slice::from_ref(&advertised),
+                &wrong,
+                &session,
+                &token,
+                if spray { cycle(ports) } else { None },
+                test_budget(),
+                PunchShape::plain(),
+            )
+            .await;
+            peer.abort();
+            // Without it the attempt ends empty-handed, as it did.
+            assert_eq!(result.map(|(p, _)| p.peer), spray.then_some(b_addr));
+        }
     }
 
     /// +ciris: a pair that reaches each other at once never escalates: a
@@ -6323,8 +6382,18 @@ mod tests {
         );
         assert_eq!(advertise(NatClass::Unknown, Some(random)), (vec![], false));
         assert!(advertise(NatClass::EndpointDependent, Some(random)).1);
+        // Steady steps may be chance: the sockets go with the prediction
+        // (leviculum#128), except where nothing was allocated.
         let (q, b) = advertise(NatClass::EndpointDependent, Some(steady));
-        assert!(!q.is_empty() && !b);
+        assert!(!q.is_empty() && b);
+        let kept = AllocationSteps {
+            tracks_local: true,
+            ..steady
+        };
+        assert_eq!(
+            advertise(NatClass::EndpointDependent, Some(kept)),
+            (vec![], false)
+        );
         assert_eq!(
             advertise(NatClass::EndpointDependent, None),
             (vec![], false)
@@ -6356,7 +6425,15 @@ mod tests {
             (vec![], true, EdmEvidence::TwoObserver)
         );
         let (q, b, e) = decide(NatClass::EndpointDependent, Some(steady));
-        assert!(!q.is_empty() && !b && e == EdmEvidence::None);
+        assert!(!q.is_empty() && b && e == EdmEvidence::TwoObserver);
+        // A real pair's first attempt was lost to these (leviculum#128).
+        assert_eq!(
+            decide(
+                NatClass::EndpointDependent,
+                Some(steps_from(40100, 40077, 40013))
+            ),
+            (vec![], true, EdmEvidence::TwoObserver)
+        );
         assert_eq!(
             decide(NatClass::EndpointIndependent, Some(random)),
             (vec![], false, EdmEvidence::None)
@@ -8465,7 +8542,7 @@ mod tests {
             Some(M::EndpointDependent),
         );
         let (predicted, birthday, _) = decide_classified(c, Some(steps(40_000, 40_002, 40_004)));
-        assert!(!predicted.is_empty() && !birthday);
+        assert!(!predicted.is_empty() && birthday);
     }
 
     /// A side says it can be dialled only where that was seen, or nothing

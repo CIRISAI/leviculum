@@ -23,11 +23,17 @@ NAT kinds, as Linux implements them (filtering is address+port dependent:
 conntrack lets only replies in):
     cone  MASQUERADE: endpoint-independent, port-preserving mapping
     sym   MASQUERADE --random-fully: a fresh random port per destination
+    near  the same within a few hundred ports: a fresh port per destination,
+          a small step from the last one and in no pattern (leviculum#128)
 
 The WITNESS is the classification: a `cone` host must read
 endpoint-independent and a `sym` host endpoint-dependent, every trial. The
 punch outcomes are reported beside it; they are lab measurements of these
 two Linux NATs, not a model of any real network.
+
+Every pair runs twice: `plain`, where neither peer trusts the other and the
+punch may use the plain technique alone, and `trusted`, where each does, as a
+host decides for its contacts, and a punch may escalate.
 """
 
 import argparse
@@ -44,8 +50,12 @@ TCP_PORT = 4242
 FAC_PORT = 3478
 SRV2_PORT = 3479
 NS = ["inet", "srv2", "rA", "rB", "hA", "hB"]
-EXPECTED = {"cone": "endpoint-independent", "sym": "endpoint-dependent"}
-SCENARIOS = [("cone", "cone"), ("sym", "cone"), ("cone", "sym"), ("sym", "sym")]
+EXPECTED = {"cone": "endpoint-independent", "sym": "endpoint-dependent",
+            "near": "endpoint-dependent"}
+MASQUERADE = {"cone": "MASQUERADE", "sym": "MASQUERADE --random-fully",
+              "near": "MASQUERADE --to-ports 40000-40399 --random-fully"}
+SCENARIOS = [("cone", "cone"), ("sym", "cone"), ("cone", "sym"), ("sym", "sym"),
+             ("near", "cone"), ("cone", "near")]
 
 
 def sh(cmd, check=True):
@@ -92,8 +102,9 @@ def setup(kind_a, kind_b):
         nsx(h, "ip link set eth0 up")
         nsx(h, f"ip route add default via {lan}.1")
         nsx(r, "sysctl -qw net.ipv4.ip_forward=1")
-        masq = "MASQUERADE --random-fully" if kind == "sym" else "MASQUERADE"
-        nsx(r, f"iptables -t nat -A POSTROUTING -o wan{side} -j {masq}")
+        # `--to-ports` needs a protocol; the relay's TCP is mapped as usual.
+        nsx(r, f"iptables -t nat -A POSTROUTING -o wan{side} -p udp -j {MASQUERADE[kind]}")
+        nsx(r, f"iptables -t nat -A POSTROUTING -o wan{side} -j MASQUERADE")
         # A home router drops unsolicited inbound silently (no ICMP).
         nsx(r, f"iptables -A INPUT -i wan{side} -p udp -j DROP")
         nsx(r, f"iptables -A FORWARD -i wan{side} -m conntrack --ctstate NEW -j DROP")
@@ -104,12 +115,12 @@ def flush_conntrack():
         nsx(r, "conntrack -F", check=False)
 
 
-def spawn(ns, args, log):
+def spawn(ns, args, log, env=None):
     return subprocess.Popen(["ip", "netns", "exec", ns] + args, stdout=subprocess.PIPE,
-                            stderr=log, text=True)
+                            stderr=log, text=True, env={**os.environ, **(env or {})})
 
 
-def trial(binary, timeout, logdir, tag):
+def trial(binary, timeout, logdir, tag, trusted):
     exchange = tempfile.mkdtemp(prefix="natlab-")
     os.chmod(exchange, 0o777)
     common = [f"{RELAY_IP}:{TCP_PORT}", f"{RELAY_IP}:{FAC_PORT}", f"{SRV2_IP}:{SRV2_PORT}",
@@ -117,7 +128,9 @@ def trial(binary, timeout, logdir, tag):
     procs = []
     for ns, side in (("hA", "dest"), ("hB", "propose")):
         log = open(os.path.join(logdir, f"{tag}-{side}.log"), "w")
-        procs.append(spawn(ns, [binary, "peer", side] + common, log))
+        procs.append(spawn(ns, [binary, "peer", side] + common, log,
+                           {"NATLAB_ESCALATE": "1" if trusted else "0",
+                            "RUST_LOG": "info,direct_link_diag=info"}))
     out = []
     for p in procs:
         stdout, _ = p.communicate(timeout=timeout + 30)
@@ -140,21 +153,23 @@ def main():
     os.makedirs(args.logs, exist_ok=True)
     rows = []
     wrong = 0
-    for kind_a, kind_b in SCENARIOS:
-        name = f"{kind_a}/{kind_b}"
+    for (kind_a, kind_b), trusted in [(s, t) for s in SCENARIOS for t in (False, True)]:
+        mode = "trusted" if trusted else "plain"
+        name = f"{kind_a}/{kind_b} {mode}"
         setup(kind_a, kind_b)
         servers = [
             spawn("inet", [binary, "relay", RELAY_IP, str(TCP_PORT), str(FAC_PORT)],
-                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-relay.log"), "w")),
+                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-{mode}-relay.log"), "w")),
             spawn("srv2", [binary, "facilitator", str(SRV2_PORT)],
-                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-srv2.log"), "w")),
+                  open(os.path.join(args.logs, f"{kind_a}-{kind_b}-{mode}-srv2.log"), "w")),
         ]
         time.sleep(1.5)
         tally = {"classified": 0, "misclassified": 0, "established": 0, "failed": 0}
         trials = []
         for t in range(args.trials):
             flush_conntrack()
-            res = trial(binary, args.timeout, args.logs, f"{kind_a}-{kind_b}-{t}")
+            res = trial(binary, args.timeout, args.logs,
+                        f"{kind_a}-{kind_b}-{mode}-{t}", trusted)
             for r, kind in zip(res, (kind_a, kind_b)):
                 got = (r.get("nat") or {}).get("mapping")
                 if got == EXPECTED[kind]:

@@ -10,6 +10,31 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.35.0+ciris.5] — CIRIS fork
+
+### Fixed
+
+- **A NAT that looks predictable by chance no longer costs the attempt**
+  (leviculum#128). Three measured ports can step the same way without a
+  pattern; a real pair gave -23 and -64, the node predicted 16 ports, and the
+  whole attempt knocked on them. Steps now have to agree in size, and a side
+  that predicts its ports also opens its birthday sockets, so a wrong
+  prediction is followed by the spray in the same attempt. Only the hard side
+  has to be updated: an older peer already does its part of both.
+  In the NAT lab, against a NAT that maps each destination to a fresh port
+  within 400: 80 of 80 attempts direct, where ciris.4 had 36 of 40.
+
+### Changed
+
+- `DirectLinkProbed` can report predicted ports and `birthday` together.
+- The NAT lab (`scripts/natlab/nat_type.py`) runs every pair also with each
+  peer trusting the other, as a host does for its contacts. Without that no
+  punch may escalate, and its hard pairs only showed the plain punch failing.
+  A third kind of NAT, `near`, steps without a pattern.
+- `Strategy.tla`: a reading of the steps can be wrong (`Misread`), a failed
+  prediction takes it back, and an escalation is counted per attempt, as the
+  budget in the code is.
+
 ## [0.35.0+ciris.4] — CIRIS fork
 
 v0.34.0+ciris.6 and .7 land on 0.35 by merge, so CIRISEdge can pin 0.35.
