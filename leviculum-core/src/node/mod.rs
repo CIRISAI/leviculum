@@ -4031,6 +4031,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // 1320): the re-announce below goes out paced.
         self.transport.mark_interface_fresh(interface_index);
         self.announce_local_destinations(interface_index, None);
+        self.events.push(NodeEvent::InterfaceUp(interface_index));
         self.process_events_and_actions()
     }
 
@@ -11979,6 +11980,11 @@ mod tests {
             output.actions.is_empty(),
             "no destinations registered, should have no actions"
         );
+        // +ciris: the host is told, whether or not there was anything to say.
+        assert!(output
+            .events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::InterfaceUp(0))));
     }
 
     #[test]

@@ -143,6 +143,11 @@ fn an_interface_up_after_the_teardown_announces_nothing() {
     // The stale buffered reconnect notification, applied after the retire.
     let (out, up_logs) = with_captured_logs(|| host.handle_interface_up(GONE));
 
+    // +ciris: nor is the host told that it is back.
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, crate::node::NodeEvent::InterfaceUp(_))));
     let stale = announces_to(&out, GONE);
     let (drops, logs) = dispatch_without_gone(out);
     assert!(

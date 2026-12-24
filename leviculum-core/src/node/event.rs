@@ -704,6 +704,11 @@ pub enum NodeEvent {
     /// An interface went offline
     InterfaceDown(usize),
 
+    /// +ciris: an interface that had been offline carries again: a client whose
+    /// server came back. The local destinations are announced on it. What the
+    /// host put off because nothing could be reached may be tried at once.
+    InterfaceUp(usize),
+
     /// A peer's outbound circuit opened or closed (leviculum#66).
     ///
     /// Emitted when the per-interface breaker starts shedding traffic to a
@@ -918,6 +923,7 @@ impl NodeEvent {
             | NodeEvent::PortMappingChanged { .. }
             | NodeEvent::PeerCongested { .. }
             | NodeEvent::InterfaceDown(_)
+            | NodeEvent::InterfaceUp(_)
             | NodeEvent::FramesDropped { .. }
             // A node's NAT is about its sockets, not any one link.
             | NodeEvent::NatTypeChanged { .. } => None,
@@ -1082,6 +1088,7 @@ impl NodeEvent {
             // learns its state machine stopped: losing it silently would be
             // the #196 defect it exists to report.
             NodeEvent::InterfaceDown(_)
+            | NodeEvent::InterfaceUp(_)
             | NodeEvent::FramesDropped { .. }
             | NodeEvent::ControlPlaneOverflow { .. }
             | NodeEvent::CoreProcessorPanicked { .. } => EventClass::Control,
@@ -1149,6 +1156,7 @@ impl NodeEvent {
             NodeEvent::ResponseReceived { .. } => "ResponseReceived",
             NodeEvent::RequestTimedOut { .. } => "RequestTimedOut",
             NodeEvent::InterfaceDown(_) => "InterfaceDown",
+            NodeEvent::InterfaceUp(_) => "InterfaceUp",
             NodeEvent::FramesDropped { .. } => "FramesDropped",
             NodeEvent::ControlPlaneOverflow { .. } => "ControlPlaneOverflow",
             NodeEvent::CoreProcessorPanicked { .. } => "CoreProcessorPanicked",

@@ -1054,13 +1054,74 @@ pub(crate) fn backoff_delay(attempt: u64, base: Duration, max: Duration) -> Dura
     Duration::from_nanos(capped.min(u64::MAX as u128) as u64)
 }
 
-/// Deterministic +/-20 % jitter on a backoff delay, keyed on interface name and
-/// attempt. No RNG (so it is unit-testable), and two differently-named
-/// interfaces retrying the same dead peer draw different offsets, so a fleet of
-/// nodes does not reconnect in lockstep.
+/// +ciris: the waits before the first dials after a connection that had stood
+/// for [`QUICK_AFTER`] is lost. A server that restarts is back within a second
+/// or two, and what a user wrote waits for this (CIRISEdge#1214). The usual
+/// schedule follows.
+const QUICK_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+];
+
+/// +ciris: how long a connection must have stood for its loss to be followed by
+/// quick dials: a server that drops every connection at once is not hammered.
+const QUICK_AFTER: Duration = Duration::from_secs(10);
+
+/// +ciris: the wait before dial `attempt` (from 1) of an outage, jitter
+/// included. `stood`: how long the connection lost had stood, if one was.
+pub(crate) fn reconnect_delay(
+    name: &str,
+    attempt: u64,
+    stood: Option<Duration>,
+    base: Duration,
+    max: Duration,
+) -> Duration {
+    let quick = QUICK_DELAYS.len() as u64;
+    if stood.is_none_or(|s| s < QUICK_AFTER) {
+        return backoff_jitter(name, attempt, backoff_delay(attempt, base, max));
+    }
+    if attempt > quick {
+        let later = attempt - quick;
+        return backoff_jitter(name, attempt, backoff_delay(later, base, max));
+    }
+    // Anywhere from half to one and a half times the wait: everybody a server
+    // had comes back to it now, and not in one instant.
+    let i = usize::try_from(attempt.saturating_sub(1)).unwrap_or(0);
+    let delay = QUICK_DELAYS[i.min(QUICK_DELAYS.len() - 1)].min(base);
+    delay / 2 + spread(process_seed(), name, attempt, delay)
+}
+
+/// Uniform over `[0, range)`, by `seed`, name and attempt.
+fn spread(seed: u64, name: &str, attempt: u64, range: Duration) -> Duration {
+    let part = (jitter_hash(seed, name, attempt) % 100_000) as u32;
+    range * part / 100_000
+}
+
+/// This process's own number. An interface name says nothing about the node:
+/// every client of one server may call its interface the same.
+fn process_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| rand_core::RngCore::next_u64(&mut rand_core::OsRng))
+}
+
+/// +/-20 % jitter on a backoff delay, by process, interface name and attempt,
+/// so a fleet of nodes does not reconnect in lockstep.
+///
+/// +ciris: the process is part of it. By name and attempt alone every client of
+/// a server drew the same offset, for all of them name the interface alike, and
+/// a server that came back had them all in the same instant (CIRISEdge#1214).
 pub(crate) fn backoff_jitter(name: &str, attempt: u64, delay: Duration) -> Duration {
-    // FNV-1a over the name bytes followed by the attempt number.
+    seeded_jitter(process_seed(), name, attempt, delay)
+}
+
+fn jitter_hash(seed: u64, name: &str, attempt: u64) -> u64 {
+    // FNV-1a over the seed, the name bytes and the attempt number.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     for b in name.as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1069,6 +1130,11 @@ pub(crate) fn backoff_jitter(name: &str, attempt: u64, delay: Duration) -> Durat
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    hash
+}
+
+fn seeded_jitter(seed: u64, name: &str, attempt: u64, delay: Duration) -> Duration {
+    let hash = jitter_hash(seed, name, attempt);
     // Offset in parts-per-100_000, uniform over [-20_000, +20_000] => +/-20 %.
     let offset = (hash % 40_001) as i64 - 20_000;
     let nanos = delay.as_nanos() as i128;
@@ -1288,6 +1354,9 @@ async fn tcp_client_reconnect_loop(
     // (`max_reconnect_tries = None`): backoff replaces abandonment, which would
     // cost delivery. Attempts 1..=3 stay at the base interval so a transient
     // blip heals exactly as fast as a Python peer would.
+    // +ciris: and after a connection that had stood, three quick dials come
+    // before all of it (see [`reconnect_delay`]).
+    let mut stood: Option<Duration> = None;
     let mut attempt = 0u64;
     let mut has_connected_before = false;
     // Set on the first failed cycle of an outage, cleared on the next success,
@@ -1390,6 +1459,7 @@ async fn tcp_client_reconnect_loop(
                 )
                 .await;
                 outgoing_rx = rx;
+                stood = Some(served.elapsed());
                 match end {
                     ServeEnd::Lost(why) => {
                         tracing::warn!(
@@ -1469,10 +1539,12 @@ async fn tcp_client_reconnect_loop(
                 }
             }
         }
-        let delay = backoff_jitter(
+        let delay = reconnect_delay(
             &name,
             attempt,
-            backoff_delay(attempt, reconnect_interval, reconnect_max_interval),
+            stood,
+            reconnect_interval,
+            reconnect_max_interval,
         );
         tracing::debug!(
             "{}: reconnecting in {:.1?} (attempt {})",
@@ -1987,6 +2059,59 @@ mod tests {
         assert_eq!(backoff_delay(4, base, max), Duration::from_secs(10));
         assert_eq!(backoff_delay(5, base, max), max);
         assert_eq!(backoff_delay(50, base, max), max);
+    }
+
+    /// +ciris (CIRISEdge#1214). Would catch: a node that takes five seconds to
+    /// come back to a server that was gone for one; one that hammers a server
+    /// which drops it at once; and quick dials that never end.
+    #[test]
+    fn the_first_dials_after_a_standing_connection_are_quick() {
+        let (base, max) = (Duration::from_secs(5), DEFAULT_RECONNECT_MAX_INTERVAL);
+        let long = Some(Duration::from_secs(60));
+        let d = |attempt, stood| reconnect_delay("tcp_client_1", attempt, stood, base, max);
+        for (i, quick) in QUICK_DELAYS.iter().enumerate() {
+            let got = d(i as u64 + 1, long);
+            assert!(
+                got >= *quick / 2 && got < *quick * 3 / 2,
+                "attempt {}: {got:?}",
+                i + 1
+            );
+        }
+        // Then the schedule as it was, from its start.
+        for (attempt, was) in [(4, 5), (5, 5), (6, 5), (7, 10), (8, 20), (50, 20)] {
+            let was = Duration::from_secs(was);
+            let got = d(attempt, long);
+            assert!(
+                got >= was * 4 / 5 && got <= was * 6 / 5,
+                "{attempt}: {got:?}"
+            );
+        }
+        // A connection that did not stand, and a server never reached.
+        for stood in [None, Some(Duration::from_secs(2))] {
+            assert!(d(1, stood) >= Duration::from_secs(4), "{stood:?}");
+        }
+        // A host that asked for a shorter interval keeps it.
+        let short = Duration::from_millis(100);
+        assert!(reconnect_delay("x", 1, long, short, max) < Duration::from_millis(150));
+    }
+
+    /// Would catch: every client of a server coming back in the same instant,
+    /// because all of them call the interface the same.
+    #[test]
+    fn two_nodes_with_one_interface_name_do_not_dial_together() {
+        let delay = Duration::from_secs(5);
+        let mut at: Vec<u128> = (0..200u64)
+            .map(|seed| seeded_jitter(seed, "tcp_client_1", 1, delay).as_millis())
+            .collect();
+        at.sort_unstable();
+        assert!(at[0] < 4_200 && at[199] > 5_800, "over the whole range");
+        let most = (0..200)
+            .map(|i| at.iter().filter(|x| x.abs_diff(at[i]) < 50).count())
+            .max()
+            .unwrap();
+        assert!(most < 25, "{most} of 200 within 50 ms");
+        let quick = |seed| spread(seed, "tcp_client_1", 1, QUICK_DELAYS[0]);
+        assert_ne!(quick(1), quick(2));
     }
 
     #[test]

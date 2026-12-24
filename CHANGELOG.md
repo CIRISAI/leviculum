@@ -10,6 +10,26 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.35.0+ciris.6] — CIRIS fork
+
+### Fixed
+
+- **Clients of one server no longer come back to it in the same instant.** The
+  jitter on a reconnect was drawn from the interface name and the attempt, and
+  every client names that interface alike, so all of them drew the same offset.
+  The process is part of it now (CIRISEdge#1214).
+
+### Changed
+
+- **A lost connection that had stood for ten seconds is dialled again after
+  0.5, 1 and 2 s** (each anywhere from half to one and a half times that), then
+  on the schedule as before. It was 5 s at the soonest. TCP and WebSocket. One
+  that was dropped sooner, and a server never reached, keep the old schedule.
+
+### Added
+
+- `NodeEvent::InterfaceUp`: an interface that had been offline carries again.
+
 ## [0.35.0+ciris.5] — CIRIS fork
 
 ### Fixed
