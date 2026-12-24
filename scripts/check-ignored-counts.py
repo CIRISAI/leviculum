@@ -18,11 +18,13 @@ Usage:
     python3 scripts/check-ignored-counts.py            # the gate
     python3 scripts/check-ignored-counts.py --print    # current census,
                                                        # in pin-file format
+    python3 scripts/check-ignored-counts.py --selftest # the job-count rule
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -78,14 +80,51 @@ def selector_for(pkg: str, target: dict) -> str:
     return f"-p {pkg} --{kinds[0]} {name}"
 
 
+# About what one rustc of this workspace holds at its peak. Without a limit the
+# workspace build starts one rustc per core, and on the coder host (16 cores,
+# 11964 MB) that emptied the swap on 2026-12-23 (LV-1707).
+MB_PER_JOB = 2000
+
+
+def build_jobs(cores: int, mem_total_mb: int | None, env: dict[str, str]) -> int:
+    """Parallel rustc for the workspace build: as many as the memory holds.
+
+    A positive CARGO_BUILD_JOBS wins; unreadable memory (no /proc/meminfo)
+    leaves the cores."""
+    given = env.get("CARGO_BUILD_JOBS", "")
+    if given.isdigit() and int(given) > 0:
+        return int(given)
+    if mem_total_mb is None:
+        return cores
+    return min(cores, max(1, mem_total_mb // MB_PER_JOB))
+
+
+def mem_total_mb() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return None
+
+
 def binary_units() -> dict[str, list[str]]:
     """Ignored test names per libtest executable in the workspace."""
     meta = json.loads(cargo(["metadata", "--no-deps", "--format-version", "1"]))
     workspace_pkg = {p["id"]: p["name"] for p in meta["packages"]}
 
+    cores = os.cpu_count() or 1
+    mem = mem_total_mb()
+    jobs = build_jobs(cores, mem, dict(os.environ))
+    print(
+        f"[ignored-census] building with {jobs} jobs ({cores} cores, {mem} MB)",
+        file=sys.stderr,  # stdout stays the census, `--print` feeds the pin file
+        flush=True,
+    )
     units: dict[str, list[str]] = {}
     for line in cargo(
-        ["test", "--workspace", "--no-run", "--message-format=json"]
+        ["test", "--workspace", "--no-run", "--message-format=json", "--jobs", str(jobs)]
     ).splitlines():
         if not line.startswith("{"):
             continue
@@ -199,7 +238,36 @@ exists to prevent.
 """
 
 
+# (cores, MemTotal in MB or None, environment) -> the job count build_jobs must give.
+SELFTEST_CASES = {
+    "this host, 16 cores and 11964 MB": ((16, 11964, {}), 5),
+    "memory for every core": ((16, 64000, {}), 16),
+    "one core": ((1, 11964, {}), 1),
+    "less than one job's worth of memory": ((16, 900, {}), 1),
+    "CARGO_BUILD_JOBS wins below the rule": ((16, 11964, {"CARGO_BUILD_JOBS": "16"}), 16),
+    "CARGO_BUILD_JOBS wins above the cores": ((4, 900, {"CARGO_BUILD_JOBS": "64"}), 64),
+    "CARGO_BUILD_JOBS not a positive number": ((16, 11964, {"CARGO_BUILD_JOBS": "0"}), 5),
+    "no /proc/meminfo": ((16, None, {}), 16),
+}
+
+
+def selftest() -> int:
+    failures = []
+    for name, ((cores, mem, env), want) in SELFTEST_CASES.items():
+        got = build_jobs(cores, mem, env)
+        if got != want:
+            failures.append(f"{name}: build_jobs gave {got}, want {want}")
+    for failure in failures:
+        print(f"[ignored-census] selftest: {failure}", file=sys.stderr)
+    if failures:
+        return 1
+    print(f"[ignored-census] selftest: {len(SELFTEST_CASES)} job-count cases behave")
+    return 0
+
+
 def main() -> int:
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
     census = binary_units()
     census.update(doc_units())
     pins = read_pins()

@@ -1213,6 +1213,7 @@ no-printf-grep-pipes:
 check-ignored-source:
     @python3 scripts/check-ignored-counts-source.py --selftest
     @python3 scripts/check-ignored-counts-source.py
+    @python3 -I scripts/check-ignored-counts.py --selftest
 
 # Codeberg #301: `just --list` is the first thing a stranger reads, and until
 # this gate most of its lines were the tail of a comment block rather than a
