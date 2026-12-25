@@ -331,14 +331,21 @@ pub struct Channel {
     /// measures neither the new path's floor nor RACK's RTT, and RACK judges
     /// it with the slower of the two paths' RTTs ([`Self::old_path_rtt_ms`]).
     path_since_ms: Option<u64>,
-    /// +ciris (review 10 D8): RACK's RTT on the path the link left, kept at
-    /// the move (the handshake RTT stands in when that path had no proof).
+    /// +ciris (review 10 D8): the RTT of the path the link left, kept at the
+    /// move: the longest it showed lately (leviculum#119,
+    /// [`Self::path_rtt_max`]).
     /// A transmission sent before the move is lost at its send plus the
     /// larger of this and the new path's RACK RTT, plus the reorder window:
     /// a relay's window is not judged by a direct path's 5 ms (D7), and a
     /// window lost on a dead direct path is resent together once the relay
     /// proves a later transmission, not one per held wait (D8).
     old_path_rtt_ms: u64,
+    /// +ciris (leviculum#119): the longest RTT a proof has shown on the path
+    /// the link is on, and when; a stale bound later the next proof replaces
+    /// it. Not the latest: one fast proof just before a move says little
+    /// about the messages behind it. Not the longest ever: a queue that
+    /// drained a while ago would keep lost messages waiting for it.
+    path_rtt_max: Option<(u64, u64)>,
     /// Cumulative bytes confirmed delivered on this channel: the packed size
     /// of every envelope removed from `tx_ring` by a delivery proof. The
     /// BBR-style delivery-rate numerator (leviculum#35); callers sample this
@@ -403,6 +410,7 @@ impl Channel {
             last_seen_ms: 0,
             path_since_ms: None,
             old_path_rtt_ms: 0,
+            path_rtt_max: None,
             delivered_bytes: 0,
             busy_rejections: 0,
             pacing_rejections: 0,
@@ -535,13 +543,28 @@ impl Channel {
     /// lost): the old path's floor and RACK's RTT say nothing about this
     /// one, and transmissions already out when it moved are not its samples
     /// (RACK judged a whole relayed window lost by the first direct proof).
-    /// The old path's RACK RTT is kept for judging those transmissions
-    /// ([`Self::rack_rtt_for`]). Pacing follows at once, off the handshake
-    /// RTT: neither the old path's backed-off interval nor a next send it
-    /// put far out carries over.
+    /// The longest RTT the old path showed is kept for judging those
+    /// transmissions ([`Self::rack_rtt_for`]). Pacing follows at once, off the
+    /// handshake RTT: neither the old path's backed-off interval nor a next
+    /// send it put far out carries over.
     pub(crate) fn path_changed(&mut self, handshake_rtt_ms: u64) {
         self.rtt_floor = RttFloor::default();
-        self.old_path_rtt_ms = self.rack.map_or(handshake_rtt_ms, |(_, rtt, _)| rtt);
+        // leviculum#119: a path left before it proved anything gets the wait
+        // any first try gets, not the bare handshake RTT, which its own may
+        // well exceed. While a message from before the previous move is still
+        // out, that path counts too.
+        let mut left = match self.path_rtt_max.take() {
+            Some((rtt, _)) => rtt,
+            None => calculate_timeout(1, handshake_rtt_ms, 0, 1),
+        };
+        let mut out = self
+            .tx_ring
+            .iter()
+            .filter(|e| e.state == MessageState::Sent);
+        if out.any(|e| !self.on_this_path(e.sent_at_ms)) {
+            left = left.max(self.old_path_rtt_ms);
+        }
+        self.old_path_rtt_ms = left;
         self.rack = None;
         self.path_since_ms = Some(self.last_seen_ms);
         // +ciris: nor does its SRTT, where it is shorter: a
@@ -565,12 +588,15 @@ impl Channel {
     /// `sent_ms` by, given the current path's RACK RTT `rtt_ms`: that RTT
     /// for one sent on this path; for one sent before the move, the larger
     /// of it and the old path's ([`Self::old_path_rtt_ms`]), so neither a
-    /// faster new path (D7) nor a dead old one (D8) misjudges it.
+    /// faster new path (D7) nor a dead old one (D8) misjudges it. The old
+    /// path's counts up to half the stale bound (leviculum#119): a message
+    /// lost behind a queue almost as long as the hold would otherwise be
+    /// resent so late that one more loss ends a live link.
     fn rack_rtt_for(&self, sent_ms: u64, rtt_ms: u64) -> u64 {
         if self.on_this_path(sent_ms) {
             rtt_ms
         } else {
-            rtt_ms.max(self.old_path_rtt_ms)
+            rtt_ms.max(self.old_path_rtt_ms.min(self.hold_bound_ms / 2))
         }
     }
 
@@ -1379,23 +1405,36 @@ impl Channel {
     /// message, or a spent one: `NodeCore`'s proof handler reports both).
     /// RACK keeps the latest such transmission and its RTT (RFC 8985 6.2).
     pub(crate) fn note_proved_transmission(&mut self, sequence: u16, xmit_ms: u64, now_ms: u64) {
+        let rtt = now_ms.saturating_sub(xmit_ms);
         if !self.on_this_path(xmit_ms) {
+            // The path it left still delivers, this late (leviculum#119).
+            self.old_path_rtt_ms = self.old_path_rtt_ms.max(rtt);
             return;
+        }
+        if self
+            .path_rtt_max
+            .is_none_or(|(max, at)| rtt >= max || now_ms >= at.saturating_add(self.hold_bound_ms))
+        {
+            self.path_rtt_max = Some((rtt, now_ms));
         }
         let newer = self.rack.is_none_or(|(latest, _, latest_seq)| {
             xmit_ms > latest || (xmit_ms == latest && seq_after(sequence, latest_seq))
         });
         if newer {
-            self.rack = Some((xmit_ms, now_ms.saturating_sub(xmit_ms), sequence));
+            self.rack = Some((xmit_ms, rtt, sequence));
         }
     }
 
     /// +ciris (RACK while held): the peer is shown alive by evidence within
-    /// the stale bound (as last handed to poll_with_inbound).
+    /// the stale bound: as last handed to poll_with_inbound, or the proof
+    /// RACK rests on, which may have come since that poll (leviculum#119).
+    /// Both the resend and the wake for it ask this.
     fn evidence_fresh(&self, now_ms: u64) -> bool {
+        let proved = self.rack.map(|(sent, rtt, _)| sent.saturating_add(rtt));
         self.hold_bound_ms > 0
             && self
                 .last_evidence_ms
+                .max(proved)
                 .is_some_and(|t| now_ms < t.saturating_add(self.hold_bound_ms))
     }
 
@@ -1565,13 +1604,12 @@ impl Channel {
             .iter()
             .filter_map(|outbound| self.retransmit_due_ms(outbound, eff_rtt, eff_learned));
         // +ciris (RACK while held): wake when a message behind a proved
-        // later transmission becomes lost.
+        // later transmission becomes lost, unless the evidence is stale by
+        // then: the poll would resend nothing, and be asked for again at once
+        // (leviculum#119).
         let reo = self.reorder_window_ms(rtt_ms);
-        let rack = self
-            .rack
-            .filter(|_| self.last_evidence_ms.is_some() && self.hold_bound_ms > 0);
         let losses = self.tx_ring.iter().filter_map(move |outbound| {
-            let (latest, rtt, latest_seq) = rack?;
+            let (latest, rtt, latest_seq) = self.rack?;
             (outbound.state == MessageState::Sent && sent_before(outbound, latest, latest_seq))
                 .then(|| {
                     outbound
@@ -1579,6 +1617,7 @@ impl Channel {
                         .saturating_add(self.rack_rtt_for(outbound.sent_at_ms, rtt))
                         .saturating_add(reo)
                 })
+                .filter(|due| self.evidence_fresh(self.last_seen_ms.max(*due)))
         });
         timers.chain(losses).min()
     }
@@ -4880,3 +4919,11 @@ impl Channel {
         self.tx_ring.front().map(|o| o.envelope.sequence)
     }
 }
+
+// +ciris (leviculum#119, leviculum#113): the channel against a modelled
+// network, declared last so the fork moves no line an upstream citation
+// points at.
+#[cfg(test)]
+mod path_move_tests;
+#[cfg(test)]
+mod sim;
