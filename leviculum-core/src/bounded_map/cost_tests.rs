@@ -8,7 +8,9 @@ use core::cell::Cell;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use super::{BoundedMap, ExpiringMap, LruMap, Reinsert, WhenFull};
+use super::{
+    BoundedMap, Denied, ExpiringMap, LruMap, RateRule, RateWindow, Reinsert, WhenFull, WindowStart,
+};
 
 std::thread_local! {
     static WORK: Cell<u64> = const { Cell::new(0) };
@@ -165,6 +167,31 @@ fn an_lru_map_does_not_get_slower_as_it_grows() {
         assert_eq!(evicted.map(|(_, n)| n), Some(capacity / 2 + 2));
         let work = WORK.with(Cell::get);
         assert!(work <= 16, "at {capacity} entries: {work}");
+    }
+}
+
+/// A charge costs the same however many keys there are, also when their
+/// windows have all ended at once.
+#[test]
+fn a_charge_does_not_grow_with_the_keys() {
+    for max_keys in [100, 10_000] {
+        let mut limiter = RateWindow::new(RateRule {
+            limit: 1,
+            window: 1_000,
+            start: WindowStart::Aligned,
+            denied: Denied::Ignore,
+            max_keys: max_keys as usize,
+            when_full: WhenFull::Evict,
+        });
+        for n in 0..max_keys {
+            assert!(limiter.charge(Counted(n), 1, 0));
+        }
+        for (key, now) in [(max_keys, 1), (max_keys + 1, 1_000)] {
+            WORK.with(|n| n.set(0));
+            assert!(limiter.charge(Counted(key), 1, now));
+            let work = WORK.with(Cell::get);
+            assert!(work <= 24, "at {max_keys} keys: {work}");
+        }
     }
 }
 
