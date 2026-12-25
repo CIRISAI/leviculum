@@ -1132,6 +1132,11 @@ impl InterfaceRegistry {
         removed
     }
 
+    /// How many interfaces are registered (+ciris).
+    pub(crate) fn count(&self) -> usize {
+        self.handles.len()
+    }
+
     /// Whether the registry has no interfaces
     pub(crate) fn is_empty(&self) -> bool {
         self.handles.is_empty()
