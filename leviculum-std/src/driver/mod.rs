@@ -4402,6 +4402,19 @@ impl ReticulumNode {
         .await
     }
 
+    /// +ciris (CIRISEdge#1243): put the last announce of every own destination
+    /// on this node's other lines as well, the same packet
+    /// ([`NodeCore::repeat_own_announces`](leviculum_core::node::NodeCore::repeat_own_announces)).
+    /// The node does it by itself for a connection it dialled that is back; a
+    /// host calls it once an interface it spawned ([`Self::spawn_tcp_client`])
+    /// is up. Returns how many were repeated.
+    pub async fn repeat_own_announces(&self) -> Result<usize, Error> {
+        dispatch_committed(&self.action_dispatch_tx(), || {
+            Ok(self.inner.lock_recover().repeat_own_announces())
+        })
+        .await
+    }
+
     /// Close a link gracefully
     ///
     /// Sends a LINKCLOSE packet to the peer and removes the link.
@@ -5557,6 +5570,18 @@ fn record_packet_radio_stats(
         None => leviculum_core::packet::packet_hash(raw),
     };
     cache.lock_recover().record(hash, stats);
+}
+
+/// The most interfaces on which a node repeats its own announces
+/// ([`may_repeat_announces`]).
+const REPEAT_ANNOUNCE_LINES: usize = 16;
+
+/// +ciris (CIRISEdge#1243): whether a node with `lines` interfaces puts an
+/// announce it just made on one of them on the others too. With one there is no
+/// other; with many it is a server, whose clients all have a line of their own
+/// to it, and none of them needs to hear it again.
+fn may_repeat_announces(lines: usize) -> bool {
+    (2..=REPEAT_ANNOUNCE_LINES).contains(&lines)
 }
 
 /// pure state machine (`NodeCore`) and the actual network. Uses `select!`
@@ -6894,7 +6919,11 @@ async fn run_event_loop(
                 }
                 let output = {
                     let mut core = inner.lock_recover();
-                    core.handle_interface_reconnected(iface_id.0)
+                    let mut out = core.handle_interface_reconnected(iface_id.0);
+                    if may_repeat_announces(registry.count()) {
+                        out.merge(core.repeat_own_announces().1);
+                    }
+                    out
                 };
                 refresh_ifac!();
                 tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, &mut assembler, &plane_counters, &mut breakers, core_processor.as_mut()));

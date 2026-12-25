@@ -5196,6 +5196,26 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         );
     }
 
+    /// +ciris (CIRISEdge#1243): [`Self::send_on_all_interfaces`] for an own
+    /// announce that is on one interface already, with every interface left out
+    /// on which an announce costs airtime (it has a cap).
+    pub fn repeat_own_announce(&mut self, data: &[u8], dst: [u8; TRUNCATED_HASHBYTES]) {
+        let cache_hash = packet_hash(data);
+        self.storage.add_packet_hash(cache_hash);
+        let mut skip = self.announce_blocked_ifaces(&dst, true);
+        skip.extend(self.interface_announce_caps.keys().copied());
+        let paced = self.paced_broadcast_exclusions(data, dst, &skip);
+        skip.extend(paced);
+        self.stats.packets_sent += 1;
+        self.push_broadcast(
+            data.to_vec(),
+            None,
+            None,
+            skip.into_iter().map(InterfaceId).collect(),
+            Some(ph8(&cache_hash)),
+        );
+    }
+
     /// Give an announce this node just originated for one of its OWN
     /// destinations the reference's second emission.
     ///

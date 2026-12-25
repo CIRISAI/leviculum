@@ -10,6 +10,28 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.35.0+ciris.7] — CIRIS fork
+
+### Fixed
+
+- **A node's own line to a peer does not take its direct route at the server**
+  (CIRISEdge#1243). A new or returned interface is announced on alone (#132),
+  and the peer behind it passes the announce on: a server both are connected to
+  had it from the peer, newer than from the node, and its route then led through
+  the peer. When that one restarted, its path request for the node was not
+  answered, for the route led back to the asker. Once a connection the node
+  dialled is back the same packet goes out on its other interfaces as well; with
+  fewer hops it wins. Not on an interface where an
+  announce costs airtime, and not on a node with more than sixteen interfaces.
+  `NodeCore::repeat_own_announces`, `ReticulumNode::repeat_own_announces`.
+- **A slow line keeps its packet size on a direct path** (leviculum#133). After a
+  punch the path was probed for 600 ms, whatever its round trip was, with all
+  three sizes every 100 ms. On a line of 200 kbit/s the probes held up their own
+  answers, nothing was found, and the link moved at the base MTU of 500, where it
+  carried a fraction of the line. The probe sends the largest size first, the
+  others after it in growing gaps, and waits as long as the path's own answers
+  take, three seconds at most and never past the punch's window.
+
 ## [0.35.0+ciris.6] — CIRIS fork
 
 ### Fixed

@@ -4084,6 +4084,49 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         (sent, self.process_events_and_actions())
     }
 
+    /// +ciris (CIRISEdge#1243): put the last announce of every own destination
+    /// on this node's other lines as well, the same packet.
+    ///
+    /// Where an interface comes up its announce goes out on that one alone
+    /// (Codeberg #132). A peer behind it that forwards passes it on, and a
+    /// server both are connected to hears a newer emission from that peer than
+    /// it had from this node: the route to this node then leads through the
+    /// peer, and is gone with it. The same packet from this node itself has
+    /// fewer hops and wins, whichever comes first (`SAME_EMISSION_RULE`), and
+    /// the server passes on one announce and not two.
+    ///
+    /// An interface on which an announce costs airtime is left out, which is
+    /// what #132 is about. When to call it is the host's to say: once a line it
+    /// dialled is up, and not for a connection it accepted, or a server would
+    /// announce itself to all its clients for each one. A direct path needs none
+    /// of it: nothing heard on one is passed on (`transit: false`).
+    ///
+    /// Returns how many destinations were repeated.
+    pub fn repeat_own_announces(&mut self) -> (usize, crate::transport::TickOutput) {
+        let own: Vec<crate::destination::DestinationHash> = self
+            .destinations
+            .iter()
+            .filter(|(h, d)| {
+                !d.is_explicit_hash()
+                    && self.transport.has_destination(h.as_bytes())
+                    && self
+                        .announce_control
+                        .as_ref()
+                        .is_none_or(|p| !p.should_suppress_announce(h))
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        let mut sent = 0usize;
+        for hash in own {
+            let last = self.transport.storage().get_announce_cache(hash.as_bytes());
+            if let Some(raw) = last.filter(|raw| !raw.is_empty()).cloned() {
+                self.transport.repeat_own_announce(&raw, hash.into_bytes());
+                sent += 1;
+            }
+        }
+        (sent, self.process_events_and_actions())
+    }
+
     /// The shared body of [`Self::handle_interface_up`] and
     /// [`Self::announce_local_destinations_to_peer`]: re-announce every
     /// destination this node holds on one interface, optionally addressed
@@ -12069,6 +12112,64 @@ mod tests {
             announced_on_if0,
             "local destination should be announced on the recovered interface"
         );
+    }
+
+    /// +ciris (CIRISEdge#1243). Would catch: an announce repeated on a radio
+    /// line, or a second emission where the same packet is meant.
+    #[test]
+    fn test_repeated_announces_are_the_same_packet_and_skip_lines_with_airtime() {
+        use crate::transport::{Action, InterfaceId};
+
+        let mut node = NodeCoreBuilder::new().enable_transport(true).build(
+            OsRng,
+            MockClock::new(TEST_TIME_MS),
+            MemoryStorage::with_defaults(),
+        );
+        for name in ["if0", "if1", "radio"] {
+            node.transport
+                .register_interface(Box::new(MockInterface::new(name, 1)));
+        }
+        node.transport.register_interface_bitrate(2, 5_468);
+        let dest = Destination::new(
+            Some(Identity::generate(&mut OsRng)),
+            Direction::In,
+            DestinationType::Single,
+            "testapp",
+            &["repeat"],
+        )
+        .unwrap();
+        let hash = *dest.hash();
+        node.register_destination(dest);
+        assert_eq!(
+            node.repeat_own_announces().0,
+            0,
+            "nothing was announced yet"
+        );
+        let _ = node.announce_destination(&hash, None).unwrap();
+        let up = node.handle_interface_up(0);
+        let on_the_line = up
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SendPacket { iface, data, .. } if *iface == InterfaceId(0) => {
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .expect("announced on the line that came up");
+        let (sent, out) = node.repeat_own_announces();
+        assert_eq!(sent, 1);
+        let [Action::Broadcast {
+            data,
+            exclude_ifaces,
+            ..
+        }] = &out.actions[..]
+        else {
+            panic!("one broadcast: {:?}", out.actions.len());
+        };
+        assert_eq!(data, &on_the_line, "the same packet, not a new emission");
+        assert!(exclude_ifaces.contains(&InterfaceId(2)), "no airtime spent");
+        assert!(!exclude_ifaces.contains(&InterfaceId(1)));
     }
 
     #[test]
