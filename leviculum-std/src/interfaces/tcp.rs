@@ -59,6 +59,13 @@ pub(crate) const TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(TCP_BITRATE_G
     None => MTU as u32,
 };
 
+/// +ciris (leviculum#81): the most a TCP interface may be set to, what the
+/// reference derives from 1 Gbps on.
+pub(crate) const MAX_TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(i64::MAX) {
+    Some(mtu) => mtu,
+    None => TCP_HW_MTU,
+};
+
 /// +ciris (leviculum#81): the longest frame taken from the peer of an interface
 /// with this MTU. An access code (IFAC, a whole signature at the most) comes on
 /// top of the packet the MTU counts. The reference allows for it too
@@ -507,6 +514,7 @@ pub(crate) fn spawn_tcp_interface_from_stream(
     buffer_size: usize,
     corrupt_every: Option<u64>,
     lease: Option<ConnLease>,
+    hw_mtu: u32,
 ) -> InterfaceHandle {
     let (incoming_tx, incoming_rx) = mpsc::channel(buffer_size);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(buffer_size);
@@ -527,6 +535,7 @@ pub(crate) fn spawn_tcp_interface_from_stream(
             task_counters,
             false,
             lease,
+            hw_mtu,
         )
         .await;
     });
@@ -538,7 +547,7 @@ pub(crate) fn spawn_tcp_interface_from_stream(
             transit: true,
             id,
             name,
-            hw_mtu: Some(TCP_HW_MTU),
+            hw_mtu: Some(hw_mtu),
             is_local_client: false,
             bitrate: None,
             announce_cap_bitrate: None,
@@ -599,6 +608,7 @@ pub(crate) fn spawn_tcp_interface<A: ToSocketAddrs>(
         buffer_size,
         corrupt_every,
         None,
+        TCP_HW_MTU,
     ))
 }
 
@@ -668,7 +678,17 @@ impl Drop for ConnLease {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn spawn_tcp_server(config: TcpServerConfig) -> Result<(), io::Error> {
+    spawn_tcp_server_with_mtu(config, TCP_HW_MTU)
+}
+
+/// Start the server `config` describes. +ciris (leviculum#81): every connection
+/// it accepts has the MTU `hw_mtu`.
+pub(crate) fn spawn_tcp_server_with_mtu(
+    config: TcpServerConfig,
+    hw_mtu: u32,
+) -> Result<(), io::Error> {
     let TcpServerConfig {
         bind_addr,
         prebound,
@@ -742,7 +762,7 @@ pub(crate) fn spawn_tcp_server(config: TcpServerConfig) -> Result<(), io::Error>
                 parent: None,
             },
             bitrate: TCP_BITRATE_GUESS,
-            hw_mtu: TCP_HW_MTU as i64,
+            hw_mtu: hw_mtu as i64,
             mode,
             announce_rate,
             ifac_size_bits: ifac.as_ref().map(|c| (c.ifac_size() * 8) as i64),
@@ -809,7 +829,7 @@ pub(crate) fn spawn_tcp_server(config: TcpServerConfig) -> Result<(), io::Error>
                             apply_liveness_options(&stream, &liveness).ok();
                             let mut handle = spawn_tcp_interface_from_stream(
                                 id, name.clone(), stream, buffer_size, corrupt_every,
-                                Some(lease),
+                                Some(lease), hw_mtu,
                             );
                             // Inherit IFAC config from parent TCP server listener.
                             handle.info.ifac = ifac.clone();
@@ -939,6 +959,12 @@ fn report_silent_close(tracker: &Mutex<ConnTracker>, section: &str, closed: &Clo
 /// excess packets are dropped with `BufferFull`. On reconnect, buffered packets
 /// are sent on the new stream.
 pub(crate) fn spawn_tcp_client_with_reconnect(config: TcpClientConfig) -> InterfaceHandle {
+    spawn_tcp_client_with_mtu(config, TCP_HW_MTU)
+}
+
+/// +ciris (leviculum#81): [`spawn_tcp_client_with_reconnect`] with another MTU
+/// than [`TCP_HW_MTU`].
+pub(crate) fn spawn_tcp_client_with_mtu(config: TcpClientConfig, hw_mtu: u32) -> InterfaceHandle {
     let (incoming_tx, incoming_rx) = mpsc::channel(config.buffer_size);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(config.buffer_size);
     let counters = Arc::new(InterfaceCounters::new());
@@ -974,6 +1000,7 @@ pub(crate) fn spawn_tcp_client_with_reconnect(config: TcpClientConfig) -> Interf
             config.outbound_socket_hook,
             config.liveness,
             config.failover,
+            hw_mtu,
         )
         .await;
     });
@@ -985,7 +1012,7 @@ pub(crate) fn spawn_tcp_client_with_reconnect(config: TcpClientConfig) -> Interf
             transit: true,
             id,
             name: config.name,
-            hw_mtu: Some(TCP_HW_MTU),
+            hw_mtu: Some(hw_mtu),
             is_local_client: false,
             bitrate: None,
             announce_cap_bitrate: None,
@@ -1210,6 +1237,7 @@ async fn tcp_client_reconnect_task(
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
     liveness: TcpLiveness,
     failover: Option<crate::auto_servers::ServerSlot>,
+    hw_mtu: u32,
 ) {
     // A runtime-added interface carries a detach signal; racing the reconnect
     // loop against it stops the loop at whatever await it is parked on (connect,
@@ -1236,6 +1264,7 @@ async fn tcp_client_reconnect_task(
         outbound_socket_hook,
         liveness,
         failover,
+        hw_mtu,
     );
     match shutdown {
         Some(sd) => {
@@ -1350,6 +1379,7 @@ async fn tcp_client_reconnect_loop(
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
     liveness: TcpLiveness,
     failover: Option<crate::auto_servers::ServerSlot>,
+    hw_mtu: u32,
 ) {
     // Backoff DELIBERATELY DEVIATES from Python `RNS/Interfaces/TCPInterface.py`,
     // which uses `RECONNECT_WAIT = 5` and `RECONNECT_MAX_TRIES = None`: a fixed
@@ -1466,6 +1496,7 @@ async fn tcp_client_reconnect_loop(
                     Arc::clone(&counters),
                     true,
                     None,
+                    hw_mtu,
                 )
                 .await;
                 outgoing_rx = rx;
@@ -1684,6 +1715,7 @@ async fn tcp_interface_task(
     counters: Arc<InterfaceCounters>,
     honour_kick: bool,
     mut lease: Option<ConnLease>,
+    hw_mtu: u32,
 ) -> (mpsc::Receiver<OutgoingPacket>, ServeEnd) {
     let (reader, mut writer) = stream.into_split();
 
@@ -1750,7 +1782,7 @@ async fn tcp_interface_task(
                                     heard = std::time::Instant::now();
                                     counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                                     let results = deframer
-                                        .get_or_insert_with(|| Deframer::with_max_frame(max_frame(TCP_HW_MTU)))
+                                        .get_or_insert_with(|| Deframer::with_max_frame(max_frame(hw_mtu)))
                                         .process(&read_buf[..n]);
                                     if let Some(l) = lease.as_ref().filter(|_| !spoken) {
                                         if results.iter().any(|r| matches!(r, DeframeResult::Frame(_))) {
@@ -2946,11 +2978,100 @@ mod tests {
             16,
             None,
             None,
+            TCP_HW_MTU,
         );
         assert!(
             !child.counters.kick_reconnect(),
             "a server-accepted connection does not take the kick"
         );
+    }
+
+    /// leviculum#81: an interface reports the MTU it was given and takes frames
+    /// by it, a connection it accepted as much as one it made: a packet of the
+    /// MTU under the longest access code, and not a byte more.
+    #[tokio::test]
+    async fn the_mtu_given_is_the_mtu_reported_and_taken_81() {
+        let localhost: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        for hw_mtu in [500, TCP_HW_MTU, MAX_TCP_HW_MTU] {
+            let listener = std::net::TcpListener::bind(localhost).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let inventory = crate::interfaces::inventory::InterfaceInventory::shared();
+            let (tx, mut rx) = mpsc::channel::<InterfaceHandle>(4);
+            let config = TcpServerConfig {
+                transit: true,
+                bind_addr: addr,
+                prebound: Some(listener),
+                section: "Server".to_string(),
+                next_id: Arc::new(AtomicUsize::new(0)),
+                new_interface_tx: tx,
+                buffer_size: 4,
+                corrupt_every: None,
+                ifac: None,
+                mode: leviculum_core::traits::InterfaceMode::default(),
+                ingress_control: false,
+                listener_id: 99,
+                inventory: Arc::clone(&inventory),
+                announce_rate: (None, None, None),
+                admission: AdmissionConfig::default(),
+                liveness: TcpLiveness::default(),
+            };
+            spawn_tcp_server_with_mtu(config, hw_mtu).unwrap();
+            let row = inventory
+                .lock_recover()
+                .listeners()
+                .next()
+                .map(|l| l.1.hw_mtu);
+            assert_eq!(row, Some(hw_mtu as i64));
+            let to_accepted = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let accepted = rx.recv().await.expect("the server takes the connection");
+
+            let listener = tokio::net::TcpListener::bind(localhost).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = TcpClientConfig {
+                id: InterfaceId(2),
+                name: "dialled".to_string(),
+                target: TcpTarget::new(addr.ip().to_string(), addr.port()),
+                resolver: None,
+                buffer_size: 4,
+                corrupt_every: None,
+                reconnect_interval: Duration::from_secs(30),
+                max_reconnect_tries: None,
+                reconnect_max_interval: DEFAULT_RECONNECT_MAX_INTERVAL,
+                connect_timeout: Duration::from_secs(2),
+                reconnect_notify: None,
+                tunnel_notify: None,
+                socks_target: None,
+                shutdown: None,
+                outbound_socket_hook: None,
+                liveness: TcpLiveness::default(),
+                failover: None,
+            };
+            let dialled = spawn_tcp_client_with_mtu(config, hw_mtu);
+            let (to_dialled, _) = listener.accept().await.unwrap();
+
+            let longest = hw_mtu as usize + 64;
+            for (mut peer, mut iface) in [(to_accepted, accepted), (to_dialled, dialled)] {
+                assert_eq!(iface.info.hw_mtu, Some(hw_mtu));
+                let mut frames = Vec::new();
+                for len in [longest, longest + 1, 20] {
+                    let mut framed = Vec::new();
+                    frame(&vec![0x42; len], &mut framed);
+                    frames.extend(framed);
+                }
+                // On a task of its own: they are more than the socket buffers.
+                tokio::spawn(async move {
+                    peer.write_all(&frames).await.unwrap();
+                    std::future::pending::<()>().await;
+                });
+                for len in [longest, 20] {
+                    let got = tokio::time::timeout(Duration::from_secs(10), iface.incoming.recv())
+                        .await
+                        .expect("a frame arrives")
+                        .expect("the interface is up");
+                    assert_eq!(got.data.len(), len, "MTU {hw_mtu}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3029,6 +3150,7 @@ mod tests {
                 task_counters,
                 false,
                 None,
+                TCP_HW_MTU,
             )
             .await
         });

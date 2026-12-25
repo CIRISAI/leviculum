@@ -744,6 +744,23 @@ impl ReticulumNodeBuilder {
         self
     }
 
+    /// +ciris (leviculum#81): give the TCP client or server added last this MTU
+    /// in bytes, in place of 16384. Equivalent to `fixed_mtu` in its config
+    /// section ([`InterfaceConfig::hw_mtu`]).
+    ///
+    /// A link takes the smallest MTU on its way. So 500 at one end gives it the
+    /// packet sizes of a radio link, for a test on loopback, while a larger one
+    /// for a fast link has to be set at both ends. [`build`](Self::build)
+    /// refuses less than 500 and more than 524288. Another kind of interface
+    /// keeps its own MTU, with a warning in the log. No-op if no interface has
+    /// been added yet.
+    pub fn interface_hw_mtu(mut self, bytes: u32) -> Self {
+        if let Some(last) = self.interfaces.last_mut() {
+            last.hw_mtu = Some(bytes);
+        }
+        self
+    }
+
     /// Mark the most recently added interface `bootstrap_only` (Codeberg #416).
     ///
     /// Equivalent to `bootstrap_only = yes` in the interface's config section:
@@ -1226,6 +1243,15 @@ impl ReticulumNodeBuilder {
         let mut interfaces = config.interfaces.into_values().collect::<Vec<_>>();
         interfaces.sort_by(|a, b| a.name.cmp(&b.name));
         interfaces.extend(self.interfaces);
+        // +ciris (leviculum#81): refused here, before the start. A client of a
+        // shared instance starts none of them.
+        if self.connect_instance_name.is_none() {
+            for tcp in interfaces.iter().filter(|i| i.enabled) {
+                if tcp.interface_type.starts_with("TCP") {
+                    super::interface_build::hw_mtu_config(tcp)?;
+                }
+            }
+        }
 
         // Channel-backed RNode interfaces (factory closures, not file-config).
         #[cfg(feature = "serial")]

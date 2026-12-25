@@ -1061,6 +1061,9 @@ fn apply_interface_key(iface: &mut InterfaceConfig, key: &str, value: &str) -> R
         "tls" => iface.websocket_tls = Some(parse_bool(key, value)?),
         "framing" => iface.websocket_framing = Some(value.to_string()),
         "url" => iface.websocket_url = Some(value.to_string()),
+        // +ciris (leviculum#81): 0 is "not set", as in the reference. The range
+        // is checked when the node is built.
+        "fixed_mtu" | "hw_mtu" => iface.hw_mtu = Some(parse_whole(key, value)?).filter(|&n| n > 0),
         // Unknown per-interface key: log and ignore. An unrecognised key (a
         // Backbone-only knob like `prioritise`, an IFAC field, a kernel device
         // bind, id_callsign, modulation, ...) must never make lnsd reject an
@@ -3914,6 +3917,26 @@ loglevel = 4
         assert_eq!(iface.interface_type, "TCPServerInterface");
         assert_eq!(iface.listen_port, Some(4242));
         assert_eq!(iface.listen_ip, Some("0.0.0.0".to_string()));
+    }
+
+    /// leviculum#81: the reference's key, its 0 for "not set", and our name
+    /// for it. What is not a number refuses the file.
+    #[test]
+    fn fixed_mtu_is_read_81() {
+        let read = |line: &str| {
+            parse_ini(&format!(
+                "[interfaces]\n  [[Tcp]]\n    type = TCPClientInterface\n    {line}\n"
+            ))
+            .map(|config| config.interfaces["Tcp"].hw_mtu)
+        };
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read("fixed_mtu = 500"), Ok(Some(500)));
+        assert_eq!(read("hw_mtu = 262144"), Ok(Some(262_144)));
+        assert_eq!(read("fixed_mtu = 0"), Ok(None));
+        for bad in ["", "-1", "16 KiB", "500.0"] {
+            let refused = read(&format!("fixed_mtu = {bad}")).expect_err(bad);
+            assert!(refused.contains("fixed_mtu"), "{refused}");
+        }
     }
 
     #[test]

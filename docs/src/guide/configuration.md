@@ -373,6 +373,7 @@ is `InterfaceConfig` (`config.rs:18-510`).
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`ini_config.rs:1056`); `InterfaceConfig::tcp_keepalive_interval_secs` (`config.rs:1230-1232`)) |
 | `tcp_keepalive_probes` | u32 | `12` | Unanswered probes before the kernel drops the connection (`TCP_KEEPCNT`), 1 to 127. (`tcp_keepalive_probes` (`ini_config.rs:1057`); `InterfaceConfig::tcp_keepalive_probes` (`config.rs:1233-1235`)) |
 | `tcp_user_timeout_secs` | u64 (sec) | `24` | Longest time sent data may stay unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`, Linux and Android). `0` leaves the kernel default. (`tcp_user_timeout_secs` (`ini_config.rs:1058`); `InterfaceConfig::tcp_user_timeout_secs` (`config.rs:1236-1239`)) |
+| `fixed_mtu` | u32 (bytes) | `16384` | Largest packet the interface carries, 500 to 524288; see [below](#the-mtu-of-a-tcp-interface-ciris-leviculum81). Every accepted connection takes it. (`fixed_mtu` (`ini_config.rs:1066`); `InterfaceConfig::hw_mtu` (`config.rs:1276-1282`)) |
 
 Why these exist: on 2026-10-31 one address held 972 of the 1 135
 connections on a public lnsd's TCP server, and almost none of them ever
@@ -444,6 +445,7 @@ accepted connection inherits the listener's mode, as in the reference
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`ini_config.rs:1056`); `InterfaceConfig::tcp_keepalive_interval_secs` (`config.rs:1230-1232`)) |
 | `tcp_keepalive_probes` | u32 | `12` | Unanswered probes before the kernel drops the connection (`TCP_KEEPCNT`), 1 to 127. (`tcp_keepalive_probes` (`ini_config.rs:1057`); `InterfaceConfig::tcp_keepalive_probes` (`config.rs:1233-1235`)) |
 | `tcp_user_timeout_secs` | u64 (sec) | `24` | Longest time sent data may stay unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`, Linux and Android). `0` leaves the kernel default. (`tcp_user_timeout_secs` (`ini_config.rs:1058`); `InterfaceConfig::tcp_user_timeout_secs` (`config.rs:1236-1239`)) |
+| `fixed_mtu` | u32 (bytes) | `16384` | Largest packet the interface carries, 500 to 524288; see [below](#the-mtu-of-a-tcp-interface-ciris-leviculum81). (`fixed_mtu` (`ini_config.rs:1066`); `InterfaceConfig::hw_mtu` (`config.rs:1276-1282`)) |
 
 ```ini
 [interfaces]
@@ -453,6 +455,23 @@ accepted connection inherits the listener's mode, as in the reference
     target_host = 193.26.158.230
     target_port = 4965
 ```
+
+#### The MTU of a TCP interface (+ciris, leviculum#81)
+
+A link's packets are as large as the smallest MTU on its way, and a TCP
+interface's is 16384 bytes. `fixed_mtu` on a server or a client (`hw_mtu` is
+the same key) sets another:
+
+- One end is enough to make a link smaller. With 500, a link over loopback has
+  the sizes of a radio link: 431 bytes in a packet, 425 in a Channel message.
+- To make it larger, for a fast network, both ends have to set the key, and
+  every hop between them.
+
+An interface drops a longer packet than its own MTU, so the key also decides
+how much memory a peer can make it hold: each of its two queues has room for
+`buffer_size` packets (256 by default) of that size. Below 500 or above 524288
+the node does not start; `0` is the same as no key. Python Reticulum reads the
+key on a client only, and ignores it on a server.
 
 ### UDP (`UDPInterface`)
 
