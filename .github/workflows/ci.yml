@@ -95,6 +95,10 @@ jobs:
       # three of its tests and no lane ran them.
       - name: cargo test -p leviculum-std --test known_destinations_flush_memory
         run: cargo test -p leviculum-std --test known_destinations_flush_memory
+      # Real nodes, a real punch over loopback: what a link sees when it moves
+      # onto its own path (leviculum#70, CIRISEdge#1214).
+      - name: cargo test -p leviculum-std --test direct_link_upgrade
+        run: cargo test -p leviculum-std --test direct_link_upgrade
 
   # ─── interop: real Python-RNS CLI tools vs the Rust daemon ──────────
   # Uses the vendored reference Reticulum (reallew fork, tracks upstream RNS) as

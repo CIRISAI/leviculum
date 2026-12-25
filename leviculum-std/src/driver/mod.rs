@@ -6879,7 +6879,7 @@ async fn run_event_loop(
             // Branch 6: TCP client reconnection (Block D)
             //
             // When a reconnecting TCP client re-establishes its connection, it
-            // sends a notification here. We call handle_interface_up() to
+            // sends a notification here. We call handle_interface_reconnected() to
             // re-announce all local destinations (daemon-owned get fresh announces,
             // client-cached get rebroadcast) so the remote peer re-learns paths.
             Some(iface_id) = reconnect_rx.recv() => {
@@ -6894,7 +6894,7 @@ async fn run_event_loop(
                 }
                 let output = {
                     let mut core = inner.lock_recover();
-                    core.handle_interface_up(iface_id.0)
+                    core.handle_interface_reconnected(iface_id.0)
                 };
                 refresh_ifac!();
                 tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, &mut assembler, &plane_counters, &mut breakers, core_processor.as_mut()));

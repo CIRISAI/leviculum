@@ -28,7 +28,10 @@ git tag, not the version string. -->
 
 ### Added
 
-- `NodeEvent::InterfaceUp`: an interface that had been offline carries again.
+- `NodeEvent::InterfaceReconnected`: a connection that was lost is back under
+  its index (`NodeCore::handle_interface_reconnected`). Not told for an
+  interface that is new: the one a direct link is punched onto, or a client a
+  server has accepted.
 
 ## [0.35.0+ciris.5] — CIRIS fork
 

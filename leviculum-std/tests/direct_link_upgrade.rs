@@ -266,6 +266,31 @@ async fn a_relayed_link_upgrades_and_outlives_its_relay() {
     upgrade_and_drop_relay(t, a, b, link_id, handle, hash).await;
 }
 
+/// CIRISEdge#1214: a host ends the links of a connection that was lost and is
+/// back, for the far side knows them no more. The interface a link has just been
+/// punched onto is not back from anything, also not when its announces are
+/// repeated after one and four seconds; and a client that a server has just
+/// accepted is not either. Told so, a host closed each direct link a second
+/// after it had come up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_interface_is_never_told_as_one_that_is_back() {
+    let (t, mut a, mut b, link_id, _handle, hash) = linked_through_relay(accepter(), None).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+    let mut t = t.expect("the relay is ours");
+    let window = Duration::from_millis(5_500);
+    let back = |ev: &NodeEvent| matches!(ev, NodeEvent::InterfaceReconnected(_));
+    let (at_a, at_b, at_t) = tokio::join!(
+        next_event(&mut a.rx, window, back),
+        next_event(&mut b.rx, window, back),
+        next_event(&mut t.rx, window, back),
+    );
+    assert!(at_a.is_none(), "A: {at_a:?}");
+    assert!(at_b.is_none(), "B: {at_b:?}");
+    assert!(at_t.is_none(), "the relay, which accepted two: {at_t:?}");
+    assert!(b.node.direct_link_interface(&link_id).is_some());
+    t.node.stop().await.expect("stop relay");
+}
+
 /// leviculum#104: once the path is punched, a link to a destination A never
 /// announced (a derived one-hop address, as CIRISEdge's A/V legs dial) runs
 /// at the punched interface's MTU, not the base 500, even with a plain UDP

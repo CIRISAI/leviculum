@@ -4031,8 +4031,24 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // 1320): the re-announce below goes out paced.
         self.transport.mark_interface_fresh(interface_index);
         self.announce_local_destinations(interface_index, None);
-        self.events.push(NodeEvent::InterfaceUp(interface_index));
         self.process_events_and_actions()
+    }
+
+    /// +ciris: [`Self::handle_interface_up`] for a connection that was lost and
+    /// is back under its index, and the host is told
+    /// ([`NodeEvent::InterfaceReconnected`]). An interface that is new, or whose
+    /// announces are repeated, is not back from anything: a host that ends the
+    /// links of a returned connection would end the link that has just moved
+    /// onto its punched path (CIRISEdge#1214).
+    pub fn handle_interface_reconnected(
+        &mut self,
+        interface_index: usize,
+    ) -> crate::transport::TickOutput {
+        if !self.transport.interface_torn_down(interface_index) {
+            self.events
+                .push(NodeEvent::InterfaceReconnected(interface_index));
+        }
+        self.handle_interface_up(interface_index)
     }
 
     /// [`Self::handle_interface_up`]'s announce, aimed at ONE peer behind
@@ -11980,11 +11996,15 @@ mod tests {
             output.actions.is_empty(),
             "no destinations registered, should have no actions"
         );
-        // +ciris: the host is told, whether or not there was anything to say.
-        assert!(output
-            .events
-            .iter()
-            .any(|e| matches!(e, NodeEvent::InterfaceUp(0))));
+        // +ciris: an interface that is up is not one that is back. The host is
+        // told of the latter only, whether or not there was anything to say.
+        let back = |o: &crate::transport::TickOutput| {
+            o.events
+                .iter()
+                .any(|e| matches!(e, NodeEvent::InterfaceReconnected(0)))
+        };
+        assert!(!back(&output));
+        assert!(back(&node.handle_interface_reconnected(0)));
     }
 
     #[test]

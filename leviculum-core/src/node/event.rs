@@ -704,10 +704,12 @@ pub enum NodeEvent {
     /// An interface went offline
     InterfaceDown(usize),
 
-    /// +ciris: an interface that had been offline carries again: a client whose
-    /// server came back. The local destinations are announced on it. What the
-    /// host put off because nothing could be reached may be tried at once.
-    InterfaceUp(usize),
+    /// +ciris: a connection that was lost is back under its index: a client
+    /// whose server restarted, a serial port that was opened again. The far
+    /// side may know nothing of the links that ran over it. Never told for an
+    /// interface that is new, such as the one a punched direct link moves onto
+    /// or a client a server has just accepted (CIRISEdge#1214).
+    InterfaceReconnected(usize),
 
     /// A peer's outbound circuit opened or closed (leviculum#66).
     ///
@@ -923,7 +925,7 @@ impl NodeEvent {
             | NodeEvent::PortMappingChanged { .. }
             | NodeEvent::PeerCongested { .. }
             | NodeEvent::InterfaceDown(_)
-            | NodeEvent::InterfaceUp(_)
+            | NodeEvent::InterfaceReconnected(_)
             | NodeEvent::FramesDropped { .. }
             // A node's NAT is about its sockets, not any one link.
             | NodeEvent::NatTypeChanged { .. } => None,
@@ -1088,7 +1090,7 @@ impl NodeEvent {
             // learns its state machine stopped: losing it silently would be
             // the #196 defect it exists to report.
             NodeEvent::InterfaceDown(_)
-            | NodeEvent::InterfaceUp(_)
+            | NodeEvent::InterfaceReconnected(_)
             | NodeEvent::FramesDropped { .. }
             | NodeEvent::ControlPlaneOverflow { .. }
             | NodeEvent::CoreProcessorPanicked { .. } => EventClass::Control,
@@ -1156,7 +1158,7 @@ impl NodeEvent {
             NodeEvent::ResponseReceived { .. } => "ResponseReceived",
             NodeEvent::RequestTimedOut { .. } => "RequestTimedOut",
             NodeEvent::InterfaceDown(_) => "InterfaceDown",
-            NodeEvent::InterfaceUp(_) => "InterfaceUp",
+            NodeEvent::InterfaceReconnected(_) => "InterfaceReconnected",
             NodeEvent::FramesDropped { .. } => "FramesDropped",
             NodeEvent::ControlPlaneOverflow { .. } => "ControlPlaneOverflow",
             NodeEvent::CoreProcessorPanicked { .. } => "CoreProcessorPanicked",
