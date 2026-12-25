@@ -54,8 +54,8 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
 use super::tcp::{
-    apply_liveness_options, backoff_delay, backoff_jitter, should_log_failure, TcpLiveness,
-    TCP_BITRATE_GUESS, TCP_HW_MTU,
+    apply_liveness_options, reconnect_delay, should_log_failure, TcpLiveness, TCP_BITRATE_GUESS,
+    TCP_HW_MTU,
 };
 use super::tcp_admission::{
     effective_total_cap, fd_usage, open_fds, raise_nofile_limit, AcceptBackoff, Admission,
@@ -952,6 +952,7 @@ async fn ws_client_reconnect_loop(
         tokio_tungstenite::Connector::Plain
     };
     let mut attempt = 0u64;
+    let mut stood: Option<Duration> = None;
     let mut has_connected_before = false;
     counters.enable_reconnect();
     loop {
@@ -969,6 +970,7 @@ async fn ws_client_reconnect_loop(
                         let _ = notify.try_send(config.id);
                     }
                 }
+                let served = std::time::Instant::now();
                 let (rx, end) = ws_interface_task(
                     name.clone(),
                     ws,
@@ -982,6 +984,7 @@ async fn ws_client_reconnect_loop(
                 )
                 .await;
                 outgoing_rx = rx;
+                stood = Some(served.elapsed());
                 match end {
                     ServeEnd::Lost => tracing::warn!("{}: connection lost, will reconnect", name),
                     ServeEnd::Kicked => {
@@ -1015,14 +1018,12 @@ async fn ws_client_reconnect_loop(
         if incoming_tx.is_closed() {
             return;
         }
-        let delay = backoff_jitter(
+        let delay = reconnect_delay(
             &name,
             attempt,
-            backoff_delay(
-                attempt,
-                config.reconnect_interval,
-                config.reconnect_max_interval,
-            ),
+            stood,
+            config.reconnect_interval,
+            config.reconnect_max_interval,
         );
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}

@@ -10,6 +10,39 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.35.0+ciris.6] — CIRIS fork
+
+### Fixed
+
+- **A link closed on its direct path is closed at the peer too** (CIRISEdge#1030).
+  The close notice was queued on the direct interface, and the interface ended
+  in the same moment: the notice never left. The interface now sends what is
+  queued for half a second more, and a copy of the notice goes over the relay
+  the link came from.
+- **A link dialled over a direct path is not left dead when the path's first link
+  ends** (CIRISEdge#1214). The path was closed with the link that had been punched,
+  and another link to the same peer over it hung on nothing, at both ends and
+  without a word. The other link keeps the path now. Where the path itself is
+  given up, the links dialled over it are closed at once, and the peer is told.
+- **Clients of one server no longer come back to it in the same instant.** The
+  jitter on a reconnect was drawn from the interface name and the attempt, and
+  every client names that interface alike, so all of them drew the same offset.
+  The process is part of it now (CIRISEdge#1214).
+
+### Changed
+
+- **A lost connection that had stood for ten seconds is dialled again after
+  0.5, 1 and 2 s** (each anywhere from half to one and a half times that), then
+  on the schedule as before. It was 5 s at the soonest. TCP and WebSocket. One
+  that was dropped sooner, and a server never reached, keep the old schedule.
+
+### Added
+
+- `NodeEvent::InterfaceReconnected`: a connection that was lost is back under
+  its index (`NodeCore::handle_interface_reconnected`). Not told for an
+  interface that is new: the one a direct link is punched onto, or a client a
+  server has accepted.
+
 ## [0.35.0+ciris.5] — CIRIS fork
 
 ### Fixed

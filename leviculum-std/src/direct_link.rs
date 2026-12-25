@@ -1136,6 +1136,10 @@ async fn probe_first(
 /// normally lands; the second covers a slow peer.
 const REANNOUNCE_AFTER: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
+/// +ciris (CIRISEdge#1030): how long the interface of a closed direct link goes
+/// on sending what is queued on it.
+const CLOSE_FLUSH: Duration = Duration::from_millis(500);
+
 /// Interval between punch frames, and the whole window. Same as rns-rs, so
 /// the two ends of a mixed pair give up at about the same time.
 const PUNCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -4475,7 +4479,14 @@ impl DirectLinkRuntime {
             DirectLinkJob::CloseInterface { interface_index } => {
                 if let Some(task) = self.interfaces.remove(&interface_index) {
                     tracing::info!("direct link: closing direct interface {interface_index}");
-                    task.abort();
+                    // +ciris (CIRISEdge#1030): what the link said last is in
+                    // the interface's queue, or on its way there. Aborted at
+                    // once it never left, and the peer kept a link that was
+                    // closed.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(CLOSE_FLUSH).await;
+                        task.abort();
+                    });
                 }
                 if self.peers.remove(&interface_index).is_some() {
                     self.peers_changed(None);

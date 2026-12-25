@@ -1045,6 +1045,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 link.close();
                 // Route via attached interface while link is still in map
                 self.route_link_packet(link_id, &close_packet);
+                // +ciris (CIRISEdge#1030): a link on its direct path is closed
+                // with that path, over UDP, and nothing says whether the notice
+                // got through. A peer that missed it kept the link for ten
+                // seconds and more. A copy goes over the relay the link came
+                // from; the peer takes it on either way, once.
+                if let Some(relay) = self.direct_link_fallback(link_id) {
+                    if let Err(e) = self.transport.send_on_interface(relay, &close_packet) {
+                        crate::tracing::debug!(%e, "close notice not sent over the relay");
+                    }
+                }
             } else {
                 link.close();
             }
