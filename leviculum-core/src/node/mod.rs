@@ -4097,8 +4097,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     ///
     /// An interface on which an announce costs airtime is left out, which is
     /// what #132 is about. When to call it is the host's to say: once a line it
-    /// dialled, or a direct path, is up, and not for a connection it accepted,
-    /// or a server would announce itself to all its clients for each one.
+    /// dialled is up, and not for a connection it accepted, or a server would
+    /// announce itself to all its clients for each one. A direct path needs none
+    /// of it: nothing heard on one is passed on (`transit: false`).
     ///
     /// Returns how many destinations were repeated.
     pub fn repeat_own_announces(&mut self) -> (usize, crate::transport::TickOutput) {

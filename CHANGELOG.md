@@ -20,8 +20,8 @@ git tag, not the version string. -->
   had it from the peer, newer than from the node, and its route then led through
   the peer. When that one restarted, its path request for the node was not
   answered, for the route led back to the asker. Once a connection the node
-  dialled is back, or a direct path is up, the same packet goes out on its other
-  interfaces as well; with fewer hops it wins. Not on an interface where an
+  dialled is back the same packet goes out on its other interfaces as well; with
+  fewer hops it wins. Not on an interface where an
   announce costs airtime, and not on a node with more than sixteen interfaces.
   `NodeCore::repeat_own_announces`, `ReticulumNode::repeat_own_announces`.
 - **A slow line keeps its packet size on a direct path** (leviculum#133). After a

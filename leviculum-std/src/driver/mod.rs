@@ -4405,9 +4405,9 @@ impl ReticulumNode {
     /// +ciris (CIRISEdge#1243): put the last announce of every own destination
     /// on this node's other lines as well, the same packet
     /// ([`NodeCore::repeat_own_announces`](leviculum_core::node::NodeCore::repeat_own_announces)).
-    /// The node does it by itself for a direct path and for a connection it
-    /// dialled that is back; a host calls it once an interface it spawned
-    /// ([`Self::spawn_tcp_client`]) is up. Returns how many were repeated.
+    /// The node does it by itself for a connection it dialled that is back; a
+    /// host calls it once an interface it spawned ([`Self::spawn_tcp_client`])
+    /// is up. Returns how many were repeated.
     pub async fn repeat_own_announces(&self) -> Result<usize, Error> {
         dispatch_committed(&self.action_dispatch_tx(), || {
             Ok(self.inner.lock_recover().repeat_own_announces())
@@ -6585,10 +6585,6 @@ async fn run_event_loop(
                 for index in direct_links.take_due_reannounces(std::time::Instant::now()) {
                     let output = inner.lock_recover().handle_interface_up(index);
                     dispatch_here!(output);
-                    if may_repeat_announces(registry.count()) {
-                        let (_, output) = inner.lock_recover().repeat_own_announces();
-                        dispatch_here!(output);
-                    }
                 }
 
                 // Advance next_poll based on next_deadline_ms
@@ -6902,10 +6898,6 @@ async fn run_event_loop(
                         .lock_recover()
                         .direct_link_punched(&session, Some(iface_idx));
                     dispatch_here!(output);
-                    if may_repeat_announces(registry.count()) {
-                        let (_, output) = inner.lock_recover().repeat_own_announces();
-                        dispatch_here!(output);
-                    }
                 }
             }
 
