@@ -103,6 +103,7 @@ pub(super) fn configure(
         None => PortMappingConfig::from_config(reticulum)?,
     };
     config.validate()?;
+    node.punch_switch.name_gateway(config.gateway);
     node.port_mapping
         .enabled
         .store(config.enabled, Ordering::Release);
@@ -255,7 +256,13 @@ fn spawn_engine(node: &ReticulumNode, keys: Vec<PortKey>) -> Option<RunHandle> {
         .filter(|k| !k.v6)
         .map(|k| (k.protocol, k.internal_port))
         .collect();
-    let discover = crate::port_mapping::clients::SystemDiscover::new(config, want_v6, tag, ours);
+    let discover = crate::port_mapping::clients::SystemDiscover::new(
+        config,
+        node.punch_switch.named_gateway(),
+        want_v6,
+        tag,
+        ours,
+    );
     let engine = crate::port_mapping::engine::Engine::new(
         keys,
         lease_secs,
@@ -396,6 +403,29 @@ impl ReticulumNode {
             stop_on(handle, Some(running.runtime), std::future::pending()).await;
         }
         Ok(())
+    }
+
+    /// +ciris (leviculum#125): name the gateway to ask over PCP and NAT-PMP
+    /// while the node runs, for a host that knows it where the node cannot.
+    /// Android 10 and later show an app no routing table; a host has the
+    /// router in the `LinkProperties` of its network, the IPv4 gateway of the
+    /// default route, and hands it in again whenever that changes. Elsewhere
+    /// the node reads the table itself.
+    ///
+    /// It takes the place of `port_mapping_gateway`, for the listeners'
+    /// mappings and for those of direct links, and holds across a stop and
+    /// start; `None` leaves the choice to the node again. Name the router of
+    /// a home network and pass `None` on cellular: as with the config key,
+    /// the gateway is asked even where this host has a public address.
+    ///
+    /// Returns at once. A mapping held at the gateway before is reported lost
+    /// and asked for anew; the one there lapses with its lease. UPnP finds
+    /// its router by itself, whatever is named here. Whether port mapping is
+    /// on does not change.
+    pub fn set_port_mapping_gateway(&self, gateway: Option<IpAddr>) {
+        if self.punch_switch.name_gateway(gateway) {
+            tracing::debug!("port mapping: the host names the gateway {gateway:?}");
+        }
     }
 
     /// +ciris (leviculum#101): whether port mapping is on (the builder or

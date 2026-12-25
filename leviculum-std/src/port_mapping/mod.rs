@@ -47,6 +47,8 @@
 //! [`ReticulumNodeBuilder::enable_port_mapping`]: crate::driver::ReticulumNodeBuilder::enable_port_mapping
 //! [`ReticulumNode::record_reachability_check`]: crate::driver::ReticulumNode::record_reachability_check
 
+#[cfg_attr(not(feature = "port-mapping"), allow(dead_code))]
+mod apple_routes;
 #[cfg(feature = "port-mapping")]
 pub(crate) mod clients;
 // Without the feature only the types the node shares are used.
@@ -325,7 +327,12 @@ pub struct PortMappingConfig {
     /// Further ports to map, beyond the listeners.
     pub extra_ports: Vec<(MappingProtocol, u16)>,
     /// The gateway to ask over PCP and NAT-PMP, instead of the OS's default
-    /// route. UPnP finds its gateway by SSDP either way.
+    /// route. UPnP finds its gateway by SSDP either way. Asked for the
+    /// sockets of direct links too (leviculum#125), where these are mapped. A
+    /// running node is told another with
+    /// [`ReticulumNode::set_port_mapping_gateway`].
+    ///
+    /// [`ReticulumNode::set_port_mapping_gateway`]: crate::driver::ReticulumNode::set_port_mapping_gateway
     pub gateway: Option<IpAddr>,
     /// The methods to try, in order. Default PCP, NAT-PMP, UPnP-IGD.
     pub methods: Vec<MappingMethod>,

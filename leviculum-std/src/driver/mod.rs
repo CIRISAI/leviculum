@@ -5707,6 +5707,7 @@ async fn run_event_loop(
     direct_links.configure(&direct_link, direct_link_extras);
     // +ciris (gap 1): punch port mapping, when the host turned it on.
     direct_links.set_port_map_counters(punch_port_map);
+    direct_links.set_named_gateway(punch_switch.named_gateway());
     if direct_link_active {
         let identity_hash = *inner.lock_recover().identity().hash();
         direct_links.set_port_mapping(punch_switch.on(), &identity_hash);

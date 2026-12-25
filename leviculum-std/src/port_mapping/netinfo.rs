@@ -80,20 +80,20 @@ pub(crate) fn local_address_toward(dest: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// The IPv4 default gateway, read from the OS routing table.
+/// The IPv4 default gateway, read from the OS routing table. `None` where the
+/// system does not show it to an app: Android 10 and later keep
+/// `/proc/net/route` to themselves (leviculum#125).
 pub(crate) fn default_gateway_v4() -> Option<Ipv4Addr> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let text = std::fs::read_to_string("/proc/net/route").ok()?;
         parse_proc_net_route(&text)
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
+    #[cfg(target_vendor = "apple")]
+    {
+        super::apple_routes::default_gateway_v4()
+    }
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
     {
         let out = std::process::Command::new("route")
             .args(["-n", "get", "default"])
@@ -115,8 +115,7 @@ pub(crate) fn default_gateway_v4() -> Option<Ipv4Addr> {
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
@@ -125,6 +124,37 @@ pub(crate) fn default_gateway_v4() -> Option<Ipv4Addr> {
     {
         None
     }
+}
+
+/// +ciris (leviculum#125): the gateway of a phone that neither its system nor
+/// the host names, guessed from the address it reaches the internet from: the
+/// last resort. Nothing on other systems, where the routing table has the last
+/// word.
+pub(crate) fn guessed_gateway_v4(local: Ipv4Addr) -> Option<Ipv4Addr> {
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
+        return None;
+    }
+    if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .find_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) if v4.ip == local => first_address_beside(local, v4.netmask),
+            _ => None,
+        })
+}
+
+/// The first address of the network `local` is in, which most home routers
+/// give themselves: the .1 of a /24. `None` where nothing suggests a home
+/// router: `local` is not a private address, it is the first one itself, or
+/// no other is on its link, as on most cellular ones. So a guess never leaves
+/// the link.
+fn first_address_beside(local: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let prefix = u32::from(netmask).leading_ones();
+    if !local.is_private() || !(8..=30).contains(&prefix) {
+        return None;
+    }
+    let first = Ipv4Addr::from((u32::from(local) & (u32::MAX << (32 - prefix))) + 1);
+    (first != local).then_some(first)
 }
 
 /// The IPv6 default gateway and the scope id of the interface it is on
@@ -201,7 +231,7 @@ pub(crate) fn parse_proc_ipv6_route(text: &str) -> Option<(Ipv6Addr, String)> {
 }
 
 /// The `gateway:` line of BSD/macOS `route -n get default`.
-#[allow(dead_code)] // used on the BSDs, tested everywhere
+#[allow(dead_code)] // used on the BSDs, tested everywhere, and a Mac's tests
 pub(crate) fn parse_route_get(text: &str) -> Option<Ipv4Addr> {
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("gateway:"))
@@ -274,6 +304,45 @@ mod tests {
             parse_proc_ipv6_route(text),
             Some(("fe80::1".parse().unwrap(), "wlan0".to_string()))
         );
+    }
+
+    #[test]
+    fn a_guess_is_the_first_address_on_the_link_of_a_home_network() {
+        let guess = |local: &str, netmask: &str| {
+            first_address_beside(local.parse().unwrap(), netmask.parse().unwrap())
+                .map(|ip| ip.to_string())
+        };
+        let on = |local, netmask, want: &str| {
+            assert_eq!(guess(local, netmask).as_deref(), Some(want), "{local}");
+        };
+        on("192.168.1.24", "255.255.255.0", "192.168.1.1");
+        on("10.0.1.7", "255.255.255.0", "10.0.1.1");
+        // A mesh router's /22, seen from its third /24, and an iPhone hotspot.
+        on("192.168.6.20", "255.255.252.0", "192.168.4.1");
+        on("172.20.10.4", "255.255.255.240", "172.20.10.1");
+        let none = |local, netmask| assert_eq!(guess(local, netmask), None, "{local}");
+        // The host is the first one itself: it shares its connection.
+        none("192.168.43.1", "255.255.255.0");
+        // Cellular: a link of its own, a carrier's shared range, a public
+        // address. Link-local: no router gave this one out.
+        none("10.93.4.18", "255.255.255.255");
+        none("100.70.1.2", "255.255.255.0");
+        none("8.8.4.4", "255.255.255.0");
+        none("169.254.7.7", "255.255.0.0");
+        none("10.1.2.3", "0.0.0.0");
+    }
+
+    /// Where the routing table can be read it has the last word.
+    #[test]
+    fn nothing_is_guessed_on_a_desktop() {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            return;
+        }
+        for iface in if_addrs::get_if_addrs().unwrap() {
+            if let IpAddr::V4(local) = iface.ip() {
+                assert_eq!(guessed_gateway_v4(local), None);
+            }
+        }
     }
 
     #[test]

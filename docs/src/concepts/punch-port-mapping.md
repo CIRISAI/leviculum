@@ -25,11 +25,11 @@ default) is refused at build.
    a `SessionPortMapper` job for its port. The job runs beside the
    facilitator probe.
 2. The job asks the gateway: PCP first, then NAT-PMP, then UPnP-IGD. The
-   gateway comes from the routing table; UPnP finds its device by SSDP. A
-   per-network memory puts the method that worked first and skips one that
-   stayed silent for 10 minutes. A network whose router reports a private
-   or carrier-grade external address is not asked for 6 hours, and the
-   mapping that showed it is deleted.
+   gateway is the one the host names, or the routing table's; UPnP finds its
+   device by SSDP. A per-network memory puts the method that worked first and
+   skips one that stayed silent for 10 minutes. A network whose router reports
+   a private or carrier-grade external address is not asked for 6 hours, and
+   the mapping that showed it is deleted.
 3. The probe waits for the job until 2 s after the probe's start
    (`MAP_WAIT`). A grant in time becomes the session's reachable address.
    With no grant, a socket anyone can reach is reachable at its public
@@ -60,11 +60,11 @@ default) is refused at build.
    on the session socket hands the mapping to the direct interface. It is
    deleted when the interface closes, when the session fails, when the path
    runs on a birthday socket, and at a clean stop (bounded to 5 s). A
-   network change or a renewal failing past the lease counts as `lost`.
-   UPnP entries carry `leviculum:<tag>:dl:udp/<port>`, where `<tag>` is a
-   hash of the identity, never the identity itself. The first time this
-   node finds a gateway, it deletes every entry with its tag: those are a
-   crash's leftovers.
+   network change, another gateway named by the host, or a renewal failing
+   past the lease counts as `lost`. UPnP entries carry
+   `leviculum:<tag>:dl:udp/<port>`, where `<tag>` is a hash of the identity,
+   never the identity itself. The first time this node finds a gateway, it
+   deletes every entry with its tag: those are a crash's leftovers.
 
 ## Conformance to Strategy.tla
 
@@ -112,10 +112,9 @@ The model already has the rows, so no model change is needed:
   (`port_mapping::clients`, `engine::renew_after`), with their own
   per-session schedule (`port_mapping::session`) beside #101's listener
   engine; UPnP entries are tagged `dl:` so neither reclaim touches the
-  other's. The session discovery uses the default gateway and method
-  order; `port_mapping_gateway` does not reach it yet.
-- Android 10+ and iOS may not let an app read the routing table. Then PCP
-  and NAT-PMP have no gateway and are skipped; UPnP needs multicast.
+  other's. The session discovery uses the default method order.
+- Android 10+ does not let an app read the routing table: the host names the
+  gateway, see [Port mapping](port-mapping.md#the-gateway-on-a-phone).
 - Upstream PCP behind a double NAT is not attempted (detected only).
 - `Mapped` does not prove the port is reachable. The hold bounds the cost
   of a mapping the router never honours.

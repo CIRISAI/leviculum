@@ -17,7 +17,7 @@ use igd_next::{
 };
 
 use super::engine::{
-    BoxFut, Discover, Discovered, Lease, MapError, MapRequest, MappingClient, PortKey,
+    BoxFut, Discover, Discovered, Lease, MapError, MapRequest, MappingClient, NamedGateway, PortKey,
 };
 use super::{netinfo, FailReason, MappingMethod, MappingProtocol, PortMappingConfig};
 use crate::sync_ext::MutexRecover;
@@ -733,6 +733,8 @@ type CachedClients = (Option<IpAddr>, Option<IpAddr>, Discovered);
 /// and local address stay the same, so a held PCP nonce survives.
 pub(crate) struct SystemDiscover {
     config: PortMappingConfig,
+    /// +ciris (leviculum#125): in place of the config's, which it starts as.
+    gateway: NamedGateway,
     want_v6: bool,
     tag: String,
     ours: Vec<(MappingProtocol, u16)>,
@@ -754,12 +756,14 @@ pub(crate) fn network_id(gw: Option<IpAddr>, local: Option<IpAddr>) -> u64 {
 impl SystemDiscover {
     pub(crate) fn new(
         config: PortMappingConfig,
+        gateway: NamedGateway,
         want_v6: bool,
         tag: String,
         ours: Vec<(MappingProtocol, u16)>,
     ) -> Self {
         SystemDiscover {
             config,
+            gateway,
             want_v6,
             tag,
             ours,
@@ -773,21 +777,27 @@ impl SystemDiscover {
     /// T3), the methods in `methods`' order, and session-tagged UPnP
     /// mappings reclaimed through `reclaim`.
     pub(crate) fn for_sessions(
-        gateway: Option<Ipv4Addr>,
+        gateway: NamedGateway,
         methods: Vec<MappingMethod>,
         tag: String,
         reclaim: Arc<ReclaimOnce>,
     ) -> Self {
         let config = PortMappingConfig {
-            gateway: gateway.map(IpAddr::V4),
             methods,
             ipv6_pinholes: false,
             ..PortMappingConfig::default()
         };
         SystemDiscover {
             session: Some(reclaim),
-            ..SystemDiscover::new(config, false, tag, Vec::new())
+            ..SystemDiscover::new(config, gateway, false, tag, Vec::new())
         }
+    }
+
+    /// The gateway the host names now. One for IPv6 pinholes says nothing
+    /// about the IPv4 one a session asks.
+    pub(super) fn named(&self) -> Option<IpAddr> {
+        let named = self.gateway.now();
+        named.filter(|ip| ip.is_ipv4() || self.session.is_none())
     }
 }
 
@@ -799,9 +809,16 @@ pub(super) fn behind_a_router(local: Option<IpAddr>, named: Option<IpAddr>) -> b
 }
 
 impl Discover for SystemDiscover {
+    fn named_gateway(&self) -> NamedGateway {
+        self.gateway.new_reader()
+    }
+
     fn discover(&self) -> BoxFut<'_, Discovered> {
         Box::pin(async move {
-            let config = self.config.clone();
+            let config = PortMappingConfig {
+                gateway: self.named(),
+                ..self.config.clone()
+            };
             let want_v6 = self.want_v6;
             // Reading the routes may run a command (BSD, Windows): off the
             // async worker.
@@ -815,6 +832,13 @@ impl Discover for SystemDiscover {
                     IpAddr::V4(gw4.unwrap_or(Ipv4Addr::new(192, 0, 2, 1))),
                     5351,
                 ));
+                // +ciris (leviculum#125): named by nobody. The guess comes from
+                // the local address, so UPnP, which gets only that, does the
+                // same with it as without.
+                let gw4 = match (gw4, config.gateway, local4) {
+                    (None, None, Some(IpAddr::V4(local))) => netinfo::guessed_gateway_v4(local),
+                    _ => gw4,
+                };
                 // +ciris: this host has a public address of its own, as a server
                 // in a data centre does: no router stands between it and the
                 // internet, so there is nothing to ask and nothing is sent, not

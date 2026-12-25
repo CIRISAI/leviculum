@@ -3883,7 +3883,7 @@ pub(crate) async fn spawn_facilitator_with(
 /// [`spawn_facilitator_with`] on a socket the caller holds: a test that picks a
 /// free port, lets it go and binds it again can lose it to another test.
 #[cfg(test)]
-fn serve_facilitator(socket: UdpSocket) -> AbortHandle {
+pub(crate) fn serve_facilitator(socket: UdpSocket) -> AbortHandle {
     serve_facilitator_with(socket, None)
 }
 
@@ -4206,6 +4206,9 @@ pub(crate) struct DirectLinkRuntime {
     observer_resolvers: Vec<AbortOnDrop>,
     /// +ciris (gap 1): the router mapper, while punch port mapping is on.
     port_map: Option<Arc<crate::port_mapping::session::SessionPortMapper>>,
+    /// +ciris (leviculum#125): the gateway the host names.
+    #[cfg_attr(not(feature = "port-mapping"), allow(dead_code))]
+    gateway: crate::port_mapping::engine::NamedGateway,
     /// +ciris (gap 1): the counters, kept with the switch off too (they
     /// count the peer side: a reachable peer dialled).
     port_map_counters: Arc<crate::port_mapping::session::Counters>,
@@ -4241,6 +4244,7 @@ impl DirectLinkRuntime {
             observers: Arc::new(std::sync::Mutex::new(Vec::new())),
             observer_resolvers: Vec::new(),
             port_map: None,
+            gateway: Default::default(),
             port_map_counters: Arc::default(),
             mappings: HashMap::new(),
             iface_mappings: HashMap::new(),
@@ -4396,6 +4400,12 @@ impl DirectLinkRuntime {
         self.port_map_counters = counters;
     }
 
+    /// +ciris (leviculum#125): the gateway the host names, for the sessions'
+    /// mappings. Set before [`set_port_mapping`](Self::set_port_mapping).
+    pub(crate) fn set_named_gateway(&mut self, gateway: crate::port_mapping::engine::NamedGateway) {
+        self.gateway = gateway;
+    }
+
     /// +ciris (gap 1): turn punch port mapping on (or off) for this run.
     /// `identity_hash` names this node's UPnP entries (hashed, see
     /// [`crate::port_mapping`]). Without the `port-mapping` feature it stays
@@ -4415,7 +4425,7 @@ impl DirectLinkRuntime {
                 &self.port_map_counters.reclaim,
             )));
             let discover = Arc::new(clients::SystemDiscover::for_sessions(
-                None,
+                self.gateway.new_reader(),
                 crate::port_mapping::PortMappingConfig::default().methods,
                 upnp_tag(identity_hash),
                 reclaim,

@@ -836,7 +836,7 @@ address is logged at debug only. See [Port mapping](../concepts/port-mapping.md)
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `port_mapping` | yes/no | yes | Ask the router to open this node's listening ports. Any other word is a config error. |
-| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP. UPnP finds its gateway by SSDP either way. |
+| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP, for the listeners and for direct links. UPnP finds its gateway by SSDP either way. |
 
 ```ini
 [reticulum]
