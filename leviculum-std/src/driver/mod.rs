@@ -8737,6 +8737,7 @@ impl ReticulumNode {
 mod connect_toward; // +ciris leviculum#72, own file so no cited line moves
 mod egress; // +ciris egress scheduler API, own file so no cited line moves
 mod lifecycle;
+mod link_admission; // +ciris leviculum#79, own file so no cited line moves
 mod relay_route; // +ciris leviculum#91, own file so no cited line moves
 mod wire_id; // CIRISVerify#309, kept in its own file so no cited line moves // leviculum#90: what a run owns, restartable through &self
 pub(crate) use lifecycle::TrafficCounter as TrafficCounterHandle;

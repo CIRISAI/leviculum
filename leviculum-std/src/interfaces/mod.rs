@@ -247,6 +247,8 @@ pub(crate) struct InterfaceCounters {
     /// when nobody waits, so a kick that lands mid-connect is honoured right
     /// after that connect, never lost.
     reconnect_kick: Notify,
+    /// The address at the other end, where there is one (+ciris, leviculum#79).
+    pub remote: remote_addr::RemoteAddr,
 }
 
 /// The process's count of carrier changes, see [`carrier_changes`].
@@ -293,6 +295,7 @@ impl InterfaceCounters {
             duty_hold: AtomicBool::new(false),
             reconnectable: AtomicBool::new(false),
             reconnect_kick: Notify::new(),
+            remote: Default::default(),
         }
     }
 
@@ -1710,3 +1713,4 @@ mod tests {
 pub(crate) mod websocket;
 #[cfg(feature = "websocket")]
 pub use websocket::{WsFraming, SUBPROTOCOL_HDLC, SUBPROTOCOL_RAW};
+pub(crate) mod remote_addr; // +ciris leviculum#79, last so no cited line moves

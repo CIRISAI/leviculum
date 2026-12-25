@@ -20,6 +20,7 @@ use crate::direct_link::wire::{self, REJECT_POLICY};
 use crate::direct_link::{Failure, ProbeProtocol};
 use crate::identity::Identity;
 use crate::link::{LinkCloseReason, LinkId};
+use crate::link_admission::LinkDecision;
 use crate::node::{
     DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, NextHop, NodeCore,
     NodeCoreBuilder, NodeEvent,
@@ -3790,4 +3791,64 @@ fn a_waiting_dial_does_not_inherit_a_direct_path() {
         .contains(&DirectLinkJob::CloseInterface {
             interface_index: a_direct
         }));
+}
+
+/// +ciris (leviculum#79): what `node`'s host is told of a link request that comes
+/// in on `iface`: whether that is a direct path.
+fn told_direct(node: &mut Node, iface: usize) -> bool {
+    let identity = Identity::generate(&mut OsRng);
+    let signing_key = identity.ed25519_verifying().to_bytes();
+    let mut dest = Destination::new(
+        Some(identity),
+        Direction::In,
+        DestinationType::Single,
+        "mvrapp",
+        &["asked"],
+    )
+    .unwrap();
+    dest.set_accepts_links(true);
+    let hash = *dest.hash();
+    node.register_destination(dest);
+    let (told, asked) = std::sync::mpsc::channel();
+    node.set_link_admission(Some(std::boxed::Box::new(move |request| {
+        told.send((request.interface, request.direct)).unwrap();
+        LinkDecision::Refuse { reason: "asked" }
+    })));
+    let mut caller = NodeCoreBuilder::new().build(
+        OsRng,
+        MockClock::new(TEST_TIME_MS),
+        crate::traits::NoStorage,
+    );
+    add_iface(&mut caller, "caller");
+    let (_, _, out) = caller.connect(hash, &signing_key).unwrap();
+    let _ = deliver(node, iface, packets(&out));
+    let (on, direct) = asked.try_recv().expect("the host is asked");
+    assert_eq!(on, iface);
+    direct
+}
+
+/// +ciris (leviculum#79): a request over a direct path is told as one from the
+/// moment this end has punched, wherever the link is that it was punched for.
+#[test]
+fn a_host_is_told_of_a_request_over_a_direct_path() {
+    // The link waits for the peer's COMPLETE.
+    let mut pair = Pair::new();
+    let (session, _) = to_punch(&mut pair);
+    let b_direct = add_direct_iface(&mut pair.b, "B_direct");
+    let _ = pair.b.direct_link_punched(&session, Some(b_direct));
+    assert_eq!(pair.b.direct_link_interface(&pair.link), None);
+    assert!(told_direct(&mut pair.b, b_direct), "committing");
+    assert!(!told_direct(&mut pair.b, pair.b_mesh));
+
+    // It is on the path.
+    let mut pair = Pair::new();
+    let (_, b_direct) = established(&mut pair);
+    assert!(told_direct(&mut pair.b, b_direct), "attached");
+    assert!(!told_direct(&mut pair.b, pair.b_mesh));
+
+    // It waits for a transfer to end.
+    let mut pair = Pair::new();
+    let (paths, _) = held_for_good(&mut pair);
+    assert!(told_direct(&mut pair.a, paths.a_direct), "held");
+    assert!(!told_direct(&mut pair.a, pair.a_mesh));
 }

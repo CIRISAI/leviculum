@@ -204,3 +204,7 @@ pub mod egress;
 
 /// +ciris (leviculum#91, #72), last for the same reason.
 pub(crate) mod link_route;
+
+/// The host's say on each link request (+ciris, leviculum#79), last for the
+/// same reason.
+pub mod link_admission;

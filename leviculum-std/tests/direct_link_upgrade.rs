@@ -1344,3 +1344,30 @@ async fn a_host_probes_its_nat_type_on_demand() {
     let none = start(ReticulumNodeBuilder::new()).await;
     assert!(none.node.probe_nat().await.is_err());
 }
+
+/// +ciris (leviculum#79): a host that is asked about each link request is told of
+/// one over the punched path that it is one, and the address of the peer the path
+/// was punched to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_is_told_of_a_request_over_the_punched_path() {
+    let (t, mut a, mut b, link_id, _handle, hash) = linked_through_relay(accepter(), None).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+    let (tell, told) = std::sync::mpsc::channel();
+    a.node.set_link_admission(Some(Box::new(move |request| {
+        tell.send(*request).unwrap();
+        leviculum_std::LinkDecision::Accept
+    })));
+    let (_born, born_id) = born_on_the_path(&mut a, &b).await;
+    let request = told.try_recv().expect("asked");
+    assert_eq!(request.link_id, *born_id.as_bytes());
+    assert_eq!(
+        Some(request.interface),
+        a.node.direct_link_interface(&link_id)
+    );
+    assert!(request.direct);
+    let from = request.remote_addr.expect("the peer's address");
+    let mut relay = t.expect("the relay is ours").node;
+    assert!(from.ip().is_loopback(), "{from}");
+    assert!(!relay.tcp_listen_addrs().contains(&from), "the relay's");
+    relay.stop().await.expect("stop relay");
+}

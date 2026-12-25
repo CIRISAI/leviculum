@@ -725,6 +725,9 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     /// Direct-link upgrades (+ciris, leviculum#70): sessions, the driver's
     /// job queue, and links moved onto punched interfaces.
     direct_links: direct_link::DirectLinks,
+    /// The host's say on link requests (+ciris, leviculum#79); `None` until it
+    /// has set one.
+    link_admission: Option<Box<crate::link_admission::LinkAdmission>>,
     /// Resources whose assembly is running outside the node, by link and
     /// resource hash. A link can have several. Holds no more than the caller
     /// asked for at a time.
@@ -859,6 +862,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             pending_assembly: AssemblyQueue::default(),
             link_telemetry: telemetry::LinkTelemetry::default(),
             direct_links: direct_link::DirectLinks::default(),
+            link_admission: None,
             assembling_resources: BTreeMap::new(),
             max_incoming_resource_size,
             max_incoming_resources_per_link: crate::resource::RESOURCE_MAX_INCOMING_PER_LINK as u16,
@@ -15268,3 +15272,8 @@ mod connect_toward;
 #[cfg(test)]
 mod mvr_connect_toward;
 pub use connect_toward::{ConnectTowardError, NextHop};
+// The host's say on link requests (+ciris, leviculum#79), declared last for the
+// same reason.
+mod link_admission;
+#[cfg(test)]
+mod mvr_link_admission;

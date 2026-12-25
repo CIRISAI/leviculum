@@ -2969,6 +2969,14 @@ impl DirectLinks {
             .get(link_id)
             .map_or(crate::direct_link::DIRECT_LINK_MTU, Session::move_mtu)
     }
+
+    /// +ciris (leviculum#79): whether interface `index` is a direct path: one a
+    /// link is on, or has been punched toward and is about to move to.
+    pub(super) fn has_interface(&self, index: usize) -> bool {
+        self.attached.contains_key(&index)
+            || self.deferred.values().any(|held| held.index == index)
+            || self.committing.values().any(|(_, to, _)| *to == index)
+    }
 }
 
 impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {

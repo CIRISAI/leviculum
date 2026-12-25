@@ -723,6 +723,7 @@ async fn serve_accepted(
     let (incoming_tx, incoming_rx) = mpsc::channel(child.buffer_size);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(child.buffer_size);
     let counters = Arc::new(InterfaceCounters::new());
+    counters.remote.set(peer);
     let mut info = interface_info(id, name.clone());
     info.ifac = child.ifac.clone();
     info.mode = child.mode;
@@ -964,6 +965,7 @@ async fn ws_client_reconnect_loop(
                 attempt = 0;
                 ready.signal_ready();
                 counters.set_online(true);
+                counters.remote.set(addr);
                 tracing::info!("{}: connected to {} ({})", name, config.target, addr);
                 if is_reconnect {
                     if let Some(ref notify) = config.reconnect_notify {

@@ -140,6 +140,7 @@ pub(crate) fn spawn_direct_udp_interface(
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_DEPTH);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(CHANNEL_DEPTH);
     let counters = Arc::new(InterfaceCounters::new());
+    counters.remote.set(peer);
 
     let task = tokio::spawn(direct_io_task(
         name.clone(),

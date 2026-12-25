@@ -1546,6 +1546,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
 
+        // +ciris (leviculum#79): the last question before the keys are made.
+        if !self.admits_link_request(packet, &link_id, interface_index) {
+            return;
+        }
+
         // Extract request data from packet payload
         let request_data = packet.data.as_slice();
 

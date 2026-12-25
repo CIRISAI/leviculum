@@ -149,7 +149,8 @@ connection, whoever answers at its address next is on that interface. For one of
 ## What it does not hide
 
 - **Whoever knows the hash can use it.** The destination answers a link request
-  with a proof. Decide after the link is up who may stay, or refuse the request.
+  with a proof. Decide after the link is up who may stay, or
+  [refuse the request](link-admission.md).
 - **A request travels in the clear.** Every node that carries a link request or
   a packet to the destination reads the hash in its header. Who that is, is up to
   the side that dials, see [Dialling one](#dialling-one).

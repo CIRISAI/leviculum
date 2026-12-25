@@ -114,7 +114,8 @@ pub struct LinkLifecycle {
     pub established_initiator: u64,
     /// Links established with this node as responder.
     pub established_responder: u64,
-    /// Incoming link requests the application refused (`reject_link`).
+    /// Incoming link requests the application refused (`reject_link`, or its
+    /// rule: `set_link_admission`).
     pub rejected: u64,
     closed: [u64; REASONS],
     handshake_failed: [u64; REASONS],

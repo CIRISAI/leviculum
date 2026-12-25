@@ -819,6 +819,7 @@ pub(crate) fn spawn_tcp_server(config: TcpServerConfig) -> Result<(), io::Error>
                             // which is the only entry a config file has for an
                             // accepted connection.
                             handle.info.ingress_control = Some(ingress_control);
+                            handle.counters.remote.set(peer_addr); // +ciris leviculum#79
                             tracing::info!("Accepted connection: {} ({}) src={}", name, id, shown);
                             if new_interface_tx.send(handle).await.is_err() {
                                 break; // event loop shut down
@@ -1420,6 +1421,10 @@ async fn tcp_client_reconnect_loop(
                 // ready for the lifetime of the interface.
                 ready.signal_ready();
                 counters.set_online(true);
+                // +ciris leviculum#79: behind a proxy it is the proxy's address.
+                if socks_target.is_none() {
+                    counters.remote.set(addr);
+                }
 
                 // Exactly ONE info line per successful connect.
                 tracing::info!(
@@ -2762,6 +2767,8 @@ mod tests {
             .expect("timeout waiting for packet through proxy")
             .expect("channel closed");
         assert_eq!(pkt.data, b"through-socks");
+        // +ciris leviculum#79: the proxy's address is not the peer's.
+        assert_eq!(handle.counters.remote.get(), None);
         server.await.unwrap();
     }
 
