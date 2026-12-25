@@ -504,10 +504,10 @@ census column.
 - **The embedded nodes' transport tables.** A mailbox beside lnsd is a
   local client of its shared instance, and so is every hosted group's
   engine: one node more per group. A local client keeps at most
-  `TableCaps::local_client` (`leviculum-core/src/memory_storage.rs:195`,
+  `TableCaps::local_client` (`leviculum-core/src/memory_storage.rs:197`,
   applied in `client_table_caps`, `leviculum-std/src/driver/builder.rs:1545`):
   2 048 identities and destinations, 1 024 paths, 10 000 packet hashes,
-  about 4 MB at the ceiling where the desktop profile allows 180 MB. The
+  about 5 MB at the ceiling where the desktop profile allows 180 MB. The
   instance holds the network's tables and answers a client's path
   request from its own cache, which brings an evicted key back. lnpnd
   builds through the same place.

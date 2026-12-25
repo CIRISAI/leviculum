@@ -70,6 +70,7 @@ const COMPACT_IDENTITY_CAP: usize = 1_000;
 /// | `path_table` | 154 (4-blob window) | 32 768 → 5.0 MB | 8 192 → 1.3 MB |
 /// | `path_states` | 35 | 32 768 → 1.1 MB | 8 192 → 0.3 MB |
 /// | `path_requests` | 42 | 32 768 → 1.4 MB | 8 192 → 0.3 MB |
+/// | `path_request_tags` | 50 | 32 000 → 1.6 MB | 32 000 → 1.6 MB |
 /// | `discovery_path_requests` | 50 | 32 768 → 1.6 MB | 8 192 → 0.4 MB |
 /// | `reverse_table` | 77 | 200 000 → 15.4 MB | 16 384 → 1.3 MB |
 /// | `link_table` | 154 | 8 192 → 1.3 MB | 1 024 → 0.2 MB |
@@ -86,7 +87,7 @@ const COMPACT_IDENTITY_CAP: usize = 1_000;
 /// | packet dedup (both generations) | 96, modelled | 1 000 000 → 96 MB | 10 000 → 1.0 MB |
 ///
 /// Desktop totals about 180 MB, of which 96 MB is the dedup cap that already
-/// existed. Compact totals about 8 MB, which is what makes it fit a Raspberry
+/// existed. Compact totals about 10 MB, which is what makes it fit a Raspberry
 /// Pi Zero 2W: 512 MB shared with the GPU, no swap.
 /// A path table whose blob windows are all full (64 blobs, the Python
 /// `MAX_RANDOM_BLOBS`) adds 20 MB desktop / 5 MB compact on top; that is the
@@ -190,8 +191,9 @@ impl TableCaps {
     /// | `reverse_table` | 1 024 | 0.1 MB |
     /// | `link_table` | 1 024 | 0.2 MB |
     /// | packet dedup | 10 000 | 1.0 MB |
+    /// | path request tags | 32 000 | 1.6 MB |
     ///
-    /// About 4 MB at the ceiling, where the desktop profile allows 180 MB.
+    /// About 5 MB at the ceiling, where the desktop profile allows 180 MB.
     pub const fn local_client() -> Self {
         Self {
             packet_hash_cap: COMPACT_PACKET_HASH_CAP,
@@ -428,8 +430,10 @@ pub struct MemoryStorage {
     /// one destination's path requests — one extra request on the air, which
     /// is what the table exists to avoid but not a correctness problem.
     path_requests: BoundedMap<[u8; TRUNCATED_HASHBYTES], u64>,
-    path_request_tags: VecDeque<[u8; 32]>,
-    path_request_tag_set: BTreeSet<[u8; 32]>,
+    /// Tags of the path requests seen, to answer each once.
+    ///
+    /// **Eviction: oldest first**, and a tag seen again keeps its place.
+    path_request_tags: BoundedMap<[u8; 32], ()>,
 
     // Known identities
     /// Public keys of destinations we have heard announce.
@@ -549,8 +553,7 @@ impl MemoryStorage {
             receipts: BoundedMap::new(caps.receipt_cap),
             culled_receipts: VecDeque::new(),
             path_requests: BoundedMap::new(caps.path_cap),
-            path_request_tags: VecDeque::new(),
-            path_request_tag_set: BTreeSet::new(),
+            path_request_tags: BoundedMap::new(MAX_PATH_REQUEST_TAGS),
             known_identities: BoundedMap::new(caps.identity_cap),
             known_ratchets: BoundedMap::new(caps.destination_cap),
             local_client_dest_map: BoundedMap::new(caps.local_dest_cap),
@@ -664,7 +667,6 @@ impl MemoryStorage {
         self.culled_receipts.clear();
         self.path_requests.clear();
         self.path_request_tags.clear();
-        self.path_request_tag_set.clear();
         self.known_identities.clear();
         self.known_ratchets.clear();
         self.local_client_dest_map.clear();
@@ -923,25 +925,14 @@ impl MemoryStorage {
             n, raw, est
         );
 
-        // path_request_tags: VecDeque<[u8; 32]>, 1x
+        // path_request_tags: BoundedMap<[u8; 32], ()>
         let n = self.path_request_tags.len();
-        let raw = (n * 32) as u64;
-        let est = raw;
+        let raw = (n * (HASH_ORDER_BYTES + 32)) as u64;
+        let est = held_bytes(&self.path_request_tags, raw);
         total += est;
         let _ = writeln!(
             s,
-            "path_request_tags: {} entries, raw {} bytes, estimated {} bytes (VecDeque 1x)",
-            n, raw, est
-        );
-
-        // path_request_tag_set: BTreeSet<[u8; 32]>, 3x
-        let n = self.path_request_tag_set.len();
-        let raw = (n * 32) as u64;
-        let est = raw * 3;
-        total += est;
-        let _ = writeln!(
-            s,
-            "path_request_tag_set: {} entries, raw {} bytes, estimated {} bytes (BTreeSet 3x)",
+            "path_request_tags: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
@@ -1349,17 +1340,7 @@ impl Storage for MemoryStorage {
     }
 
     fn check_path_request_tag(&mut self, tag: &[u8; 32]) -> bool {
-        if self.path_request_tag_set.contains(tag) {
-            return true;
-        }
-        self.path_request_tags.push_back(*tag);
-        self.path_request_tag_set.insert(*tag);
-        while self.path_request_tags.len() > MAX_PATH_REQUEST_TAGS {
-            if let Some(evicted) = self.path_request_tags.pop_front() {
-                self.path_request_tag_set.remove(&evicted);
-            }
-        }
-        false
+        !self.path_request_tags.insert_if_absent(*tag, ())
     }
 
     // Known Identities
@@ -1626,8 +1607,7 @@ impl Storage for MemoryStorage {
     /// above actually enforces (Codeberg #174).
     ///
     /// Since Codeberg #421 every row carries a ceiling: the two dedup
-    /// generations rotate at half `packet_hash_cap`, the path-request tag
-    /// ring and its index are trimmed to `MAX_PATH_REQUEST_TAGS`, and every
+    /// generations rotate at half `packet_hash_cap`, and every
     /// other collection is a [`BoundedMap`] reporting its own capacity. A
     /// `None` here would mean a table whose size the neighbours choose, which
     /// is the shape #421 was opened to remove; `every_collection_declares_a_ceiling`
@@ -1705,12 +1685,7 @@ impl Storage for MemoryStorage {
             CollectionCount::bounded(
                 "path_request_tags",
                 self.path_request_tags.len(),
-                MAX_PATH_REQUEST_TAGS,
-            ),
-            CollectionCount::bounded(
-                "path_request_tag_set",
-                self.path_request_tag_set.len(),
-                MAX_PATH_REQUEST_TAGS,
+                self.path_request_tags.capacity(),
             ),
             CollectionCount::bounded(
                 "known_identities",
@@ -1960,7 +1935,6 @@ mod tests {
         assert_eq!(cap("packet_cache_prev"), Some(5));
         assert_eq!(cap("known_identities"), Some(7));
         assert_eq!(cap("path_request_tags"), Some(MAX_PATH_REQUEST_TAGS));
-        assert_eq!(cap("path_request_tag_set"), Some(MAX_PATH_REQUEST_TAGS));
         assert_eq!(cap("path_table"), Some(TableCaps::desktop().path_cap));
         assert_eq!(
             cap("announce_cache"),
@@ -2271,6 +2245,25 @@ mod tests {
         let tag = [0x42u8; 32];
         assert!(!s.check_path_request_tag(&tag)); // first time: not duplicate
         assert!(s.check_path_request_tag(&tag)); // second time: duplicate
+    }
+
+    /// The oldest tag makes room for a new one, however lately it was seen.
+    #[test]
+    fn a_path_request_tag_seen_again_keeps_its_place() {
+        let mut s = MemoryStorage::with_defaults();
+        let tag = |n: usize| {
+            let mut tag = [0; 32];
+            tag[..8].copy_from_slice(&n.to_le_bytes());
+            tag
+        };
+        for n in 0..MAX_PATH_REQUEST_TAGS {
+            assert!(!s.check_path_request_tag(&tag(n)));
+        }
+        assert!(s.check_path_request_tag(&tag(0)));
+        assert!(!s.check_path_request_tag(&tag(MAX_PATH_REQUEST_TAGS)));
+        assert_eq!(s.path_request_tag_count(), MAX_PATH_REQUEST_TAGS);
+        assert!(s.check_path_request_tag(&tag(1)));
+        assert!(!s.check_path_request_tag(&tag(0)), "the oldest one went");
     }
 
     #[test]

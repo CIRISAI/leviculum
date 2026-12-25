@@ -14,7 +14,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use leviculum_core::constants::{RANDOM_HASHBYTES, RATCHET_SIZE};
+use leviculum_core::constants::{MAX_PATH_REQUEST_TAGS, RANDOM_HASHBYTES, RATCHET_SIZE};
 use leviculum_core::memory_storage::{MemoryStorage, TableCaps};
 use leviculum_core::storage_types::{
     AnnounceEntry, AnnounceRateEntry, LinkEntry, PacketReceipt, PathEntry, PathState, ReverseEntry,
@@ -118,6 +118,11 @@ fn a_table_entry_costs_what_table_caps_documents() {
     });
     check("path_requests", caps.path_cap, |s, k| {
         s.set_path_request_time(k, 0)
+    });
+    check("path_request_tags", MAX_PATH_REQUEST_TAGS, |s, k| {
+        let mut tag = [0; 32];
+        tag[..16].copy_from_slice(&k);
+        s.check_path_request_tag(&tag);
     });
     check("discovery_path_requests", caps.path_cap, |s, k| {
         s.set_discovery_path_request(k, 0, 0)
