@@ -2465,12 +2465,76 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.pending.remove(link_id);
         self.direct_links.showing.remove(link_id);
         if let Some(index) = self.direct_links.interface_of_link(link_id) {
-            self.direct_links.attached.remove(&index);
-            self.direct_links
-                .jobs
-                .push_back(DirectLinkJob::CloseInterface {
-                    interface_index: index,
-                });
+            let left = self.direct_links.attached.remove(&index);
+            // +ciris (CIRISEdge#1214): another link to the peer may run over
+            // this path, one that was dialled after the punch. It has the path
+            // from now on. Closed with the link that had been punched, it took
+            // the other with it, and neither end was told: where both had
+            // dialled at once and the punched link was the one too many, the
+            // link that was kept was dead.
+            let heir = self.links_on(index).into_iter().find(|id| id != link_id);
+            match (left, heir) {
+                (Some(attachment), Some(heir)) => {
+                    crate::tracing::info!(
+                        link = %HexShort(heir.as_bytes()),
+                        interface = index,
+                        "direct link: the link that was punched is closed; another keeps the path"
+                    );
+                    self.direct_links.attached.insert(
+                        index,
+                        Attachment {
+                            link_id: heir,
+                            previous: None,
+                            ..attachment
+                        },
+                    );
+                }
+                _ => self
+                    .direct_links
+                    .jobs
+                    .push_back(DirectLinkJob::CloseInterface {
+                        interface_index: index,
+                    }),
+            }
+        }
+    }
+
+    /// The own links attached to interface `index`, lowest id first.
+    fn links_on(&self, index: usize) -> Vec<LinkId> {
+        let mut on: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, link)| link.attached_interface() == Some(index))
+            .map(|(id, _)| *id)
+            .collect();
+        on.sort_unstable();
+        on
+    }
+
+    /// +ciris (CIRISEdge#1214): the direct path `index` is given up. Links that
+    /// were dialled over it have no other way: each is closed, and the peer is
+    /// told while the path still carries (`open`).
+    fn close_links_dialled_over(&mut self, index: usize, open: bool) {
+        for link_id in self.links_on(index) {
+            let notice = self.links.get_mut(&link_id).and_then(|link| {
+                let notice = link.build_close_packet(&mut self.rng).ok();
+                link.close();
+                notice.filter(|_| open)
+            });
+            if let Some(notice) = notice {
+                self.route_link_packet(&link_id, &notice);
+            }
+            let Some(link) = self.links.get(&link_id) else {
+                continue;
+            };
+            let (is_initiator, destination) = (link.is_initiator(), *link.destination_hash());
+            self.remove_link(&link_id);
+            self.emit_link_closed(
+                link_id,
+                crate::link::LinkCloseReason::InterfaceRemoved,
+                is_initiator,
+                destination,
+            );
         }
     }
 
@@ -2599,6 +2663,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 );
                 // +ciris: the side that proposed tries for a path again.
                 self.schedule_direct_link_retry(attachment.link_id, now_ms);
+                self.close_links_dialled_over(index, retire);
             }
             None => {
                 // The link goes, so its direct interface must too: the
@@ -2619,6 +2684,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     is_initiator,
                     destination,
                 );
+                self.close_links_dialled_over(index, retire);
             }
         }
     }

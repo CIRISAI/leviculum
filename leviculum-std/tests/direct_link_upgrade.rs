@@ -266,6 +266,115 @@ async fn a_relayed_link_upgrades_and_outlives_its_relay() {
     upgrade_and_drop_relay(t, a, b, link_id, handle, hash).await;
 }
 
+/// A second link from B to A, dialled once the path is punched, so it is born
+/// on it: its handle at B, and its id.
+async fn born_on_the_path(
+    a: &mut TestNode,
+    b: &TestNode,
+) -> (leviculum_std::driver::LinkHandle, leviculum_core::LinkId) {
+    let identity = Identity::generate(&mut rand_core::OsRng);
+    let signing_key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
+    let mut derived = Destination::new(
+        Some(identity),
+        Direction::In,
+        DestinationType::Single,
+        "directlink",
+        &["second"],
+    )
+    .expect("destination");
+    derived.set_accepts_links(true);
+    let hash = *derived.hash();
+    a.node.register_destination(derived);
+    let born = b.node.connect(&hash, &signing_key).await.expect("connect");
+    let id = *born.link_id();
+    b.node.await_link_established(&id).await.expect("born link");
+    assert!(
+        next_event(
+            &mut a.rx,
+            Duration::from_secs(8),
+            |ev| matches!(ev, NodeEvent::LinkEstablished { link_id, .. } if *link_id == id)
+        )
+        .await
+        .is_some(),
+        "A's end of the second link"
+    );
+    (born, id)
+}
+
+/// CIRISEdge#1214: of two links to one peer the one that was punched is closed,
+/// as the one too many. The other runs over the same path, and goes on. The
+/// path went with the punched link, and the other was dead with no word to
+/// either end, for five seconds and more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_over_the_path_outlives_the_link_that_was_punched() {
+    // Closed at the end that dialled, and at the other.
+    for by_b in [true, false] {
+        let (t, mut a, mut b, link_id, _handle, hash) =
+            linked_through_relay(accepter(), None).await;
+        upgrade(&mut a, &mut b, &link_id, &hash).await;
+        let (born, born_id) = born_on_the_path(&mut a, &b).await;
+        let end = if by_b { &b } else { &a };
+        end.node.close_link(&link_id).await.expect("close");
+        // Longer than a closed path goes on sending.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        born.send(b"still here").await.expect("send");
+        assert!(
+            next_event(&mut a.rx, Duration::from_secs(5), received(b"still here"))
+                .await
+                .is_some(),
+            "closed by b: {by_b}"
+        );
+        // And it goes when it is closed itself, at both ends.
+        b.node.close_link(&born_id).await.expect("close");
+        let gone = next_event(
+            &mut a.rx,
+            Duration::from_secs(2),
+            |ev| matches!(ev, NodeEvent::LinkClosed { link_id, .. } if *link_id == born_id),
+        )
+        .await;
+        assert!(gone.is_some());
+        assert!(b.node.direct_link_interface(&born_id).is_none());
+        t.expect("the relay is ours")
+            .node
+            .stop()
+            .await
+            .expect("stop relay");
+    }
+}
+
+/// CIRISEdge#1214: a direct path that is given up ends the links that were
+/// dialled over it, at both ends and at once: they have no other way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_given_up_closes_the_links_dialled_over_it() {
+    let (t, mut a, mut b, link_id, handle, hash) = linked_through_relay(accepter(), None).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+    let (_born, born_id) = born_on_the_path(&mut a, &b).await;
+    b.node.retire_direct_link(&link_id).await.expect("retire");
+    for side in [&mut b, &mut a] {
+        let gone = next_event(
+            &mut side.rx,
+            Duration::from_secs(2),
+            |ev| matches!(ev, NodeEvent::LinkClosed { link_id, .. } if *link_id == born_id),
+        )
+        .await;
+        assert!(gone.is_some(), "told of the second link's end");
+    }
+    // The punched one is back on the relay and carries.
+    handle.send(b"relayed again").await.expect("send");
+    assert!(next_event(
+        &mut a.rx,
+        Duration::from_secs(8),
+        received(b"relayed again")
+    )
+    .await
+    .is_some());
+    t.expect("the relay is ours")
+        .node
+        .stop()
+        .await
+        .expect("stop relay");
+}
+
 /// CIRISEdge#1030: a link closed on its punched path is closed at the far end
 /// too, within a moment and as closed by the peer. The notice was queued on the
 /// interface that ended in the same instant, and never left; the far end sent

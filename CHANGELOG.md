@@ -19,6 +19,11 @@ git tag, not the version string. -->
   in the same moment: the notice never left. The interface now sends what is
   queued for half a second more, and a copy of the notice goes over the relay
   the link came from.
+- **A link dialled over a direct path is not left dead when the path's first link
+  ends** (CIRISEdge#1214). The path was closed with the link that had been punched,
+  and another link to the same peer over it hung on nothing, at both ends and
+  without a word. The other link keeps the path now. Where the path itself is
+  given up, the links dialled over it are closed at once, and the peer is told.
 - **Clients of one server no longer come back to it in the same instant.** The
   jitter on a reconnect was drawn from the interface name and the attempt, and
   every client names that interface alike, so all of them drew the same offset.
