@@ -15,7 +15,8 @@
 //! interface) runs exactly as it would across two NATs that allow a punch.
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use leviculum_core::direct_link::wire::REJECT_POLICY;
@@ -25,6 +26,7 @@ use leviculum_core::{Destination, DestinationType, Direction, Identity};
 use leviculum_std::direct_link::DirectLinkSettings;
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
+use tokio::net::UdpSocket;
 
 /// Port band of its own, clear of the other suites.
 static PORT_COUNTER: AtomicU16 = AtomicU16::new(60600);
@@ -1040,61 +1042,117 @@ fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// +ciris (leviculum#107): a facilitator that puts each prober behind a
-/// path dropping every datagram over `path_mtu` bytes. It answers a probe
+/// +ciris: the path between two punched ends. Its facilitators answer a probe
 /// with a proxy socket's address in place of the prober's own, so the peers
-/// punch, probe and carry the link through the proxies: what reaches proxy
-/// X from peer Y leaves Y's proxy for X's owner, as a NAT pair would carry
-/// it, unless it is too large for the path. Returns the facilitator's port.
-async fn narrow_path_facilitator(path_mtu: usize) -> u16 {
-    use leviculum_core::direct_link::wire;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use tokio::net::UdpSocket;
+/// punch, probe and carry the link through the proxies: what reaches proxy X
+/// from peer Y leaves Y's proxy for X's owner, as a NAT pair would carry it.
+/// What else becomes of it a test changes while the path runs.
+#[derive(Clone)]
+struct Path {
+    /// Datagrams over this many bytes are dropped (leviculum#107).
+    mtu: Arc<AtomicUsize>,
+    /// Everything takes this long, one way.
+    delay_ms: Arc<AtomicU64>,
+    holes: Arc<Mutex<Vec<Hole>>>,
+}
 
-    type Owners = Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>>;
-    async fn carry(proxy: Arc<UdpSocket>, owner: SocketAddr, owners: Owners, path_mtu: usize) {
+/// One end's socket, as the path knows it.
+#[derive(Clone)]
+struct Hole {
+    end: &'static str,
+    owner: SocketAddr,
+    proxy: Arc<UdpSocket>,
+    /// What this end sends is lost.
+    mute: Arc<AtomicBool>,
+}
+
+impl Path {
+    fn new() -> Self {
+        Path {
+            mtu: Arc::new(AtomicUsize::new(usize::MAX)),
+            delay_ms: Arc::default(),
+            holes: Arc::default(),
+        }
+    }
+
+    fn hole(&self, owner: SocketAddr) -> Option<Hole> {
+        let holes = self.holes.lock().unwrap();
+        holes.iter().rev().find(|h| h.owner == owner).cloned()
+    }
+
+    async fn carry(self, to: Hole) {
         let mut buf = vec![0u8; 65_535];
-        while let Ok((len, from)) = proxy.recv_from(&mut buf).await {
-            if len > path_mtu {
-                continue; // the path drops it
+        while let Ok((len, from)) = to.proxy.recv_from(&mut buf).await {
+            let Some(via) = self.hole(from) else {
+                continue;
+            };
+            if len > self.mtu.load(Ordering::Relaxed) || via.mute.load(Ordering::Relaxed) {
+                continue;
             }
-            let via = owners.lock().unwrap().get(&from).cloned();
-            if let Some(via) = via {
-                let _ = via.send_to(&buf[..len], owner).await;
+            let delay = Duration::from_millis(self.delay_ms.load(Ordering::Relaxed));
+            if delay.is_zero() {
+                let _ = via.proxy.send_to(&buf[..len], to.owner).await;
+            } else {
+                let (datagram, owner) = (buf[..len].to_vec(), to.owner);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = via.proxy.send_to(&datagram, owner).await;
+                });
             }
         }
     }
 
-    let facilitator = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let port = facilitator.local_addr().unwrap().port();
-    let owners: Owners = Arc::default();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 576];
-        while let Ok((len, src)) = facilitator.recv_from(&mut buf).await {
-            let Some(nonce) = wire::parse_rnsp_request(&buf[..len]) else {
-                continue;
-            };
-            let known = owners.lock().unwrap().get(&src).cloned();
-            let proxy = match known {
-                Some(proxy) => proxy,
-                None => {
-                    let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-                    owners.lock().unwrap().insert(src, Arc::clone(&proxy));
-                    tokio::spawn(carry(
-                        Arc::clone(&proxy),
-                        src,
-                        Arc::clone(&owners),
-                        path_mtu,
-                    ));
-                    proxy
-                }
-            };
-            let answer = wire::rnsp_response(&nonce, &proxy.local_addr().unwrap());
-            let _ = facilitator.send_to(&answer, src).await;
+    /// The port of a facilitator that puts whoever asks it on the path as
+    /// `end`.
+    async fn facilitator(&self, end: &'static str) -> u16 {
+        use leviculum_core::direct_link::wire;
+        let facilitator = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = facilitator.local_addr().unwrap().port();
+        let path = self.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 576];
+            while let Ok((len, owner)) = facilitator.recv_from(&mut buf).await {
+                let Some(nonce) = wire::parse_rnsp_request(&buf[..len]) else {
+                    continue;
+                };
+                let known = path.hole(owner);
+                let hole = match known.filter(|h| !h.mute.load(Ordering::Relaxed)) {
+                    Some(hole) => hole,
+                    None => {
+                        let hole = Hole {
+                            end,
+                            owner,
+                            proxy: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                            mute: Arc::default(),
+                        };
+                        path.holes.lock().unwrap().push(hole.clone());
+                        tokio::spawn(path.clone().carry(hole.clone()));
+                        hole
+                    }
+                };
+                let answer = wire::rnsp_response(&nonce, &hole.proxy.local_addr().unwrap());
+                let _ = facilitator.send_to(&answer, owner).await;
+            }
+        });
+        port
+    }
+
+    /// What `end` sends over the path it has now is lost from now on. The
+    /// next punch, from another socket, makes another path.
+    fn cut(&self, end: &str) {
+        let holes = self.holes.lock().unwrap();
+        for hole in holes.iter().filter(|h| h.end == end) {
+            hole.mute.store(true, Ordering::Relaxed);
         }
-    });
-    port
+    }
+}
+
+/// +ciris (leviculum#107): a facilitator of a [`Path`] that drops every
+/// datagram over `path_mtu` bytes. Returns its port.
+async fn narrow_path_facilitator(path_mtu: usize) -> u16 {
+    let path = Path::new();
+    path.mtu.store(path_mtu, Ordering::Relaxed);
+    path.facilitator("either").await
 }
 
 /// Whether this host has a global IPv6 address. Each end then offers it as
@@ -1343,4 +1401,150 @@ async fn a_host_probes_its_nat_type_on_demand() {
     // Nothing to probe: no facilitator, no server, no peer.
     let none = start(ReticulumNodeBuilder::new()).await;
     assert!(none.node.probe_nat().await.is_err());
+}
+
+/// Everything `rx` brings from here on.
+fn listen(mut rx: EventReceiver) -> Arc<Mutex<Vec<NodeEvent>>> {
+    let events: Arc<Mutex<Vec<NodeEvent>>> = Arc::default();
+    let heard = Arc::clone(&events);
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            heard.lock().unwrap().push(event);
+        }
+    });
+    events
+}
+
+/// Until `done`, or `window` is over: whether it was done.
+async fn until(window: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + window;
+    while !done() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// +ciris (leviculum#122): the path a link was moved onto stops carrying what
+/// `mute` ends send, while both ends are talking. Both come back to the
+/// relay, everything said is heard there, once and in order, and the next
+/// upgrade works.
+async fn a_link_outlives_the_path(mute: &[&str], delay_ms: u64) {
+    let tcp_port = next_port();
+    let _t = transport_node(tcp_port, next_port()).await;
+    let path = Path::new();
+    path.delay_ms.store(delay_ms, Ordering::Relaxed);
+    let mut settings = accepter();
+    settings.facilitator = Some(format!("127.0.0.1:{}", path.facilitator("a").await));
+    let for_b = path.facilitator("b").await;
+    let (_, mut a, mut b, link_id, handle, hash) =
+        linked_through_relay(settings, Some((tcp_port, for_b))).await;
+    let proposed = tokio::time::Instant::now();
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+
+    let case = format!("{mute:?} mute, {delay_ms} ms");
+    let ends = [
+        (listen(a.rx), a.node.link_handle(&link_id)),
+        (listen(b.rx), handle),
+    ];
+    let events = ends.each_ref().map(|(events, _)| Arc::clone(events));
+    let count = |end: usize, wanted: fn(&NodeEvent) -> bool| {
+        let events = events[end].lock().unwrap();
+        events.iter().filter(|ev| wanted(ev)).count()
+    };
+    let lost = |ev: &NodeEvent| matches!(ev, NodeEvent::DirectLinkLost { .. });
+    let up = |ev: &NodeEvent| matches!(ev, NodeEvent::DirectLinkEstablished { .. });
+
+    // Both ends talk, before, during and after.
+    let stop = Arc::new(AtomicBool::new(false));
+    let talk = ends.map(|(_, handle)| {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut said = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                handle.send(&said.to_be_bytes()).await?;
+                said += 1;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Ok::<u32, leviculum_std::Error>(said)
+        })
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for end in mute {
+        path.cut(end);
+    }
+    let back = until(Duration::from_secs(25), || {
+        count(0, lost) > 0 && count(1, lost) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.store(true, Ordering::Relaxed);
+    let [by_a, by_b] = talk;
+    let said = [
+        by_a.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{case}: A's link: {e}")),
+        by_b.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{case}: B's link: {e}")),
+    ];
+    assert!(back, "{case}: both ends leave the dead path");
+    assert_eq!(a.node.direct_link_interface(&link_id), None, "{case}");
+    assert_eq!(b.node.direct_link_interface(&link_id), None, "{case}");
+    let heard = |end: usize| -> Vec<u32> {
+        let events = events[end].lock().unwrap();
+        let messages = events.iter().filter_map(|ev| match ev {
+            NodeEvent::MessageReceived { data, .. } => data.as_slice().try_into().ok(),
+            _ => None,
+        });
+        messages.map(u32::from_be_bytes).collect()
+    };
+    let all = [(0..said[1]).collect::<Vec<u32>>(), (0..said[0]).collect()];
+    until(Duration::from_secs(15), || {
+        heard(0).len() >= all[0].len() && heard(1).len() >= all[1].len()
+    })
+    .await;
+    assert_eq!(heard(0), all[0], "{case}: what B said");
+    assert_eq!(heard(1), all[1], "{case}: what A said");
+
+    // The next upgrade, once the first one's cooldown is over.
+    tokio::time::sleep_until(proposed + Duration::from_secs(61)).await;
+    b.node
+        .propose_direct_link(&link_id)
+        .await
+        .unwrap_or_else(|e| panic!("{case}: the next proposal: {e}"));
+    let again = until(Duration::from_secs(20), || {
+        count(0, up) > 0 && count(1, up) > 0
+    })
+    .await;
+    assert!(again, "{case}: the next upgrade");
+    b.node
+        .link_handle(&link_id)
+        .send(b"over the new path")
+        .await
+        .unwrap();
+    let new = |ev: &NodeEvent| matches!(ev, NodeEvent::MessageReceived { data, .. } if data == b"over the new path");
+    assert!(
+        until(Duration::from_secs(5), || count(0, new) > 0).await,
+        "{case}"
+    );
+    let closed = |ev: &NodeEvent| matches!(ev, NodeEvent::LinkClosed { .. });
+    assert_eq!((count(0, closed), count(1, closed)), (0, 0), "{case}");
+}
+
+/// +ciris (leviculum#122): see [`a_link_outlives_the_path`]. At once, since
+/// each waits out the minute between two proposals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_outlives_its_direct_path_and_takes_the_next_one() {
+    if has_global_ipv6() {
+        eprintln!("skipped: a global IPv6 host candidate would bypass the path");
+        return;
+    }
+    tokio::join!(
+        a_link_outlives_the_path(&["a", "b"], 0),
+        a_link_outlives_the_path(&["a"], 0),
+        a_link_outlives_the_path(&["b"], 100),
+    );
 }

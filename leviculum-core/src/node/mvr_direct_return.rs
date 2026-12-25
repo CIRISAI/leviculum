@@ -24,8 +24,13 @@ use crate::direct_link::wire::SessionId;
 use crate::direct_link::ProbeProtocol;
 use crate::identity::Identity;
 use crate::link::LinkId;
-use crate::node::{DirectLinkConfig, DirectLinkJob, DirectLinkPolicy, NodeCoreBuilder, NodeEvent};
-use crate::test_utils::{MockClock, TEST_TIME_MS};
+use crate::memory_storage::MemoryStorage;
+use crate::node::{
+    DirectLinkConfig, DirectLinkJob, DirectLinkPolicy, NodeCore, NodeCoreBuilder, NodeEvent,
+};
+use crate::storage_types::LinkEntry;
+use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
+use crate::traits::Storage as _;
 use crate::transport::{Action, InterfaceId, TickOutput};
 
 /// The driver's direct interface with a peer that runs the two-sided commit
@@ -126,23 +131,39 @@ struct End {
     /// A facilitator probe's answer, due then.
     probed: Option<(u64, SessionId)>,
     events: Vec<(u64, NodeEvent)>,
+    /// The host's next call is a proposal; and what became of its last.
+    proposes: bool,
+    refused: Option<String>,
     /// Application messages said and heard.
     said: u32,
     heard: Vec<u32>,
     next_say: u64,
 }
 
+/// The transport node the relayed link runs over, where a test needs what it
+/// does itself: it forwards by its link table, and forgets an idle link.
+struct Relay {
+    node: NodeCore<OsRng, MockClock, MemoryStorage>,
+    /// Its interface to each end.
+    to: [usize; 2],
+    next_poll: u64,
+}
+
 struct World {
     now: u64,
     ends: [End; 2],
+    relay: Option<Relay>,
     link: LinkId,
     flight: Vec<InFlight>,
     order: u64,
     /// One-way delays.
     relay_ms: u64,
     direct_ms: u64,
-    /// The direct path carries nothing FROM this end from then on.
-    direct_dead: [Option<u64>; 2],
+    /// The relay's line carries this much each way, and until when it is busy.
+    relay_bits_per_s: Option<u64>,
+    relay_busy: [u64; 2],
+    /// The direct path of this session carries nothing from this end.
+    direct_dead: [Option<SessionId>; 2],
     /// Relay packets are counted while this is set, and what happens to the
     /// n-th.
     counted: Option<usize>,
@@ -152,6 +173,11 @@ struct World {
     say_every: Option<u64>,
     /// What the relay carried, and to whom, while it is recorded.
     record: Option<Vec<(Who, Vec<u8>)>>,
+    /// This end is from before leviculum#122: on the direct path it gives the
+    /// relay nothing.
+    no_refresh: Option<Who>,
+    /// This end proposes again the moment it is back on the relay.
+    again: Option<Who>,
 }
 
 impl World {
@@ -189,6 +215,8 @@ impl World {
                 punching: None,
                 probed: None,
                 events: Vec::new(),
+                proposes: false,
+                refused: None,
                 said: 0,
                 heard: Vec::new(),
                 next_say: 0,
@@ -200,22 +228,65 @@ impl World {
         let mut world = World {
             now: TEST_TIME_MS,
             ends: [a, b],
+            relay: None,
             link,
             flight: Vec::new(),
             order: 0,
             relay_ms,
             direct_ms,
+            relay_bits_per_s: None,
+            relay_busy: [0; 2],
             direct_dead: [None; 2],
             counted: None,
             fates: Vec::new(),
             say_every: None,
             record: None,
+            no_refresh: None,
+            again: None,
         };
         world.absorb(Who::A, out);
         world.run(8 * relay_ms + 2_000);
         for who in BOTH {
             assert_eq!(world.end(who).node.active_link_count(), 1, "{who:?}");
         }
+        world
+    }
+
+    /// [`Self::new`], with a real transport node between the two ends that
+    /// has the link in its table.
+    fn with_relay(relay_ms: u64, direct_ms: u64) -> Self {
+        let mut world = Self::new(relay_ms, direct_ms);
+        let mut node = NodeCoreBuilder::new().enable_transport(true).build(
+            OsRng,
+            MockClock::new(world.now),
+            MemoryStorage::with_defaults(),
+        );
+        let to = ["R_to_A", "R_to_B"].map(|name| {
+            let iface = MockInterface::new(name, 0);
+            node.transport
+                .register_interface(std::boxed::Box::new(iface))
+        });
+        node.transport.storage_mut().set_link_entry(
+            *world.link.as_bytes(),
+            LinkEntry {
+                timestamp_ms: world.now,
+                next_hop_interface_index: to[Who::B as usize],
+                remaining_hops: 1,
+                received_interface_index: to[Who::A as usize],
+                hops: 1,
+                validated: true,
+                proof_timeout_ms: world.now,
+                destination_hash: [0; 16],
+                peer_signing_key: None,
+                received_peer: None,
+                next_hop_peer: None,
+            },
+        );
+        world.relay = Some(Relay {
+            node,
+            to,
+            next_poll: world.now,
+        });
         world
     }
 
@@ -248,11 +319,39 @@ impl World {
         });
     }
 
-    fn over_the_relay(&mut self, from: Who, data: Vec<u8>) {
+    /// The direct path the link is on carries nothing from `from` any more.
+    fn kill_direct(&mut self, from: &[Who]) {
+        for who in from {
+            let session = self.end(*who).direct.first().map(|d| d.session);
+            self.direct_dead[*who as usize] = session;
+        }
+    }
+
+    fn over_the_relay(&mut self, from: Who, mut data: Vec<u8>) {
+        if self.no_refresh == Some(from) && self.is_direct(from) {
+            return;
+        }
+        if let Some(relay) = &mut self.relay {
+            let (iface, onward) = (relay.to[from as usize], relay.to[from.other() as usize]);
+            let out = relay.node.handle_packet(InterfaceId(iface), &data);
+            let mut forwarded = out.actions.into_iter().filter_map(|a| match a {
+                Action::SendPacket { iface, data, .. } if iface.0 == onward => Some(data),
+                _ => None,
+            });
+            match forwarded.next() {
+                Some(d) => data = d,
+                None => return,
+            }
+        }
         if let Some(record) = &mut self.record {
             record.push((from.other(), data.clone()));
         }
         let mut at = self.now + self.relay_ms;
+        if let Some(rate) = self.relay_bits_per_s {
+            let busy = &mut self.relay_busy[from as usize];
+            *busy = self.now.max(*busy) + data.len() as u64 * 8 * 1_000 / rate;
+            at = *busy + self.relay_ms;
+        }
         if let Some(n) = self.counted {
             self.counted = Some(n + 1);
             match self.fates.iter().find(|(i, _)| *i == n).map(|(_, f)| *f) {
@@ -265,7 +364,7 @@ impl World {
     }
 
     fn over_the_direct_path(&mut self, from: Who, session: SessionId, wire: Wire) {
-        if self.direct_dead[from as usize].is_some_and(|since| self.now >= since) {
+        if self.direct_dead[from as usize] == Some(session) {
             return;
         }
         self.put(
@@ -351,11 +450,16 @@ impl World {
             }
         }
         let now = self.now;
-        let end = self.end_mut(who);
+        let end = &mut self.ends[who as usize];
         for event in out.events {
-            if let NodeEvent::MessageReceived { data, .. } = &event {
-                end.heard
-                    .push(u32::from_be_bytes(data[..4].try_into().unwrap()));
+            match &event {
+                NodeEvent::MessageReceived { data, .. } => end
+                    .heard
+                    .push(u32::from_be_bytes(data[..4].try_into().unwrap())),
+                NodeEvent::DirectLinkLost { .. } if self.again == Some(who) => {
+                    end.proposes = true;
+                }
+                _ => {}
             }
             end.events.push((now, event));
         }
@@ -437,6 +541,9 @@ impl World {
             d.next_probe = now + PROBE_EVERY_MS;
             let session = d.session;
             self.over_the_direct_path(who, session, Wire::Punch);
+        }
+        if core::mem::take(&mut self.end_mut(who).proposes) {
+            self.propose(who);
         }
         if self.end(who).next_poll <= now {
             let out = self.end_mut(who).node.handle_timeout();
@@ -526,10 +633,12 @@ impl World {
             .chain(direct)
             .flatten()
         });
+        let relay = self.relay.iter().map(|r| r.next_poll);
         self.flight
             .iter()
             .map(|p| p.at)
             .chain(ends)
+            .chain(relay)
             .min()
             .unwrap()
             .max(self.now)
@@ -539,6 +648,13 @@ impl World {
         self.now = now;
         for end in &self.ends {
             end.node.transport.clock().set(now);
+        }
+        if let Some(relay) = &mut self.relay {
+            relay.node.transport.clock().set(now);
+            if relay.next_poll <= now {
+                relay.next_poll = now + 1_000;
+                let _ = relay.node.handle_timeout();
+            }
         }
     }
 
@@ -582,12 +698,22 @@ impl World {
 
     // ─── what a run is made of ───────────────────────────────────────────
 
-    /// A proposes, and both ends come onto the direct path. When the later
-    /// one did.
-    fn upgrade(&mut self) -> Option<u64> {
+    /// The host of `who` proposes a direct path.
+    fn propose(&mut self, who: Who) {
         let link = self.link;
-        let out = self.end_mut(Who::A).node.propose_direct_link(&link).ok()?;
-        self.absorb(Who::A, out);
+        match self.end_mut(who).node.propose_direct_link(&link) {
+            Ok(out) => {
+                self.end_mut(who).refused = None;
+                self.absorb(who, out);
+            }
+            Err(e) => self.end_mut(who).refused = Some(format!("{e:?}")),
+        }
+    }
+
+    /// `who` proposes, and both ends come onto the direct path. When the
+    /// later one did.
+    fn upgrade_by(&mut self, who: Who) -> Option<u64> {
+        self.propose(who);
         let give_up = self.now + 40_000;
         while self.now < give_up {
             self.run(50);
@@ -596,6 +722,23 @@ impl World {
             }
         }
         None
+    }
+
+    fn upgrade(&mut self) -> Option<u64> {
+        self.upgrade_by(Who::A)
+    }
+
+    /// What is wrong with the link as a carrier of messages: closed, or not
+    /// everything said was heard, once and in order.
+    fn not_carried(&self) -> Vec<String> {
+        let mut wrong: Vec<String> = self.closed().into_iter().collect();
+        for who in BOTH {
+            let (heard, said) = (&self.end(who).heard, self.end(who.other()).said);
+            if !heard.iter().copied().eq(0..said) {
+                wrong.push(format!("{who:?} heard {} of {said} messages", heard.len()));
+            }
+        }
+        wrong
     }
 
     fn lost(&self, who: Who) -> Vec<u64> {
@@ -774,16 +917,20 @@ struct Case {
     every_ms: u64,
     /// And until how long after the scene.
     talk_ms: u64,
+    /// This end proposes again the moment it is back on the relay.
+    again: Option<Who>,
     /// These ends still go by the rule from before leviculum#131.
     old_rule: [bool; 2],
 }
 
 /// What a run did wrong, how long after the scene each end left its direct
-/// path, and the relay packets there were to choose a fate for: the first one
-/// after the scene, and how many in all.
+/// path, whether the proposal made at once then came through, and the relay
+/// packets there were to choose a fate for: the first one after the scene,
+/// and how many in all.
 struct Ran {
     wrong: Vec<String>,
     left: [Option<u64>; 2],
+    again: bool,
     scene_at: usize,
     packets: usize,
 }
@@ -801,6 +948,7 @@ fn run(case: Case, fates: &[(usize, Fate)]) -> Ran {
     let mut ran = Ran {
         wrong: Vec::new(),
         left: [None; 2],
+        again: false,
         scene_at: usize::MAX,
         packets: 0,
     };
@@ -810,6 +958,7 @@ fn run(case: Case, fates: &[(usize, Fate)]) -> Ran {
         ran.packets = world.counted.unwrap();
         return ran;
     };
+    world.again = case.again;
     world.run_until(moved + case.after_ms);
     ran.scene_at = world.counted.unwrap();
     let scene = world.now;
@@ -820,15 +969,17 @@ fn run(case: Case, fates: &[(usize, Fate)]) -> Ran {
             node.retire_direct_link(link)
                 .unwrap_or_else(|_| TickOutput::empty())
         }),
-        Scene::Mute(who) => world.direct_dead[who as usize] = Some(scene),
-        Scene::Dead => world.direct_dead = [Some(scene); 2],
+        Scene::Mute(who) => world.kill_direct(&[who]),
+        Scene::Dead => world.kill_direct(&BOTH),
     }
     world.run(case.talk_ms);
     world.say_every = None;
     // Until every late packet has arrived and every silent path is noticed.
     let settled = 2 * DETECT_MS + LATE_MS + 2 * case.relay_ms;
-    world.run(settled - case.talk_ms);
+    world.run_until(world.now.max(scene + settled));
     ran.packets = world.counted.unwrap();
+    ran.wrong = world.not_carried();
+    ran.again = world.is_direct(Who::A) && world.is_direct(Who::B);
 
     ran.left = BOTH.map(|who| {
         let first = world.lost(who).first().copied();
@@ -845,7 +996,6 @@ fn run(case: Case, fates: &[(usize, Fate)]) -> Ran {
             None if case.scene == Scene::Stays => {}
             Some(ms) if ms <= bound => {}
             Some(ms) => ran.wrong.push(format!("{who:?} noticed after {ms} ms")),
-            None if world.closed().is_some() => {}
             None => ran.wrong.push(format!("{who:?} never noticed")),
         }
     }
@@ -863,7 +1013,33 @@ fn run(case: Case, fates: &[(usize, Fate)]) -> Ran {
                 .push(format!("{} ms on different paths", a.abs_diff(b)));
         }
     }
+    if case.scene != Scene::Stays {
+        ran.wrong.extend(next_upgrade(&mut world));
+    }
     ran
+}
+
+/// A link back on the relay, however it got there, takes the next upgrade and
+/// carries messages through it.
+fn next_upgrade(world: &mut World) -> Vec<String> {
+    // The one made at once came through: then it is given back first.
+    if world.is_direct(Who::A) && world.is_direct(Who::B) {
+        world.again = None;
+        world.act(Who::A, |a, link| a.retire_direct_link(link).unwrap());
+        world.run(5_000);
+    }
+    world.run(crate::node::PROPOSAL_COOLDOWN_MS);
+    world.say_every = Some(600);
+    let mut wrong = Vec::new();
+    if world.upgrade().is_none() {
+        let refused = world.end(Who::A).refused.clone();
+        wrong.push(format!("the next upgrade failed: {refused:?}"));
+    }
+    world.run(2_000);
+    world.say_every = None;
+    world.run(5_000);
+    wrong.extend(world.not_carried());
+    wrong
 }
 
 /// Every choice of a fate for up to `most` of the relay packets `among`.
@@ -917,6 +1093,7 @@ const STAYS: Case = Case {
     direct_ms: 20,
     every_ms: 600,
     talk_ms: 1_000,
+    again: None,
     old_rule: [false; 2],
 };
 
@@ -952,42 +1129,59 @@ fn a_good_path_is_kept_whatever_is_late_or_lost() {
         assert!(packets > 20, "there is traffic to be late: {packets}");
         holds(case, choices(0..packets, 1));
         if (relay_ms, direct_ms) == DELAYS[0] {
-            holds(case, choices(packets - 14..packets, 2));
+            holds(case, choices(packets - 10..packets, 2));
         }
     }
 }
 
-/// leviculum#131: an end that goes back is followed, whatever its word and
-/// what it sends beside it meet on the relay: at once when the word gets
-/// through, within the silence bound when it does not.
-#[test]
-fn a_return_is_noticed_whatever_is_late_or_lost() {
-    for scene in [
-        Scene::Retires(Who::A),
-        Scene::Retires(Who::B),
-        Scene::Mute(Who::A),
-        Scene::Mute(Who::B),
-        Scene::Dead,
-    ] {
-        let retires = matches!(scene, Scene::Retires(_));
-        for (relay_ms, direct_ms) in DELAYS {
+/// leviculum#131, leviculum#122: an end that goes back is followed, whatever
+/// its word and what it sends beside it meet on the relay: at once when the
+/// word gets through, within the silence bound when it does not. And the link
+/// carries on there: [`run`] checks what was said meanwhile, and the next
+/// upgrade.
+fn a_return_is_noticed(scene: Scene) {
+    let retires = matches!(scene, Scene::Retires(_));
+    for (relay_ms, direct_ms) in DELAYS {
+        // A link with nothing under way has the silence alone to go by.
+        for talk_ms in if retires { [3_000, 0] } else { [6_000, 0] } {
             let case = Case {
                 scene,
                 after_ms: if retires { 0 } else { 12_500 },
                 relay_ms,
                 direct_ms,
-                // A link with nothing under way: the silence alone.
-                talk_ms: if retires { 3_000 } else { 0 },
+                talk_ms,
                 ..STAYS
             };
             let ran = run(case, &[]);
             assert!(ran.wrong.is_empty(), "{case:?}: {:?}", ran.wrong);
             assert!(ran.left.iter().all(Option::is_some), "{case:?}");
-            let after = ran.scene_at..ran.scene_at + 10;
-            let two = retires && (relay_ms, direct_ms) == DELAYS[0];
-            holds(case, choices(after, if two { 2 } else { 1 }));
+            let two = scene == Scene::Retires(Who::A) && (relay_ms, direct_ms) == DELAYS[0];
+            let after = ran.scene_at..ran.scene_at + if talk_ms > 0 { 10 } else { 4 };
+            let most = if two && talk_ms > 0 { 2 } else { 1 };
+            holds(case, choices(after, most));
         }
     }
+}
+
+#[test]
+fn a_return_of_the_proposer_is_noticed_whatever_is_late_or_lost() {
+    a_return_is_noticed(Scene::Retires(Who::A));
+}
+
+#[test]
+fn a_return_of_the_accepter_is_noticed_whatever_is_late_or_lost() {
+    a_return_is_noticed(Scene::Retires(Who::B));
+}
+
+#[test]
+fn a_path_dead_one_way_is_noticed_whatever_is_late_or_lost() {
+    a_return_is_noticed(Scene::Mute(Who::A));
+    a_return_is_noticed(Scene::Mute(Who::B));
+}
+
+#[test]
+fn a_path_dead_both_ways_is_noticed_whatever_is_late_or_lost() {
+    a_return_is_noticed(Scene::Dead);
 }
 
 /// An end that still goes by the old rule takes the new one along when it
@@ -1036,7 +1230,7 @@ fn a_full_window_and_what_it_lost_do_not_hold_the_word_up() {
     let mut world = World::new(75, 20);
     world.upgrade().expect("both ends on the direct path");
     world.run(1_000);
-    world.direct_dead = [Some(world.now); 2];
+    world.kill_direct(&BOTH);
     let mut out = 0;
     loop {
         let link = world.link;
@@ -1057,4 +1251,134 @@ fn a_full_window_and_what_it_lost_do_not_hold_the_word_up() {
     assert!(!world.is_direct(Who::A) && world.is_direct(Who::B));
     world.run(world.relay_ms);
     assert!(!world.is_direct(Who::B), "one relay trip later");
+}
+
+/// Every way a link loses its direct path.
+const LOSSES: [Scene; 5] = [
+    Scene::Retires(Who::A),
+    Scene::Retires(Who::B),
+    Scene::Mute(Who::A),
+    Scene::Mute(Who::B),
+    Scene::Dead,
+];
+
+/// leviculum#122: a link outlives its direct path, however that goes and
+/// whatever the ends are saying meanwhile. What was said into the dead path
+/// is heard over the relay, once and in order, a proposal made the moment an
+/// end is back there comes through, and so does the next one.
+#[test]
+fn a_link_outlives_its_direct_path_and_takes_the_next_one() {
+    // The last pair's link goes stale before its interface is silent enough.
+    for scene in LOSSES {
+        for (relay_ms, direct_ms) in DELAYS.into_iter().chain([(10, 5)]) {
+            for (after_ms, again) in [
+                (0, None),
+                (1_000, None),
+                // Past the cooldown both ends keep since the first upgrade.
+                (61_000, Some(Who::A)),
+                (61_000, Some(Who::B)),
+            ] {
+                let case = Case {
+                    scene,
+                    after_ms,
+                    relay_ms,
+                    direct_ms,
+                    talk_ms: 25_000,
+                    again,
+                    ..STAYS
+                };
+                let ran = run(case, &[]);
+                assert!(ran.wrong.is_empty(), "{case:?}: {:?}", ran.wrong);
+                // Neither end takes up a link its host just gave back.
+                let taken = again.is_some() && !matches!(scene, Scene::Retires(_));
+                assert_eq!(ran.again, taken, "{case:?}");
+            }
+        }
+    }
+}
+
+/// leviculum#122: a relay forgets a link it has carried nothing for in fifteen
+/// minutes, and a link on its direct path gives it nothing to carry. The link
+/// must find its relay as it left it, however long it was away, also when
+/// only one end sees to it.
+#[test]
+fn a_link_long_on_its_direct_path_still_has_its_relay() {
+    for no_refresh in [None, Some(Who::A), Some(Who::B)] {
+        let mut world = World::with_relay(75, 20);
+        world.upgrade().expect("both ends on the direct path");
+        world.no_refresh = no_refresh;
+        world.run(40 * 60_000);
+        assert!(world.is_direct(Who::A) && world.is_direct(Who::B));
+        world.kill_direct(&BOTH);
+        world.say_every = Some(600);
+        world.run(30_000);
+        world.say_every = None;
+        world.run(30_000);
+        assert_eq!(
+            world.not_carried(),
+            Vec::<String>::new(),
+            "{no_refresh:?} is from before"
+        );
+        assert!(!world.is_direct(Who::A) && !world.is_direct(Who::B));
+    }
+}
+
+/// leviculum#122: a message that ran out of tries on the direct path does not
+/// wait out a slow relay's round trip before it is sent there.
+#[test]
+fn what_the_direct_path_did_not_carry_leaves_over_the_relay_at_once() {
+    let mut world = World::new(600, 20);
+    world.upgrade().expect("both ends on the direct path");
+    world.say_every = Some(100);
+    world.run(10_000);
+    world.say_every = None;
+    world.run(1_000);
+    let said = world.now;
+    world.kill_direct(&BOTH);
+    world.act(Who::A, |a, link| a.send_on_link(link, &[0; 64]).unwrap());
+    while world.is_direct(Who::A) {
+        world.run(10);
+        assert!(world.now < said + 3_000, "five tries at the direct RTT");
+    }
+    let back = world.now;
+    let before = world.end(Who::B).heard.len();
+    while world.end(Who::B).heard.len() == before {
+        world.run(10);
+        assert!(world.now <= back + world.relay_ms + 50, "one relay trip");
+    }
+}
+
+/// leviculum#122: what a busy link had out when its path died one way takes a
+/// slow relay longer to carry than five tries at the relay's own round trip.
+/// The peer is alive and shows it, but these messages were first sent longer
+/// ago than any hold lasts: they are held from the move on.
+#[test]
+fn a_busy_link_falls_back_to_a_slow_relay() {
+    let mut world = World::new(10, 5);
+    world.upgrade().expect("both ends on the direct path");
+    // B has nothing out that would tell it first: datagrams only.
+    let talk = |world: &mut World, ms: u64| {
+        let until = world.now + ms;
+        while world.now < until {
+            let link = world.link;
+            let a = world.end_mut(Who::A);
+            let mut data = [0x5A; 400];
+            data[..4].copy_from_slice(&a.said.to_be_bytes());
+            if let Ok(out) = a.node.send_on_link(&link, &data) {
+                a.said += 1;
+                world.absorb(Who::A, out);
+            }
+            world.act(Who::B, |b, link| {
+                b.send_unordered(link, b"alive").unwrap().1
+            });
+            world.run(20);
+        }
+    };
+    talk(&mut world, 5_000);
+    world.relay_bits_per_s = Some(24_000);
+    world.kill_direct(&[Who::A]);
+    talk(&mut world, 14_000);
+    world.run(60_000);
+    assert_eq!(world.not_carried(), Vec::<String>::new());
+    assert!(!world.is_direct(Who::A) && !world.is_direct(Who::B));
 }

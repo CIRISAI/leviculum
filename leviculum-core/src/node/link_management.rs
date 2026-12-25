@@ -2316,6 +2316,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if should_echo {
             if let Ok(echo_packet) = link.build_keepalive_packet() {
                 self.answer_link_packet(&link_id, &echo_packet);
+                self.direct_link_refresh_relay(&link_id, &echo_packet, now_ms);
             }
         } else {
             // Initiator side: a valid responder echo reset the watchdog.
@@ -4878,6 +4879,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         link.keepalives_sent(),
                     );
                     self.route_link_packet(&link_id, &packet);
+                    self.direct_link_refresh_relay(&link_id, &packet, now_ms);
                 }
             }
         }
@@ -5057,9 +5059,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 None => continue,
             };
 
+            // +ciris (leviculum#122): out of tries on a direct path is the end
+            // of that path. The rest of these actions go out over the relay.
+            let fell_back = actions.contains(&ChannelAction::TearDownLink)
+                && self.direct_link_exhausted(&link_id);
+
             // Process actions (re-borrow link for each)
             for action in actions {
                 match action {
+                    ChannelAction::TearDownLink if fell_back => {}
                     ChannelAction::Retransmit {
                         sequence,
                         data,

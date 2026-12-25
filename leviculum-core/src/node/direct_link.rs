@@ -90,6 +90,15 @@ pub const RESPONDER_START_DELAY_MAX_MS: u64 = 1_500;
 /// path: it may never have moved. Every other peer says when it goes back.
 pub const FALLBACK_GRACE_MS: u64 = 10_000;
 
+/// +ciris (leviculum#122): how often a link on its direct path still sends a
+/// keepalive over the relay it came from. A relay forgets a link it carried
+/// nothing for in [`LINK_TIMEOUT_MS`](crate::constants::LINK_TIMEOUT_MS)
+/// (Python's `Transport.LINK_TIMEOUT`, the same 15 minutes) and then drops
+/// whatever comes for it, so the link would have nowhere to go back to. It
+/// goes with a keepalive of the direct path, at most 6 minutes apart, so one
+/// may get lost.
+const RELAY_REFRESH_MS: u64 = 120_000;
+
 /// +ciris (leviculum#98): how long a punched link waits on a transfer before
 /// it gives the move up, closes the punched interface and brings a peer that
 /// already moved back to the relay. The transfer itself carries on.
@@ -454,6 +463,9 @@ struct Attachment {
     /// hold its move and to say so: by the two-sided commit, or because it
     /// was heard on the direct path.
     peer_moved: bool,
+    /// +ciris (leviculum#122): when this end last gave the relay something of
+    /// this link to carry ([`NodeCore::direct_link_refresh_relay`]).
+    relay_used_ms: u64,
 }
 
 /// A punched link waiting on the relay for a transfer to finish before it
@@ -1411,6 +1423,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 attached_at_ms: now_ms,
                 proposed,
                 peer_moved: commit,
+                relay_used_ms: now_ms,
             },
         );
         // A path that came up starts the retry schedule over, for when it
@@ -2883,6 +2896,36 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         }
     }
 
+    /// +ciris (leviculum#122): this end just sent `keepalive`, asked or
+    /// answered, for `link_id`. If the link is on its direct path, its relay
+    /// gets one too, every [`RELAY_REFRESH_MS`], and keeps the link.
+    pub(super) fn direct_link_refresh_relay(
+        &mut self,
+        link_id: &LinkId,
+        keepalive: &[u8],
+        now_ms: u64,
+    ) {
+        let Some(index) = self.direct_links.interface_of_link(link_id) else {
+            return;
+        };
+        let answered = self.direct_links.rx_iface;
+        let Some(attachment) = self.direct_links.attached.get_mut(&index) else {
+            return;
+        };
+        let Some(relay) = attachment.previous else {
+            return;
+        };
+        if answered != Some(relay) {
+            if now_ms < attachment.relay_used_ms.saturating_add(RELAY_REFRESH_MS) {
+                return;
+            }
+            if let Err(e) = self.transport.send_on_interface(relay, keepalive) {
+                crate::tracing::debug!(%e, "keepalive not sent over the relay");
+            }
+        }
+        attachment.relay_used_ms = now_ms;
+    }
+
     /// +ciris (review pass 5, item 1): the peer's COMPLETE for a session whose
     /// commit wait already ran out here. This side sent its own COMPLETE
     /// before giving up, so now both are held: the peer moved (or holds its
@@ -2964,6 +3007,35 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             "link went stale on the direct path",
             true,
         );
+    }
+
+    /// +ciris (leviculum#122): a channel message on the link's direct path is
+    /// out of tries. That ends the path and not the link: a path that died
+    /// takes the fast direct RTT's 1.3 s to use the tries up, long before the
+    /// interface's silence or the stale check would say so, and the relay is
+    /// as good as before. The link goes back there, and what is unproven with
+    /// it, with tries of its own. False for a link with no such path, or no
+    /// relay to go back to: it closes, as it always did.
+    pub(super) fn direct_link_exhausted(&mut self, link_id: &LinkId) -> bool {
+        if self.direct_link_fallback(link_id).is_none() {
+            return false;
+        }
+        let Some(index) = self.direct_links.interface_of_link(link_id) else {
+            return false;
+        };
+        let Some(attachment) = self.direct_links.attached.remove(&index) else {
+            return false;
+        };
+        self.release_direct_attachment(
+            index,
+            attachment,
+            "nothing is proven on the direct path",
+            true,
+        );
+        if let Some(channel) = self.links.get_mut(link_id).and_then(|l| l.channel_mut()) {
+            channel.retry_failed();
+        }
+        true
     }
 
     /// Forget every session and direct interface: the driver's sockets are

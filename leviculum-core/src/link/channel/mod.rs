@@ -233,6 +233,9 @@ struct OutboundEnvelope {
     /// +ciris (leviculum#131): sent past the window
     /// ([`Channel::send_system_raw_now`]), so it takes no place in it.
     past_window: bool,
+    /// +ciris (leviculum#122): the tries spent before the link moved to the
+    /// path it is on ([`Channel::path_changed`]).
+    tries_elsewhere: u8,
 }
 
 impl OutboundEnvelope {
@@ -250,7 +253,15 @@ impl OutboundEnvelope {
             applied_decrements: [0; 8],
             deadline_ms: None,
             past_window: false,
+            tries_elsewhere: 0,
         }
+    }
+
+    /// +ciris (leviculum#122): the tries that count on the path the link is
+    /// on: what a timeout backs off by, and what it runs out of. `tries`
+    /// itself goes on, it numbers the attempts.
+    fn tries_here(&self) -> u8 {
+        self.tries.saturating_sub(self.tries_elsewhere)
     }
 }
 
@@ -555,9 +566,28 @@ impl Channel {
         // its RTT is the least a timeout starts from; samples refine it.
         self.srtt_ms = self.srtt_ms.max(handshake_rtt_ms as f64);
         self.rttvar_ms = self.rttvar_ms.max(handshake_rtt_ms as f64 / 2.0);
+        // +ciris (leviculum#122): nor do the tries a message spent there, and
+        // its retry span starts here: a link back on its relay after its
+        // direct path died had none left for the relay, and closed.
+        for out in &mut self.tx_ring {
+            out.tries_elsewhere = out.tries.saturating_sub(1);
+            out.first_sent_ms = self.last_seen_ms;
+        }
         let pacing_rtt = self.pacing_rtt_ms(handshake_rtt_ms);
         self.recalculate_pacing(pacing_rtt);
         self.pull_in_next_send(true, self.last_seen_ms);
+    }
+
+    /// +ciris (leviculum#122): the message that ran out of tries
+    /// ([`ChannelAction::TearDownLink`]) ended the path the link was on and not
+    /// the link: it goes out again on the one it is on now, at once.
+    pub(crate) fn retry_failed(&mut self) {
+        for out in &mut self.tx_ring {
+            if out.state == MessageState::Failed {
+                out.state = MessageState::Sent;
+                out.armed_at_ms = 0;
+            }
+        }
     }
 
     /// `sent_ms` is a transmission on the path the link is on now.
@@ -1579,16 +1609,17 @@ impl Channel {
         // +ciris (leviculum#113): a message held past max_tries keeps
         // backing off, but never waits longer than CHANNEL_HELD_RETRY_MAX_MS
         // (or the last ordinary try's wait, if that was longer).
-        let timeout = if outbound.tries > self.max_tries {
+        let tries = outbound.tries_here();
+        let timeout = if tries > self.max_tries {
             let held = calculate_timeout(
-                outbound.tries,
+                tries,
                 if learned { eff_learned } else { eff_cold },
                 outbound.queue_len_at_send,
                 self.window,
             );
             held.min(crate::constants::CHANNEL_HELD_RETRY_MAX_MS.max(wait(self.max_tries)))
         } else {
-            wait(outbound.tries)
+            wait(tries)
         };
         Some(outbound.armed_at_ms.saturating_add(timeout))
     }
@@ -1806,13 +1837,14 @@ impl Channel {
         for (i, tries, rack_only) in timed_out {
             // Timeout occurred
             let first = self.tx_ring[i].first_sent_ms;
+            let tries_here = self.tx_ring[i].tries_here();
             let alive = authenticated_inbound_ms.is_some_and(|t| t > first)
                 && now_ms < first.saturating_add(hold_bound_ms);
             // +ciris (RACK while held): head-of-line liveness, see the
             // method doc. Behind an oldest message that is not overdue, a
             // message's own timer says nothing about the peer.
             let behind_oldest = fresh && oldest != Some(i) && !oldest_overdue;
-            if !rack_only && !behind_oldest && tries >= self.max_tries && !alive {
+            if !rack_only && !behind_oldest && tries_here >= self.max_tries && !alive {
                 let seq = self.tx_ring[i].envelope.sequence;
                 crate::tracing::debug!(
                     seq,
@@ -1883,7 +1915,7 @@ impl Channel {
             );
 
             decrement_for.push(Some((i, new_tries))); // always — matches Python
-            if tries >= 2 {
+            if tries_here >= 2 {
                 pacing_doublings += 1; // only 2nd+ retry triggers pacing MD
             }
         }

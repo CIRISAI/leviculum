@@ -815,11 +815,18 @@ Python RNS peer cannot skip the request, and every later channel message on
 that link stalls behind it.
 
 A link on its direct path goes back to its relayed one when the direct path has
-been silent for 15 s (two minutes with an rns-rs peer), when the link goes
-stale, when the application retires it (`retire_direct_link`), or when the peer
-says that it went back. The peer's packets that still arrive over the relay
-after the move, however late, do not bring it back. The application sees
-`DirectLinkLost`, and the link stays open on the relay.
+been silent for 15 s (two minutes with an rns-rs peer), when a message ran out
+of tries on it, when the link goes stale, when the application retires it
+(`retire_direct_link`), or when the peer says that it went back. The peer's
+packets that still arrive over the relay after the move, however late, do not
+bring it back. The application sees `DirectLinkLost`, and the link stays open on
+the relay, which repeats what was still unproven. A relay forgets a link it has
+carried nothing for in 15 minutes, so a link on its direct path sends it a
+keepalive every two minutes.
+
+The route to the peer's destination that was learned over the direct path goes
+with it. The link does not need one, but before you open another link, ask for
+the route again (`wait_for_path`).
 
 ```ini
 [reticulum]
