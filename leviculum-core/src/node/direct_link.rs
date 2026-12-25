@@ -2429,6 +2429,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             + d.nat.heap_bytes()
     }
 
+    /// The relayed interface a link on its direct path came from. `None` for a
+    /// link that is not direct, or was born there.
+    pub(super) fn direct_link_fallback(&self, link_id: &LinkId) -> Option<usize> {
+        let index = self.direct_links.interface_of_link(link_id)?;
+        self.direct_links.attached.get(&index)?.previous
+    }
+
     /// The link is being removed: end its session and retire its interface.
     pub(super) fn direct_link_link_removed(&mut self, link_id: &LinkId) {
         let waiting = self.direct_links.deferred.remove(link_id).map(|h| h.index);

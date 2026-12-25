@@ -266,6 +266,43 @@ async fn a_relayed_link_upgrades_and_outlives_its_relay() {
     upgrade_and_drop_relay(t, a, b, link_id, handle, hash).await;
 }
 
+/// CIRISEdge#1030: a link closed on its punched path is closed at the far end
+/// too, within a moment and as closed by the peer. The notice was queued on the
+/// interface that ended in the same instant, and never left; the far end sent
+/// into the closed link for ten seconds and more, and held a good one back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_on_the_punched_path_is_heard_at_the_far_end() {
+    // With the relay there, and with nothing but the punched path left.
+    for relay_gone in [false, true] {
+        let (t, mut a, mut b, link_id, _handle, hash) =
+            linked_through_relay(accepter(), None).await;
+        upgrade(&mut a, &mut b, &link_id, &hash).await;
+        let mut t = t.expect("the relay is ours");
+        if relay_gone {
+            t.node.stop().await.expect("stop relay");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        b.node.close_link(&link_id).await.expect("close");
+        let told = next_event(&mut a.rx, Duration::from_secs(2), |ev| {
+            matches!(ev, NodeEvent::LinkClosed { .. })
+        })
+        .await;
+        assert!(
+            matches!(
+                told,
+                Some(NodeEvent::LinkClosed {
+                    reason: leviculum_core::link::LinkCloseReason::PeerClosed,
+                    ..
+                })
+            ),
+            "relay gone: {relay_gone}: {told:?}"
+        );
+        if !relay_gone {
+            t.node.stop().await.expect("stop relay");
+        }
+    }
+}
+
 /// CIRISEdge#1214: a host ends the links of a connection that was lost and is
 /// back, for the far side knows them no more. The interface a link has just been
 /// punched onto is not back from anything, also not when its announces are
