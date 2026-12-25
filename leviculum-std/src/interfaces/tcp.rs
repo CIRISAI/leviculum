@@ -21,7 +21,7 @@ use super::tcp_admission::{
 };
 use super::{IncomingPacket, InterfaceCounters, InterfaceInfo, OutgoingPacket, ReadySignal};
 use crate::sync_ext::MutexRecover;
-use leviculum_core::constants::MTU;
+use leviculum_core::constants::{ED25519_SIGNATURE_SIZE, MTU};
 use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
@@ -50,13 +50,23 @@ pub(crate) const TCP_BITRATE_GUESS: i64 = 10_000_000;
 ///
 /// Bounding our own read path is still a deviation from the reference, which
 /// bounds only its KISS branch (TCPInterface.py:362) — it is the same value we
-/// signal, so no frame a Python peer legitimately sends is affected.
+/// signal, so no frame a Python peer legitimately sends is affected
+/// ([`max_frame`] leaves room for its access code).
 pub(crate) const TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(TCP_BITRATE_GUESS) {
     Some(mtu) => mtu,
     // Unreachable for the 10 Mbps guess; the base protocol MTU is the
     // "no link MTU upgrade" answer Python gives for HW_MTU = None.
     None => MTU as u32,
 };
+
+/// +ciris (leviculum#81): the longest frame taken from the peer of an interface
+/// with this MTU. An access code (IFAC, a whole signature at the most) comes on
+/// top of the packet the MTU counts. The reference allows for it too
+/// (`HW_MTU + ifac_size`, `check_frame_len` of 1.5.2). Without that room every
+/// full packet is lost where there is one.
+const fn max_frame(hw_mtu: u32) -> usize {
+    hw_mtu as usize + ED25519_SIGNATURE_SIZE
+}
 
 /// Default channel buffer size for TCP interfaces.
 /// Used for both incoming and outgoing channels.
@@ -1740,7 +1750,7 @@ async fn tcp_interface_task(
                                     heard = std::time::Instant::now();
                                     counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                                     let results = deframer
-                                        .get_or_insert_with(|| Deframer::with_max_frame(TCP_HW_MTU as usize))
+                                        .get_or_insert_with(|| Deframer::with_max_frame(max_frame(TCP_HW_MTU)))
                                         .process(&read_buf[..n]);
                                     if let Some(l) = lease.as_ref().filter(|_| !spoken) {
                                         if results.iter().any(|r| matches!(r, DeframeResult::Frame(_))) {
