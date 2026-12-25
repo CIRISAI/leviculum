@@ -115,20 +115,29 @@ pub fn frame_to_slice(data: &[u8], output: &mut [u8]) -> Option<usize> {
 /// This matches Python Reticulum's framing format.
 pub fn frame(data: &[u8], output: &mut Vec<u8>) {
     output.clear();
+    append_frame(data, output);
+}
+
+/// [`frame`] behind whatever `output` already holds, so a stream interface
+/// can hand several frames to one write.
+///
+/// Copies the runs between the bytes that need escaping (two in 256 of a
+/// packet's, whose payload is ciphertext) instead of deciding byte by byte.
+pub fn append_frame(data: &[u8], output: &mut Vec<u8>) {
     output.reserve(max_framed_size(data.len()));
 
     // Start flag
     output.push(FLAG);
 
     // Escape and write data
-    for &byte in data {
-        if needs_escape(byte) {
-            output.push(ESCAPE);
-            output.push(byte ^ ESCAPE_XOR);
-        } else {
-            output.push(byte);
-        }
+    let mut from = 0;
+    for at in memchr::memchr2_iter(FLAG, ESCAPE, data) {
+        output.extend_from_slice(&data[from..at]);
+        output.push(ESCAPE);
+        output.push(data[at] ^ ESCAPE_XOR);
+        from = at + 1;
     }
+    output.extend_from_slice(&data[from..]);
 
     // End flag
     output.push(FLAG);
@@ -295,16 +304,79 @@ impl Deframer {
     }
 
     /// Process incoming bytes
+    ///
+    /// Takes the runs between FLAG and ESCAPE whole; what it returns, and the
+    /// state it leaves, is what [`Self::process_byte`] gives for the same
+    /// bytes one at a time (`process_equals_the_byte_machine`).
     pub fn process(&mut self, data: &[u8]) -> Vec<DeframeResult> {
         let mut results = Vec::new();
+        let mut rest = data;
 
-        for &byte in data {
-            if let Some(result) = self.process_byte(byte) {
-                results.push(result);
+        while let Some(&byte) = rest.first() {
+            if !self.in_frame {
+                // Bytes outside of frame are ignored
+                match memchr::memchr(FLAG, rest) {
+                    Some(at) => rest = &rest[at + 1..],
+                    None => break,
+                }
+                self.process_byte(FLAG);
+                continue;
             }
+            if self.escape_next || byte == FLAG || byte == ESCAPE {
+                results.extend(self.process_byte(byte));
+                rest = &rest[1..];
+                continue;
+            }
+            // A frame that starts and ends in these bytes is decoded straight
+            // into the vector it leaves in: one allocation, one copy.
+            if self.buffer.is_empty() {
+                if let Some(end) = memchr::memchr(FLAG, rest) {
+                    match self.unescape_whole(&rest[..end]) {
+                        Some(frame) => {
+                            results.push(DeframeResult::Frame(frame));
+                            self.reset();
+                            rest = &rest[end + 1..];
+                        }
+                        None => {
+                            // Past the ceiling: discarded, and the FLAG that
+                            // would have closed it opens the next frame.
+                            self.reset();
+                            results.push(DeframeResult::Oversized);
+                            rest = &rest[end..];
+                        }
+                    }
+                    continue;
+                }
+            }
+            let run = memchr::memchr2(FLAG, ESCAPE, rest).unwrap_or(rest.len());
+            results.extend(self.push_run(&rest[..run]));
+            rest = &rest[run..];
         }
 
         results
+    }
+
+    /// Unescape one whole frame body (no FLAG in it, its first byte plain),
+    /// or `None` when it is longer than `max_frame`.
+    fn unescape_whole(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(body.len().min(self.max_frame));
+        let mut rest = body;
+        loop {
+            let run = memchr::memchr(ESCAPE, rest).unwrap_or(rest.len());
+            if run > self.max_frame - out.len() {
+                return None;
+            }
+            out.extend_from_slice(&rest[..run]);
+            // An ESCAPE with nothing behind it escapes nothing.
+            let Some(&escaped) = rest.get(run + 1) else {
+                return Some(out);
+            };
+            if out.len() >= self.max_frame {
+                return None;
+            }
+            out.push(escaped ^ ESCAPE_XOR);
+            rest = &rest[run + 2..];
+        }
     }
 
     /// Process a single byte
@@ -344,14 +416,20 @@ impl Deframer {
     /// frame — the same resynchronisation the interface-side `reset()` gave,
     /// but exact rather than one read-chunk late.
     fn push(&mut self, byte: u8) -> Option<DeframeResult> {
-        if self.buffer.len() >= self.max_frame {
+        self.push_run(&[byte])
+    }
+
+    /// [`Self::push`] for a run of bytes: the first one past the ceiling
+    /// discards the frame, and the rest of the run is then outside of one.
+    fn push_run(&mut self, run: &[u8]) -> Option<DeframeResult> {
+        if run.len() > self.max_frame - self.buffer.len() {
             self.reset();
             // Do not hold the ceiling's worth of capacity for the rest of the
             // connection's life just because a peer once sent garbage.
             self.buffer.shrink_to(INITIAL_BUFFER_CAPACITY);
             return Some(DeframeResult::Oversized);
         }
-        self.buffer.push(byte);
+        self.buffer.extend_from_slice(run);
         None
     }
 
@@ -446,6 +524,97 @@ mod tests {
         let results = deframer.process(&stream);
         assert_eq!(results, alloc::vec![DeframeResult::Oversized]);
         assert!(deframer.buffer_len() <= 4);
+    }
+
+    /// `frame` as it was written before it copied runs: the byte-by-byte
+    /// escape every peer's deframer is held to.
+    fn frame_by_byte(data: &[u8]) -> Vec<u8> {
+        let mut out = alloc::vec![FLAG];
+        for &byte in data {
+            if needs_escape(byte) {
+                out.push(ESCAPE);
+                out.push(byte ^ ESCAPE_XOR);
+            } else {
+                out.push(byte);
+            }
+        }
+        out.push(FLAG);
+        out
+    }
+
+    /// `append_frame` keeps what the buffer held, so several frames can go out
+    /// in one write, and they come back as the same frames.
+    #[test]
+    fn appended_frames_come_back_in_order() {
+        let frames: [&[u8]; 3] = [b"one", &[FLAG, ESCAPE, 0x5E], b"three"];
+        let mut stream = Vec::new();
+        for f in frames {
+            append_frame(f, &mut stream);
+        }
+        let got = Deframer::new().process(&stream);
+        let want: Vec<_> = frames
+            .iter()
+            .map(|f| DeframeResult::Frame(f.to_vec()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    use proptest::prelude::*;
+
+    /// Bytes as a hostile or unlucky stream carries them: half of them FLAG
+    /// or ESCAPE, or what those two escape to.
+    fn hostile_byte() -> impl Strategy<Value = u8> {
+        prop_oneof![
+            2 => Just(FLAG),
+            2 => Just(ESCAPE),
+            1 => Just(FLAG ^ ESCAPE_XOR),
+            1 => Just(ESCAPE ^ ESCAPE_XOR),
+            4 => any::<u8>(),
+        ]
+    }
+
+    proptest! {
+        /// The run-copying `process` against the byte machine it replaced:
+        /// same results and same state left behind, whatever the bytes,
+        /// however they are split over calls, and however tight the ceiling.
+        #[test]
+        fn process_equals_the_byte_machine(
+            stream in proptest::collection::vec(hostile_byte(), 0..600),
+            cuts in proptest::collection::vec(0usize..600, 0..6),
+            max_frame in 0usize..40,
+        ) {
+            let mut by_run = Deframer::with_max_frame(max_frame);
+            let mut by_byte = Deframer::with_max_frame(max_frame);
+            let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(stream.len())).collect();
+            cuts.push(0);
+            cuts.push(stream.len());
+            cuts.sort_unstable();
+            for pair in cuts.windows(2) {
+                let chunk = &stream[pair[0]..pair[1]];
+                let want: Vec<_> = chunk.iter().filter_map(|b| by_byte.process_byte(*b)).collect();
+                prop_assert_eq!(by_run.process(chunk), want);
+                prop_assert_eq!(by_run.in_frame, by_byte.in_frame);
+                prop_assert_eq!(by_run.escape_next, by_byte.escape_next);
+                prop_assert_eq!(&by_run.buffer, &by_byte.buffer);
+            }
+        }
+
+        /// The same for `frame`, and the round trip through a deframer that
+        /// gets the frame in two pieces.
+        #[test]
+        fn frame_equals_the_byte_escape(
+            data in proptest::collection::vec(hostile_byte(), 1..400),
+            cut in any::<proptest::sample::Index>(),
+        ) {
+            let mut framed = Vec::new();
+            frame(&data, &mut framed);
+            prop_assert_eq!(&framed, &frame_by_byte(&data));
+            let cut = cut.index(framed.len());
+            let mut deframer = Deframer::new();
+            let mut got = deframer.process(&framed[..cut]);
+            got.extend(deframer.process(&framed[cut..]));
+            prop_assert_eq!(got, alloc::vec![DeframeResult::Frame(data)]);
+        }
     }
 
     #[test]

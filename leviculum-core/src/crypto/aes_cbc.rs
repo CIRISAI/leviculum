@@ -1,6 +1,8 @@
 //! AES-256-CBC encryption/decryption with PKCS7 padding
 
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::inout::InOutBuf;
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, InnerIvInit, KeyIvInit};
 use cbc::{Decryptor, Encryptor};
 
 pub(super) type Aes256CbcEnc = Encryptor<aes::Aes256>;
@@ -47,7 +49,7 @@ fn pkcs7_pad(data: &[u8], output: &mut [u8]) -> usize {
 /// truncating the authenticated plaintext. Mirror that behaviour here. This
 /// also accepts packets produced by microReticulum versions which zero-fill
 /// the preceding padding bytes instead of repeating the padding length.
-fn pkcs7_unpad(data: &[u8]) -> Result<usize, AesError> {
+pub(super) fn pkcs7_unpad(data: &[u8]) -> Result<usize, AesError> {
     if data.is_empty() {
         return Err(AesError::DecryptionFailed);
     }
@@ -56,6 +58,19 @@ fn pkcs7_unpad(data: &[u8]) -> Result<usize, AesError> {
         return Err(AesError::DecryptionFailed);
     }
     Ok(data.len() - padding_len)
+}
+
+/// Decrypt whole blocks in place, as many at a time as the cipher takes:
+/// CBC decryption, unlike encryption, does not wait for the block before.
+/// `blocks` is a multiple of the block size; anything past the last whole
+/// block is left alone.
+pub(super) fn cbc_decrypt_in_place(
+    cipher: &aes::Aes256Dec,
+    iv: &[u8; AES_BLOCK_SIZE],
+    blocks: &mut [u8],
+) {
+    let (blocks, _) = InOutBuf::from(blocks).into_chunks();
+    Decryptor::inner_iv_init(cipher, GenericArray::from_slice(iv)).decrypt_blocks_inout_mut(blocks);
 }
 
 /// Encrypt data using AES-256-CBC with PKCS7 padding
@@ -88,10 +103,8 @@ pub fn aes256_cbc_encrypt(
     let mut cipher =
         Aes256CbcEnc::new_from_slices(key, iv).expect("key/iv lengths validated above");
 
-    // Encrypt block by block
-    for chunk in output[..total_len].chunks_exact_mut(AES_BLOCK_SIZE) {
-        cipher.encrypt_block_mut(chunk.into());
-    }
+    let (blocks, _) = InOutBuf::from(&mut output[..total_len]).into_chunks();
+    cipher.encrypt_blocks_inout_mut(blocks);
 
     Ok(total_len)
 }
@@ -118,17 +131,14 @@ pub fn aes256_cbc_decrypt(
         return Err(AesError::BufferTooSmall);
     }
 
-    // Copy ciphertext to output buffer
-    output[..ciphertext.len()].copy_from_slice(ciphertext);
-
-    // Create cipher and decrypt in place
+    // Create cipher and decrypt into the output buffer, all blocks in one
+    // call so the cipher can take several at a time
     let mut cipher =
         Aes256CbcDec::new_from_slices(key, iv).expect("key/iv lengths validated above");
-
-    // Decrypt block by block
-    for chunk in output[..ciphertext.len()].chunks_exact_mut(AES_BLOCK_SIZE) {
-        cipher.decrypt_block_mut(chunk.into());
-    }
+    let (blocks, _) = InOutBuf::new(ciphertext, &mut output[..ciphertext.len()])
+        .expect("both are ciphertext.len() long")
+        .into_chunks();
+    cipher.decrypt_blocks_inout_mut(blocks);
 
     // Remove PKCS7 padding
     pkcs7_unpad(&output[..ciphertext.len()])

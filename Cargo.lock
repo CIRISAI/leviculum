@@ -3229,6 +3229,7 @@ dependencies = [
  "hmac",
  "leviculum-telemetry-policy",
  "libbz2-rs-sys",
+ "memchr",
  "proptest",
  "rand_core 0.6.4",
  "serde",

@@ -20,7 +20,7 @@ pub fn verify_hmac(key: &[u8], data: &[u8], expected: &[u8]) -> bool {
 }
 
 /// Constant-time comparison to prevent timing attacks
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
