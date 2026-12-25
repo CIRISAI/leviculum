@@ -48,6 +48,7 @@
 //! |---|---|
 //! | forgets the oldest entry, or turns a new one away | [`BoundedMap`] |
 //! | lets an entry go after a time | [`ExpiringMap`] |
+//! | keeps what was used last | [`LruMap`] |
 
 extern crate alloc;
 
@@ -58,11 +59,13 @@ use core::hash::Hash;
 
 mod expiring;
 mod hash;
+mod lru;
 mod slab;
 mod table;
 
 pub use expiring::ExpiringMap;
 pub use hash::set_hash_key;
+pub use lru::LruMap;
 pub use table::{Reinsert, WhenFull};
 use table::{Table, FOR_GOOD};
 

@@ -8,7 +8,7 @@ use core::cell::Cell;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use super::{BoundedMap, ExpiringMap, Reinsert, WhenFull};
+use super::{BoundedMap, ExpiringMap, LruMap, Reinsert, WhenFull};
 
 std::thread_local! {
     static WORK: Cell<u64> = const { Cell::new(0) };
@@ -141,6 +141,28 @@ fn expiry_does_not_grow_with_the_map() {
         assert_eq!(map.expire(capacity - 1).count(), 0);
         let expired: Vec<u64> = map.expire(capacity + 2).map(|(_, n)| n).collect();
         assert_eq!(expired, [0, 1, 2]);
+        let work = WORK.with(Cell::get);
+        assert!(work <= 16, "at {capacity} entries: {work}");
+    }
+}
+
+/// Using an entry costs the same in any map, and so does evicting one past
+/// those that are pinned.
+#[test]
+fn an_lru_map_does_not_get_slower_as_it_grows() {
+    for capacity in [100, 10_000] {
+        let mut map = LruMap::new(capacity as usize);
+        for n in 0..capacity {
+            map.insert(Counted(n), n);
+        }
+        // The cold half is pinned, and what comes after it may not go at once.
+        for n in 0..capacity / 2 {
+            assert!(map.pin(&Counted(n)));
+        }
+        WORK.with(|n| n.set(0));
+        assert_eq!(map.get(&Counted(capacity - 2)), Some(&(capacity - 2)));
+        let evicted = map.evict_lru_where(|_, n| *n > capacity / 2 + 1);
+        assert_eq!(evicted.map(|(_, n)| n), Some(capacity / 2 + 2));
         let work = WORK.with(Cell::get);
         assert!(work <= 16, "at {capacity} entries: {work}");
     }
