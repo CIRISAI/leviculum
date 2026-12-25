@@ -28,11 +28,31 @@ pub(super) const MAX_ENTRIES: usize = (u32::MAX - 1) as usize;
 /// Below this many slots, spare memory is not worth giving back.
 const MIN_SLOTS: usize = 16;
 
-/// The slots of an entry's neighbours in the order.
+/// When an entry has had its time. `()` is the answer of a map without a
+/// clock: never.
+pub(super) trait Deadline: Copy {
+    fn has_passed(self, now: Self) -> bool;
+}
+
+impl Deadline for () {
+    fn has_passed(self, _now: ()) -> bool {
+        false
+    }
+}
+
+impl Deadline for u64 {
+    fn has_passed(self, now: u64) -> bool {
+        self <= now
+    }
+}
+
+/// The slots of an entry's neighbours in the order, and its deadline. A pinned
+/// entry is out of the order, and its own neighbour on both sides.
 #[derive(Clone, Copy)]
-struct Links {
+struct Links<T> {
     older: u32,
     newer: u32,
+    deadline: T,
 }
 
 /// What the entry in each slot weighs, and all of them together.
@@ -42,12 +62,12 @@ struct Weights {
     total: usize,
 }
 
-pub(super) struct Slab<K, V> {
+pub(super) struct Slab<K, V, T = ()> {
     index: HashTable<u32>,
     hash: KeyedHash,
     keys: Vec<K>,
     values: Vec<V>,
-    links: Vec<Links>,
+    links: Vec<Links<T>>,
     /// Kept only by a map that limits the weight.
     weights: Option<Weights>,
     oldest: u32,
@@ -58,7 +78,7 @@ fn slot(raw: u32) -> Option<usize> {
     (raw != NONE).then_some(raw as usize)
 }
 
-impl<K, V> Slab<K, V> {
+impl<K, V, T: Deadline> Slab<K, V, T> {
     pub(super) fn new() -> Self {
         Self {
             index: HashTable::new(),
@@ -128,7 +148,7 @@ impl<K, V> Slab<K, V> {
         slot(self.links[at].newer)
     }
 
-    /// Every slot, oldest entry first.
+    /// Every slot in the order, oldest entry first.
     pub(super) fn in_order(&self) -> impl Iterator<Item = usize> + '_ {
         core::iter::successors(self.oldest(), |&at| self.newer(at))
     }
@@ -138,7 +158,7 @@ impl<K, V> Slab<K, V> {
         let weights = self.weights.as_ref().map_or(0, |w| w.each.capacity());
         self.keys.capacity() * mem::size_of::<K>()
             + self.values.capacity() * mem::size_of::<V>()
-            + self.links.capacity() * mem::size_of::<Links>()
+            + self.links.capacity() * mem::size_of::<Links<T>>()
             + weights * mem::size_of::<usize>()
             + self.index.allocation_size()
     }
@@ -157,7 +177,7 @@ impl<K, V> Slab<K, V> {
     }
 
     fn unlink(&mut self, at: usize) {
-        let Links { older, newer } = self.links[at];
+        let Links { older, newer, .. } = self.links[at];
         self.join(older, newer);
     }
 
@@ -166,14 +186,62 @@ impl<K, V> Slab<K, V> {
         self.join(at as u32, NONE);
     }
 
-    /// Make this entry the newest.
+    /// Make this entry the newest. A pinned one stays out of the order.
     pub(super) fn move_to_back(&mut self, at: usize) {
-        self.unlink(at);
-        self.link_as_newest(at);
+        if !self.is_pinned(at) {
+            self.unlink(at);
+            self.link_as_newest(at);
+        }
+    }
+
+    pub(super) fn is_pinned(&self, at: usize) -> bool {
+        self.links[at].older == at as u32
+    }
+
+    /// Take this entry out of the order, so that nothing that goes by the
+    /// order meets it.
+    pub(super) fn pin(&mut self, at: usize) {
+        if !self.is_pinned(at) {
+            self.unlink(at);
+            self.links[at].older = at as u32;
+            self.links[at].newer = at as u32;
+        }
+    }
+
+    /// Put a pinned entry back into the order, as the newest.
+    pub(super) fn unpin(&mut self, at: usize) {
+        if self.is_pinned(at) {
+            self.link_as_newest(at);
+        }
+    }
+
+    /// Every slot: the pinned entries, then the order from the oldest on.
+    pub(super) fn pinned_then_in_order(&self) -> impl Iterator<Item = usize> + '_ {
+        let pinned = (0..self.len()).filter(|&at| self.is_pinned(at));
+        pinned.chain(self.in_order())
+    }
+
+    pub(super) fn deadline(&self, at: usize) -> T {
+        self.links[at].deadline
+    }
+
+    pub(super) fn set_deadline(&mut self, at: usize, deadline: T) {
+        self.links[at].deadline = deadline;
+    }
+
+    /// The deadline of the entry at the back of the order.
+    pub(super) fn latest_deadline(&self) -> Option<T> {
+        slot(self.newest).map(|at| self.deadline(at))
+    }
+
+    pub(super) fn has_expired(&self, at: usize, now: T) -> bool {
+        #[cfg(test)]
+        super::cost_tests::count_work();
+        !self.is_pinned(at) && self.deadline(at).has_passed(now)
     }
 }
 
-impl<K: Hash + Eq, V> Slab<K, V> {
+impl<K: Hash + Eq, V, T: Deadline> Slab<K, V, T> {
     pub(super) fn find(&self, key: &K) -> Option<usize> {
         let held = self
             .index
@@ -199,7 +267,7 @@ impl<K: Hash + Eq, V> Slab<K, V> {
 
     /// Add an entry as the newest. The caller knows that the key is not held
     /// and that there are fewer than `capacity` entries.
-    pub(super) fn push(&mut self, key: K, value: V, weight: usize, capacity: usize) {
+    pub(super) fn push(&mut self, key: K, value: V, weight: usize, deadline: T, capacity: usize) {
         let at = self.keys.len();
         if at == 0 {
             // Nothing is indexed, so a map built before the host set its key
@@ -223,6 +291,7 @@ impl<K: Hash + Eq, V> Slab<K, V> {
         self.links.push(Links {
             older: NONE,
             newer: NONE,
+            deadline,
         });
         self.add_to_index(at);
         self.link_as_newest(at);
@@ -230,13 +299,21 @@ impl<K: Hash + Eq, V> Slab<K, V> {
 
     /// Put a new entry, as the newest, in the place of this one, which is
     /// handed back.
-    pub(super) fn replace(&mut self, at: usize, key: K, value: V, weight: usize) -> (K, V) {
+    pub(super) fn replace(
+        &mut self,
+        at: usize,
+        key: K,
+        value: V,
+        weight: usize,
+        deadline: T,
+    ) -> (K, V) {
         self.drop_from_index(at);
         let old = (
             mem::replace(&mut self.keys[at], key),
             mem::replace(&mut self.values[at], value),
         );
         self.set_weight(at, weight);
+        self.set_deadline(at, deadline);
         self.add_to_index(at);
         self.move_to_back(at);
         old
@@ -251,9 +328,11 @@ impl<K: Hash + Eq, V> Slab<K, V> {
 
     fn take_out(&mut self, at: usize) -> (K, V) {
         self.drop_from_index(at);
-        self.unlink(at);
+        if !self.is_pinned(at) {
+            self.unlink(at);
+        }
         let last = self.keys.len() - 1;
-        let Links { older, newer } = self.links[last];
+        let Links { older, newer, .. } = self.links[last];
         self.links.swap_remove(at);
         if let Some(weights) = &mut self.weights {
             weights.total -= weights.each.swap_remove(at);
@@ -263,8 +342,13 @@ impl<K: Hash + Eq, V> Slab<K, V> {
             if let Some(held) = self.index.find_mut(hash, |&held| held == last as u32) {
                 *held = at as u32;
             }
-            self.join(older, at as u32);
-            self.join(at as u32, newer);
+            if older == last as u32 {
+                self.links[at].older = at as u32;
+                self.links[at].newer = at as u32;
+            } else {
+                self.join(older, at as u32);
+                self.join(at as u32, newer);
+            }
         }
         (self.keys.swap_remove(at), self.values.swap_remove(at))
     }
@@ -304,7 +388,7 @@ impl<K: Hash + Eq, V> Slab<K, V> {
 }
 
 #[cfg(test)]
-impl<K: Hash + Eq, V> Slab<K, V> {
+impl<K: Hash + Eq, V, T: Deadline> Slab<K, V, T> {
     pub(super) fn hash(&self) -> KeyedHash {
         self.hash
     }
@@ -317,14 +401,16 @@ impl<K: Hash + Eq, V> Slab<K, V> {
             (len, len, len)
         );
         let mut older = NONE;
-        let mut met = 0;
+        let mut met = (0..len).filter(|&at| self.is_pinned(at)).count();
         for at in self.in_order().take(len + 1) {
             assert_eq!(self.links[at].older, older, "slot {at} knows its elder");
-            assert_eq!(self.find(&self.keys[at]), Some(at), "slot {at} is indexed");
             older = at as u32;
             met += 1;
         }
         assert_eq!((met, self.newest), (len, older), "the order is complete");
+        for (at, key) in self.keys.iter().enumerate() {
+            assert_eq!(self.find(key), Some(at), "slot {at} is indexed");
+        }
         if let Some(Weights { each, total }) = &self.weights {
             assert_eq!((each.len(), each.iter().sum()), (len, *total));
         }

@@ -38,6 +38,16 @@
 //! that no call site can get it wrong: [`Reinsert`] for an entry that is
 //! already there, [`WhenFull`] for one there is no room for, and
 //! [`BoundedMap::max_weight`] for a limit in bytes beside the one in entries.
+//!
+//! # The other tables
+//!
+//! What a table is for decides which type it is (+ciris leviculum#124). They
+//! share their store and their rules, and each has the cost promised above.
+//!
+//! | The table | Type |
+//! |---|---|
+//! | forgets the oldest entry, or turns a new one away | [`BoundedMap`] |
+//! | lets an entry go after a time | [`ExpiringMap`] |
 
 extern crate alloc;
 
@@ -46,13 +56,15 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::hash::Hash;
 
+mod expiring;
 mod hash;
 mod slab;
 mod table;
 
+pub use expiring::ExpiringMap;
 pub use hash::set_hash_key;
-use table::Table;
 pub use table::{Reinsert, WhenFull};
+use table::{Table, FOR_GOOD};
 
 /// How many of the oldest entries a policy-driven eviction inspects before it
 /// gives up and drops the plain oldest.
@@ -243,7 +255,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// Where a [`Self::max_weight`] makes more than one entry go, this returns
     /// the last of them. [`Self::try_insert`] returns all.
     pub fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
-        self.table.insert(key, value, |_, _| None)
+        self.table.insert(key, value, FOR_GOOD, |_, _| None)
     }
 
     /// Insert, and learn everything that came of it: the entries that had to
@@ -270,7 +282,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// assert!(queue.try_insert(4, "urgent").is_ok());
     /// ```
     pub fn insert_with_cap(&mut self, key: K, value: V, cap: usize) -> Result<Vec<(K, V)>, (K, V)> {
-        self.table.try_insert(key, value, cap)
+        self.table.try_insert(key, value, cap, FOR_GOOD)
     }
 
     /// Change a value in place, where that can change what its entry weighs.
@@ -280,7 +292,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// ([`WhenFull::Refuse`]). `None` if there is no such entry.
     pub fn update(&mut self, key: &K, change: impl FnOnce(&mut V)) -> Option<Vec<(K, V)>> {
         let at = self.table.entries.find(key)?;
-        Some(self.table.update(at, change))
+        Some(self.table.update(at, (), change))
     }
 
     /// Insert, preferring to evict the oldest entry `prefer` accepts.
@@ -296,7 +308,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         value: V,
         prefer: impl Fn(&K, &V) -> bool,
     ) -> Option<(K, V)> {
-        self.table.insert(key, value, |entries, held| {
+        self.table.insert(key, value, FOR_GOOD, |entries, held| {
             let others = entries.in_order().filter(|&at| Some(at) != held);
             others
                 .take(EVICTION_SCAN)
@@ -315,7 +327,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         absent
             && self
                 .table
-                .admit(key, value, capacity, |_, _| None, drop)
+                .admit(key, value, capacity, FOR_GOOD, |_, _| None, drop)
                 .is_ok()
     }
 

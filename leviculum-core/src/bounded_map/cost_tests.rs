@@ -2,18 +2,20 @@
 
 extern crate std;
 
+use std::prelude::v1::*;
+
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use super::{BoundedMap, Reinsert, WhenFull};
+use super::{BoundedMap, ExpiringMap, Reinsert, WhenFull};
 
 std::thread_local! {
     static WORK: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Called for each key operation, and by the slab for each step along the
-/// order.
+/// order and each look at a deadline.
 pub(super) fn count_work() {
     WORK.with(|n| n.set(n.get() + 1));
 }
@@ -123,6 +125,24 @@ fn no_rule_makes_an_insert_grow_with_the_map() {
             work.iter().all(|calls| *calls <= 12),
             "at {capacity} entries: {work:?}"
         );
+    }
+}
+
+/// Expiry costs what there is to expire, not what the map holds.
+#[test]
+fn expiry_does_not_grow_with_the_map() {
+    for capacity in [100, 10_000] {
+        let mut map = ExpiringMap::new(capacity as usize, capacity);
+        for n in 0..capacity {
+            map.insert(Counted(n), n, n);
+        }
+        WORK.with(|n| n.set(0));
+        assert_eq!(map.next_expiry(), Some(capacity));
+        assert_eq!(map.expire(capacity - 1).count(), 0);
+        let expired: Vec<u64> = map.expire(capacity + 2).map(|(_, n)| n).collect();
+        assert_eq!(expired, [0, 1, 2]);
+        let work = WORK.with(Cell::get);
+        assert!(work <= 16, "at {capacity} entries: {work}");
     }
 }
 

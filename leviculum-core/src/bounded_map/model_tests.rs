@@ -16,9 +16,9 @@ use proptest::prelude::*;
 
 use super::{BoundedMap, Reinsert, WhenFull, EVICTION_SCAN};
 
-type Pair = (u16, u16);
+pub(super) type Pair = (u16, u16);
 
-fn config(cases: u32) -> ProptestConfig {
+pub(super) fn config(cases: u32) -> ProptestConfig {
     ProptestConfig {
         cases,
         // A failing case is printed. Writing it to a file would fail on wasm.
@@ -27,20 +27,22 @@ fn config(cases: u32) -> ProptestConfig {
     }
 }
 
-fn weigh(_key: &u16, value: &u16) -> usize {
+pub(super) fn weigh(_key: &u16, value: &u16) -> usize {
     usize::from(value % 8)
 }
 
 /// What a map was told to do when it was made.
 #[derive(Debug, Clone, Copy)]
-struct Rules {
-    capacity: usize,
-    reinsert: Reinsert,
-    when_full: WhenFull,
-    max_weight: Option<usize>,
+pub(super) struct Rules {
+    pub(super) capacity: usize,
+    pub(super) reinsert: Reinsert,
+    pub(super) when_full: WhenFull,
+    pub(super) max_weight: Option<usize>,
+    /// How long an entry stays. `u64::MAX` in a map without a clock.
+    pub(super) ttl: u64,
 }
 
-fn rules(capacity: impl Strategy<Value = usize>) -> impl Strategy<Value = Rules> {
+pub(super) fn rules(capacity: impl Strategy<Value = usize>) -> impl Strategy<Value = Rules> {
     let reinsert = prop_oneof![Just(Reinsert::Refresh), Just(Reinsert::KeepPosition)];
     let when_full = prop_oneof![2 => Just(WhenFull::Evict), 1 => Just(WhenFull::Refuse)];
     (capacity, reinsert, when_full, prop::option::of(0usize..24)).prop_map(
@@ -49,45 +51,53 @@ fn rules(capacity: impl Strategy<Value = usize>) -> impl Strategy<Value = Rules>
             reinsert,
             when_full,
             max_weight,
+            ttl: u64::MAX,
         },
     )
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Entry {
-    key: u16,
-    value: u16,
+pub(super) struct Entry {
+    pub(super) key: u16,
+    pub(super) value: u16,
     /// As it was when the entry was last weighed.
     weight: usize,
+    pub(super) deadline: u64,
+    /// Where a pinned entry stands in the list means nothing.
+    pub(super) pinned: bool,
 }
 
 impl Entry {
-    fn new(key: u16, value: u16) -> Self {
-        let weight = weigh(&key, &value);
-        Self { key, value, weight }
+    fn set(&mut self, value: u16) {
+        self.value = value;
+        self.weight = weigh(&self.key, &value);
     }
 
-    fn pair(self) -> Pair {
+    pub(super) fn has_expired(&self, now: u64) -> bool {
+        !self.pinned && self.deadline <= now
+    }
+
+    pub(super) fn pair(self) -> Pair {
         (self.key, self.value)
     }
 }
 
 /// A map as one list, oldest first.
-struct Model {
-    entries: Vec<Entry>,
-    rules: Rules,
+pub(super) struct Model {
+    pub(super) entries: Vec<Entry>,
+    pub(super) rules: Rules,
 }
 
 impl Model {
-    fn position(&self, key: u16) -> Option<usize> {
+    pub(super) fn position(&self, key: u16) -> Option<usize> {
         self.entries.iter().position(|e| e.key == key)
     }
 
-    fn value(&self, key: u16) -> Option<u16> {
+    pub(super) fn value(&self, key: u16) -> Option<u16> {
         self.position(key).map(|at| self.entries[at].value)
     }
 
-    fn weight(&self) -> usize {
+    pub(super) fn weight(&self) -> usize {
         self.entries.iter().map(|e| e.weight).sum()
     }
 
@@ -95,51 +105,83 @@ impl Model {
         self.rules.max_weight.is_some_and(|max| self.weight() > max)
     }
 
-    fn remove(&mut self, key: u16) -> Option<u16> {
+    pub(super) fn remove(&mut self, key: u16) -> Option<u16> {
         let at = self.position(key)?;
         Some(self.entries.remove(at).value)
     }
 
+    /// When an entry that comes now expires, not before one that is here.
+    pub(super) fn deadline(&self, now: u64) -> u64 {
+        let others = self.entries.iter().filter(|e| !e.pinned);
+        let latest = others.map(|e| e.deadline).max().unwrap_or(0);
+        now.saturating_add(self.rules.ttl).max(latest)
+    }
+
+    /// Moves an entry to the end of the list, with a new deadline.
+    pub(super) fn refresh(&mut self, at: usize, deadline: u64) {
+        let entry = self.entries.remove(at);
+        self.entries.push(Entry { deadline, ..entry });
+    }
+
     /// Lets one entry go for the one under `key`. `false` if none may.
-    fn make_room(&mut self, key: u16, prefer: impl Fn(u16) -> bool, gone: &mut Vec<Pair>) -> bool {
-        if self.rules.when_full == WhenFull::Refuse {
-            return false;
-        }
-        let others = || self.entries.iter().filter(|e| e.key != key);
+    fn make_room(
+        &mut self,
+        key: u16,
+        now: u64,
+        prefer: impl Fn(u16) -> bool,
+        gone: &mut Vec<Pair>,
+    ) -> bool {
+        let others = || self.entries.iter().filter(|e| e.key != key && !e.pinned);
         let preferred = others()
             .take(EVICTION_SCAN)
             .find(|e| gone.is_empty() && prefer(e.value));
         let Some(victim) = preferred.or_else(|| others().next()).copied() else {
             return false;
         };
+        if self.rules.when_full == WhenFull::Refuse && !victim.has_expired(now) {
+            return false;
+        }
         self.remove(victim.key);
         gone.push(victim.pair());
         true
     }
 
     /// What had to go for the pair, or the pair if there is no room for it.
-    fn insert(
+    pub(super) fn insert(
         &mut self,
         key: u16,
         value: u16,
         cap: usize,
+        now: u64,
         prefer: impl Fn(u16) -> bool,
     ) -> Result<Vec<Pair>, Pair> {
         let before = self.entries.clone();
-        let is_new = self.position(key).is_none();
         let full = self.entries.len() >= cap.clamp(1, self.rules.capacity);
-        match self.position(key) {
-            Some(at) if self.rules.reinsert == Reinsert::KeepPosition => {
-                self.entries[at] = Entry::new(key, value);
-            }
-            _ => {
-                self.remove(key);
-                self.entries.push(Entry::new(key, value));
-            }
-        }
+        let deadline = self.deadline(now);
         let mut gone = Vec::new();
+        if let Some(at) = self
+            .position(key)
+            .filter(|&at| self.entries[at].has_expired(now))
+        {
+            gone.push(self.entries.remove(at).pair());
+        }
+        let is_new = self.position(key).is_none();
+        if let Some(at) = self.position(key) {
+            self.entries[at].set(value);
+            if self.rules.reinsert == Reinsert::Refresh {
+                self.refresh(at, deadline);
+            }
+        } else {
+            self.entries.push(Entry {
+                key,
+                value,
+                weight: weigh(&key, &value),
+                deadline,
+                pinned: false,
+            });
+        }
         while (is_new && full && gone.is_empty()) || self.too_heavy() {
-            if !self.make_room(key, &prefer, &mut gone) {
+            if !self.make_room(key, now, &prefer, &mut gone) {
                 self.entries = before;
                 return Err((key, value));
             }
@@ -148,13 +190,13 @@ impl Model {
     }
 
     /// What had to go for the new value: others, or the entry itself.
-    fn update(&mut self, key: u16, value: u16) -> Option<Vec<Pair>> {
+    pub(super) fn update(&mut self, key: u16, value: u16, now: u64) -> Option<Vec<Pair>> {
         let at = self.position(key)?;
-        self.entries[at] = Entry::new(key, value);
+        self.entries[at].set(value);
         let before = self.entries.clone();
         let mut gone = Vec::new();
         while self.too_heavy() {
-            if !self.make_room(key, |_| false, &mut gone) {
+            if !self.make_room(key, now, |_| false, &mut gone) {
                 self.entries = before;
                 self.remove(key);
                 return Some(vec![(key, value)]);
@@ -163,7 +205,7 @@ impl Model {
         Some(gone)
     }
 
-    fn drain(&mut self, keep: impl Fn(u16) -> bool) -> Vec<Pair> {
+    pub(super) fn drain(&mut self, keep: impl Fn(u16) -> bool) -> Vec<Pair> {
         let entries = self.entries.drain(..);
         let (kept, dropped): (Vec<Entry>, Vec<Entry>) = entries.partition(|e| keep(e.value));
         self.entries = kept;
@@ -245,8 +287,21 @@ fn assert_same(map: &BoundedMap<u16, u16>, model: &Model, keys: u16) -> Result<(
     Ok(())
 }
 
+/// What a map that knows pins has to list: those entries in any order, then
+/// the others from the oldest on.
+pub(super) fn assert_lists(mut listed: Vec<Pair>, model: &Model) -> Result<(), TestCaseError> {
+    let (mut pinned, others): (Vec<Entry>, Vec<Entry>) =
+        model.entries.iter().partition(|e| e.pinned);
+    prop_assert_eq!(listed.len(), model.entries.len());
+    listed[..pinned.len()].sort_unstable();
+    pinned.sort_unstable_by_key(|e| e.key);
+    let expected = pinned.iter().chain(&others).map(|e| e.pair());
+    prop_assert_eq!(listed, expected.collect::<Vec<Pair>>());
+    Ok(())
+}
+
 /// What an insert that names one pair says of an outcome.
-fn one_pair(outcome: Result<Vec<Pair>, Pair>) -> Option<Pair> {
+pub(super) fn one_pair(outcome: Result<Vec<Pair>, Pair>) -> Option<Pair> {
     match outcome {
         Ok(mut gone) => gone.pop(),
         Err(refused) => Some(refused),
@@ -265,28 +320,28 @@ fn run(rules: Rules, keys: u16, ops: &[Op]) -> Result<(), TestCaseError> {
     for op in ops {
         match *op {
             Op::Insert(k, v) => {
-                let expected = one_pair(model.insert(k, v, rules.capacity, |_| false));
+                let expected = one_pair(model.insert(k, v, rules.capacity, 0, |_| false));
                 prop_assert_eq!(map.insert(k, v), expected);
             }
             Op::TryInsert(k, v) => {
-                let expected = model.insert(k, v, rules.capacity, |_| false);
+                let expected = model.insert(k, v, rules.capacity, 0, |_| false);
                 prop_assert_eq!(map.try_insert(k, v), expected);
             }
             Op::InsertWithCap(k, v, cap) => {
-                let expected = model.insert(k, v, cap, |_| false);
+                let expected = model.insert(k, v, cap, 0, |_| false);
                 prop_assert_eq!(map.insert_with_cap(k, v, cap), expected);
             }
             Op::InsertPreferring(k, v, n) => {
-                let expected = one_pair(model.insert(k, v, rules.capacity, |v| v % n == 0));
+                let expected = one_pair(model.insert(k, v, rules.capacity, 0, |v| v % n == 0));
                 prop_assert_eq!(map.insert_preferring(k, v, |_, v| v % n == 0), expected);
             }
             Op::InsertIfAbsent(k, v) => {
                 let expected = model.position(k).is_none()
-                    && model.insert(k, v, rules.capacity, |_| false).is_ok();
+                    && model.insert(k, v, rules.capacity, 0, |_| false).is_ok();
                 prop_assert_eq!(map.insert_if_absent(k, v), expected);
             }
             Op::Update(k, v) => {
-                prop_assert_eq!(map.update(&k, |held| *held = v), model.update(k, v));
+                prop_assert_eq!(map.update(&k, |held| *held = v), model.update(k, v, 0));
             }
             Op::Overwrite(k, v) => {
                 let held = map.get_mut(&k);
@@ -346,6 +401,7 @@ proptest! {
             reinsert: Reinsert::Refresh,
             when_full: WhenFull::Evict,
             max_weight: None,
+            ttl: u64::MAX,
         };
         run(rules, 160, &ops)?;
     }
