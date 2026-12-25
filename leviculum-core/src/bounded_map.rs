@@ -30,6 +30,14 @@
 //! Every listing runs from the oldest entry to the newest, so it follows from
 //! what was done to the map and from nothing else. [`BoundedMap::iter_after`]
 //! alone runs in key order, and sorts for it.
+//!
+//! # The other rules
+//!
+//! The two semantics above are what the storage tables need, and the default.
+//! A table with other needs says so when it is made (+ciris leviculum#124), so
+//! that no call site can get it wrong: [`Reinsert`] for an entry that is
+//! already there, [`WhenFull`] for one there is no room for, and
+//! [`BoundedMap::max_weight`] for a limit in bytes beside the one in entries.
 
 extern crate alloc;
 
@@ -40,9 +48,11 @@ use core::hash::Hash;
 
 mod hash;
 mod slab;
+mod table;
 
 pub use hash::set_hash_key;
-use slab::Slab;
+use table::Table;
+pub use table::{Reinsert, WhenFull};
 
 /// How many of the oldest entries a policy-driven eviction inspects before it
 /// gives up and drops the plain oldest.
@@ -59,10 +69,35 @@ const EVICTION_SCAN: usize = 64;
 
 /// Map held to `capacity` entries, evicting the oldest to make room.
 ///
+/// ```
+/// use leviculum_core::bounded_map::BoundedMap;
+///
+/// let mut routes = BoundedMap::new(2);
+/// routes.insert("a", 1);
+/// routes.insert("b", 2);
+/// routes.insert("a", 3); // heard again, so "b" is the oldest now
+/// assert_eq!(routes.insert("c", 4), Some(("b", 2)));
+/// ```
+///
+/// Both rules can be turned round (+ciris leviculum#124). A set of ids already
+/// seen forgets them in the order they first came, and a mailbox turns a flood
+/// away instead of dropping what it holds:
+///
+/// ```
+/// use leviculum_core::bounded_map::{BoundedMap, Reinsert, WhenFull};
+///
+/// let mut seen = BoundedMap::new(4096).on_reinsert(Reinsert::KeepPosition);
+/// assert!(seen.insert_if_absent([7; 16], ()));
+/// assert!(!seen.insert_if_absent([7; 16], ()));
+///
+/// let mut mailbox = BoundedMap::new(1).when_full(WhenFull::Refuse);
+/// assert_eq!(mailbox.try_insert("first", "hello"), Ok(vec![]));
+/// assert_eq!(mailbox.try_insert("second", "spam"), Err(("second", "spam")));
+/// ```
+///
 /// The keys are hashed under a key of this process, see [`set_hash_key`].
 pub struct BoundedMap<K, V> {
-    entries: Slab<K, V>,
-    capacity: usize,
+    table: Table<K, V>,
 }
 
 impl<K, V> BoundedMap<K, V> {
@@ -73,18 +108,59 @@ impl<K, V> BoundedMap<K, V> {
     /// zero meant "as small as possible", not "disable this table".
     pub fn new(capacity: usize) -> Self {
         Self {
-            entries: Slab::new(),
-            capacity: capacity.clamp(1, slab::MAX_ENTRIES),
+            table: Table::new(capacity),
         }
+    }
+
+    /// Choose what an insert does to an entry that is already there.
+    pub fn on_reinsert(mut self, rule: Reinsert) -> Self {
+        self.table.reinsert = rule;
+        self
+    }
+
+    /// Choose what an insert does when there is no room for another entry.
+    pub fn when_full(mut self, rule: WhenFull) -> Self {
+        self.table.when_full = rule;
+        self
+    }
+
+    /// Limit what the entries weigh together, beside their number. `weigh`
+    /// says what one weighs, in bytes or whatever is scarce.
+    ///
+    /// An entry is weighed when it is inserted and in [`Self::update`], which
+    /// is the way to change one whose weight changes with it. One that weighs
+    /// more than `max` alone never gets in.
+    ///
+    /// ```
+    /// use leviculum_core::bounded_map::BoundedMap;
+    ///
+    /// // Half-received messages: 64 of them, and 1000 bytes in all.
+    /// let mut partial = BoundedMap::new(64).max_weight(1000, |_, data: &Vec<u8>| data.len());
+    /// partial.insert("a", vec![0; 300]);
+    /// partial.insert("b", vec![0; 300]);
+    /// partial.update(&"b", |data| data.extend([0; 300]));
+    /// assert_eq!(partial.weight(), 900);
+    ///
+    /// let evicted = partial.try_insert("c", vec![0; 200]).unwrap();
+    /// assert_eq!(evicted, [("a", vec![0; 300])]);
+    /// ```
+    pub fn max_weight(mut self, max: usize, weigh: fn(&K, &V) -> usize) -> Self {
+        self.table.limit_weight(max, weigh);
+        self
     }
 
     /// The configured ceiling, for the storage census.
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.table.capacity
+    }
+
+    /// What the entries weigh together. 0 without a [`Self::max_weight`].
+    pub fn weight(&self) -> usize {
+        self.table.entries.weight()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.table.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -93,7 +169,7 @@ impl<K, V> BoundedMap<K, V> {
 
     /// Every entry, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let entries = &self.entries;
+        let entries = &self.table.entries;
         entries
             .in_order()
             .map(|at| (entries.key(at), entries.value(at)))
@@ -111,46 +187,100 @@ impl<K, V> BoundedMap<K, V> {
 
     /// Every key, in the order they lie in memory.
     pub(crate) fn keys_as_stored(&self) -> &[K] {
-        self.entries.keys()
+        self.table.entries.keys()
     }
 
     pub fn clear(&mut self) {
-        self.entries = Slab::new();
+        self.table.clear();
     }
 
     /// The bytes this map holds from the allocator, spare room included, on
     /// top of what its keys and values own themselves.
     pub fn heap_bytes(&self) -> usize {
-        self.entries.heap_bytes()
+        self.table.entries.heap_bytes()
     }
 }
 
 impl<K: Hash + Eq, V> BoundedMap<K, V> {
     pub fn contains_key(&self, key: &K) -> bool {
-        self.entries.find(key).is_some()
+        self.table.entries.find(key).is_some()
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
-        self.entries.find(key).map(|at| self.entries.value(at))
+        let at = self.table.entries.find(key)?;
+        Some(self.table.entries.value(at))
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let at = self.entries.find(key)?;
-        Some(self.entries.value_mut(at))
+        let at = self.table.entries.find(key)?;
+        Some(self.table.entries.value_mut(at))
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let at = self.entries.find(key)?;
-        Some(self.entries.remove(at).1)
+        self.table.remove(key)
+    }
+
+    /// Use an entry up: its value, once. The same as [`Self::remove`], under
+    /// the name that says so where a second call must find nothing.
+    pub fn take(&mut self, key: &K) -> Option<V> {
+        self.remove(key)
+    }
+
+    /// Remove the entry that would be the next to go.
+    pub fn pop_oldest(&mut self) -> Option<(K, V)> {
+        let at = self.table.entries.oldest()?;
+        Some(self.table.entries.remove(at))
     }
 
     /// Insert with refresh-on-re-insert and drop-oldest eviction.
     ///
     /// Returns the evicted `(key, value)` when the insert had to make room,
     /// so a caller that owes something to a dropped entry (a receipt owes its
-    /// timeout) can still deliver it.
+    /// timeout) can still deliver it. Where there is no room for the new pair,
+    /// because the map refuses ([`WhenFull::Refuse`]) or the pair is too heavy
+    /// ([`Self::max_weight`]), it is the one that comes back.
+    ///
+    /// Where a [`Self::max_weight`] makes more than one entry go, this returns
+    /// the last of them. [`Self::try_insert`] returns all.
     pub fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
-        self.insert_over(key, value, Slab::oldest)
+        self.table.insert(key, value, |_, _| None)
+    }
+
+    /// Insert, and learn everything that came of it: the entries that had to
+    /// go, or the new pair itself if there is no room for it. A pair that is
+    /// turned away changes nothing.
+    pub fn try_insert(&mut self, key: K, value: V) -> Result<Vec<(K, V)>, (K, V)> {
+        self.insert_with_cap(key, value, self.capacity())
+    }
+
+    /// Insert as if the map held only `cap` entries, which keeps the rest of
+    /// it free for others. An entry that is already there needs no room.
+    ///
+    /// One insert costs at most one entry its place, however many more than
+    /// `cap` there are. `cap` counts as 1 at least and as the capacity at most.
+    ///
+    /// ```
+    /// use leviculum_core::bounded_map::{BoundedMap, WhenFull};
+    ///
+    /// // Two of the four places are for urgent messages only.
+    /// let mut queue = BoundedMap::new(4).when_full(WhenFull::Refuse);
+    /// assert!(queue.insert_with_cap(1, "chat", 2).is_ok());
+    /// assert!(queue.insert_with_cap(2, "chat", 2).is_ok());
+    /// assert!(queue.insert_with_cap(3, "chat", 2).is_err());
+    /// assert!(queue.try_insert(4, "urgent").is_ok());
+    /// ```
+    pub fn insert_with_cap(&mut self, key: K, value: V, cap: usize) -> Result<Vec<(K, V)>, (K, V)> {
+        self.table.try_insert(key, value, cap)
+    }
+
+    /// Change a value in place, where that can change what its entry weighs.
+    ///
+    /// Returns the entries that had to go for it, or the entry itself if it
+    /// has become too heavy to stay: alone, or on a map that refuses
+    /// ([`WhenFull::Refuse`]). `None` if there is no such entry.
+    pub fn update(&mut self, key: &K, change: impl FnOnce(&mut V)) -> Option<Vec<(K, V)>> {
+        let at = self.table.entries.find(key)?;
+        Some(self.table.update(at, change))
     }
 
     /// Insert, preferring to evict the oldest entry `prefer` accepts.
@@ -158,19 +288,19 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// The scan runs from oldest to newest over at most `EVICTION_SCAN`
     /// entries and takes the first `prefer` returns `true` for; if none does,
     /// the plain oldest goes. A preference is never a veto — the insert
-    /// always succeeds, which is the whole point of a ring buffer.
+    /// always succeeds, which is the whole point of a ring buffer. A map that
+    /// refuses ([`WhenFull::Refuse`]) evicts nobody, preferred or not.
     pub fn insert_preferring(
         &mut self,
         key: K,
         value: V,
         prefer: impl Fn(&K, &V) -> bool,
     ) -> Option<(K, V)> {
-        self.insert_over(key, value, |entries| {
-            entries
-                .in_order()
+        self.table.insert(key, value, |entries, held| {
+            let others = entries.in_order().filter(|&at| Some(at) != held);
+            others
                 .take(EVICTION_SCAN)
                 .find(|&at| prefer(entries.key(at), entries.value(at)))
-                .or(entries.oldest())
         })
     }
 
@@ -180,33 +310,13 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// This is the "first request wins" shape two tables need; an update would
     /// change their meaning, so they must not get refresh-on-re-insert.
     pub fn insert_if_absent(&mut self, key: K, value: V) -> bool {
-        if self.contains_key(&key) {
-            return false;
-        }
-        self.insert(key, value);
-        true
-    }
-
-    /// Insert or refresh. On a full map the new entry takes the place of the
-    /// one `victim` picks.
-    fn insert_over(
-        &mut self,
-        key: K,
-        value: V,
-        victim: impl FnOnce(&Slab<K, V>) -> Option<usize>,
-    ) -> Option<(K, V)> {
-        if let Some(at) = self.entries.find(&key) {
-            *self.entries.value_mut(at) = value;
-            self.entries.move_to_back(at);
-            return None;
-        }
-        if self.len() >= self.capacity {
-            if let Some(at) = victim(&self.entries) {
-                return Some(self.entries.replace(at, key, value));
-            }
-        }
-        self.entries.push(key, value, self.capacity);
-        None
+        let capacity = self.table.capacity;
+        let absent = !self.contains_key(&key);
+        absent
+            && self
+                .table
+                .admit(key, value, capacity, |_, _| None, drop)
+                .is_ok()
     }
 
     /// Retain entries matching `keep`, dropping the rest.
@@ -214,7 +324,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// `keep` sees the entries in the order they lie in memory, which is not
     /// the order of their age.
     pub fn retain(&mut self, keep: impl FnMut(&K, &V) -> bool) {
-        self.entries.retain(keep);
+        self.table.entries.retain(keep);
     }
 
     /// Drop every entry `keep` rejects and return them, oldest first.
@@ -223,12 +333,13 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// (`expire_paths`, `expire_receipts`, `expire_link_entries`).
     pub fn drain_rejected(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> Vec<(K, V)> {
         let mut dropped = Vec::new();
-        let mut next = self.entries.oldest();
+        let entries = &mut self.table.entries;
+        let mut next = entries.oldest();
         while let Some(at) = next {
-            next = self.entries.newer(at);
-            if !keep(self.entries.key(at), self.entries.value(at)) {
-                let last = self.len() - 1;
-                dropped.push(self.entries.remove(at));
+            next = entries.newer(at);
+            if !keep(entries.key(at), entries.value(at)) {
+                let last = entries.len() - 1;
+                dropped.push(entries.remove(at));
                 if next == Some(last) {
                     // The last entry has just moved into the freed slot.
                     next = Some(at);
@@ -247,14 +358,14 @@ impl<K: Hash + Eq + Ord, V> BoundedMap<K, V> {
     /// The map keeps no key order, so each call looks at every key once and
     /// sorts as far as it is read.
     pub fn iter_after(&self, after: Option<&K>) -> impl Iterator<Item = (&K, &V)> {
-        let keys = self.entries.keys().iter().enumerate();
+        let keys = self.keys_as_stored().iter().enumerate();
         let mut later: BinaryHeap<_> = keys
             .filter(|(_, key)| after.is_none_or(|after| *key > after))
             .map(|(at, key)| Reverse((key, at)))
             .collect();
         core::iter::from_fn(move || {
             let Reverse((key, at)) = later.pop()?;
-            Some((key, self.entries.value(at)))
+            Some((key, self.table.entries.value(at)))
         })
     }
 }

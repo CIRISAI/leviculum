@@ -1,10 +1,12 @@
 //! The maps against models written the slow and obvious way.
 //!
 //! A model is a plain list, oldest entry first, and every operation scans it.
-//! Random operation sequences run on the map and on the model side by side,
-//! and after each one everything a caller can see has to agree. Keys and
-//! capacities are small on purpose: that is where refreshes, evictions and
-//! removals meet on the same few entries.
+//! It makes room the other way round than the map does: it puts the new entry
+//! in, lets others go until everything fits, and restores the list if that
+//! fails. Random operation sequences run on the map and on the model side by
+//! side, and after each one everything a caller can see has to agree. Keys,
+//! limits and weights are small on purpose: that is where refreshes,
+//! evictions, removals and refusals meet on the same few entries.
 
 extern crate std;
 
@@ -12,7 +14,9 @@ use std::prelude::v1::*;
 
 use proptest::prelude::*;
 
-use super::{BoundedMap, EVICTION_SCAN};
+use super::{BoundedMap, Reinsert, WhenFull, EVICTION_SCAN};
+
+type Pair = (u16, u16);
 
 fn config(cases: u32) -> ProptestConfig {
     ProptestConfig {
@@ -23,56 +27,164 @@ fn config(cases: u32) -> ProptestConfig {
     }
 }
 
-/// `BoundedMap` as one list, oldest first.
-struct Model {
-    entries: Vec<(u16, u16)>,
+fn weigh(_key: &u16, value: &u16) -> usize {
+    usize::from(value % 8)
+}
+
+/// What a map was told to do when it was made.
+#[derive(Debug, Clone, Copy)]
+struct Rules {
     capacity: usize,
+    reinsert: Reinsert,
+    when_full: WhenFull,
+    max_weight: Option<usize>,
+}
+
+fn rules(capacity: impl Strategy<Value = usize>) -> impl Strategy<Value = Rules> {
+    let reinsert = prop_oneof![Just(Reinsert::Refresh), Just(Reinsert::KeepPosition)];
+    let when_full = prop_oneof![2 => Just(WhenFull::Evict), 1 => Just(WhenFull::Refuse)];
+    (capacity, reinsert, when_full, prop::option::of(0usize..24)).prop_map(
+        |(capacity, reinsert, when_full, max_weight)| Rules {
+            capacity,
+            reinsert,
+            when_full,
+            max_weight,
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    key: u16,
+    value: u16,
+    /// As it was when the entry was last weighed.
+    weight: usize,
+}
+
+impl Entry {
+    fn new(key: u16, value: u16) -> Self {
+        let weight = weigh(&key, &value);
+        Self { key, value, weight }
+    }
+
+    fn pair(self) -> Pair {
+        (self.key, self.value)
+    }
+}
+
+/// A map as one list, oldest first.
+struct Model {
+    entries: Vec<Entry>,
+    rules: Rules,
 }
 
 impl Model {
     fn position(&self, key: u16) -> Option<usize> {
-        self.entries.iter().position(|(k, _)| *k == key)
+        self.entries.iter().position(|e| e.key == key)
     }
 
+    fn value(&self, key: u16) -> Option<u16> {
+        self.position(key).map(|at| self.entries[at].value)
+    }
+
+    fn weight(&self) -> usize {
+        self.entries.iter().map(|e| e.weight).sum()
+    }
+
+    fn too_heavy(&self) -> bool {
+        self.rules.max_weight.is_some_and(|max| self.weight() > max)
+    }
+
+    fn remove(&mut self, key: u16) -> Option<u16> {
+        let at = self.position(key)?;
+        Some(self.entries.remove(at).value)
+    }
+
+    /// Lets one entry go for the one under `key`. `false` if none may.
+    fn make_room(&mut self, key: u16, prefer: impl Fn(u16) -> bool, gone: &mut Vec<Pair>) -> bool {
+        if self.rules.when_full == WhenFull::Refuse {
+            return false;
+        }
+        let others = || self.entries.iter().filter(|e| e.key != key);
+        let preferred = others()
+            .take(EVICTION_SCAN)
+            .find(|e| gone.is_empty() && prefer(e.value));
+        let Some(victim) = preferred.or_else(|| others().next()).copied() else {
+            return false;
+        };
+        self.remove(victim.key);
+        gone.push(victim.pair());
+        true
+    }
+
+    /// What had to go for the pair, or the pair if there is no room for it.
     fn insert(
         &mut self,
         key: u16,
         value: u16,
-        prefer: impl Fn(u16, u16) -> bool,
-    ) -> Option<(u16, u16)> {
-        if let Some(at) = self.position(key) {
-            self.entries.remove(at);
-            self.entries.push((key, value));
-            return None;
+        cap: usize,
+        prefer: impl Fn(u16) -> bool,
+    ) -> Result<Vec<Pair>, Pair> {
+        let before = self.entries.clone();
+        let is_new = self.position(key).is_none();
+        let full = self.entries.len() >= cap.clamp(1, self.rules.capacity);
+        match self.position(key) {
+            Some(at) if self.rules.reinsert == Reinsert::KeepPosition => {
+                self.entries[at] = Entry::new(key, value);
+            }
+            _ => {
+                self.remove(key);
+                self.entries.push(Entry::new(key, value));
+            }
         }
-        let evicted = (self.entries.len() == self.capacity).then(|| {
-            let victim = self
-                .entries
-                .iter()
-                .take(EVICTION_SCAN)
-                .position(|(k, v)| prefer(*k, *v))
-                .unwrap_or(0);
-            self.entries.remove(victim)
-        });
-        self.entries.push((key, value));
-        evicted
+        let mut gone = Vec::new();
+        while (is_new && full && gone.is_empty()) || self.too_heavy() {
+            if !self.make_room(key, &prefer, &mut gone) {
+                self.entries = before;
+                return Err((key, value));
+            }
+        }
+        Ok(gone)
     }
 
-    fn drain(&mut self, keep: impl Fn(u16, u16) -> bool) -> Vec<(u16, u16)> {
-        let (kept, dropped) = self.entries.drain(..).partition(|(k, v)| keep(*k, *v));
+    /// What had to go for the new value: others, or the entry itself.
+    fn update(&mut self, key: u16, value: u16) -> Option<Vec<Pair>> {
+        let at = self.position(key)?;
+        self.entries[at] = Entry::new(key, value);
+        let before = self.entries.clone();
+        let mut gone = Vec::new();
+        while self.too_heavy() {
+            if !self.make_room(key, |_| false, &mut gone) {
+                self.entries = before;
+                self.remove(key);
+                return Some(vec![(key, value)]);
+            }
+        }
+        Some(gone)
+    }
+
+    fn drain(&mut self, keep: impl Fn(u16) -> bool) -> Vec<Pair> {
+        let entries = self.entries.drain(..);
+        let (kept, dropped): (Vec<Entry>, Vec<Entry>) = entries.partition(|e| keep(e.value));
         self.entries = kept;
-        dropped
+        dropped.into_iter().map(Entry::pair).collect()
     }
 }
 
 #[derive(Debug, Clone)]
 enum Op {
     Insert(u16, u16),
+    TryInsert(u16, u16),
+    InsertWithCap(u16, u16, usize),
     /// Prefers to evict an entry whose value the last number divides.
     InsertPreferring(u16, u16, u16),
     InsertIfAbsent(u16, u16),
-    Remove(u16),
+    Update(u16, u16),
+    /// Behind the back of the weight.
     Overwrite(u16, u16),
+    Remove(u16),
+    Take(u16),
+    PopOldest,
     /// Keeps the values that leave a remainder.
     Retain(u16),
     DrainRejected(u16),
@@ -82,16 +194,20 @@ enum Op {
 /// `often` is how much more often one entry is touched than all of them: a
 /// large map only fills up if few sweeps come in between.
 fn op(keys: u16, often: u32) -> impl Strategy<Value = Op> {
-    let (key, value) = (0..keys, any::<u16>());
+    let pair = || (0..keys, any::<u16>());
     // Rare enough for the eviction scan to find none among the oldest.
     let divisor = prop_oneof![Just(2u16), Just(64)];
     prop_oneof![
-        8 * often => (key.clone(), value).prop_map(|(k, v)| Op::Insert(k, v)),
-        4 * often => (key.clone(), value, divisor)
-            .prop_map(|(k, v, n)| Op::InsertPreferring(k, v, n)),
-        3 * often => (key.clone(), value).prop_map(|(k, v)| Op::InsertIfAbsent(k, v)),
-        3 * often => key.clone().prop_map(Op::Remove),
-        2 * often => (key, value).prop_map(|(k, v)| Op::Overwrite(k, v)),
+        8 * often => pair().prop_map(|(k, v)| Op::Insert(k, v)),
+        4 * often => pair().prop_map(|(k, v)| Op::TryInsert(k, v)),
+        3 * often => (pair(), 0..10usize).prop_map(|((k, v), cap)| Op::InsertWithCap(k, v, cap)),
+        4 * often => (pair(), divisor).prop_map(|((k, v), n)| Op::InsertPreferring(k, v, n)),
+        3 * often => pair().prop_map(|(k, v)| Op::InsertIfAbsent(k, v)),
+        3 * often => pair().prop_map(|(k, v)| Op::Update(k, v)),
+        2 * often => pair().prop_map(|(k, v)| Op::Overwrite(k, v)),
+        2 * often => (0..keys).prop_map(Op::Remove),
+        often => (0..keys).prop_map(Op::Take),
+        often => Just(Op::PopOldest),
         1 => (2u16..5).prop_map(Op::Retain),
         1 => (2u16..5).prop_map(Op::DrainRejected),
         1 => Just(Op::Clear),
@@ -100,18 +216,20 @@ fn op(keys: u16, often: u32) -> impl Strategy<Value = Op> {
 
 /// Everything a caller can read, against the model.
 fn assert_same(map: &BoundedMap<u16, u16>, model: &Model, keys: u16) -> Result<(), TestCaseError> {
-    map.entries.check();
+    map.table.entries.check();
     prop_assert_eq!(map.len(), model.entries.len());
     prop_assert_eq!(map.is_empty(), model.entries.is_empty());
-    prop_assert_eq!(map.capacity(), model.capacity);
-    let listed: Vec<(u16, u16)> = map.iter().map(|(k, v)| (*k, *v)).collect();
-    prop_assert_eq!(&listed, &model.entries, "iter runs oldest first");
+    prop_assert_eq!(map.capacity(), model.rules.capacity);
+    let weight = model.rules.max_weight.map_or(0, |_| model.weight());
+    prop_assert_eq!(map.weight(), weight);
+    let listed: Vec<Pair> = map.iter().map(|(k, v)| (*k, *v)).collect();
+    let expected: Vec<Pair> = model.entries.iter().map(|e| e.pair()).collect();
+    prop_assert_eq!(&listed, &expected, "iter runs oldest first");
     prop_assert!(map.keys().eq(listed.iter().map(|(k, _)| k)));
     prop_assert!(map.values().eq(listed.iter().map(|(_, v)| v)));
     for key in 0..keys {
-        let expected = model.position(key).map(|at| model.entries[at].1);
-        prop_assert_eq!(map.get(&key).copied(), expected);
-        prop_assert_eq!(map.contains_key(&key), expected.is_some());
+        prop_assert_eq!(map.get(&key).copied(), model.value(key));
+        prop_assert_eq!(map.contains_key(&key), model.value(key).is_some());
     }
     let mut sorted = listed;
     sorted.sort_unstable();
@@ -127,47 +245,70 @@ fn assert_same(map: &BoundedMap<u16, u16>, model: &Model, keys: u16) -> Result<(
     Ok(())
 }
 
-fn run(capacity: usize, keys: u16, ops: &[Op]) -> Result<(), TestCaseError> {
-    let mut map = BoundedMap::new(capacity);
-    let mut model = Model {
-        entries: Vec::new(),
-        capacity,
-    };
+/// What an insert that names one pair says of an outcome.
+fn one_pair(outcome: Result<Vec<Pair>, Pair>) -> Option<Pair> {
+    match outcome {
+        Ok(mut gone) => gone.pop(),
+        Err(refused) => Some(refused),
+    }
+}
+
+fn run(rules: Rules, keys: u16, ops: &[Op]) -> Result<(), TestCaseError> {
+    let mut map = BoundedMap::new(rules.capacity)
+        .on_reinsert(rules.reinsert)
+        .when_full(rules.when_full);
+    if let Some(max) = rules.max_weight {
+        map = map.max_weight(max, weigh);
+    }
+    let entries = Vec::new();
+    let mut model = Model { entries, rules };
     for op in ops {
         match *op {
             Op::Insert(k, v) => {
-                prop_assert_eq!(map.insert(k, v), model.insert(k, v, |_, _| false));
+                let expected = one_pair(model.insert(k, v, rules.capacity, |_| false));
+                prop_assert_eq!(map.insert(k, v), expected);
             }
-            Op::InsertPreferring(k, v, n) => prop_assert_eq!(
-                map.insert_preferring(k, v, |_, v| v % n == 0),
-                model.insert(k, v, |_, v| v % n == 0)
-            ),
+            Op::TryInsert(k, v) => {
+                let expected = model.insert(k, v, rules.capacity, |_| false);
+                prop_assert_eq!(map.try_insert(k, v), expected);
+            }
+            Op::InsertWithCap(k, v, cap) => {
+                let expected = model.insert(k, v, cap, |_| false);
+                prop_assert_eq!(map.insert_with_cap(k, v, cap), expected);
+            }
+            Op::InsertPreferring(k, v, n) => {
+                let expected = one_pair(model.insert(k, v, rules.capacity, |v| v % n == 0));
+                prop_assert_eq!(map.insert_preferring(k, v, |_, v| v % n == 0), expected);
+            }
             Op::InsertIfAbsent(k, v) => {
-                let absent = model.position(k).is_none();
-                if absent {
-                    model.insert(k, v, |_, _| false);
-                }
-                prop_assert_eq!(map.insert_if_absent(k, v), absent);
+                let expected = model.position(k).is_none()
+                    && model.insert(k, v, rules.capacity, |_| false).is_ok();
+                prop_assert_eq!(map.insert_if_absent(k, v), expected);
             }
-            Op::Remove(k) => {
-                let removed = model.position(k).map(|at| model.entries.remove(at).1);
-                prop_assert_eq!(map.remove(&k), removed);
+            Op::Update(k, v) => {
+                prop_assert_eq!(map.update(&k, |held| *held = v), model.update(k, v));
             }
             Op::Overwrite(k, v) => {
-                let slot = model.position(k).map(|at| &mut model.entries[at].1);
                 let held = map.get_mut(&k);
-                prop_assert_eq!(&held, &slot);
-                if let (Some(held), Some(slot)) = (held, slot) {
-                    (*held, *slot) = (v, v);
+                prop_assert_eq!(held.as_deref().copied(), model.value(k));
+                if let (Some(held), Some(at)) = (held, model.position(k)) {
+                    (*held, model.entries[at].value) = (v, v);
                 }
             }
+            Op::Remove(k) => prop_assert_eq!(map.remove(&k), model.remove(k)),
+            Op::Take(k) => prop_assert_eq!(map.take(&k), model.remove(k)),
+            Op::PopOldest => {
+                let oldest = model.entries.first().map(|e| e.pair());
+                model.entries.drain(..1.min(model.entries.len()));
+                prop_assert_eq!(map.pop_oldest(), oldest);
+            }
             Op::Retain(n) => {
-                model.drain(|_, v| v % n != 0);
+                model.drain(|v| v % n != 0);
                 map.retain(|_, v| v % n != 0);
             }
             Op::DrainRejected(n) => prop_assert_eq!(
                 map.drain_rejected(|_, v| v % n != 0),
-                model.drain(|_, v| v % n != 0)
+                model.drain(|v| v % n != 0)
             ),
             Op::Clear => {
                 model.entries.clear();
@@ -180,14 +321,14 @@ fn run(capacity: usize, keys: u16, ops: &[Op]) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(config(512))]
+    #![proptest_config(config(1024))]
 
     #[test]
     fn a_bounded_map_does_what_the_list_does(
-        capacity in 1usize..8,
+        rules in rules(1usize..8),
         ops in prop::collection::vec(op(12, 1), 1..120),
     ) {
-        run(capacity, 12, &ops)?;
+        run(rules, 12, &ops)?;
     }
 }
 
@@ -200,6 +341,12 @@ proptest! {
         capacity in EVICTION_SCAN..EVICTION_SCAN + 6,
         ops in prop::collection::vec(op(160, 100), 200..600),
     ) {
-        run(capacity, 160, &ops)?;
+        let rules = Rules {
+            capacity,
+            reinsert: Reinsert::Refresh,
+            when_full: WhenFull::Evict,
+            max_weight: None,
+        };
+        run(rules, 160, &ops)?;
     }
 }

@@ -35,12 +35,21 @@ struct Links {
     newer: u32,
 }
 
+/// What the entry in each slot weighs, and all of them together.
+#[derive(Default)]
+struct Weights {
+    each: Vec<usize>,
+    total: usize,
+}
+
 pub(super) struct Slab<K, V> {
     index: HashTable<u32>,
     hash: KeyedHash,
     keys: Vec<K>,
     values: Vec<V>,
     links: Vec<Links>,
+    /// Kept only by a map that limits the weight.
+    weights: Option<Weights>,
     oldest: u32,
     newest: u32,
 }
@@ -57,6 +66,7 @@ impl<K, V> Slab<K, V> {
             keys: Vec::new(),
             values: Vec::new(),
             links: Vec::new(),
+            weights: None,
             oldest: NONE,
             newest: NONE,
         }
@@ -78,6 +88,31 @@ impl<K, V> Slab<K, V> {
         &mut self.values[slot]
     }
 
+    /// Keep the weight of each entry from now on, starting with what `weigh`
+    /// says of those already here.
+    pub(super) fn keep_weights(&mut self, weigh: impl Fn(&K, &V) -> usize) {
+        let entries = self.keys.iter().zip(&self.values);
+        let each: Vec<usize> = entries.map(|(key, value)| weigh(key, value)).collect();
+        let total = each.iter().sum();
+        self.weights = Some(Weights { each, total });
+    }
+
+    /// The weight of all entries together.
+    pub(super) fn weight(&self) -> usize {
+        self.weights.as_ref().map_or(0, |weights| weights.total)
+    }
+
+    pub(super) fn weight_of(&self, at: usize) -> usize {
+        self.weights.as_ref().map_or(0, |weights| weights.each[at])
+    }
+
+    pub(super) fn set_weight(&mut self, at: usize, weight: usize) {
+        if let Some(weights) = &mut self.weights {
+            weights.total = weights.total - weights.each[at] + weight;
+            weights.each[at] = weight;
+        }
+    }
+
     pub(super) fn keys(&self) -> &[K] {
         &self.keys
     }
@@ -88,6 +123,8 @@ impl<K, V> Slab<K, V> {
 
     /// The entry that came after this one.
     pub(super) fn newer(&self, at: usize) -> Option<usize> {
+        #[cfg(test)]
+        super::cost_tests::count_work();
         slot(self.links[at].newer)
     }
 
@@ -98,9 +135,11 @@ impl<K, V> Slab<K, V> {
 
     /// Bytes asked of the allocator, whatever the keys and values own on top.
     pub(super) fn heap_bytes(&self) -> usize {
+        let weights = self.weights.as_ref().map_or(0, |w| w.each.capacity());
         self.keys.capacity() * mem::size_of::<K>()
             + self.values.capacity() * mem::size_of::<V>()
             + self.links.capacity() * mem::size_of::<Links>()
+            + weights * mem::size_of::<usize>()
             + self.index.allocation_size()
     }
 
@@ -160,7 +199,7 @@ impl<K: Hash + Eq, V> Slab<K, V> {
 
     /// Add an entry as the newest. The caller knows that the key is not held
     /// and that there are fewer than `capacity` entries.
-    pub(super) fn push(&mut self, key: K, value: V, capacity: usize) {
+    pub(super) fn push(&mut self, key: K, value: V, weight: usize, capacity: usize) {
         let at = self.keys.len();
         if at == 0 {
             // Nothing is indexed, so a map built before the host set its key
@@ -175,6 +214,10 @@ impl<K: Hash + Eq, V> Slab<K, V> {
             self.values.reserve_exact(more);
             self.links.reserve_exact(more);
         }
+        if let Some(weights) = &mut self.weights {
+            weights.each.push(weight);
+            weights.total += weight;
+        }
         self.keys.push(key);
         self.values.push(value);
         self.links.push(Links {
@@ -187,12 +230,13 @@ impl<K: Hash + Eq, V> Slab<K, V> {
 
     /// Put a new entry, as the newest, in the place of this one, which is
     /// handed back.
-    pub(super) fn replace(&mut self, at: usize, key: K, value: V) -> (K, V) {
+    pub(super) fn replace(&mut self, at: usize, key: K, value: V, weight: usize) -> (K, V) {
         self.drop_from_index(at);
         let old = (
             mem::replace(&mut self.keys[at], key),
             mem::replace(&mut self.values[at], value),
         );
+        self.set_weight(at, weight);
         self.add_to_index(at);
         self.move_to_back(at);
         old
@@ -211,6 +255,9 @@ impl<K: Hash + Eq, V> Slab<K, V> {
         let last = self.keys.len() - 1;
         let Links { older, newer } = self.links[last];
         self.links.swap_remove(at);
+        if let Some(weights) = &mut self.weights {
+            weights.total -= weights.each.swap_remove(at);
+        }
         if at != last {
             let hash = self.hash.of(&self.keys[last]);
             if let Some(held) = self.index.find_mut(hash, |&held| held == last as u32) {
@@ -246,6 +293,9 @@ impl<K: Hash + Eq, V> Slab<K, V> {
         self.keys.shrink_to(slots);
         self.values.shrink_to(slots);
         self.links.shrink_to(slots);
+        if let Some(weights) = &mut self.weights {
+            weights.each.shrink_to(slots);
+        }
         let Self {
             index, hash, keys, ..
         } = self;
@@ -275,5 +325,8 @@ impl<K: Hash + Eq, V> Slab<K, V> {
             met += 1;
         }
         assert_eq!((met, self.newest), (len, older), "the order is complete");
+        if let Some(Weights { each, total }) = &self.weights {
+            assert_eq!((each.len(), each.iter().sum()), (len, *total));
+        }
     }
 }

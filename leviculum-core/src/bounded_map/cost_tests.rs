@@ -6,14 +6,16 @@ use core::cell::Cell;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use super::BoundedMap;
+use super::{BoundedMap, Reinsert, WhenFull};
 
 std::thread_local! {
-    static KEY_WORK: Cell<u64> = const { Cell::new(0) };
+    static WORK: Cell<u64> = const { Cell::new(0) };
 }
 
-fn count_key_work() {
-    KEY_WORK.with(|n| n.set(n.get() + 1));
+/// Called for each key operation, and by the slab for each step along the
+/// order.
+pub(super) fn count_work() {
+    WORK.with(|n| n.set(n.get() + 1));
 }
 
 /// A key that counts every time it is hashed or compared. Counted work is the
@@ -23,14 +25,14 @@ struct Counted(u64);
 
 impl Hash for Counted {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        count_key_work();
+        count_work();
         self.0.hash(state);
     }
 }
 
 impl PartialEq for Counted {
     fn eq(&self, other: &Self) -> bool {
-        count_key_work();
+        count_work();
         self.0 == other.0
     }
 }
@@ -39,7 +41,7 @@ impl Eq for Counted {}
 
 impl Ord for Counted {
     fn cmp(&self, other: &Self) -> Ordering {
-        count_key_work();
+        count_work();
         self.0.cmp(&other.0)
     }
 }
@@ -50,20 +52,24 @@ impl PartialOrd for Counted {
     }
 }
 
-/// Key operations per call of `op`, averaged over four times the capacity:
-/// long enough for the index to have cleaned up after itself.
-fn work_per_call(capacity: u64, mut op: impl FnMut(&mut BoundedMap<Counted, u64>, u64)) -> u64 {
-    let mut map = BoundedMap::new(capacity as usize);
+/// Work per call of `op` on a map that was filled first, averaged over four
+/// times the capacity: long enough for the index to have cleaned up after
+/// itself.
+fn work_per_call(
+    mut map: BoundedMap<Counted, u64>,
+    mut op: impl FnMut(&mut BoundedMap<Counted, u64>, u64),
+) -> u64 {
+    let capacity = map.capacity() as u64;
     for n in 0..capacity {
         map.insert(Counted(n), n);
     }
     let calls = 4 * capacity;
-    KEY_WORK.with(|n| n.set(0));
+    WORK.with(|n| n.set(0));
     for n in 0..calls {
         op(&mut map, n);
     }
     assert_eq!(map.len() as u64, capacity, "the map stayed full");
-    KEY_WORK.with(Cell::get).div_ceil(calls)
+    WORK.with(Cell::get).div_ceil(calls)
 }
 
 /// +ciris (leviculum#124): on a full map an insert and a refresh each do a
@@ -72,16 +78,50 @@ fn work_per_call(capacity: u64, mut op: impl FnMut(&mut BoundedMap<Counted, u64>
 #[test]
 fn an_insert_and_a_refresh_at_capacity_do_not_grow_with_the_map() {
     for capacity in [100, 3_000, 100_000] {
-        let insert = work_per_call(capacity, |map, n| {
+        let map = || BoundedMap::new(capacity as usize);
+        let insert = work_per_call(map(), |map, n| {
             let evicted = map.insert(Counted(capacity + n), n);
             assert_eq!(evicted.map(|(k, _)| k.0), Some(n), "the oldest goes");
         });
-        let refresh = work_per_call(capacity, |map, n| {
+        let refresh = work_per_call(map(), |map, n| {
             assert!(map.insert(Counted(n * 7 % capacity), n).is_none());
         });
         assert!(
             insert <= 8 && refresh <= 8,
             "at {capacity} entries an insert takes {insert} key operations and a refresh {refresh}"
+        );
+    }
+}
+
+/// Nor does what the other rules make of an insert.
+#[test]
+fn no_rule_makes_an_insert_grow_with_the_map() {
+    for capacity in [100, 10_000] {
+        let map = || BoundedMap::new(capacity as usize);
+        let weighted = || map().max_weight(capacity as usize, |_, _| 1);
+        let new = |n| Counted(capacity + n);
+        let known = |n| Counted(n * 7 % capacity);
+        let work = [
+            work_per_call(map().on_reinsert(Reinsert::KeepPosition), |map, n| {
+                assert!(map.insert(known(n), n).is_none());
+            }),
+            work_per_call(map().when_full(WhenFull::Refuse), |map, n| {
+                assert!(map.try_insert(new(n), n).is_err());
+            }),
+            work_per_call(map(), |map, n| {
+                let evicted = map.insert_with_cap(new(n), n, 50).unwrap();
+                assert_eq!(evicted.len(), 1);
+            }),
+            work_per_call(weighted(), |map, n| {
+                assert_eq!(map.try_insert(new(n), n).unwrap().len(), 1);
+            }),
+            work_per_call(weighted(), |map, n| {
+                assert!(map.update(&known(n), |v| *v = n).unwrap().is_empty());
+            }),
+        ];
+        assert!(
+            work.iter().all(|calls| *calls <= 12),
+            "at {capacity} entries: {work:?}"
         );
     }
 }

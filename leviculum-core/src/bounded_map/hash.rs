@@ -72,12 +72,12 @@ mod tests {
         let before = built_early.hash().0[0];
         set_hash_key([7; 16]);
         assert_eq!(built_early.hash().0[0], before);
-        built_early.push(1, "one", 8);
+        built_early.push(1, "one", 0, 8);
         assert_eq!(built_early.hash().0[0], KeyedHash::current().0[0]);
         assert_ne!(built_early.hash().0[0], before);
 
         set_hash_key([8; 16]);
-        built_early.push(2, "two", 8);
+        built_early.push(2, "two", 0, 8);
         assert_eq!(built_early.find(&1), Some(0), "a map in use keeps its key");
     }
 
