@@ -26,6 +26,7 @@
 //! loopback client at the uplink's rate would be wrong.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,9 @@ use tokio::sync::Notify;
 
 use crate::interfaces::OutgoingPacket;
 use crate::sync_ext::MutexRecover;
+
+mod ports;
+pub(crate) use ports::{Offered, Port};
 
 /// How many classes there are; the length of every per-class array here.
 pub const EGRESS_CLASSES: usize = 7;
@@ -358,7 +362,6 @@ struct State {
     /// Channel frame's class. Used once.
     media_hint: HashMap<u64, EgressClass>,
     media_hint_order: VecDeque<u64>,
-    pump_running: bool,
     next_seq: u64,
 }
 
@@ -367,6 +370,9 @@ struct State {
 /// [`ReticulumNode`](crate::driver::ReticulumNode).
 pub(crate) struct EgressScheduler {
     state: Mutex<State>,
+    ports: ports::Ports,
+    /// Changed with `state` locked, except by a pump that dies ([`Pumping`]).
+    pump_running: AtomicBool,
     notify: Notify,
     me: Weak<EgressScheduler>,
 }
@@ -397,9 +403,10 @@ impl EgressScheduler {
                 link_class: HashMap::new(),
                 media_hint: HashMap::new(),
                 media_hint_order: VecDeque::new(),
-                pump_running: false,
                 next_seq: 0,
             }),
+            ports: Default::default(),
+            pump_running: AtomicBool::new(false),
             notify: Notify::new(),
             me: me.clone(),
         })
@@ -502,6 +509,7 @@ impl EgressScheduler {
     /// An interface went away: drop what it had queued, and the sender
     /// clone that kept its channel open.
     pub(crate) fn forget(&self, id: InterfaceId) {
+        self.abandon(id);
         let mut st = self.state.lock_recover();
         if let Some(i) = st.ifaces.iter().position(|q| q.id == id) {
             let q = st.ifaces.swap_remove(i);
@@ -598,7 +606,7 @@ impl EgressScheduler {
         // The pump sleeps only on tokens or on blocked interfaces; a frame
         // that could go now has to wake it.
         let wake = (!paced || st.tokens >= 0.0) && !st.ifaces[i].blocked(now);
-        self.ensure_pump(&mut st);
+        self.ensure_pump();
         drop(st);
         if wake {
             self.notify.notify_one();
@@ -606,13 +614,14 @@ impl EgressScheduler {
         Ok(())
     }
 
-    fn ensure_pump(&self, st: &mut State) {
-        if st.pump_running {
+    /// With `state` locked.
+    fn ensure_pump(&self) {
+        if self.pump_running.load(Ordering::Relaxed) {
             return;
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            st.pump_running = true;
-            rt.spawn(pump(self.me.clone()));
+            self.pump_running.store(true, Ordering::Relaxed);
+            rt.spawn(pump(Pumping(self.me.clone())));
         }
     }
 
@@ -623,20 +632,34 @@ impl EgressScheduler {
         if out.next.is_none() {
             // Nothing queued: the pump ends, and the next frame that has to
             // wait starts another (both under this lock, so none is missed).
-            st.pump_running = false;
+            self.pump_running.store(false, Ordering::Relaxed);
         }
         out
     }
 }
 
+/// Held by the pump. One dropped by its runtime (the node stopped, or is
+/// stopping) leaves the place to the next, as one that ended does.
+struct Pumping(Weak<EgressScheduler>);
+
+impl Drop for Pumping {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.upgrade() {
+            s.pump_running.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The pump: one task per node, alive only while something is queued.
-async fn pump(me: Weak<EgressScheduler>) {
+async fn pump(mut pumping: Pumping) {
     loop {
-        let Some(s) = me.upgrade() else {
+        let Some(s) = pumping.0.upgrade() else {
             return;
         };
         let out = s.run(Instant::now());
         let Some(next) = out.next else {
+            // Said by `run`, and another may have started since.
+            pumping.0 = Weak::new();
             return;
         };
         let notified = s.notify.notified();
@@ -1463,7 +1486,33 @@ mod tests {
         );
         // Idle again: the pump has ended.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!s.state.lock_recover().pump_running);
+        assert!(!s.pump_running.load(Ordering::Relaxed));
+    }
+
+    /// The pump runs on the runtime that needed it first and dies with it, as
+    /// at a node's stop with a rate set. What waits after that still goes.
+    #[test]
+    fn a_pump_that_died_with_its_runtime_is_replaced() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+        };
+        let mut r = rig(256);
+        r.s.set_rate(Some(1_000_000));
+        let first = runtime();
+        first.block_on(async {
+            r.exhaust_tokens(0);
+            r.submit_c(0, EgressClass::Control, 500, 1);
+        });
+        assert_eq!(r.drain().len(), 0, "it waits for the rate");
+        drop(first);
+        runtime().block_on(async {
+            r.submit_c(0, EgressClass::Control, 500, 2);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        assert_eq!(r.drain().len(), 2);
     }
 
     /// On one link, under a rate: a Control (Channel) message handed after a

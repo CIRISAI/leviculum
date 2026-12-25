@@ -1,0 +1,222 @@
+//! Two nodes with a link between them, over each kind of path a link takes
+//! (+ciris).
+//!
+//! Included by `#[path]` beside `port_alloc` and `ports`, which it needs at
+//! the crate root. Real nodes, real sockets, loopback.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use leviculum_core::direct_link::ProbeProtocol;
+use leviculum_core::node::DirectLinkPolicy;
+use leviculum_core::{Destination, DestinationHash, DestinationType, Direction, Identity, LinkId};
+use leviculum_std::direct_link::DirectLinkSettings;
+use leviculum_std::driver::{LinkHandle, ReticulumNode, ReticulumNodeBuilder};
+use leviculum_std::{EventReceiver, NodeEvent};
+
+use crate::ports::{bound_tcp_addr, LOOPBACK_ANY_PORT};
+
+pub struct TestNode {
+    pub node: ReticulumNode,
+    pub rx: EventReceiver,
+    /// Last, so it is removed after the node is dropped.
+    _storage: tempfile::TempDir,
+}
+
+/// The kinds of path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    /// b dials a's TCP server.
+    Tcp,
+    /// The same with an access code on the interface: every packet passes
+    /// through the node to get it on or off.
+    Coded,
+    /// Both dial a transport node.
+    Relayed,
+    /// Over the transport node until a punch, then between their own UDP
+    /// sockets.
+    Direct,
+}
+
+/// One link between two nodes, and what keeps it up.
+pub struct Pair {
+    /// Was asked for the link.
+    pub a: TestNode,
+    /// Asked for it.
+    pub b: TestNode,
+    pub link: LinkId,
+    pub handle: LinkHandle,
+    pub relay: Option<TestNode>,
+    dest: DestinationHash,
+}
+
+pub async fn start(builder: ReticulumNodeBuilder) -> TestNode {
+    let storage = tempfile::tempdir().expect("tempdir");
+    let mut node = builder
+        .storage_path(storage.path().to_path_buf())
+        .build()
+        .await
+        .expect("build node");
+    node.start().await.expect("start node");
+    let rx = node.take_event_receiver().expect("event rx");
+    TestNode {
+        node,
+        rx,
+        _storage: storage,
+    }
+}
+
+impl TestNode {
+    pub async fn next(
+        &mut self,
+        window: Duration,
+        mut pred: impl FnMut(&NodeEvent) -> bool,
+    ) -> Option<NodeEvent> {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            match tokio::time::timeout_at(deadline, self.rx.recv()).await {
+                Ok(Some(ev)) if pred(&ev) => return Some(ev),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        bound_tcp_addr(&self.node.tcp_listen_addrs())
+    }
+}
+
+impl Pair {
+    pub async fn new(path: Path) -> Pair {
+        Self::with(path, |builder| builder).await
+    }
+
+    /// [`Self::new`], with `extra` applied to both ends.
+    pub async fn with(
+        path: Path,
+        extra: impl Fn(ReticulumNodeBuilder) -> ReticulumNodeBuilder,
+    ) -> Pair {
+        let end = || extra(ReticulumNodeBuilder::new().enable_transport(false));
+        let (a, b, relay) = match path {
+            Path::Tcp => {
+                let a = start(end().add_tcp_server(LOOPBACK_ANY_PORT)).await;
+                let b = start(end().add_tcp_client(a.addr())).await;
+                (a, b, None)
+            }
+            Path::Coded => {
+                let code = (Some("pairs"), "an access code", 16);
+                let a = start(end().add_tcp_server_ifac(LOOPBACK_ANY_PORT, code.0, code.1, code.2));
+                let a = a.await;
+                let b = start(end().add_tcp_client_ifac(a.addr(), code.0, code.1, code.2)).await;
+                (a, b, None)
+            }
+            Path::Relayed | Path::Direct => {
+                // port-handoff: the leaves are told the facilitator's UDP port
+                // before anything could report it back.
+                let facilitator = crate::port_alloc::try_free_udp_port().expect("a free UDP port");
+                let mut meets = DirectLinkSettings::default();
+                meets.facilitator_port = Some(facilitator);
+                let relay = start(
+                    ReticulumNodeBuilder::new()
+                        .enable_transport(true)
+                        .add_tcp_server(LOOPBACK_ANY_PORT)
+                        .direct_link(meets),
+                )
+                .await;
+                let leaf = |policy: Option<DirectLinkPolicy>| {
+                    let mut s = DirectLinkSettings::default();
+                    s.facilitator = Some(format!("127.0.0.1:{facilitator}"));
+                    s.protocol = ProbeProtocol::Rnsp;
+                    if let Some(policy) = policy {
+                        s.policy = policy;
+                    }
+                    start(end().add_tcp_client(relay.addr()).direct_link(s))
+                };
+                let a = leaf(Some(DirectLinkPolicy::AcceptAll)).await;
+                let b = leaf(None).await;
+                (a, b, Some(relay))
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut pair = Self::link(a, b, relay).await;
+        if path == Path::Direct {
+            pair.punch().await;
+        }
+        pair
+    }
+
+    async fn link(a: TestNode, mut b: TestNode, relay: Option<TestNode>) -> Pair {
+        let identity = Identity::generate(&mut rand_core::OsRng);
+        let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
+        let mut dest = Destination::new(
+            Some(identity),
+            Direction::In,
+            DestinationType::Single,
+            "pairs",
+            &["link"],
+        )
+        .expect("destination");
+        dest.set_accepts_links(true);
+        let hash = *dest.hash();
+        a.node.register_destination(dest);
+        a.node
+            .announce_destination(&hash, Some(b"a"))
+            .await
+            .expect("announce");
+        b.next(Duration::from_secs(8), |ev| {
+            matches!(ev, NodeEvent::AnnounceReceived { announce, .. }
+                if *announce.destination_hash() == *hash.as_bytes())
+        })
+        .await
+        .expect("b learns a's destination");
+        let handle = b.node.connect(&hash, &key).await.expect("connect");
+        for end in [&b, &a] {
+            end.node
+                .await_link_established(handle.link_id())
+                .await
+                .expect("link");
+        }
+        Pair {
+            link: *handle.link_id(),
+            handle,
+            dest: hash,
+            a,
+            b,
+            relay,
+        }
+    }
+
+    /// Move a relayed link to a direct path.
+    pub async fn punch(&mut self) {
+        self.b
+            .node
+            .propose_direct_link(&self.link)
+            .await
+            .expect("propose");
+        for end in [&mut self.b, &mut self.a] {
+            let up = end
+                .next(Duration::from_secs(20), |ev| {
+                    matches!(
+                        ev,
+                        NodeEvent::DirectLinkEstablished { .. }
+                            | NodeEvent::DirectLinkFailed { .. }
+                    )
+                })
+                .await;
+            assert!(
+                matches!(up, Some(NodeEvent::DirectLinkEstablished { .. })),
+                "the punch: {up:?}"
+            );
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while self.b.node.hops_to(&self.dest) != Some(1) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            self.b.node.hops_to(&self.dest),
+            Some(1),
+            "on the direct path"
+        );
+    }
+}

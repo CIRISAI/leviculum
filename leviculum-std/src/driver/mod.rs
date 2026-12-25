@@ -1886,6 +1886,7 @@ pub struct ReticulumNode {
     /// lock-taking wait paths).
     completions: Arc<CompletionRegistry>,
     pub(crate) port_mapping: port_mapping::NodePortMapping, // +ciris leviculum#101
+    pub(crate) bulk: Arc<crate::bulk::Hub>,                 // +ciris
 }
 
 impl Drop for ReticulumNode {
@@ -1906,6 +1907,7 @@ impl Drop for ReticulumNode {
             &mut *self.run.lock_recover(),
             lifecycle::RunState::new(ActionTx::detached(mpsc::channel(1).0)),
         );
+        self.bulk.shut(); // +ciris
         if let Some(counter) = run.traffic_counter {
             counter.end();
         }
@@ -1971,9 +1973,12 @@ impl ReticulumNode {
         // Create dummy channel; real one is created in start()
         let (action_dispatch_tx, _) = mpsc::channel(1);
         let action_dispatch_tx = ActionTx::detached(action_dispatch_tx);
+        let inner = Arc::new(Mutex::new(core));
+        let egress = crate::egress::EgressScheduler::new();
 
         Self {
-            inner: Arc::new(Mutex::new(core)),
+            bulk: crate::bulk::Hub::new(Arc::clone(&inner), Arc::clone(&egress)),
+            inner,
             interfaces,
             #[cfg(feature = "serial")]
             rnode_channels: Vec::new(),
@@ -1982,7 +1987,7 @@ impl ReticulumNode {
             control_channel_capacity,
             control_dropped,
             plane_counters: Arc::new(PlaneCounters::default()),
-            egress: crate::egress::EgressScheduler::new(),
+            egress,
             max_assembled_resource_size: segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             metrics_baseline: Mutex::default(),
             direct_link: crate::direct_link::DirectLinkSettings::default(),
@@ -2621,6 +2626,7 @@ impl ReticulumNode {
             .await;
         });
 
+        self.bulk.start(run.action_dispatch_tx.clone()); // +ciris
         run.runner_handle = Some(runner_handle);
         run.running = Some(running);
         // Background traffic counter (Python Transport.count_traffic_loop),
@@ -2656,7 +2662,8 @@ impl ReticulumNode {
             ));
         }
 
-        let mut registry = InterfaceRegistry::with_egress(Arc::clone(&self.egress));
+        let mut registry = InterfaceRegistry::with_egress(Arc::clone(&self.egress))
+            .with_bulk(Arc::clone(&self.bulk));
         let is_client_mode = self.connect_instance_name.is_some();
 
         // Only load config interfaces if NOT in shared-instance client mode.
@@ -2905,6 +2912,7 @@ impl ReticulumNode {
         // it: the waits below are awaits (leviculum#90).
         let run = {
             let mut guard = self.run.lock_recover();
+            self.bulk.pause(); // +ciris: what waits to leave is the node's own
             let dispatch = ActionTx::detached(mpsc::channel(1).0);
             std::mem::replace(&mut *guard, lifecycle::RunState::new(dispatch))
         };
@@ -5258,28 +5266,48 @@ impl ReticulumNode {
 /// A removal request on `remove_rx` is surfaced as `RecvEvent::Disconnected` so
 /// detach and channel-close share one teardown path; it is polled even with an
 /// empty registry so removal never wedges behind the pend-forever.
+///
+/// +ciris: packets of bulk sessions go to those on the way, up to
+/// [`SORTED_PER_POLL`] of them before the loop's other branches get their
+/// turn.
 async fn recv_any(
     registry: &mut InterfaceRegistry,
     remove_rx: &mut mpsc::Receiver<InterfaceId>,
 ) -> RecvEvent {
+    let bulk = registry.bulk().cloned();
     std::future::poll_fn(|cx| {
         if let Poll::Ready(Some(id)) = remove_rx.poll_recv(cx) {
             return Poll::Ready(RecvEvent::Disconnected(id, TeardownCause::OperatorRemoved));
         }
 
+        let mut sorter = bulk.as_deref().map(crate::bulk::Hub::sorter);
+        let mut sorted = 0;
         if !registry.is_empty() {
             let (handles, poll_start) = registry.handles_mut();
             let len = handles.len();
+            let mut offset = 0;
 
-            for offset in 0..len {
+            while offset < len {
                 let idx = (*poll_start + offset) % len;
                 let handle = &mut handles[idx];
                 let id = handle.info.id;
 
                 match handle.incoming.poll_recv(cx) {
                     Poll::Ready(Some(pkt)) => {
-                        *poll_start = (idx + 1) % len;
-                        return Poll::Ready(RecvEvent::Packet(id, pkt));
+                        let sorter = sorter.as_mut().filter(|_| !handle.egress.masked);
+                        if let Some(pkt) = match sorter {
+                            Some(sorter) => sorter.sort(id, pkt),
+                            None => Some(pkt),
+                        } {
+                            *poll_start = (idx + 1) % len;
+                            return Poll::Ready(RecvEvent::Packet(id, pkt));
+                        }
+                        sorted += 1;
+                        if sorted == SORTED_PER_POLL {
+                            *poll_start = (idx + 1) % len;
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                     }
                     Poll::Ready(None) => {
                         *poll_start = (idx + 1) % len;
@@ -5288,7 +5316,7 @@ async fn recv_any(
                             TeardownCause::ChannelClosed,
                         ));
                     }
-                    Poll::Pending => {}
+                    Poll::Pending => offset += 1,
                 }
             }
         }
@@ -5296,6 +5324,11 @@ async fn recv_any(
     })
     .await
 }
+
+/// Bulk packets [`recv_any`] sorts in one poll: half of what tokio lets a
+/// task take before it has to yield, so the loop's other branches are not
+/// starved.
+const SORTED_PER_POLL: usize = 64;
 
 /// Retire a spawned interface from the reporting inventory (Codeberg #177).
 ///
@@ -5369,6 +5402,8 @@ enum RxClass {
     SingleDest([u8; 16]),
     /// Everything else: cheap crypto or state-entangled; stays inline.
     Cheap,
+    /// +ciris: numbered by its sender, so nobody asks for its hash.
+    Numbered,
 }
 
 fn classify_rx(data: &[u8]) -> RxClass {
@@ -5386,6 +5421,7 @@ fn classify_rx(data: &[u8]) -> RxClass {
             {
                 RxClass::SingleDest(p.destination_hash)
             }
+            PacketType::Data if p.context.is_numbered() => RxClass::Numbered,
             _ => RxClass::Cheap,
         },
         Err(_) => RxClass::Cheap,
@@ -5398,6 +5434,14 @@ fn prepare_cheap(iface: InterfaceId, data: Vec<u8>) -> PreparedRx {
         packet_hash: Some(leviculum_core::packet::packet_hash(&data)),
         ..Default::default()
     };
+    prepare_with(iface, data, pre)
+}
+
+fn prepare_with(
+    iface: InterfaceId,
+    data: Vec<u8>,
+    pre: leviculum_core::node::PrecomputedRx,
+) -> PreparedRx {
     PreparedRx {
         iface,
         peer: None,
@@ -5788,6 +5832,7 @@ async fn run_event_loop(
         let core = inner.lock_recover();
         core.clone_ifac_configs()
     };
+    registry.mark_masked(&ifac_configs); // +ciris
 
     // #151: per discovered endpoint, the IFAC of the interface its discovery
     // announce was last heard on under IFAC protection. Feeds the inherit rule
@@ -5862,6 +5907,7 @@ async fn run_event_loop(
             if gen != last_ifac_generation {
                 last_ifac_generation = gen;
                 ifac_configs = inner.lock_recover().clone_ifac_configs();
+                registry.mark_masked(&ifac_configs); // +ciris
             }
         }};
     }
@@ -6005,6 +6051,9 @@ async fn run_event_loop(
                     &prepared.data,
                     prepared.pre,
                 );
+                if let Some(bulk) = registry.bulk() {
+                    bulk.receive(&mut core); // +ciris
+                }
                 let now_ms = core.now_ms();
                 // leviculum#71: any assembly this packet completed leaves the
                 // lock with the jobs; it runs below, off it.
@@ -6322,6 +6371,9 @@ async fn run_event_loop(
                                     }
                                 }
                                 RxClass::Cheap => prepare_cheap(iface_id, pkt.data),
+                                RxClass::Numbered => {
+                                    prepare_with(iface_id, pkt.data, Default::default())
+                                }
                             }
                         };
                         prepared.peer = pkt.peer;
@@ -6878,6 +6930,7 @@ async fn run_event_loop(
                     stats.insert(iface_idx, Arc::clone(&handle.counters));
                 }
                 registry.register(handle);
+                registry.mark_masked(&ifac_configs); // +ciris
 
                 // Send cached local-destination announces on the new interface
                 // so the new peer learns about our destinations even if the
@@ -7800,6 +7853,9 @@ fn dispatch_output(
         for ev in &output.events {
             if let NodeEvent::LinkClosed { link_id, .. } = ev {
                 egress.forget_link(link_id.as_bytes());
+                if let Some(bulk) = registry.bulk() {
+                    bulk.link_closed(link_id);
+                }
             }
         }
     }
@@ -8722,6 +8778,7 @@ impl ReticulumNode {
     }
 }
 
+mod bulk; // +ciris
 mod egress; // +ciris egress scheduler API, own file so no cited line moves
 mod lifecycle;
 mod relay_route; // +ciris leviculum#91, own file so no cited line moves

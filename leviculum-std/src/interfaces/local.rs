@@ -753,6 +753,7 @@ async fn local_interface_task(
 
             // Write path: receive outgoing packets and write HDLC-framed to stream
             msg = outgoing_rx.recv() => {
+                counters.made_room();
                 match msg {
                     Some(pkt) => {
                         frame(&pkt.data, &mut frame_buf);

@@ -248,6 +248,9 @@ pub(crate) struct InterfaceCounters {
     /// when nobody waits, so a kick that lands mid-connect is honoured right
     /// after that connect, never lost.
     reconnect_kick: Notify,
+    /// +ciris: said by the owning task whenever it has taken packets off its
+    /// outgoing channel ([`crate::egress::Port::room`]).
+    room: Notify,
 }
 
 /// The process's count of carrier changes, see [`carrier_changes`].
@@ -294,7 +297,18 @@ impl InterfaceCounters {
             duty_hold: AtomicBool::new(false),
             reconnectable: AtomicBool::new(false),
             reconnect_kick: Notify::new(),
+            room: Notify::new(),
         }
+    }
+
+    /// The owning task has taken packets off its outgoing channel.
+    pub(crate) fn made_room(&self) {
+        self.room.notify_waiters();
+    }
+
+    /// Resolves at the next [`made_room`](Self::made_room).
+    pub(crate) fn room(&self) -> tokio::sync::futures::Notified<'_> {
+        self.room.notified()
     }
 
     /// Declare that the owning task honours [`kick_reconnect`](Self::kick_reconnect).
@@ -935,6 +949,8 @@ pub(crate) struct EgressPort {
     /// ([`leviculum_core::traits::Interface::hint_next_frame`]), taken by
     /// the next enqueue like [`InterfaceHandle::next_tag`].
     pub next_hint: Option<leviculum_core::egress::FrameHint>,
+    /// The interface has an access code ([`InterfaceRegistry::mark_masked`]).
+    pub masked: bool,
 }
 
 impl Drop for InterfaceHandle {
@@ -1093,6 +1109,8 @@ pub(crate) struct InterfaceRegistry {
     /// The node's egress scheduler, handed to every handle registered
     /// (+ciris). `None` for a registry built outside a node (tests).
     egress: Option<Arc<crate::egress::EgressScheduler>>,
+    /// The node's bulk sessions (+ciris).
+    bulk: Option<Arc<crate::bulk::Hub>>,
 }
 
 impl InterfaceRegistry {
@@ -1102,6 +1120,7 @@ impl InterfaceRegistry {
             handles: Vec::new(),
             poll_start: 0,
             egress: None,
+            bulk: None,
         }
     }
 
@@ -1110,6 +1129,27 @@ impl InterfaceRegistry {
         Self {
             egress: Some(egress),
             ..Self::new()
+        }
+    }
+
+    /// Hand bulk packets to `bulk` rather than to the node (+ciris).
+    pub(crate) fn with_bulk(self, bulk: Arc<crate::bulk::Hub>) -> Self {
+        Self {
+            bulk: Some(bulk),
+            ..self
+        }
+    }
+
+    /// The node's bulk sessions, when this registry has them (+ciris).
+    pub(crate) fn bulk(&self) -> Option<&Arc<crate::bulk::Hub>> {
+        self.bulk.as_ref()
+    }
+
+    /// Note which interfaces have an access code: only the node can tell
+    /// whether what they bring has it (+ciris).
+    pub(crate) fn mark_masked<T>(&mut self, codes: &std::collections::BTreeMap<usize, T>) {
+        for handle in &mut self.handles {
+            handle.egress.masked = codes.contains_key(&handle.info.id.0);
         }
     }
 
@@ -1122,6 +1162,9 @@ impl InterfaceRegistry {
     pub(crate) fn register(&mut self, mut handle: InterfaceHandle) {
         if handle.egress.scheduler.is_none() {
             handle.egress.scheduler = self.egress.clone();
+        }
+        if let Some(scheduler) = &handle.egress.scheduler {
+            scheduler.adopt(&handle);
         }
         self.handles.push(handle);
     }

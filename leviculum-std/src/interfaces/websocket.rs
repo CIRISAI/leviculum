@@ -436,6 +436,7 @@ where
                     let _ = sink.close().await;
                     return (outgoing_rx, ServeEnd::Lost);
                 };
+                counters.made_room();
                 let bytes = match framing {
                     WsFraming::Raw => Bytes::copy_from_slice(&pkt.data),
                     WsFraming::Hdlc => {

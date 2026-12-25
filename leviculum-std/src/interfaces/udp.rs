@@ -643,6 +643,7 @@ async fn udp_io_task(
             }
 
             msg = outgoing_rx.recv() => {
+                counters.made_room();
                 match msg {
                     Some(pkt) => {
                         if targets.is_empty() {

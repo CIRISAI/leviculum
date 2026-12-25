@@ -1919,6 +1919,7 @@ async fn tcp_interface_task(
                     return ServeEnd::Lost("node stopping".into());
                 }
                 outbox.taken.extend(batch.drain(..));
+                counters.made_room();
                 match writing.go_on(&writer, outbox, &mut framed) {
                     Ok(done) => idle = done,
                     Err(e) => {
