@@ -250,6 +250,33 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(self.table.entries.remove(at))
     }
 
+    /// Take out the oldest entries for as long as `may_go` accepts them, which
+    /// costs what comes out and one look more.
+    ///
+    /// This is an expiry sweep for a table whose values carry the time they
+    /// were inserted at. ([`ExpiringMap`] is the type that keeps it itself.)
+    /// Each entry goes as the iterator reaches it.
+    ///
+    /// ```
+    /// use leviculum_core::bounded_map::BoundedMap;
+    ///
+    /// let mut asked_at = BoundedMap::new(1024);
+    /// asked_at.insert("a", 100);
+    /// asked_at.insert("b", 200);
+    /// asked_at.insert("c", 300);
+    /// assert_eq!(asked_at.pop_oldest_while(|_, at| *at <= 200).count(), 2);
+    /// ```
+    pub fn pop_oldest_while<'a>(
+        &'a mut self,
+        mut may_go: impl FnMut(&K, &V) -> bool + 'a,
+    ) -> impl Iterator<Item = (K, V)> + 'a {
+        let entries = &mut self.table.entries;
+        core::iter::from_fn(move || {
+            let at = entries.oldest()?;
+            may_go(entries.key(at), entries.value(at)).then(|| entries.remove(at))
+        })
+    }
+
     /// Insert with refresh-on-re-insert and drop-oldest eviction.
     ///
     /// Returns the evicted `(key, value)` when the insert had to make room,

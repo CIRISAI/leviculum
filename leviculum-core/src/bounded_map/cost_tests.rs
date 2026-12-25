@@ -145,6 +145,16 @@ fn expiry_does_not_grow_with_the_map() {
         assert_eq!(expired, [0, 1, 2]);
         let work = WORK.with(Cell::get);
         assert!(work <= 16, "at {capacity} entries: {work}");
+
+        let mut map = BoundedMap::new(capacity as usize);
+        for n in 0..capacity {
+            map.insert(Counted(n), n);
+        }
+        WORK.with(|n| n.set(0));
+        let expired = map.pop_oldest_while(|key, _| *key < Counted(3)).count();
+        let work = WORK.with(Cell::get);
+        assert_eq!(expired, 3);
+        assert!(work <= 16, "at {capacity} entries: {work}");
     }
 }
 

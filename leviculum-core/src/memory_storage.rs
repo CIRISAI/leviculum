@@ -345,7 +345,7 @@ pub struct MemoryStorage {
     ///
     /// Their entries are dead from the moment the index lands here (every
     /// read filters them) and leave the table in the next
-    /// [`Storage::expire_reverses`] walk, which runs anyway. A walk per
+    /// [`Storage::expire_reverses`], in one walk for all of them. A walk per
     /// departure was the cost on a hub: this table holds one entry per
     /// forwarded packet, about 195 000 after twenty seconds at 128
     /// connections, and each departure held the event loop and the core lock
@@ -1341,8 +1341,11 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_path_requests(&mut self, now_ms: u64, max_age_ms: u64) {
+        // Every write stamps the entry and makes it the newest, so the table
+        // runs in the order of the stamps (+ciris leviculum#124).
         self.path_requests
-            .retain(|_, last_ms| now_ms.saturating_sub(*last_ms) < max_age_ms);
+            .pop_oldest_while(|_, last_ms| now_ms.saturating_sub(*last_ms) >= max_age_ms)
+            .for_each(drop);
     }
 
     fn check_path_request_tag(&mut self, tag: &[u8; 32]) -> bool {
@@ -1387,17 +1390,15 @@ impl Storage for MemoryStorage {
 
     // Cleanup
     fn expire_reverses(&mut self, now_ms: u64, timeout_ms: u64) -> usize {
-        #[cfg(test)]
-        {
-            self.reverse_sweeps += 1;
-        }
         let before = self.reverse_table.len();
-        let departed = core::mem::take(&mut self.departed_reverse_ifaces);
-        self.reverse_table.retain(|_, entry| {
-            now_ms.saturating_sub(entry.timestamp_ms) <= timeout_ms
-                && !departed.contains(&entry.receiving_interface_index)
-                && !departed.contains(&entry.outbound_interface_index)
-        });
+        // The oldest entry has the oldest stamp, so the table is walked only
+        // for the interfaces that went down (+ciris leviculum#124).
+        if !self.departed_reverse_ifaces.is_empty() {
+            self.cull_departed_reverses();
+        }
+        self.reverse_table
+            .pop_oldest_while(|_, entry| now_ms.saturating_sub(entry.timestamp_ms) > timeout_ms)
+            .for_each(drop);
         before - self.reverse_table.len()
     }
 
@@ -1816,10 +1817,10 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_local_client_known_dests(&mut self, now_ms: u64, expiry_ms: u64) -> usize {
-        let before = self.local_client_known_dests.len();
+        // As in `expire_path_requests`: the oldest entry has the oldest stamp.
         self.local_client_known_dests
-            .retain(|_, last_seen| now_ms.saturating_sub(*last_seen) < expiry_ms);
-        before - self.local_client_known_dests.len()
+            .pop_oldest_while(|_, last_seen| now_ms.saturating_sub(*last_seen) >= expiry_ms)
+            .count()
     }
 
     // Discovery Path Requests
@@ -1875,6 +1876,7 @@ mod tests {
     use super::*;
     use crate::destination::DestinationHash;
     use alloc::vec;
+    use proptest::prelude::*;
 
     /// Codeberg #174: the census and the struct agree, in both directions.
     ///
@@ -2476,6 +2478,62 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!s.has_local_client_known_dest(&h1));
         assert!(s.has_local_client_known_dest(&h2));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// +ciris (leviculum#124): three sweeps look at the oldest entries
+        /// and no further. They drop what a walk over the whole table would.
+        #[test]
+        fn a_sweep_of_the_oldest_entries_drops_all_that_expired(
+            steps in prop::collection::vec((0u8..6, any::<bool>(), 0u64..5), 1..60),
+        ) {
+            const MAX_AGE: u64 = 10;
+            let hash = |key: usize| [key as u8; TRUNCATED_HASHBYTES];
+            let mut s = MemoryStorage::with_defaults();
+            let mut written_at = [None; 6];
+            let mut now = 100;
+            for (key, sweep, later) in steps {
+                now += later;
+                if !sweep {
+                    let key = usize::from(key);
+                    s.set_path_request_time(hash(key), now);
+                    s.set_local_client_known_dest(hash(key), now);
+                    s.set_reverse(
+                        hash(key),
+                        ReverseEntry {
+                            timestamp_ms: now,
+                            receiving_interface_index: 0,
+                            outbound_interface_index: 1,
+                            received_peer: ReverseEntry::NO_PEER,
+                        },
+                    );
+                    written_at[key] = Some(now);
+                    continue;
+                }
+                let mut expired = 0;
+                for at in &mut written_at {
+                    if at.is_some_and(|at| now - at >= MAX_AGE) {
+                        *at = None;
+                        expired += 1;
+                    }
+                }
+                s.expire_path_requests(now, MAX_AGE);
+                prop_assert_eq!(s.expire_local_client_known_dests(now, MAX_AGE), expired);
+                // This one keeps an entry that is exactly as old as its limit.
+                prop_assert_eq!(s.expire_reverses(now, MAX_AGE - 1), expired);
+                for (key, at) in written_at.iter().enumerate() {
+                    prop_assert_eq!(s.get_path_request_time(&hash(key)), *at);
+                    prop_assert_eq!(s.has_local_client_known_dest(&hash(key)), at.is_some());
+                    prop_assert_eq!(s.get_reverse(&hash(key)).map(|e| e.timestamp_ms), *at);
+                }
+            }
+        }
     }
 
     #[test]

@@ -227,6 +227,8 @@ enum Op {
     Remove(u16),
     Take(u16),
     PopOldest,
+    /// Takes the oldest entries as long as they do not divide.
+    PopOldestWhile(u16),
     /// Keeps the values that leave a remainder.
     Retain(u16),
     DrainRejected(u16),
@@ -250,6 +252,7 @@ fn op(keys: u16, often: u32) -> impl Strategy<Value = Op> {
         2 * often => (0..keys).prop_map(Op::Remove),
         often => (0..keys).prop_map(Op::Take),
         often => Just(Op::PopOldest),
+        often => (2u16..5).prop_map(Op::PopOldestWhile),
         1 => (2u16..5).prop_map(Op::Retain),
         1 => (2u16..5).prop_map(Op::DrainRejected),
         1 => Just(Op::Clear),
@@ -356,6 +359,14 @@ fn run(rules: Rules, keys: u16, ops: &[Op]) -> Result<(), TestCaseError> {
                 let oldest = model.entries.first().map(|e| e.pair());
                 model.entries.drain(..1.min(model.entries.len()));
                 prop_assert_eq!(map.pop_oldest(), oldest);
+            }
+            Op::PopOldestWhile(n) => {
+                let stays = |e: &Entry| e.value.is_multiple_of(n);
+                let first = model.entries.iter().position(stays);
+                let gone = model.entries.drain(..first.unwrap_or(model.entries.len()));
+                prop_assert!(map
+                    .pop_oldest_while(|_, v| v % n != 0)
+                    .eq(gone.map(Entry::pair)));
             }
             Op::Retain(n) => {
                 model.drain(|v| v % n != 0);
