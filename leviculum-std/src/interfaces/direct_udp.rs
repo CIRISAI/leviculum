@@ -114,6 +114,24 @@ impl Default for DirectUdpTiming {
     }
 }
 
+/// What a direct path's socket is asked to hold of what came and is not read yet.
+/// A picture of a 4K call is a thousand packets in a few hundredths of a second.
+/// What systems give by themselves is 64 KB (Windows) to 786 KB (macOS): on the
+/// first a reader that is away for 4 ms loses some.
+const SOCKET_BUFFER: usize = 4 << 20;
+
+/// Ask for [`SOCKET_BUFFER`] both ways. A system may give less, and a path works
+/// with less.
+fn enlarge_buffers(socket: &UdpSocket) {
+    let socket = socket2::SockRef::from(socket);
+    let asked = socket
+        .set_recv_buffer_size(SOCKET_BUFFER)
+        .and_then(|()| socket.set_send_buffer_size(SOCKET_BUFFER));
+    if let Err(e) = asked {
+        tracing::debug!("direct link: the socket keeps its buffers: {e}");
+    }
+}
+
 /// Bring a punched socket up as an interface.
 ///
 /// Returns the handle for the event loop and an abort handle for the I/O
@@ -140,6 +158,7 @@ pub(crate) fn spawn_direct_udp_interface(
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_DEPTH);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(CHANNEL_DEPTH);
     let counters = Arc::new(InterfaceCounters::new());
+    enlarge_buffers(&socket);
 
     let task = tokio::spawn(direct_io_task(
         name.clone(),
@@ -341,5 +360,37 @@ async fn direct_io_task(
                 let _ = socket.send_to(&keepalive, send_to).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Would catch: a direct path that holds no more than the system gives a
+    /// socket by itself. How much it gives when asked differs, so another socket
+    /// that asks says it.
+    #[tokio::test]
+    async fn a_direct_paths_socket_holds_a_large_picture() {
+        let bound = || async { Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()) };
+        let (socket, other) = (bound().await, bound().await);
+        let other = socket2::SockRef::from(&*other);
+        let plain = other.recv_buffer_size().unwrap();
+        let _ = other.set_recv_buffer_size(SOCKET_BUFFER);
+        let peer = socket.local_addr().unwrap();
+        let (_handle, task) = spawn_direct_udp_interface(
+            InterfaceId(7),
+            Arc::clone(&socket),
+            peer,
+            [1; 16],
+            [2; 32],
+            Vec::new(),
+            DirectUdpTiming::default(),
+            None,
+        );
+        let has = socket2::SockRef::from(&*socket).recv_buffer_size().unwrap();
+        assert_eq!(has, other.recv_buffer_size().unwrap());
+        assert!(has >= plain);
+        task.abort();
     }
 }
