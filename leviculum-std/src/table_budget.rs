@@ -8,15 +8,20 @@
 //! local client keeps `TableCaps::local_client()` at most (order 1585);
 //! this module bounds every node by the host it runs on:
 //!
-//! * the ceilings are priced by the bytes each entry costs (the figures
-//!   `TableCaps` documents and the census prints), the duplicate filter and
-//!   the known destinations memory keeps included ([`modelled_bytes`]);
+//! * the ceilings are priced by the bytes each entry costs, the duplicate
+//!   filter and the known destinations memory keeps included
+//!   ([`modelled_bytes`]);
 //! * where the sum exceeds an [`RAM_SHARE_DIVISOR`]th of the host's RAM,
 //!   every ceiling shrinks by the same factor, none below
 //!   [`MIN_SCALED_CAP`] ([`fit`]);
 //! * a ceiling the config writes (`max_identities`, `path_table_cap`, ...)
 //!   is honoured as written, and the builder warns when the result asks for
 //!   more than the share.
+//!
+//! +ciris (leviculum#124): the prices are what an entry cost while the tables
+//! were trees. An entry takes 30 to 40 percent of that now, as `TableCaps`
+//! documents, so the sum is an upper bound. The prices stay, because new ones
+//! would raise the ceilings of every host that is fitted today.
 //!
 //! The rule is `lnpnd/src/store_limit.rs`'s for the message store: a share
 //! of RAM, a warning for a config that asks for more, eviction oldest first
@@ -44,8 +49,7 @@ pub fn known_dest_cap(caps: &TableCaps) -> usize {
 }
 
 /// Modelled bytes an entry costs, per knob: the sum of the rows of the
-/// tables the knob sizes, as `TableCaps` documents them
-/// (`leviculum-core/src/memory_storage.rs`, the table in its docs).
+/// tables the knob sizes, an upper bound (see the module docs).
 mod per_entry {
     /// `path_table` 480 + `path_states` 123 + `path_requests` 144 +
     /// `discovery_path_requests` 168.

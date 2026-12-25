@@ -113,6 +113,7 @@ skip  leviculum-core  heap_leak                  # allocator behaviour; subject 
 skip  leviculum-core  heap_leak_mgmt             # allocator behaviour; subject is the code
 skip  leviculum-core  periculum_airtime_pins     # close to the line: fast and pure, but it pins arithmetic, not a file
 skip  leviculum-core  proptest_crypto            # property-based crypto: subject is the code, and seconds not milliseconds
+skip  leviculum-core  storage_table_memory       # fills every storage table under a counting allocator, seconds; subject is the code
 skip  leviculum-core  test_vectors               # reads the vector corpus, but the subject is the wire codec
 skip  leviculum-ffi   facade_core_processor      # tokio runtime plus a temp dir
 skip  leviculum-ffi   ffi_c_tests                # compiles and runs C programs against the cdylib

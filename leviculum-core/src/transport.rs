@@ -13864,6 +13864,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             }
         }
 
+        // Several due at once go out in the order `announce_keys` lists them,
+        // not in the order the walk above met them: the first one out is the
+        // one a capped interface still has room for.
+        if to_rebroadcast.len() > 1 {
+            let mut due: BTreeMap<_, _> = to_rebroadcast.drain(..).map(|a| (a.0, a)).collect();
+            let keys = self.storage.announce_keys();
+            to_rebroadcast.extend(keys.iter().filter_map(|key| due.remove(key)));
+        }
+
         let transport_id = *self.identity.hash();
 
         for (dest_hash, raw, except_iface, original_hops, block, target) in to_rebroadcast {
@@ -24811,6 +24820,39 @@ mod tests {
                     other => panic!("expected Broadcast action, got {:?}", other),
                 }
             }
+        }
+
+        /// Announces due in one poll go out in the order `announce_keys` lists
+        /// them, whatever order they were heard in (+ciris leviculum#124).
+        #[test]
+        fn announces_due_together_go_out_in_key_order() {
+            let mut transport = make_transport_enabled();
+            transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+            transport.register_interface(Box::new(MockInterface::new("if1", 2)));
+            let mut heard: Vec<_> = (0..8)
+                .map(|_| make_announce_raw(1, PacketContext::None))
+                .collect();
+            heard.sort_by_key(|(_, hash)| core::cmp::Reverse(*hash));
+            for (raw, _) in &heard {
+                transport.process_incoming(0, raw).unwrap();
+            }
+            transport.drain_actions();
+
+            transport
+                .clock
+                .advance(transport.announce_jitter_max_ms() + 100);
+            transport.poll();
+            let sent: Vec<_> = transport
+                .drain_actions()
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Broadcast { data, .. } => Packet::unpack(data).ok(),
+                    _ => None,
+                })
+                .map(|packet| packet.destination_hash)
+                .collect();
+            let by_key: Vec<_> = heard.iter().rev().map(|(_, hash)| *hash).collect();
+            assert_eq!(sent, by_key);
         }
 
         /// A received announce triggers exactly one Broadcast action from the

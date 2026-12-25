@@ -21,14 +21,28 @@
 //! `OrderedMap` scans its (at most 32) slots to find the oldest, which is free
 //! at board capacities and quadratic at host ones — a 200 000 entry reverse
 //! table at 154 inserts per second would scan 31 million entries per second.
-//! Here the insertion sequence is a second `BTreeMap` keyed by the sequence
-//! number, so the oldest entry is `order.first_key_value()`: O(log n) per
-//! insert, at a cost of one `(u64, K)` pair per live entry.
+//! Here the entries form a linked list from oldest to newest, and a hash index
+//! finds one by its key (+ciris leviculum#124). Insert, refresh, remove and
+//! evict each cost the same at ten entries and at a hundred thousand, and each
+//! key is held once. Now and then an insert rebuilds the index, which is one
+//! pass over the entries and rare enough not to show in the average.
+//!
+//! Every listing runs from the oldest entry to the newest, so it follows from
+//! what was done to the map and from nothing else. [`BoundedMap::iter_after`]
+//! alone runs in key order, and sorts for it.
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
+use core::hash::Hash;
+
+mod hash;
+mod slab;
+
+pub use hash::set_hash_key;
+use slab::Slab;
 
 /// How many of the oldest entries a policy-driven eviction inspects before it
 /// gives up and drops the plain oldest.
@@ -43,31 +57,15 @@ use alloc::vec::Vec;
 /// outstanding proofs — and it bounds the work regardless.
 const EVICTION_SCAN: usize = 64;
 
-/// A value together with the insertion sequence that orders it.
-struct Slot<V> {
-    seq: u64,
-    value: V,
-}
-
 /// Map held to `capacity` entries, evicting the oldest to make room.
 ///
-/// `K: Ord + Copy` because the key is duplicated into the order index; every
-/// key in this crate's tables is a 16-byte hash or a small tuple of one.
-pub struct BoundedMap<K, V>
-where
-    K: Ord + Copy,
-{
-    map: BTreeMap<K, Slot<V>>,
-    /// Insertion sequence to key. `first_key_value()` is the oldest entry.
-    order: BTreeMap<u64, K>,
-    next_seq: u64,
+/// The keys are hashed under a key of this process, see [`set_hash_key`].
+pub struct BoundedMap<K, V> {
+    entries: Slab<K, V>,
     capacity: usize,
 }
 
-impl<K, V> BoundedMap<K, V>
-where
-    K: Ord + Copy,
-{
+impl<K, V> BoundedMap<K, V> {
     /// A map that holds at most `capacity` entries.
     ///
     /// A `capacity` of 0 is raised to 1: a table that cannot hold the entry
@@ -75,10 +73,8 @@ where
     /// zero meant "as small as possible", not "disable this table".
     pub fn new(capacity: usize) -> Self {
         Self {
-            map: BTreeMap::new(),
-            order: BTreeMap::new(),
-            next_seq: 0,
-            capacity: capacity.max(1),
+            entries: Slab::new(),
+            capacity: capacity.clamp(1, slab::MAX_ENTRIES),
         }
     }
 
@@ -88,58 +84,64 @@ where
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 
-    pub fn contains_key(&self, key: &K) -> bool {
-        self.map.contains_key(key)
-    }
-
-    pub fn get(&self, key: &K) -> Option<&V> {
-        self.map.get(key).map(|s| &s.value)
-    }
-
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.map.get_mut(key).map(|s| &mut s.value)
-    }
-
+    /// Every entry, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.map.iter().map(|(k, s)| (k, &s.value))
+        let entries = &self.entries;
+        entries
+            .in_order()
+            .map(|at| (entries.key(at), entries.value(at)))
     }
 
-    /// The entries whose key sorts strictly after `after` (all of them for
-    /// `None`), in key order. A caller that walks a large table in slices
-    /// resumes from the last key it saw, so each slice costs what it returns
-    /// and not what came before it.
-    pub fn iter_after(&self, after: Option<&K>) -> impl Iterator<Item = (&K, &V)> {
-        use core::ops::Bound;
-        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
-        self.map
-            .range((lower, Bound::Unbounded))
-            .map(|(k, s)| (k, &s.value))
-    }
-
+    /// Every key, oldest entry first.
     pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.map.keys()
+        self.iter().map(|(key, _)| key)
     }
 
+    /// Every value, oldest entry first.
     pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.map.values().map(|s| &s.value)
+        self.iter().map(|(_, value)| value)
+    }
+
+    /// Every key, in the order they lie in memory.
+    pub(crate) fn keys_as_stored(&self) -> &[K] {
+        self.entries.keys()
     }
 
     pub fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
+        self.entries = Slab::new();
+    }
+
+    /// The bytes this map holds from the allocator, spare room included, on
+    /// top of what its keys and values own themselves.
+    pub fn heap_bytes(&self) -> usize {
+        self.entries.heap_bytes()
+    }
+}
+
+impl<K: Hash + Eq, V> BoundedMap<K, V> {
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.entries.find(key).is_some()
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.entries.find(key).map(|at| self.entries.value(at))
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let at = self.entries.find(key)?;
+        Some(self.entries.value_mut(at))
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let slot = self.map.remove(key)?;
-        self.order.remove(&slot.seq);
-        Some(slot.value)
+        let at = self.entries.find(key)?;
+        Some(self.entries.remove(at).1)
     }
 
     /// Insert with refresh-on-re-insert and drop-oldest eviction.
@@ -148,7 +150,7 @@ where
     /// so a caller that owes something to a dropped entry (a receipt owes its
     /// timeout) can still deliver it.
     pub fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
-        self.insert_preferring(key, value, |_, _| false)
+        self.insert_over(key, value, Slab::oldest)
     }
 
     /// Insert, preferring to evict the oldest entry `prefer` accepts.
@@ -163,27 +165,13 @@ where
         value: V,
         prefer: impl Fn(&K, &V) -> bool,
     ) -> Option<(K, V)> {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-
-        if let Some(slot) = self.map.get_mut(&key) {
-            // Refresh: same key, new value, back of the FIFO.
-            self.order.remove(&slot.seq);
-            slot.seq = seq;
-            slot.value = value;
-            self.order.insert(seq, key);
-            return None;
-        }
-
-        let evicted = if self.map.len() >= self.capacity {
-            self.evict(&prefer)
-        } else {
-            None
-        };
-
-        self.map.insert(key, Slot { seq, value });
-        self.order.insert(seq, key);
-        evicted
+        self.insert_over(key, value, |entries| {
+            entries
+                .in_order()
+                .take(EVICTION_SCAN)
+                .find(|&at| prefer(entries.key(at), entries.value(at)))
+                .or(entries.oldest())
+        })
     }
 
     /// Insert only when the key is absent, leaving an existing entry (and its
@@ -192,71 +180,89 @@ where
     /// This is the "first request wins" shape two tables need; an update would
     /// change their meaning, so they must not get refresh-on-re-insert.
     pub fn insert_if_absent(&mut self, key: K, value: V) -> bool {
-        if self.map.contains_key(&key) {
+        if self.contains_key(&key) {
             return false;
         }
         self.insert(key, value);
         true
     }
 
-    /// Drop the victim the policy picks. Only called when the map is full.
-    fn evict(&mut self, prefer: &impl Fn(&K, &V) -> bool) -> Option<(K, V)> {
-        let mut victim = None;
-        for (seq, key) in self.order.iter().take(EVICTION_SCAN) {
-            if victim.is_none() {
-                // The plain oldest, kept as the fallback.
-                victim = Some((*seq, *key));
-            }
-            if let Some(slot) = self.map.get(key) {
-                if prefer(key, &slot.value) {
-                    victim = Some((*seq, *key));
-                    break;
-                }
+    /// Insert or refresh. On a full map the new entry takes the place of the
+    /// one `victim` picks.
+    fn insert_over(
+        &mut self,
+        key: K,
+        value: V,
+        victim: impl FnOnce(&Slab<K, V>) -> Option<usize>,
+    ) -> Option<(K, V)> {
+        if let Some(at) = self.entries.find(&key) {
+            *self.entries.value_mut(at) = value;
+            self.entries.move_to_back(at);
+            return None;
+        }
+        if self.len() >= self.capacity {
+            if let Some(at) = victim(&self.entries) {
+                return Some(self.entries.replace(at, key, value));
             }
         }
-        let (seq, key) = victim?;
-        self.order.remove(&seq);
-        self.map.remove(&key).map(|slot| (key, slot.value))
+        self.entries.push(key, value, self.capacity);
+        None
     }
 
     /// Retain entries matching `keep`, dropping the rest.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        let order = &mut self.order;
-        self.map.retain(|k, slot| {
-            if keep(k, &slot.value) {
-                true
-            } else {
-                order.remove(&slot.seq);
-                false
-            }
-        });
+    ///
+    /// `keep` sees the entries in the order they lie in memory, which is not
+    /// the order of their age.
+    pub fn retain(&mut self, keep: impl FnMut(&K, &V) -> bool) {
+        self.entries.retain(keep);
     }
-}
 
-impl<K, V> BoundedMap<K, V>
-where
-    K: Ord + Copy,
-    V: Clone,
-{
-    /// Drop every entry `keep` rejects and return them.
+    /// Drop every entry `keep` rejects and return them, oldest first.
     ///
     /// Used by the expiry sweeps that must report what they dropped
     /// (`expire_paths`, `expire_receipts`, `expire_link_entries`).
     pub fn drain_rejected(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> Vec<(K, V)> {
         let mut dropped = Vec::new();
-        let order = &mut self.order;
-        self.map.retain(|k, slot| {
-            if keep(k, &slot.value) {
-                true
-            } else {
-                dropped.push((*k, slot.value.clone()));
-                order.remove(&slot.seq);
-                false
+        let mut next = self.entries.oldest();
+        while let Some(at) = next {
+            next = self.entries.newer(at);
+            if !keep(self.entries.key(at), self.entries.value(at)) {
+                let last = self.len() - 1;
+                dropped.push(self.entries.remove(at));
+                if next == Some(last) {
+                    // The last entry has just moved into the freed slot.
+                    next = Some(at);
+                }
             }
-        });
+        }
         dropped
     }
 }
+
+impl<K: Hash + Eq + Ord, V> BoundedMap<K, V> {
+    /// The entries whose key sorts strictly after `after` (all of them for
+    /// `None`), in key order. A caller that walks a large table in slices
+    /// resumes from the last key it saw.
+    ///
+    /// The map keeps no key order, so each call looks at every key once and
+    /// sorts as far as it is read.
+    pub fn iter_after(&self, after: Option<&K>) -> impl Iterator<Item = (&K, &V)> {
+        let keys = self.entries.keys().iter().enumerate();
+        let mut later: BinaryHeap<_> = keys
+            .filter(|(_, key)| after.is_none_or(|after| *key > after))
+            .map(|(at, key)| Reverse((key, at)))
+            .collect();
+        core::iter::from_fn(move || {
+            let Reverse((key, at)) = later.pop()?;
+            Some((key, self.entries.value(at)))
+        })
+    }
+}
+
+#[cfg(test)]
+mod cost_tests;
+#[cfg(test)]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {

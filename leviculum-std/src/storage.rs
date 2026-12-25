@@ -24,6 +24,7 @@ use leviculum_core::memory_storage::{MemoryStorage, TableCaps};
 use leviculum_core::storage_census::CollectionCount;
 use leviculum_core::traits::Storage as CoreStorage;
 use leviculum_core::Identity;
+use rand_core::RngCore as _;
 
 use crate::error::{Error, Result};
 use crate::file_known_destinations_store::FileKnownDestinationsStore;
@@ -146,6 +147,11 @@ impl Storage {
         create_secret_dir_all(&base_path)
             .map_err(|e| Error::Storage(format!("Failed to create storage dir: {e}")))?;
 
+        // The tables are keyed by hashes peers choose, so their index gets a
+        // key no peer knows (+ciris leviculum#124).
+        let mut hash_key = [0; 16];
+        rand_core::OsRng.fill_bytes(&mut hash_key);
+        leviculum_core::bounded_map::set_hash_key(hash_key);
         let mut inner = MemoryStorage::with_caps(caps);
 
         // Memory keeps the newest `identity_cap` (order 1585): a node that
@@ -657,9 +663,10 @@ struct IdentityFlush {
     /// under the writer.
     table: Arc<KnownDestTable>,
     runtime: Vec<RuntimeIdentity>,
-    /// The last destination hash collected, where the next slice resumes.
-    cursor: Option<[u8; TRUNCATED_HASHBYTES]>,
-    collected: bool,
+    /// The destination hashes still to read, copied when the flush opened
+    /// (+ciris leviculum#124). The table keeps no key order a slice could
+    /// resume in, and finding the place again would cost a pass over it.
+    pending: Vec<[u8; TRUNCATED_HASHBYTES]>,
     /// How many entries only the file holds stay in it (order 1749): the
     /// node's own memory cap, so the file holds at most twice what memory
     /// does.
@@ -719,7 +726,10 @@ impl FlushSnapshot {
         let mut outcome = FlushOutcome::abandoned();
 
         if let Some(flush) = self.identities {
-            debug_assert!(flush.collected, "a flush writes only collected identities");
+            debug_assert!(
+                flush.pending.is_empty(),
+                "a flush writes only collected identities"
+            );
             let generation = flush.generation;
             let merged = fold_runtime_identities(&flush.table, flush.runtime, flush.timestamp);
             drop(flush.table);
@@ -828,7 +838,8 @@ fn fold_runtime_identities(
 
 impl Storage {
     /// Phase 1, under the node lock, and short whatever the table sizes:
-    /// shares the known-destinations table and copies out the packet hashes.
+    /// shares the known-destinations table and copies out the packet hashes
+    /// and the hashes of the runtime identities.
     /// None when nothing is dirty. Dirty flags stay set until finish_flush.
     ///
     /// The runtime identities are not read here; the caller collects them
@@ -839,14 +850,18 @@ impl Storage {
             return None;
         }
 
-        let identities = self.identities_dirty.then(|| IdentityFlush {
-            generation: self.identities_gen,
-            timestamp: unix_timestamp_secs(),
-            table: Arc::clone(&self.known_dest_entries),
-            runtime: Vec::new(),
-            cursor: None,
-            collected: false,
-            disk_only_cap: self.known_dest_cap,
+        let identities = self.identities_dirty.then(|| {
+            let pending = self.inner.known_identity_hashes();
+            IdentityFlush {
+                generation: self.identities_gen,
+                timestamp: unix_timestamp_secs(),
+                table: Arc::clone(&self.known_dest_entries),
+                // Room for all of them, or a slice would copy those before it
+                // to a larger place, under the lock.
+                runtime: Vec::with_capacity(pending.len()),
+                pending,
+                disk_only_cap: self.known_dest_cap,
+            }
         });
 
         let packet_hashes = if self.packet_hashes_dirty {
@@ -870,9 +885,9 @@ impl Storage {
         })
     }
 
-    /// Phase 1b, under the node lock, one slice per call: reads the next
-    /// [`FLUSH_IDENTITY_SLICE`] runtime identities in hash order. `true` once
-    /// there is nothing left to read, and from then on.
+    /// Phase 1b, under the node lock, one slice per call: reads
+    /// [`FLUSH_IDENTITY_SLICE`] of the runtime identities still to read. `true`
+    /// once there is nothing left to read, and from then on.
     ///
     /// The lock is let go between slices, so the identities can change while
     /// a flush collects them. An identity learned meanwhile bumps the
@@ -884,15 +899,11 @@ impl Storage {
         let Some(flush) = snapshot.identities.as_mut() else {
             return true;
         };
-        if flush.collected {
-            return true;
-        }
-        let before = flush.runtime.len();
-        for (hash, identity) in self
-            .inner
-            .known_identities_after(flush.cursor.as_ref())
-            .take(FLUSH_IDENTITY_SLICE)
-        {
+        let left = flush.pending.len().saturating_sub(FLUSH_IDENTITY_SLICE);
+        for hash in &flush.pending.split_off(left) {
+            let Some(identity) = self.inner.get_identity(hash) else {
+                continue;
+            };
             let use_state = if self.inner.is_known_dest_retained(hash) {
                 Some(KnownDestUseState::Retained)
             } else {
@@ -908,11 +919,7 @@ impl Storage {
                 use_state,
             });
         }
-        if let Some(last) = flush.runtime.last() {
-            flush.cursor = Some(last.hash);
-        }
-        flush.collected = flush.runtime.len() - before < FLUSH_IDENTITY_SLICE;
-        flush.collected
+        flush.pending.is_empty()
     }
 
     /// Phase 3, under the node lock, map ops only: generation-guarded

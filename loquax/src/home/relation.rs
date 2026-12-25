@@ -59,13 +59,9 @@ impl Relations {
     /// Relations held and names remembered, with their estimated heap
     /// bytes, for the census (order 1585).
     pub fn census(&self) -> (usize, usize, usize) {
-        use leviculum_core::heap_census::{btree_bytes_model, btree_set_bytes};
+        use leviculum_core::heap_census::btree_set_bytes;
         let names: usize = self.heard.values().map(String::capacity).sum();
-        // The map's entry and its order index's (sequence and key).
-        let heard = btree_bytes_model(
-            self.heard.len(),
-            16 + core::mem::size_of::<(u64, String)>() + 8 + 16,
-        ) + names;
+        let heard = self.heard.heap_bytes() + names;
         (
             self.related.len(),
             self.heard.len(),

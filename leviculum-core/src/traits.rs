@@ -616,7 +616,7 @@ pub trait Clock {
 ///
 /// Implementations:
 /// - `NoStorage`: zero-sized no-op (stubs, FFI, smoke tests)
-/// - `MemoryStorage` (in `memory_storage` module): BTreeMap-backed with
+/// - `MemoryStorage` (in `memory_storage` module): bounded maps with
 ///   configurable caps. Production implementation for embedded AND test
 ///   storage for core tests.
 /// - `FileStorage` (in `leviculum-std`): wraps MemoryStorage + disk
@@ -720,8 +720,8 @@ pub trait Storage {
     /// Return all destination hashes in the announce table
     fn announce_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
 
-    /// Visit every announce-table entry by reference, in the order
-    /// [`Self::announce_keys`] lists them.
+    /// Visit every announce-table entry by reference, in the storage's order,
+    /// which need not be the one [`Self::announce_keys`] lists them in.
     ///
     /// What `announce_keys` followed by one `get_announce` per key reads,
     /// without the key list: the deadline scan and the rebroadcast
