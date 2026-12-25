@@ -109,7 +109,9 @@ pub(crate) fn map_error(e: &leviculum_std::Error) -> c_int {
         // stopping the daemon that holds it — so it shares LEV_ERR_CONFIG
         // rather than adding a code to the C ABI. The specific sentence
         // still reaches the caller through the detail string set above.
-        Error::Config(_) | Error::SharedInstanceNameInUse { .. } => LEV_ERR_CONFIG,
+        Error::Config(_)
+        | Error::SharedInstanceNameInUse { .. }
+        | Error::SharedInstancePortReserved { .. } => LEV_ERR_CONFIG,
         Error::Serialization(_) => LEV_ERR_INVALID_ARG,
         Error::NotRunning => LEV_ERR_NOT_RUNNING,
         // Surface "no path" distinctly so callers can branch on it.

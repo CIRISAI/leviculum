@@ -92,12 +92,39 @@ pub(crate) fn resolve_loopback_port(
 /// be dead on the non-test AF_UNIX build.
 #[cfg_attr(not(any(test, windows)), allow(dead_code))]
 pub(crate) fn name_to_port(name: &str) -> u16 {
+    37430 + (name_hash(name) % (65535 - 37430)) as u16
+}
+
+fn name_hash(name: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in name.as_bytes() {
         h ^= u32::from(*b);
         h = h.wrapping_mul(0x0100_0193);
     }
-    37430 + (h % (65535 - 37430)) as u16
+    h
+}
+
+/// The port to use instead where the system has reserved the one
+/// [`resolve_loopback_port`] hashes from the name (leviculum#110). `None` for
+/// a port that is no hash: one the config names, or Python's own.
+///
+/// The hash reaches past 49152, where Windows hands out ports by itself and
+/// reserves blocks of them for Hyper-V, WSL and Docker. This one stays below.
+/// The first keeps its value and its place, so a daemon and a client of
+/// different versions still meet wherever they met before.
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+pub(crate) fn second_loopback_port(
+    abstract_name: &str,
+    configured_data: u16,
+    configured_control: u16,
+) -> Option<u16> {
+    let configured = if abstract_name.ends_with("/rpc") {
+        configured_control
+    } else {
+        configured_data
+    };
+    let hashed = configured == 0 && !matches!(abstract_name, "rns/default" | "rns/default/rpc");
+    hashed.then(|| 37430 + (name_hash(abstract_name) % (49152 - 37430)) as u16)
 }
 
 /// Default channel buffer size for local interfaces.
@@ -153,6 +180,7 @@ pub(crate) fn spawn_local_server(
 
     let listener = endpoint.bind()?;
     let bound_tcp = listener.tcp_addr();
+    let endpoint = bound_tcp.map_or(endpoint, IpcEndpoint::Tcp);
 
     tracing::info!("Local server listening on socket {}", endpoint);
 

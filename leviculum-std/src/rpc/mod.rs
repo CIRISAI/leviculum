@@ -111,6 +111,7 @@ fn spawn_rpc_server_with_limits(
     let authkey = authkey.into();
     let endpoint = transport.endpoint(&format!("rns/{}/rpc", instance_name));
     let listener = endpoint.bind()?;
+    let endpoint = listener.tcp_addr().map_or(endpoint, IpcEndpoint::Tcp);
 
     tracing::info!("RPC server listening on socket {}", endpoint);
 

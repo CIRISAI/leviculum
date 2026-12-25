@@ -38,6 +38,25 @@ pub enum Error {
         name: String,
     },
 
+    /// The system lets nobody listen on the loopback port of a
+    /// shared-instance channel (leviculum#110).
+    ///
+    /// Windows reserves whole blocks of ports for Hyper-V, WSL and Docker. The
+    /// raw error, access denied, says neither that nor what to do.
+    #[error(
+        "cannot serve the shared instance on {endpoint}: this system does not allow that port \
+         (Windows lists the ranges it has reserved with \
+         `netsh int ipv4 show excludedportrange protocol=tcp`). \
+         Set {key} to a free port in the config the daemon and its clients read."
+    )]
+    SharedInstancePortReserved {
+        /// Where the channel was to listen.
+        endpoint: String,
+        /// The config key that moves it: `shared_instance_port` for the data
+        /// channel, `instance_control_port` for the RPC channel.
+        key: &'static str,
+    },
+
     /// Storage error
     #[error("storage error: {0}")]
     Storage(String),

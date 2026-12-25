@@ -2843,7 +2843,9 @@ impl ReticulumNode {
                 std::io::ErrorKind::AddrInUse => Error::SharedInstanceNameInUse {
                     name: instance_name.clone(),
                 },
-                _ => Error::Io(e),
+                _ => self
+                    .shared_instance_transport
+                    .bind_error(&format!("rns/{instance_name}"), e),
             })?;
 
             // Start RPC server for Python CLI tool compatibility (rnstatus, rnpath, rnprobe)
@@ -2860,7 +2862,10 @@ impl ReticulumNode {
                     }
                 }
             };
-            if let Err(e) = crate::rpc::spawn_rpc_server(
+            // Fatal, as in the reference (`Reticulum.py:359`): a daemon without
+            // its RPC server looks healthy, and every client of it guesses or
+            // fails (leviculum#117).
+            crate::rpc::spawn_rpc_server(
                 instance_name,
                 &self.shared_instance_transport,
                 Arc::clone(&self.inner),
@@ -2871,11 +2876,11 @@ impl ReticulumNode {
                 self.auto_peer_count.clone(),
                 Some(self.discovery_storage_root()),
                 Arc::clone(&self.radio_cache),
-            ) {
-                // leviculum#117: an ERROR, not a WARN: the daemon then runs
-                // without its RPC server and every client falls back.
-                tracing::error!("Failed to start RPC server: {}", e);
-            }
+            )
+            .map_err(|e| {
+                self.shared_instance_transport
+                    .bind_error(&format!("rns/{instance_name}/rpc"), e)
+            })?;
         }
 
         Ok(registry)
