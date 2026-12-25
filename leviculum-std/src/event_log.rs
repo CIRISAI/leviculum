@@ -537,6 +537,14 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "ANN_PACED",
         required_keys: &["dst", "iface", "release_ms"],
     },
+    // +ciris (leviculum#47): a frame that names a destination registered as
+    // never announced was dropped on its way out: the host dialled or asked for
+    // its own private address, or a relay without a path was about to ask for
+    // it. A `type=Announce` here is a source that does not know the mark.
+    EventSchema {
+        name: "NEVER_ANNOUNCE_WITHHELD",
+        required_keys: &["dst", "type", "len"],
+    },
     // A pending announce rebroadcast cancelled because a copy of the SAME
     // announce (packet hash `ph`, the entry's) was heard further on (order
     // 1617): `reason` is `passed_on` (hops + 1, the local-rebroadcast limit

@@ -939,6 +939,10 @@ impl Storage for EmbeddedStorage {
         self.announce_cache.insert(dest_hash, raw);
     }
 
+    fn remove_announce_cache(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) {
+        self.announce_cache.remove(dest_hash);
+    }
+
     fn announce_cache_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.announce_cache.keys().copied().collect()
     }

@@ -902,6 +902,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// # Arguments
     /// * `dest` - The destination to register
     pub fn register_destination(&mut self, dest: Destination) {
+        let dest = self.keep_never_announced(dest);
         let hash = *dest.hash();
         let ratchets_enabled = dest.ratchets_enabled();
 
@@ -1261,6 +1262,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .destinations
             .get_mut(dest_hash)
             .ok_or(AnnounceError::DestinationNotFound)?;
+        // +ciris (leviculum#47): asked by the hash as well, because the value may
+        // not be the one that was registered: `destination_mut` hands it out.
+        if self.transport.is_never_announced(dest_hash.as_bytes()) {
+            return Err(AnnounceError::NeverAnnounced);
+        }
 
         let packet = dest.announce(app_data, &mut self.rng, now_ms, emission_secs)?;
         let ratchet_pub = dest.current_ratchet_public();
@@ -3133,7 +3139,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // Explicit-hash destinations are reachable only by direct link and
             // must never announce (would emit a Python-RNS-rejected hash); skip
             // silently rather than warn every management cycle.
-            if dest.is_explicit_hash() {
+            if dest.is_explicit_hash() || self.transport.is_never_announced(dest_hash.as_bytes()) {
                 continue;
             }
             let packet = match dest.announce(None, &mut self.rng, now_ms, emission_secs) {
@@ -4108,6 +4114,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .iter()
             .filter(|(h, d)| {
                 !d.is_explicit_hash()
+                    && !self.transport.is_never_announced(h.as_bytes())
                     && self.transport.has_destination(h.as_bytes())
                     && self
                         .announce_control
@@ -4169,7 +4176,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
             if let Some(dest) = self.destinations.get_mut(dest_hash) {
                 // Explicit-hash destinations never announce (direct-link only).
-                if dest.is_explicit_hash() {
+                if dest.is_explicit_hash()
+                    || self.transport.is_never_announced(dest_hash.as_bytes())
+                {
                     continue;
                 }
                 match dest.announce(None, &mut self.rng, now_ms, emission_secs) {
@@ -4219,7 +4228,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             self.transport.local_client_known_dest_hashes();
         for hash in &client_hashes {
             // Skip if this dest was already announced as a daemon-owned destination
-            if local_hashes.iter().any(|h| h.as_bytes() == hash) {
+            if local_hashes.iter().any(|h| h.as_bytes() == hash)
+                || self.transport.is_never_announced(hash)
+            {
                 continue;
             }
             if let Some(cached_raw) = self.transport.storage().get_announce_cache(hash).cloned() {
@@ -5405,9 +5416,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     // the mismatch). `Destination::announce` refuses anyway;
                     // skipping here keeps a peer that polls path requests from
                     // driving the warn path below at will.
-                    if dest.is_explicit_hash() {
+                    // A destination that is never announced is silent too
+                    // (+ciris, leviculum#47): any answer says that it is here.
+                    if dest.is_explicit_hash()
+                        || self.transport.is_never_announced(&destination_hash)
+                    {
                         crate::tracing::debug!(
-                            "Path request for explicit-hash <{}> answered with silence",
+                            "Path request for <{}>, which has no announce, answered with silence",
                             HexShort(&destination_hash),
                         );
                         self.events.push(NodeEvent::PathRequestReceived {
@@ -15242,3 +15257,8 @@ mod send_seq;
 pub use send_seq::LinkSeqStats;
 // NAT type and direct-link outcomes (+ciris, leviculum#100).
 mod nat_report;
+// Destinations that are never announced (+ciris, leviculum#47), declared last
+// for the same reason.
+#[cfg(test)]
+mod mvr_never_announce;
+mod never_announce;

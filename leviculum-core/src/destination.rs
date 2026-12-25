@@ -321,6 +321,8 @@ pub struct Destination {
     /// destination is reachable by direct link (the link path carries an
     /// opaque hash) but MUST NOT be announced — see [`Destination::announce`].
     explicit_hash: bool,
+    /// +ciris (leviculum#47): see [`Destination::never_announced`].
+    never_announced: bool,
 }
 
 impl Destination {
@@ -409,6 +411,7 @@ impl Destination {
             group_key: None,
             default_app_data: None,
             explicit_hash: false,
+            never_announced: false,
         })
     }
 
@@ -1147,6 +1150,7 @@ impl Destination {
     /// * `WrongDirection` - OUT destinations cannot announce
     /// * `NoIdentity` - Destination has no identity
     /// * `SigningFailed` - Signature could not be created
+    /// * `NeverAnnounced` - It is marked [`never_announced`](Self::never_announced)
     ///
     /// # Example
     /// ```
@@ -1173,6 +1177,10 @@ impl Destination {
         now_ms: u64,
         emission_secs: u64,
     ) -> Result<Packet, AnnounceError> {
+        if self.never_announced {
+            return Err(AnnounceError::NeverAnnounced);
+        }
+
         // Explicit-hash destinations must never be announced: the announce would
         // carry a destination_hash that does not match
         // truncated_hash(name_hash || identity_hash), which every Python-RNS
@@ -1411,6 +1419,45 @@ impl SingleDestDecryptor {
             .decrypt_with_ratchets(ciphertext, &self.ratchets, true)
             .ok()?;
         Some((plaintext, ratchet_id.is_some()))
+    }
+}
+
+/// +ciris (leviculum#47): a destination nobody is told about.
+impl Destination {
+    /// Never announce this SINGLE destination: from its registration on, no
+    /// frame that names its hash leaves the node. For an address whose existence
+    /// is itself private, such as one derived for the members of a group; they
+    /// know the hash and the public key from elsewhere and dial it.
+    ///
+    /// What the node then does, whatever the host wires up or forgets:
+    ///
+    /// - every announce call returns [`AnnounceError::NeverAnnounced`], and the
+    ///   scheduled, interface-up, reconnect and own-line announces skip it;
+    /// - a path request for it gets no answer and is not passed on, since any
+    ///   answer would confirm that the destination exists here;
+    /// - what the node had cached or queued for the hash is dropped at the
+    ///   registration, and an announce for it heard later is not taken.
+    ///
+    /// The node keeps the hash as never announced until it is dropped. Taking
+    /// the destination off, or registering it again without this mark, does not
+    /// change that, so there is no call that clears it. It is not stored:
+    /// mark the destination at every start.
+    ///
+    /// Links and packets to it work as for any other destination. It keeps an
+    /// address from being told, not from being used: whoever knows the hash
+    /// can still send a link request and gets a proof. The identity matters
+    /// too: another destination on the same one announces its public key. See
+    /// `docs/src/concepts/private-destinations.md`.
+    #[must_use = "the mark is on the returned destination"]
+    pub fn never_announced(mut self) -> Self {
+        self.never_announced = true;
+        self
+    }
+
+    /// Whether this destination is never announced
+    /// ([`never_announced`](Self::never_announced)).
+    pub fn is_never_announced(&self) -> bool {
+        self.never_announced
     }
 }
 

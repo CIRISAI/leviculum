@@ -1250,6 +1250,10 @@ impl Storage for MemoryStorage {
         });
     }
 
+    fn remove_announce_cache(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) {
+        self.announce_cache.remove(dest_hash);
+    }
+
     // Announce Rate
     fn get_announce_rate(
         &self,

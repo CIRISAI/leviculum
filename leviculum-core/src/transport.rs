@@ -3292,6 +3292,7 @@ pub struct Transport<C: Clock, S: Storage> {
     identity: Identity,
     relay_routes: crate::relay_routes::RelayRoutes, // +ciris leviculum#91
     forward_meters: crate::forward_meter::ForwardMeters, // +ciris leviculum#93
+    never_announced: Option<Box<never_announce::NeverAnnounced>>, // +ciris leviculum#47
 
     // path_table: migrated to Storage trait
     // path_states: migrated to Storage trait
@@ -3743,6 +3744,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             identity,
             relay_routes: crate::relay_routes::RelayRoutes::default(),
             forward_meters: crate::forward_meter::ForwardMeters::default(),
+            never_announced: None,
             // path_table: migrated to Storage
             // path_states: migrated to Storage
             // announce_table: migrated to Storage
@@ -5569,7 +5571,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Returns all actions that have accumulated since the last drain.
     /// The driver should execute these (send packets on interfaces).
     pub fn drain_actions(&mut self) -> Vec<Action> {
-        core::mem::take(&mut self.pending_actions)
+        let mut actions = core::mem::take(&mut self.pending_actions);
+        self.withhold_never_announced(&mut actions);
+        actions
     }
 
     /// Compute the earliest deadline across all transport-layer timers
@@ -5857,6 +5861,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + self.interface_hw_mtus.heap_bytes()
             + self.relay_routes.heap_bytes()
             + self.forward_meters.heap_bytes()
+            + self.never_announced.as_ref().map_or(0, |n| n.heap_bytes())
             + self.interface_link_profiles.heap_bytes()
             + hc::btree_map_bytes(&self.shared_instance_first_hop_answers)
             + self.loss_pricing.as_ref().map_or(0, |l| {
@@ -7359,6 +7364,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 dest = %HexShort(&dest_hash),
                 "Dropped announce for own destination (echo)"
             );
+            return Ok(());
+        }
+        // +ciris (leviculum#47): nor for one that is never announced, registered
+        // just now or not. Once taken, it would be passed on.
+        if self.is_never_announced(&dest_hash) {
             return Ok(());
         }
 
@@ -12924,6 +12934,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // advances when the policy is off.
         let pr_burst_limited = self.interface_ingress_control(interface_index)
             && self.should_ingress_limit_pr(interface_index);
+
+        // +ciris (leviculum#47): a destination that is never announced, off this
+        // node just now. There is no answer, and the request goes no further,
+        // because the frame that passes it on would name it. While it is
+        // registered the node stays silent too, and tells the host that somebody asked.
+        if self.is_never_announced(&requested_hash)
+            && !self.local_destinations.contains(&requested_hash)
+        {
+            return Ok(());
+        }
 
         // When the requested destination is hosted on one of our
         // shared-instance clients, remember the requesting interface so the
@@ -38351,6 +38371,9 @@ mod received_announce;
 mod fresh_announce_pacing;
 #[cfg(test)]
 pub(crate) use fresh_announce_pacing::FRESH_ANNOUNCE_SPACING_MS;
+
+// +ciris (leviculum#47): destinations that are never announced.
+mod never_announce;
 
 // +ciris (leviculum#91): the relay table, kept at the end of the file so the
 // fork moves no line an upstream citation points at.

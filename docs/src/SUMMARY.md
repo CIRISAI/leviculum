@@ -23,6 +23,7 @@
 - [Python-RNS compatibility](concepts/python-rns-compatibility.md)
 - [Zero-config lnsd](concepts/zero-config.md)
 - [Cryptographic identity and forward secrecy](concepts/identity-and-forward-secrecy.md)
+- [Destinations nobody is told about](concepts/private-destinations.md)
 - [Storage and embedding](concepts/storage-and-embedding.md)
 - [Time and clocks](concepts/time-and-clocks.md)
 - [Wire field semantics](concepts/wire-field-semantics.md)
