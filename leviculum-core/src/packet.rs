@@ -118,6 +118,9 @@ pub enum PacketContext {
     /// ([`crate::link::datagram`]). `0xF0`, a byte the reference does not
     /// assign, so a stock peer drops it at its own local gate.
     Datagram,
+    /// +ciris: a packet of a link's bulk streams ([`crate::bulk`]). `0xF1`,
+    /// a byte the reference does not assign either.
+    Bulk,
     /// A context byte this implementation does not assign a meaning to.
     ///
     /// Carries the byte verbatim so the packet re-packs bit-identically and
@@ -153,6 +156,7 @@ impl PacketContext {
             0xFE => PacketContext::Lrrtt,
             0xFF => PacketContext::Lrproof,
             0xF0 => PacketContext::Datagram,
+            0xF1 => PacketContext::Bulk,
             other => PacketContext::Unknown(other),
         }
     }
@@ -183,8 +187,16 @@ impl PacketContext {
             PacketContext::Lrrtt => 0xFE,
             PacketContext::Lrproof => 0xFF,
             PacketContext::Datagram => 0xF0,
+            PacketContext::Bulk => 0xF1,
             PacketContext::Unknown(byte) => byte,
         }
+    }
+
+    /// +ciris: whether the packets carry a number of their own under the link
+    /// key, by which their receiver tells a repeat from a new one. None of
+    /// them is ever proven either.
+    pub const fn is_numbered(self) -> bool {
+        matches!(self, PacketContext::Datagram | PacketContext::Bulk)
     }
 
     /// Whether this implementation assigns a meaning to the context byte.

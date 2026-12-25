@@ -39,7 +39,8 @@ pub enum FrameClass {
     /// Announces (path responses included) and path requests.
     Announce,
     /// Resource transfer: advertisement, parts, requests, hashmap updates
-    /// and cancels (every `Resource*` context of a DATA packet).
+    /// and cancels (every `Resource*` context of a DATA packet). And bulk
+    /// streams (`PacketContext::Bulk`, +ciris).
     Bulk,
 }
 
@@ -95,6 +96,7 @@ pub fn classify_frame(data: &[u8]) -> FrameHint {
         0x03 => FrameClass::Proof,
         _ => match context {
             Some(PacketContext::Datagram) => FrameClass::Media,
+            Some(PacketContext::Bulk) => FrameClass::Bulk,
             Some(
                 PacketContext::Resource
                 | PacketContext::ResourceAdv
@@ -211,6 +213,7 @@ mod tests {
             (PacketType::Data, C::ResourcePrf, Bulk),
             (PacketType::Data, C::ResourceIcl, Bulk),
             (PacketType::Data, C::ResourceRcl, Bulk),
+            (PacketType::Data, C::Bulk, Bulk),
         ];
         for header_2 in [false, true] {
             for (ptype, ctx, want) in cases {

@@ -1,0 +1,952 @@
+//! What bulk sessions have to do, on paths of every kind.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use proptest::prelude::*;
+
+use super::sim::{share, Way, World, PACKET};
+use super::wire::{Frame, Reader, Writer, VARINT_MAX};
+use super::*;
+
+const SEC: u64 = 1_000_000;
+
+fn both(way: Way) -> [Way; 2] {
+    [way, way]
+}
+
+// What is delivered.
+
+/// What the property test does to a stream while it is under way.
+#[derive(Debug, Clone)]
+enum Meddle {
+    /// The writer gives it up.
+    Reset(usize, usize),
+    /// The reader wants no more of it, or does not look at it for a while.
+    Stop(usize, usize),
+    Ignore(usize, usize),
+    /// The path moves, and packets have another size from now on.
+    Move(usize),
+    /// Nothing gets through any more, or again.
+    Silence(bool),
+}
+
+fn way() -> impl Strategy<Value = Way> {
+    (
+        prop_oneof![1.0f64..20.0, 20.0f64..500.0],
+        0.0f64..100.0,
+        1.0f64..200.0,
+        prop_oneof![Just(0.0), 0.0f64..0.2],
+        prop_oneof![Just(0.0), 0.0f64..0.1],
+        prop_oneof![Just(0.0), 0.0f64..0.3],
+        0.0f64..50_000.0,
+    )
+        .prop_map(|(mbit, delay, buffer, lost, twice, late, late_us)| Way {
+            lost,
+            twice,
+            late,
+            late_us,
+            ..Way::new(mbit, delay, buffer)
+        })
+}
+
+fn meddle() -> impl Strategy<Value = Meddle> {
+    prop_oneof![
+        (0usize..2, 0usize..12).prop_map(|(h, j)| Meddle::Reset(h, j)),
+        (0usize..2, 0usize..12).prop_map(|(h, j)| Meddle::Stop(h, j)),
+        (0usize..2, 0usize..12).prop_map(|(h, j)| Meddle::Ignore(h, j)),
+        prop_oneof![350usize..500, 500usize..8900].prop_map(Meddle::Move),
+        any::<bool>().prop_map(Meddle::Silence),
+    ]
+}
+
+/// A quarter of the usual number of cases, which `PROPTEST_CASES` sets.
+fn fewer() -> ProptestConfig {
+    let usual = ProptestConfig::default();
+    ProptestConfig {
+        cases: usual.cases / 4,
+        ..usual
+    }
+}
+
+proptest! {
+    #![proptest_config(fewer())]
+
+    /// Whatever the path loses, repeats, holds up and overtakes, whatever is
+    /// given up, wherever the link moves and however long nothing gets
+    /// through: a stream that both ends left alone arrives whole, in order
+    /// and once, its writer is told, and then neither end has anything left
+    /// to wait for.
+    #[test]
+    fn every_byte_arrives_once_whatever_the_path_does(
+        ways in (way(), way()),
+        jobs in proptest::collection::vec(
+            (0usize..2, 0u64..3_000_000, prop_oneof![0u64..3000, 0u64..400_000], 0u8..4),
+            1..24,
+        ),
+        meddles in proptest::collection::vec((0u64..4_000_000, meddle()), 0..8),
+        windows in (0u64..300_000, 0u64..2_000_000),
+        streams in 0u64..40,
+        socket in 20_000usize..4_000_000,
+        seed in any::<u64>(),
+    ) {
+        let config = Config {
+            first_window: windows.0,
+            window: windows.0 + windows.1,
+            streams,
+            ..Config::default()
+        };
+        let ways = [ways.0, ways.1];
+        let mut w = World::new(ways, 1, config, seed);
+        for h in &mut w.hosts {
+            h.socket = socket;
+        }
+        for (host, at, bytes, priority) in &jobs {
+            w.send(*host, *at, *bytes, *priority);
+        }
+        let mut meddles = meddles;
+        meddles.sort_by_key(|(at, _)| *at);
+        // The two sides of each stream that somebody gave up.
+        let mut given_up = Vec::new();
+        for (at, meddle) in meddles {
+            w.run_until_us(at);
+            match meddle {
+                Meddle::Reset(host, job) => {
+                    let id = w.hosts[host].jobs.get(job).and_then(|j| j.id);
+                    if let Some(id) = id {
+                        w.hosts[host].session.reset(id, 7);
+                        w.hosts[host].jobs[job].reset = true;
+                        given_up.push(id);
+                        w.wake(host, 0);
+                    }
+                }
+                Meddle::Stop(host, n) => {
+                    let id = w.hosts[host].got.keys().nth(n).copied();
+                    if let Some(id) = id {
+                        w.hosts[host].session.stop(id, 9);
+                        w.hosts[host].got.get_mut(&id).unwrap().stopped = true;
+                        given_up.push(id);
+                        w.wake(host, 0);
+                    }
+                }
+                Meddle::Ignore(host, n) => {
+                    let id = (n as u64) << 1 | (host as u64 ^ 1);
+                    w.hosts[host].unread.push(id);
+                }
+                Meddle::Move(size) => {
+                    for host in 0..2 {
+                        let now = w.now_us();
+                        w.hosts[host].packet = size;
+                        w.hosts[host].session.path_changed(size, now);
+                        w.wake(host, 0);
+                    }
+                }
+                Meddle::Silence(on) => {
+                    for (way, usual) in w.ways.iter_mut().zip(&ways) {
+                        way.lost = if on { 1.0 } else { usual.lost };
+                    }
+                }
+            }
+        }
+        w.run_until_us(w.now_us().max(4 * SEC));
+        w.ways = ways;
+        for host in 0..2 {
+            for id in core::mem::take(&mut w.hosts[host].unread) {
+                w.read(host, id);
+            }
+        }
+        let quiet = w.run(3600 * SEC, |w| {
+            w.quiet() && w.hosts.iter().all(|h| h.jobs.iter().all(|j| j.id.is_some()))
+        });
+        for (i, h) in w.hosts.iter().enumerate() {
+            prop_assert_eq!(h.session.failure(), None);
+            for (n, job) in h.jobs.iter().enumerate() {
+                let id = job.id.expect("opened");
+                let got = w.hosts[i ^ 1].got.get(&id);
+                if given_up.contains(&id) {
+                    // Whoever gave it up, both ends know how it ended.
+                    let got = got.cloned().unwrap_or_default();
+                    let reset = job.reset || job.stopped.is_some();
+                    prop_assert!(job.delivered_us.is_some() || reset, "job {}: {:?}", n, job);
+                    prop_assert!(
+                        got.ended_us.is_some() || got.reset.is_some() || got.stopped,
+                        "job {}: {:?}, {:?}", n, job, got
+                    );
+                    continue;
+                }
+                prop_assert!(job.delivered_us.is_some(), "host {} job {}: {:?}", i, n, job);
+                let got = got.expect("the peer saw it");
+                prop_assert_eq!(got.bytes, job.bytes);
+                prop_assert!(got.ended_us.is_some());
+            }
+            prop_assert_eq!(h.session.held(), 0);
+        }
+        prop_assert!(quiet, "still waiting: {}", w.hosts[0].session.describe());
+    }
+
+    /// Whatever an authenticated peer makes up, a session neither panics nor
+    /// holds more than it promised, and it says so when the rules are broken.
+    #[test]
+    fn made_up_frames_do_no_harm(
+        packets in proptest::collection::vec(
+            (0u64..200, proptest::collection::vec(made_up(), 1..6)),
+            1..60,
+        ),
+        window in 0u64..200_000,
+    ) {
+        let config = Config { first_window: window, window, streams: 0, ..Config::default() };
+        let mut s = Session::new(true, config, PACKET, 1);
+        for bytes in [10usize, 4000, 200_000] {
+            let id = s.open(1).unwrap();
+            s.write(id, vec![1; bytes]);
+            s.finish(id);
+        }
+        let mut buf = [0u8; PACKET];
+        let mut now = 0;
+        for (number, frames) in packets {
+            now += 1000;
+            while s.poll(now, &mut buf).is_some() {}
+            let mut packet = vec![0u8; PACKET];
+            let mut w = Writer::new(&mut packet, 1, number).unwrap();
+            for f in &frames {
+                match f {
+                    MadeUp::Control(f) => {
+                        w.control(f);
+                    }
+                    MadeUp::Stream { id, offset, len, fin } => {
+                        let room = w.stream_room(*id, *offset);
+                        if room.is_some_and(|room| room >= *len) {
+                            w.stream(*id, *offset, *len, *fin, |b| b.fill(3));
+                        }
+                    }
+                    MadeUp::Ack { delay, ranges } => {
+                        w.ack(*delay, ranges.iter().rev().copied());
+                    }
+                }
+            }
+            let len = w.len();
+            packet.truncate(len);
+            let failed = s.failure().is_some();
+            let taken = s.handle(packet, now);
+            if failed {
+                prop_assert!(matches!(taken, Taken::Ended | Taken::Repeat | Taken::Malformed));
+            }
+            prop_assert!(s.held() as u64 <= 2 * s.promised() + FIRST_CREDIT);
+            while let Some(event) = s.next_event() {
+                if let Event::Readable(id) = event {
+                    while let Read::Chunk(_) = s.read(id) {}
+                }
+            }
+            if s.next_timeout().is_some_and(|at| at <= now) {
+                s.on_timeout(now);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MadeUp {
+    Control(Frame<'static>),
+    Stream {
+        id: u64,
+        offset: u64,
+        len: usize,
+        fin: bool,
+    },
+    Ack {
+        delay: u64,
+        ranges: Vec<(u64, u64)>,
+    },
+}
+
+fn made_up() -> impl Strategy<Value = MadeUp> {
+    let big = || prop_oneof![0u64..8, 0u64..300_000, 0..=VARINT_MAX];
+    prop_oneof![
+        4 => (0u64..40, prop_oneof![0u64..3000, 0u64..250_000, 0..VARINT_MAX / 2], 0usize..1200, any::<bool>())
+            .prop_map(|(id, offset, len, fin)| MadeUp::Stream { id, offset, len, fin }),
+        2 => (big(), proptest::collection::vec((2u64..20, 0u64..20), 1..5)).prop_map(|(delay, steps)| {
+            let mut at = 0;
+            let ranges = steps.into_iter().map(|(gap, run)| {
+                let first = at + gap;
+                at = first + run;
+                (first, at)
+            }).collect();
+            MadeUp::Ack { delay, ranges }
+        }),
+        1 => (big(), big(), big()).prop_map(|(a, b, c)| MadeUp::Control(Frame::Hello {
+            version: 1, max_data: a, max_stream_data: b, max_streams: c,
+        })),
+        1 => big().prop_map(|max| MadeUp::Control(Frame::MaxData { max })),
+        1 => (0u64..12, big()).prop_map(|(id, max)| MadeUp::Control(Frame::MaxStreamData { id, max })),
+        1 => big().prop_map(|max| MadeUp::Control(Frame::MaxStreams { max })),
+        1 => (0u64..40, big(), big()).prop_map(|(id, code, size)| MadeUp::Control(Frame::Reset { id, code, size })),
+        1 => (0u64..12, big()).prop_map(|(id, code)| MadeUp::Control(Frame::Stop { id, code })),
+        1 => Just(MadeUp::Control(Frame::Ping)),
+    ]
+}
+
+// How fast.
+
+/// A long transfer fills a clean path, slow or fast, short or long, and keeps
+/// the queue at its narrowest place short, however much that would hold.
+#[test]
+fn a_transfer_fills_the_path_and_not_its_buffers() {
+    for (mbit, rtt_ms, from, to) in [
+        (2.0, 40.0, 5 * SEC, 20 * SEC),
+        (50.0, 60.0, 2 * SEC, 5 * SEC),
+        (300.0, 5.0, SEC / 2, SEC),
+        (1000.0, 40.0, SEC / 2, SEC),
+        (3000.0, 0.3, SEC / 10, SEC / 4),
+    ] {
+        let way = Way::new(mbit, rtt_ms / 2.0, 1000.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        let share = share(&mut w, from, to);
+        let queue = w.queue_ms(0, from, 0.95);
+        assert!(share > 0.95, "{mbit} Mbit/s, {rtt_ms} ms: {share}");
+        assert!(queue < 40.0, "{mbit} Mbit/s, {rtt_ms} ms: queue {queue} ms");
+        assert_eq!(w.hosts[0].session.stats().lost_bytes, 0);
+    }
+}
+
+/// Loss that is not congestion costs what was lost and little more.
+#[test]
+fn a_path_that_loses_packets_is_filled_too() {
+    for (mbit, rtt_ms, lost, least) in [
+        (50.0, 60.0, 0.01, 0.93),
+        (50.0, 60.0, 0.05, 0.80),
+        (500.0, 10.0, 0.01, 0.93),
+        (500.0, 10.0, 0.05, 0.80),
+    ] {
+        let mut way = Way::new(mbit, rtt_ms / 2.0, 100.0);
+        way.lost = lost;
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        let share = share(&mut w, SEC, 5 * SEC / 2);
+        assert!(share > least, "{mbit} Mbit/s, {lost} lost: {share}");
+    }
+}
+
+/// Where the narrowest place holds next to nothing, the transfer still fills
+/// it, and does not live on losing packets there.
+#[test]
+fn a_shallow_buffer_is_filled_without_flooding_it() {
+    for (mbit, rtt_ms) in [(100.0, 20.0), (1000.0, 2.0)] {
+        let way = Way::new(mbit, rtt_ms / 2.0, rtt_ms / 5.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        let share = share(&mut w, SEC / 2, SEC * 3 / 2);
+        let stats = w.hosts[0].session.stats();
+        let lost = stats.lost_bytes as f64 / stats.sent_bytes as f64;
+        assert!(share > 0.9, "{mbit} Mbit/s: {share}");
+        assert!(lost < 0.08, "{mbit} Mbit/s: {lost} lost");
+    }
+}
+
+/// Transfers that share a path share its rate and still keep its queue short.
+#[test]
+fn transfers_share_a_path() {
+    let way = Way::new(100.0, 15.0, 300.0);
+    let mut w = World::new(both(way), 3, Config::default(), 5);
+    for pair in 0..3u64 {
+        w.send(2 * pair as usize, pair * SEC, u64::MAX >> 8, 1);
+    }
+    w.run_until_us(8 * SEC);
+    let before: Vec<u64> = w.hosts.iter().map(|h| h.read).collect();
+    w.run_until_us(20 * SEC);
+    let shares: Vec<f64> = [1, 3, 5]
+        .iter()
+        .map(|h| (w.hosts[*h].read - before[*h]) as f64 / 12.0 / way.rate)
+        .collect();
+    let sum: f64 = shares.iter().sum();
+    let least = shares.iter().copied().fold(1.0, f64::min);
+    assert!(sum > 0.9, "{shares:?}");
+    assert!(least > 0.33 / 3.0, "{shares:?}");
+    let queue = w.queue_ms(0, 8 * SEC, 0.95);
+    assert!(queue < 100.0, "queue {queue} ms");
+}
+
+/// The path gets four times slower, and later as fast as it was, and nobody
+/// says so: the transfer follows both ways.
+#[test]
+fn a_transfer_follows_a_path_that_changes_its_rate() {
+    let way = Way::new(80.0, 10.0, 1000.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, u64::MAX >> 8, 1);
+    w.run_until_us(3 * SEC);
+    w.ways[0].rate /= 4.0;
+    w.run_until_us(4 * SEC);
+    let before = w.hosts[1].read;
+    w.run_until_us(6 * SEC);
+    let slow = (w.hosts[1].read - before) as f64 / 2.0 / w.ways[0].rate;
+    assert!(slow > 0.9, "after slowing down: {slow}");
+    let queue = w.queue_ms(0, 4 * SEC, 0.9);
+    assert!(queue < 60.0, "a queue of {queue} ms stayed");
+    w.ways[0].rate *= 4.0;
+    w.run_until_us(8 * SEC);
+    let before = w.hosts[1].read;
+    w.run_until_us(10 * SEC);
+    let fast = (w.hosts[1].read - before) as f64 / 2.0 / w.ways[0].rate;
+    assert!(fast > 0.85, "after speeding up: {fast}");
+}
+
+/// The route behind an unchanged address gets longer: a round trip measured
+/// on the short one is not believed for ever.
+#[test]
+fn a_transfer_follows_a_path_that_gets_longer() {
+    let way = Way::new(80.0, 5.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, u64::MAX >> 8, 1);
+    w.run_until_us(3 * SEC);
+    for way in &mut w.ways {
+        way.delay_us += 45_000.0;
+    }
+    w.run_until_us(16 * SEC);
+    let before = w.hosts[1].read;
+    w.run_until_us(18 * SEC);
+    let share = (w.hosts[1].read - before) as f64 / 2.0 / way.rate;
+    assert!(share > 0.9, "{share}");
+}
+
+/// A small message of a higher priority overtakes a big transfer on the same
+/// link: it takes a round trip and the short queue, not the transfer's time.
+#[test]
+fn a_small_message_does_not_wait_for_a_big_one() {
+    let way = Way::new(20.0, 20.0, 1000.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, u64::MAX >> 8, 2);
+    let small: Vec<usize> = (0..20u64)
+        .map(|n| w.send(0, 3 * SEC + n * 97_000, 2000, 1))
+        .collect();
+    w.run_until_us(6 * SEC);
+    let mut took: Vec<u64> = small
+        .iter()
+        .map(|j| {
+            let job = &w.hosts[0].jobs[*j];
+            let got = &w.hosts[1].got[&job.id.unwrap()];
+            got.ended_us.expect("arrived") - job.at_us
+        })
+        .collect();
+    took.sort_unstable();
+    assert!(took[10] < 50_000, "half took over {} us", took[10]);
+    assert!(took[19] < 80_000, "the slowest took {} us", took[19]);
+}
+
+// What gives way.
+
+/// The path falls silent for ten seconds. Hardly anything is sent into the
+/// silence, and the transfer goes on soon after it.
+#[test]
+fn a_transfer_outlives_a_silence() {
+    let way = Way::new(50.0, 15.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 60_000_000, 1);
+    w.run_until_us(3 * SEC);
+    for way in &mut w.ways {
+        way.lost = 1.0;
+    }
+    w.run_until_us(3 * SEC + SEC / 2);
+    let sent = w.hosts[0].session.stats().sent_packets;
+    w.run_until_us(13 * SEC);
+    let probes = w.hosts[0].session.stats().sent_packets - sent;
+    assert!(
+        (3..30).contains(&probes),
+        "{probes} packets into the silence"
+    );
+    for way in &mut w.ways {
+        way.lost = 0.0;
+    }
+    let read = w.hosts[1].read;
+    assert!(w.run(17 * SEC, |w| w.hosts[1].read > read + 1_000_000));
+    assert!(w.run(30 * SEC, |w| w.hosts[0].all_delivered()));
+}
+
+/// The link moves from a slow relay to a fast direct path whose packets are
+/// larger, and back. Nothing is lost by it but time, and the new path's own
+/// rate is found at once.
+#[test]
+fn a_transfer_moves_with_its_link() {
+    let relay = Way::new(10.0, 40.0, 200.0);
+    let direct = Way::new(400.0, 3.0, 50.0);
+    let mut w = World::new(both(relay), 1, Config::default(), 3);
+    for h in &mut w.hosts {
+        h.packet = 400;
+    }
+    w.send(0, 0, u64::MAX >> 8, 1);
+    w.run_until_us(4 * SEC);
+    for (ways, packet) in [(direct, PACKET), (relay, 400)] {
+        w.ways = both(ways);
+        for h in 0..2 {
+            let now = w.now_us();
+            w.hosts[h].packet = packet;
+            w.hosts[h].session.path_changed(packet, now);
+            w.wake(h, 0);
+        }
+        w.run_until_us(w.now_us() + SEC);
+        let before = w.hosts[1].read;
+        w.run_until_us(w.now_us() + SEC);
+        let share = (w.hosts[1].read - before) as f64 / ways.rate;
+        assert!(share > 0.85, "{} bytes/s: {share}", ways.rate);
+    }
+}
+
+/// A link that moves asks the new path at once what the old one lost, instead
+/// of waiting for answers that cannot come.
+#[test]
+fn a_move_finds_at_once_what_the_old_path_lost() {
+    let way = Way::new(100.0, 5.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 100_000, 1);
+    assert!(w.run(SEC, |w| w.hosts[0].all_delivered()));
+    w.run_until_us(SEC);
+    w.ways[0].lost = 1.0;
+    w.send(0, SEC, 20_000, 1);
+    w.run_until_us(SEC + 10_000);
+    w.ways[0].lost = 0.0;
+    for h in 0..2 {
+        let now = w.now_us();
+        w.hosts[h].session.path_changed(PACKET, now);
+        w.wake(h, 0);
+    }
+    assert!(w.run(3 * SEC, |w| w.hosts[0].all_delivered()));
+    let took = w.now_us() - SEC - 10_000;
+    assert!(took < 40_000, "{took} us");
+}
+
+/// A path that comes back from a silence much slower than it was does not get
+/// the old rate poured into it.
+#[test]
+fn a_path_that_comes_back_slower_is_measured_anew() {
+    let way = Way::new(200.0, 15.0, 2000.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, u64::MAX >> 8, 1);
+    w.run_until_us(2 * SEC);
+    for way in &mut w.ways {
+        way.lost = 1.0;
+    }
+    w.run_until_us(3 * SEC);
+    for way in &mut w.ways {
+        way.lost = 0.0;
+        way.rate /= 20.0;
+    }
+    assert!(w.run(6 * SEC, |w| w.hosts[0].session.stats().in_flight > 100_000));
+    let back = w.now_us();
+    w.run_until_us(back + 3 * SEC);
+    let queue = w.queue_ms(0, 3 * SEC, 1.0);
+    assert!(queue < 150.0, "a queue of {queue} ms");
+}
+
+/// A peer that never answers, because it does not know bulk streams, costs a
+/// handful of packets, and the opener can tell.
+#[test]
+fn a_peer_that_never_answers_costs_little() {
+    let mut way = Way::new(100.0, 10.0, 100.0);
+    way.lost = 1.0;
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 10_000_000, 1);
+    w.run_until_us(4 * SEC);
+    let stats = w.hosts[0].session.stats();
+    assert!(!w.hosts[0].session.answered());
+    assert!(stats.sent_packets < 60, "{} packets", stats.sent_packets);
+}
+
+/// A reader that stops reading holds its stream's window and no more; other
+/// streams go on, and when it reads again it gets everything.
+#[test]
+fn a_reader_that_stops_holds_up_only_its_own_stream() {
+    let config = Config {
+        window: 1 << 20,
+        ..Config::default()
+    };
+    let way = Way::new(200.0, 5.0, 100.0);
+    let mut w = World::new(both(way), 1, config, 3);
+    w.hosts[1].unread.push(0);
+    w.send(0, 0, 8_000_000, 1);
+    w.send(0, SEC / 10, 8_000_000, 1);
+    assert!(w.run(4 * SEC, |w| w.hosts[0].jobs[1].delivered_us.is_some()));
+    assert_eq!(w.hosts[1].read, 8_000_000);
+    let held = w.hosts[1].most_held as u64;
+    let promised = w.hosts[1].session.promised();
+    assert!(held >= 1 << 20 && held < 2 * promised, "{held} bytes held");
+    let sent = w.hosts[0].session.stats().sent_packets;
+    w.run_until_us(w.now_us() + 10 * SEC);
+    let more = w.hosts[0].session.stats().sent_packets - sent;
+    assert!(more < 3, "{more} packets to a full reader");
+    w.hosts[1].unread.clear();
+    w.read(1, 0);
+    assert!(w.run(30 * SEC, |w| w.hosts[0].all_delivered()));
+    assert_eq!(w.hosts[1].read, 16_000_000);
+}
+
+/// Whoever gives a stream up, the reader's memory and the session's credit
+/// come back: many of them leave as much room as there was.
+#[test]
+fn a_stream_given_up_gives_its_room_back() {
+    let config = Config {
+        first_window: 100_000,
+        window: 100_000,
+        ..Config::default()
+    };
+    for by_reader in [true, false] {
+        let mut w = World::new(both(Way::new(100.0, 5.0, 100.0)), 1, config, 3);
+        for n in 0..20u64 {
+            w.hosts[1].unread.push(n << 1);
+            let job = w.send(0, w.now_us(), 300_000, 1);
+            let arrived = |w: &World| w.hosts[1].session.held() >= 90_000;
+            assert!(w.run(60 * SEC, arrived), "{n}");
+            let id = w.hosts[0].jobs[job].id.unwrap();
+            assert_eq!(id, n << 1);
+            let (host, now) = (usize::from(by_reader), w.now_us());
+            if by_reader {
+                w.hosts[1].session.stop(id, 1);
+                assert_eq!(w.hosts[1].session.held(), 0);
+            } else {
+                w.hosts[0].session.reset(id, 1);
+            }
+            w.wake(host, now);
+            w.run_until_us(now + 100_000);
+            w.hosts[1].unread.clear();
+            w.read(1, id);
+            assert_eq!(w.hosts[1].session.held(), 0);
+        }
+        let start = w.now_us();
+        let last = w.send(0, start, 1_000_000, 1);
+        assert!(w.run(start + 2 * SEC, |w| w.hosts[0].jobs[last]
+            .delivered_us
+            .is_some()));
+    }
+}
+
+/// The word that nobody reads a stream any more is lost: it goes again until
+/// the writer has it.
+#[test]
+fn a_lost_stop_goes_again() {
+    let mut w = World::new(both(Way::new(100.0, 5.0, 100.0)), 1, Config::default(), 3);
+    w.send(0, 0, u64::MAX >> 8, 1);
+    w.run_until_us(SEC);
+    w.ways[1].lost = 1.0;
+    w.hosts[1].session.stop(0, 4);
+    w.wake(1, w.now_us());
+    w.run_until_us(SEC + 20_000);
+    w.ways[1].lost = 0.0;
+    assert_eq!(w.hosts[0].jobs[0].stopped, None);
+    assert!(w.run(2 * SEC, |w| w.hosts[0].jobs[0].stopped == Some(4)));
+    assert!(w.run(3 * SEC, |w| w.hosts[1].session.held() == 0));
+}
+
+/// A writer that has little to say for a while measures only itself: what the
+/// path takes is remembered for when it has much again.
+#[test]
+fn a_quiet_spell_does_not_slow_what_follows() {
+    let way = Way::new(200.0, 10.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 25_000_000, 1);
+    assert!(w.run(3 * SEC, |w| w.hosts[0].all_delivered()));
+    let start = w.now_us();
+    for n in 0..400 {
+        w.send(0, start + n * 10_000, 2_000, 1);
+    }
+    w.run_until_us(start + 4 * SEC);
+    let last = w.send(0, start + 4 * SEC, 12_500_000, 1);
+    assert!(w.run(start + 10 * SEC, |w| w.hosts[0].jobs[last]
+        .delivered_us
+        .is_some()));
+    let took = w.now_us() - start - 4 * SEC;
+    // Half a second at the path's rate.
+    assert!(took < 700_000, "{took} us");
+}
+
+/// More streams than the peer takes at a time: the rest wait their turn,
+/// also when the word that it takes more is lost.
+#[test]
+fn streams_beyond_the_limit_wait_their_turn() {
+    let config = Config {
+        streams: FIRST_STREAMS,
+        ..Config::default()
+    };
+    for seed in 0..20 {
+        let mut way = Way::new(50.0, 5.0, 100.0);
+        way.lost = if seed == 0 { 0.0 } else { 0.4 };
+        let mut w = World::new(both(way), 1, config, seed);
+        for _ in 0..60 {
+            w.send(0, 0, 3_000, 1);
+        }
+        assert!(w.run(60 * SEC, |w| w.hosts[0].all_delivered()), "{seed}");
+        assert_eq!(w.hosts[1].got.len(), 60);
+    }
+}
+
+/// The last packet of a message is lost, so nothing behind it can show the
+/// gap: the bytes themselves go again when the wait is over, not a question
+/// whether they arrived.
+#[test]
+fn a_lost_last_packet_costs_one_wait() {
+    let way = Way::new(50.0, 25.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 100_000, 1);
+    assert!(w.run(SEC, |w| w.hosts[0].all_delivered()));
+    w.run_until_us(SEC);
+    w.ways[0].lost = 1.0;
+    w.send(0, SEC, 500, 1);
+    w.run_until_us(SEC + 10_000);
+    w.ways[0].lost = 0.0;
+    assert!(w.run(3 * SEC, |w| w.hosts[1].read == 100_500));
+    let took = w.now_us() - SEC;
+    // A round trip and its spread, a held-back answer, and half a round trip.
+    assert!(took < 105_000, "{took} us");
+}
+
+// The rules.
+
+fn packet(role: u8, number: u64, write: impl FnOnce(&mut Writer<'_>)) -> Vec<u8> {
+    let mut buf = vec![0u8; PACKET];
+    let mut w = Writer::new(&mut buf, role, number).unwrap();
+    write(&mut w);
+    let len = w.len();
+    buf.truncate(len);
+    buf
+}
+
+/// Both ends seal with one key, so a packet can come back to its sender, and
+/// any packet can be sent again by whoever saw it.
+#[test]
+fn its_own_packets_and_repeated_ones_are_told_apart() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    let id = a.open(0).unwrap();
+    a.write(id, vec![5; 100]);
+    let mut buf = [0u8; PACKET];
+    let len = a.poll(0, &mut buf).unwrap().len;
+    let first = buf[..len].to_vec();
+    assert_eq!(a.handle(first.clone(), 10), Taken::Own);
+    assert_eq!(b.handle(first.clone(), 10), Taken::Fresh);
+    assert_eq!(b.handle(first.clone(), 20), Taken::Repeat);
+    assert_eq!(b.next_event(), Some(Event::Incoming(id)));
+    assert_eq!(b.next_event(), Some(Event::Readable(id)));
+    assert!(matches!(b.read(id), Read::Chunk(c) if c[..] == [5; 100]));
+    assert_eq!(b.read(id), Read::Pending);
+    assert_eq!(b.handle(vec![], 30), Taken::Malformed);
+    assert_eq!(b.handle(vec![0, 9], 30), Taken::Malformed, "no frame");
+    assert_eq!(
+        b.handle(vec![2, 9, 0x0A], 30),
+        Taken::Malformed,
+        "no such end"
+    );
+    let mut cut = first;
+    cut.pop();
+    cut[1] = 9;
+    assert_eq!(b.handle(cut, 30), Taken::Malformed, "cut short");
+    assert_eq!(b.failure(), None);
+}
+
+/// A writer gives a stream up whose bytes have all arrived, only not been
+/// acknowledged: its reader still gets the whole of it.
+#[test]
+fn a_reset_that_comes_too_late_takes_nothing_away() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    let mut buf = [0u8; PACKET];
+    let mut now = 0;
+    for finished in [true, false] {
+        let id = a.open(0).unwrap();
+        a.write(id, vec![5; 100]);
+        if finished {
+            a.finish(id);
+        }
+        now += 10_000;
+        let len = a.poll(now, &mut buf).unwrap().len;
+        b.handle(buf[..len].to_vec(), now);
+        a.reset(id, 3);
+        now += 10_000;
+        let len = a.poll(now, &mut buf).unwrap().len;
+        b.handle(buf[..len].to_vec(), now);
+        if finished {
+            assert!(matches!(b.read(id), Read::Chunk(c) if c[..] == [5; 100]));
+            assert_eq!(b.read(id), Read::End);
+        } else {
+            assert_eq!(b.read(id), Read::Reset(3));
+        }
+        assert_eq!(b.read(id), Read::Gone);
+        assert_eq!(b.held(), 0);
+        let len = b.poll(now, &mut buf).unwrap().len;
+        a.handle(buf[..len].to_vec(), now);
+        assert!(!a.has_unanswered());
+    }
+    assert_eq!(a.failure().or(b.failure()), None);
+}
+
+/// Gaps enough to forget the oldest ranges: what lies below them is a repeat,
+/// even if it never came.
+#[test]
+fn numbers_too_old_to_remember_count_as_repeated() {
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    for n in 0..100u64 {
+        let p = packet(0, 10 + 2 * n, |w| assert!(w.control(&Frame::Ping)));
+        assert_eq!(b.handle(p, n), Taken::Fresh);
+    }
+    for (number, taken) in [(11, Taken::Repeat), (3, Taken::Repeat), (207, Taken::Fresh)] {
+        let p = packet(0, number, |w| assert!(w.control(&Frame::Ping)));
+        assert_eq!(b.handle(p, 200), taken, "{number}");
+    }
+}
+
+/// Every rule a peer can break ends the session, and the peer hears of it.
+#[test]
+fn a_peer_that_breaks_the_rules_is_told_so() {
+    let window = FIRST_CREDIT;
+    let config = Config {
+        first_window: window,
+        window,
+        streams: FIRST_STREAMS,
+        ..Config::default()
+    };
+    let stream = |id, offset, len, fin| {
+        move |w: &mut Writer<'_>| w.stream(id, offset, len, fin, |b| b.fill(1))
+    };
+    type Write = alloc::boxed::Box<dyn Fn(&mut Writer<'_>)>;
+    let cases: Vec<(&str, Vec<Write>)> = vec![
+        (
+            "sent on a stream of the other end",
+            vec![alloc::boxed::Box::new(stream(1, 0, 5, false))],
+        ),
+        (
+            "opened more streams than it may",
+            vec![alloc::boxed::Box::new(stream(
+                2 * FIRST_STREAMS,
+                0,
+                5,
+                false,
+            ))],
+        ),
+        (
+            "sent more than a stream's credit",
+            vec![alloc::boxed::Box::new(stream(0, window - 4, 5, false))],
+        ),
+        (
+            "sent more than the session's credit",
+            vec![
+                alloc::boxed::Box::new(stream(0, window - 5, 5, false)),
+                alloc::boxed::Box::new(stream(2, window / 2 - 4, 5, false)),
+            ],
+        ),
+        (
+            "changed the size of a stream",
+            vec![
+                alloc::boxed::Box::new(stream(0, 10, 5, true)),
+                alloc::boxed::Box::new(stream(0, 20, 5, false)),
+            ],
+        ),
+        (
+            "changed the size of a stream",
+            vec![
+                alloc::boxed::Box::new(stream(0, 10, 5, false)),
+                alloc::boxed::Box::new(stream(0, 5, 5, true)),
+            ],
+        ),
+        (
+            "reset a stream at an impossible size",
+            vec![
+                alloc::boxed::Box::new(stream(0, 10, 5, false)),
+                alloc::boxed::Box::new(|w: &mut Writer<'_>| {
+                    w.control(&Frame::Reset {
+                        id: 0,
+                        code: 1,
+                        size: 5,
+                    });
+                }),
+            ],
+        ),
+        (
+            "stopped a stream that was never opened",
+            vec![alloc::boxed::Box::new(|w: &mut Writer<'_>| {
+                w.control(&Frame::Stop { id: 1, code: 1 });
+            })],
+        ),
+        (
+            "credited a stream that was never opened",
+            vec![alloc::boxed::Box::new(|w: &mut Writer<'_>| {
+                w.control(&Frame::MaxStreamData { id: 1, max: 1 });
+            })],
+        ),
+        (
+            "acknowledged a packet that was never sent",
+            vec![alloc::boxed::Box::new(|w: &mut Writer<'_>| {
+                w.ack(0, [(5, 5)].into_iter());
+            })],
+        ),
+    ];
+    for (why, packets) in cases {
+        let mut b = Session::new(false, config, PACKET, 2);
+        let last = packets.len() - 1;
+        for (n, write) in packets.iter().enumerate() {
+            assert_eq!(b.failure(), None, "{why}: too early");
+            b.handle(packet(0, n as u64, |w| write(w)), 0);
+            assert_eq!(b.failure().is_some(), n == last, "{why}");
+        }
+        assert_eq!(b.failure(), Some(Failure::Broken(why)));
+        assert_eq!(b.next_timeout(), None);
+        assert_eq!(b.open(0), None);
+        // The peer hears of it, once, and again when it goes on regardless.
+        let mut a = Session::new(true, config, PACKET, 1);
+        let mut buf = [0u8; PACKET];
+        for number in [50, 51] {
+            let len = b.poll(0, &mut buf).expect("a word to the peer").len;
+            assert_eq!(b.poll(0, &mut buf), None);
+            a.handle(buf[..len].to_vec(), 0);
+            assert_eq!(a.failure(), Some(Failure::Closed(1)));
+            let more = packet(0, number, |w| assert!(w.control(&Frame::Ping)));
+            assert_eq!(b.handle(more, 0), Taken::Ended);
+        }
+        assert_eq!(
+            a.poll(0, &mut buf),
+            None,
+            "two ends that closed fall silent"
+        );
+    }
+}
+
+/// Pieces far smaller than their packets, or that overlap each other, are
+/// charged for what they hold, not for what they add.
+#[test]
+fn crumbs_cannot_fill_the_memory() {
+    let window = FIRST_CREDIT;
+    let config = Config {
+        first_window: window,
+        window,
+        ..Config::default()
+    };
+    let mut b = Session::new(false, config, PACKET, 2);
+    // Every second byte, from the end: nothing ever joins up.
+    for (number, at) in (0..).zip((1..window / 2).rev()) {
+        let p = packet(0, number, |w| w.stream(0, 2 * at, 1, false, |b| b.fill(1)));
+        b.handle(p, 0);
+        if b.failure().is_some() {
+            break;
+        }
+        assert!(b.held() as u64 <= 2 * b.promised() + FIRST_CREDIT);
+    }
+    assert!(matches!(b.failure(), Some(Failure::Broken(_))));
+}
+
+/// The packet a session writes never exceeds the buffer, and says which end
+/// wrote it under a number that never repeats.
+#[test]
+fn packets_are_numbered_and_fit() {
+    let mut a = Session::new(false, Config::default(), 431, 1);
+    for priority in 0..6 {
+        let id = a.open(priority).unwrap();
+        assert_eq!(id & 1, 1);
+        a.write(id, vec![priority; 5000]);
+        a.finish(id);
+    }
+    let mut now = 0;
+    let mut next = 0;
+    let mut buf = [0u8; 431];
+    while now < 5 * SEC {
+        while let Some(Packet { len, .. }) = a.poll(now, &mut buf) {
+            let (role, number, r) = Reader::new(&buf[..len]).unwrap();
+            assert_eq!((role, number), (1, next));
+            assert!(r.is_whole());
+            next += 1;
+        }
+        now = a.next_timeout().unwrap().max(now + 1);
+        a.on_timeout(now);
+    }
+    assert!(next > 32);
+}

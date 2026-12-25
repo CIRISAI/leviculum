@@ -1,0 +1,666 @@
+//! Bulk sessions over a simulated path: what this module's tests run on.
+//!
+//! A path is a bottleneck each way. Packets wait for it, up to a limit, leave
+//! at its rate and arrive a delay later; it may lose, repeat and hold up some
+//! of them. A host takes packets in batches, spends time on each, has a
+//! socket buffer that overflows and a timer as coarse as a real one's. Any
+//! number of sessions can share one path.
+//!
+//! Every byte a reader gets is compared with what the writer put there.
+
+use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use super::*;
+
+/// The largest plaintext of a link on a path of 1500 bytes, about.
+pub(super) const PACKET: usize = 1360;
+const MS: u64 = 1_000_000;
+const BATCH: usize = 64;
+
+/// One direction of a path.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Way {
+    /// Bytes a second through its narrowest place.
+    pub(super) rate: f64,
+    /// Bytes that can wait there.
+    pub(super) buffer: f64,
+    /// From there to the other end, microseconds.
+    pub(super) delay_us: f64,
+    /// The share of packets lost, repeated, and held up by up to `late_us`.
+    pub(super) lost: f64,
+    pub(super) twice: f64,
+    pub(super) late: f64,
+    pub(super) late_us: f64,
+}
+
+impl Way {
+    pub(super) fn new(mbit: f64, delay_ms: f64, buffer_ms: f64) -> Self {
+        let rate = mbit * 125_000.0;
+        Way {
+            rate,
+            buffer: (rate * buffer_ms / 1e3).max(16.0 * PACKET as f64),
+            delay_us: delay_ms * 1e3,
+            lost: 0.0,
+            twice: 0.0,
+            late: 0.0,
+            late_us: 0.0,
+        }
+    }
+}
+
+/// Something to send, and what became of it.
+#[derive(Debug, Clone)]
+pub(super) struct Job {
+    pub(super) at_us: u64,
+    pub(super) bytes: u64,
+    pub(super) priority: u8,
+    pub(super) id: Option<u64>,
+    pub(super) written: u64,
+    pub(super) delivered_us: Option<u64>,
+    pub(super) stopped: Option<u64>,
+    /// Given up by the writer itself.
+    pub(super) reset: bool,
+}
+
+/// What a reader got of one stream.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Got {
+    pub(super) bytes: u64,
+    pub(super) ended_us: Option<u64>,
+    pub(super) reset: Option<u64>,
+    /// Given up by the reader itself.
+    pub(super) stopped: bool,
+}
+
+pub(super) struct Host {
+    pub(super) session: Session,
+    pub(super) packet: usize,
+    /// Time each packet costs, handled or sent.
+    pub(super) cost_ns: u64,
+    /// What the socket holds until the host looks.
+    pub(super) socket: usize,
+    pub(super) overflowed: u64,
+    pub(super) jobs: Vec<Job>,
+    pub(super) got: BTreeMap<u64, Got>,
+    /// Streams the reader does not look at.
+    pub(super) unread: Vec<u64>,
+    /// Whether the host grants wider windows.
+    pub(super) generous: bool,
+    pub(super) read: u64,
+    pub(super) most_held: usize,
+    pub(super) polled: u64,
+    inbox: VecDeque<Vec<u8>>,
+    inbox_bytes: usize,
+    free_at: u64,
+    wake_at: Option<u64>,
+}
+
+enum What {
+    /// A host puts a packet on the path.
+    Enter {
+        to: usize,
+        packet: Vec<u8>,
+    },
+    /// It arrives.
+    Arrive {
+        to: usize,
+        packet: Vec<u8>,
+    },
+    Wake {
+        host: usize,
+    },
+    Sample,
+}
+
+struct Entry {
+    at: u64,
+    order: u64,
+    what: What,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Entry {}
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The heap gives out its greatest: the earliest, in order.
+        (other.at, other.order).cmp(&(self.at, self.order))
+    }
+}
+
+pub(super) struct World {
+    /// Nanoseconds.
+    pub(super) now: u64,
+    pub(super) ways: [Way; 2],
+    free_at: [f64; 2],
+    pub(super) dropped: [u64; 2],
+    pub(super) entered: [u64; 2],
+    /// Two for each session: the end that opened the link and the other.
+    pub(super) hosts: Vec<Host>,
+    /// How long a packet would have waited, sampled every millisecond.
+    pub(super) queue_us: [Vec<f32>; 2],
+    pub(super) timer_ns: u64,
+    events: BinaryHeap<Entry>,
+    order: u64,
+    dice: u64,
+    pattern: Arc<Vec<u8>>,
+}
+
+/// Prime, so that no packet size lines up with it.
+const PATTERN: usize = 65_521;
+
+impl World {
+    pub(super) fn new(ways: [Way; 2], pairs: usize, config: Config, seed: u64) -> Self {
+        let mut world = World {
+            now: 0,
+            ways,
+            free_at: [0.0; 2],
+            dropped: [0; 2],
+            entered: [0; 2],
+            hosts: Vec::new(),
+            queue_us: Default::default(),
+            timer_ns: MS,
+            events: BinaryHeap::new(),
+            order: 0,
+            dice: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            pattern: Arc::new(
+                (0..2 * PATTERN)
+                    .map(|i| {
+                        ((i % PATTERN) as u32)
+                            .wrapping_mul(2_654_435_761)
+                            .to_be_bytes()[0]
+                    })
+                    .collect(),
+            ),
+        };
+        for i in 0..2 * pairs {
+            let dice = world.random_u64();
+            world.hosts.push(Host {
+                session: Session::new(i % 2 == 0, config, PACKET, dice),
+                packet: PACKET,
+                cost_ns: 200,
+                socket: 4 << 20,
+                overflowed: 0,
+                jobs: Vec::new(),
+                got: BTreeMap::new(),
+                unread: Vec::new(),
+                generous: true,
+                read: 0,
+                most_held: 0,
+                polled: 0,
+                inbox: VecDeque::new(),
+                inbox_bytes: 0,
+                free_at: 0,
+                wake_at: None,
+            });
+        }
+        world.at(MS, What::Sample);
+        world
+    }
+
+    fn random_u64(&mut self) -> u64 {
+        // splitmix64
+        self.dice = self.dice.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.dice;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub(super) fn random(&mut self) -> f64 {
+        (self.random_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    pub(super) fn now_us(&self) -> u64 {
+        self.now / 1000
+    }
+
+    fn at(&mut self, at: u64, what: What) {
+        self.order += 1;
+        self.events.push(Entry {
+            at,
+            order: self.order,
+            what,
+        });
+    }
+
+    /// Have `host` send `bytes` on a stream of its own, from `at_us` on.
+    pub(super) fn send(&mut self, host: usize, at_us: u64, bytes: u64, priority: u8) -> usize {
+        self.hosts[host].jobs.push(Job {
+            at_us,
+            bytes,
+            priority,
+            id: None,
+            written: 0,
+            delivered_us: None,
+            stopped: None,
+            reset: false,
+        });
+        self.wake(host, (at_us * 1000).max(self.now));
+        self.hosts[host].jobs.len() - 1
+    }
+
+    pub(super) fn wake(&mut self, host: usize, at: u64) {
+        let at = at.max(self.hosts[host].free_at).max(self.now);
+        if self.hosts[host].wake_at.is_none_or(|w| at < w) {
+            self.hosts[host].wake_at = Some(at);
+            self.at(at, What::Wake { host });
+        }
+    }
+
+    pub(super) fn run_until_us(&mut self, until_us: u64) {
+        self.run(until_us, |_| false);
+    }
+
+    /// Run until `done`, asked whenever a host did something, or until the
+    /// time is up. Returns whether it was `done`.
+    pub(super) fn run(&mut self, until_us: u64, mut done: impl FnMut(&World) -> bool) -> bool {
+        if done(self) {
+            return true;
+        }
+        let until = until_us * 1000;
+        while self.events.peek().is_some_and(|e| e.at <= until) {
+            let Some(event) = self.events.pop() else {
+                break;
+            };
+            self.now = event.at;
+            match event.what {
+                What::Enter { to, packet } => self.enter(to, packet),
+                What::Arrive { to, packet } => {
+                    let host = &mut self.hosts[to];
+                    if host.inbox_bytes + packet.len() > host.socket {
+                        host.overflowed += 1;
+                        continue;
+                    }
+                    host.inbox_bytes += packet.len();
+                    host.inbox.push_back(packet);
+                    self.wake(to, self.now + 10_000);
+                }
+                What::Wake { host } => {
+                    if self.hosts[host].wake_at == Some(event.at) {
+                        self.hosts[host].wake_at = None;
+                        self.serve(host);
+                        if done(self) {
+                            return true;
+                        }
+                    }
+                }
+                What::Sample => {
+                    for way in 0..2 {
+                        let wait = (self.free_at[way] - self.now as f64).max(0.0) / 1e3;
+                        self.queue_us[way].push(wait as f32);
+                    }
+                    self.at(self.now + MS, What::Sample);
+                }
+            }
+        }
+        self.now = until;
+        false
+    }
+
+    fn enter(&mut self, to: usize, packet: Vec<u8>) {
+        let way = 1 - to % 2;
+        let w = self.ways[way];
+        self.entered[way] += 1;
+        let now = self.now as f64;
+        let start = self.free_at[way].max(now);
+        if (start - now) * w.rate / 1e9 + packet.len() as f64 > w.buffer {
+            self.dropped[way] += 1;
+            return;
+        }
+        self.free_at[way] = start + packet.len() as f64 * 1e9 / w.rate;
+        let copies =
+            usize::from(self.random() >= w.lost) * (1 + usize::from(self.random() < w.twice));
+        for _ in 0..copies {
+            let mut at = self.free_at[way] + w.delay_us * 1e3;
+            if w.late > 0.0 && self.random() < w.late {
+                at += self.random() * w.late_us * 1e3;
+            }
+            self.at(
+                at as u64,
+                What::Arrive {
+                    to,
+                    packet: packet.clone(),
+                },
+            );
+        }
+    }
+
+    fn serve(&mut self, h: usize) {
+        let mut t = self.now;
+        let host = &mut self.hosts[h];
+        for _ in 0..BATCH {
+            let Some(packet) = host.inbox.pop_front() else {
+                break;
+            };
+            host.inbox_bytes -= packet.len();
+            t += host.cost_ns;
+            host.session.handle(packet, t / 1000);
+        }
+        for _ in 0..4 {
+            if host.session.next_timeout().is_some_and(|at| at <= t / 1000) {
+                host.session.on_timeout(t / 1000);
+            }
+        }
+        host.app(&self.pattern, t / 1000);
+        host.most_held = host.most_held.max(host.session.held());
+        let mut buf = [0u8; 9000];
+        let mut sent = 0;
+        let mut out = Vec::new();
+        while sent < BATCH {
+            let size = host.packet;
+            let due = host.session.is_due(t / 1000);
+            let packet = host.session.poll(t / 1000, &mut buf[..size]);
+            assert!(due || packet.is_none(), "a host may ask before it polls");
+            let Some(Packet { len, .. }) = packet else {
+                break;
+            };
+            assert!(len <= size);
+            t += host.cost_ns;
+            out.push((t, buf[..len].to_vec()));
+            sent += 1;
+        }
+        host.polled += 1;
+        host.free_at = t;
+        let busy = sent == BATCH || !host.inbox.is_empty();
+        let next = host.session.next_timeout();
+        let job = host
+            .jobs
+            .iter()
+            .filter(|j| j.id.is_none() && j.at_us * 1000 > t)
+            .map(|j| j.at_us * 1000)
+            .min();
+        for (at, packet) in out {
+            self.at(at, What::Enter { to: h ^ 1, packet });
+        }
+        if busy {
+            self.wake(h, t);
+        } else if let Some(at) = next {
+            let grain = self.timer_ns;
+            self.wake(h, (at * 1000).max(t).div_ceil(grain) * grain);
+        }
+        if let Some(at) = job {
+            self.wake(h, at);
+        }
+    }
+
+    /// Have `host`'s reader look at stream `id` now.
+    pub(super) fn read(&mut self, host: usize, id: u64) {
+        let pattern = self.pattern.clone();
+        let now = self.now_us();
+        self.hosts[host].read(id, &pattern, now);
+        self.wake(host, 0);
+    }
+
+    /// The queueing delay in milliseconds that a share of `share` of the
+    /// samples since `from_us` did not exceed.
+    pub(super) fn queue_ms(&self, way: usize, from_us: u64, share: f64) -> f64 {
+        let mut all: Vec<f32> = self.queue_us[way]
+            .iter()
+            .skip((from_us / 1000) as usize)
+            .copied()
+            .collect();
+        all.sort_by(f32::total_cmp);
+        let at = ((all.len() - 1) as f64 * share) as usize;
+        f64::from(all[at]) / 1e3
+    }
+
+    /// Whether no host waits for anything: nothing under way, no timer set.
+    pub(super) fn quiet(&self) -> bool {
+        self.hosts.iter().all(|h| {
+            h.wake_at.is_none() && h.inbox.is_empty() && h.session.next_timeout().is_none()
+        })
+    }
+}
+
+impl Host {
+    fn app(&mut self, pattern: &[u8], now_us: u64) {
+        while let Some(event) = self.session.next_event() {
+            match event {
+                Event::Incoming(id) => {
+                    assert!(
+                        self.got.insert(id, Got::default()).is_none(),
+                        "opened twice"
+                    );
+                }
+                Event::Readable(id) => self.read(id, pattern, now_us),
+                Event::Writable(_) | Event::MayOpen => {}
+                Event::Delivered(id) => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == Some(id)) {
+                        assert!(job.delivered_us.is_none(), "delivered twice");
+                        assert_eq!(job.written, job.bytes);
+                        job.delivered_us = Some(now_us);
+                    }
+                }
+                Event::Stopped { id, code } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == Some(id)) {
+                        assert!(job.stopped.is_none(), "stopped twice");
+                        job.stopped = Some(code);
+                    }
+                }
+            }
+        }
+        if self.generous && self.session.window_wanted().is_some() {
+            self.session.widen();
+        }
+        for job in &mut self.jobs {
+            if job.at_us > now_us || job.written == job.bytes && job.id.is_some() {
+                continue;
+            }
+            if job.id.is_none() {
+                job.id = self.session.open(job.priority);
+            }
+            let Some(id) = job.id else {
+                continue;
+            };
+            while job.written < job.bytes {
+                let room = match self.session.room(id) {
+                    Some(0) => break,
+                    Some(room) => room.min(65_536).min(job.bytes - job.written),
+                    None => {
+                        // Given up: nothing more to do for it.
+                        job.written = job.bytes;
+                        break;
+                    }
+                };
+                let from = ((id * 977 + job.written) % PATTERN as u64) as usize;
+                let from = from..from + room.min(PATTERN as u64) as usize;
+                let piece = &pattern[from];
+                assert!(self.session.write(id, piece.to_vec()));
+                job.written += piece.len() as u64;
+            }
+            if job.written == job.bytes {
+                self.session.finish(id);
+            }
+        }
+    }
+
+    pub(super) fn read(&mut self, id: u64, pattern: &[u8], now_us: u64) {
+        if self.unread.contains(&id) {
+            return;
+        }
+        let Some(got) = self.got.get_mut(&id) else {
+            return;
+        };
+        loop {
+            match self.session.read(id) {
+                Read::Chunk(chunk) => {
+                    assert!(got.ended_us.is_none() && got.reset.is_none());
+                    let from = ((id * 977 + got.bytes) % PATTERN as u64) as usize;
+                    assert!(
+                        chunk[..] == pattern[from..from + chunk.len()],
+                        "stream {id}: other bytes than were written at {}",
+                        got.bytes
+                    );
+                    got.bytes += chunk.len() as u64;
+                    self.read += chunk.len() as u64;
+                }
+                Read::End => {
+                    got.ended_us = Some(now_us);
+                    break;
+                }
+                Read::Reset(code) => {
+                    got.reset = Some(code);
+                    break;
+                }
+                Read::Pending | Read::Gone => break,
+            }
+        }
+    }
+
+    /// Whether everything it was to send has arrived.
+    pub(super) fn all_delivered(&self) -> bool {
+        self.jobs.iter().all(|j| j.delivered_us.is_some())
+    }
+}
+
+/// One long transfer from the first host to the second: the share of the
+/// path's rate it reached between `from_us` and `to_us`.
+pub(super) fn share(world: &mut World, from_us: u64, to_us: u64) -> f64 {
+    world.send(0, 0, u64::MAX >> 8, 1);
+    world.run_until_us(from_us);
+    let before = world.hosts[1].read;
+    world.run_until_us(to_us);
+    (world.hosts[1].read - before) as f64 / ((to_us - from_us) as f64 / 1e6) / world.ways[0].rate
+}
+
+#[cfg(test)]
+mod explore {
+    extern crate std;
+
+    use super::*;
+    use std::println;
+
+    fn line(name: &str, w: &mut World, from: u64, to: u64) {
+        let share = share(w, from, to);
+        let s = w.hosts[0].session.stats();
+        println!(
+            "{name:32} {:5.1}%  queue p50 {:6.1} p95 {:6.1} ms  sent {:8} lost {:5.2}% overtaken {} drop {} overflow {} rate {:.0} Mbit rtt {}/{} us win {} KB flight {} KB held {} KB rwin {} KB",
+            share * 100.0,
+            w.queue_ms(0, from, 0.5),
+            w.queue_ms(0, from, 0.95),
+            s.sent_packets,
+            100.0 * s.lost_bytes as f64 / s.sent_bytes.max(1) as f64,
+            s.overtaken_packets,
+            w.dropped[0],
+            w.hosts[1].overflowed,
+            s.rate as f64 / 125_000.0,
+            s.rtt_us,
+            s.min_rtt_us,
+            s.window / 1024,
+            s.in_flight / 1024,
+            w.hosts[1].most_held / 1024,
+            w.hosts[1].session.promised() / 1024,
+        );
+    }
+
+    /// `MBIT`, `RTT`, `BUF` (milliseconds), `LOSS`, `SECS`, `STEP`.
+    #[test]
+    #[ignore = "prints one transfer step by step"]
+    fn trace() {
+        let var =
+            |name: &str, or: f64| std::env::var(name).map_or(or, |v| v.parse().expect("a number"));
+        let mut way = Way::new(
+            var("MBIT", 1000.0),
+            var("RTT", 40.0) / 2.0,
+            var("BUF", 100.0),
+        );
+        way.lost = var("LOSS", 0.0);
+        let mut w = World::new([way, way], 1, Config::default(), var("SEED", 7.0) as u64);
+        w.send(0, 0, u64::MAX >> 8, 1);
+        let step = (var("STEP", 20.0) * 1e3) as u64;
+        let mut read = 0;
+        let mut at = 0;
+        while at < (var("SECS", 1.0) * 1e6) as u64 {
+            at += step;
+            w.run_until_us(at);
+            let s = w.hosts[0].session.stats();
+            println!(
+                "{:5} ms {:5.1}% rate {:6.1} rtt {:6.1}/{:5.1} flight {:6}K win {:6}K queue {:5.1} | {}",
+                at / 1000,
+                (w.hosts[1].read - read) as f64 / (step as f64 / 1e6) / way.rate * 100.0,
+                s.rate as f64 / 125_000.0,
+                s.rtt_us as f64 / 1e3,
+                s.min_rtt_us as f64 / 1e3,
+                s.in_flight / 1024,
+                s.window / 1024,
+                w.queue_us[0].last().copied().unwrap_or(0.0) / 1e3,
+                w.hosts[0].session.describe(),
+            );
+            read = w.hosts[1].read;
+        }
+    }
+
+    /// Two hosts on one fast wire: the slower of them is the bottleneck.
+    #[test]
+    #[ignore = "prints what limited hosts do"]
+    fn hosts() {
+        for (send_ns, take_ns) in [(1500, 3000), (3000, 1500), (3000, 3000), (800, 900)] {
+            for socket in [212_992 / 2, 1 << 20, 4 << 20] {
+                for rtt_ms in [0.1, 2.0, 20.0] {
+                    let way = Way::new(10_000.0, rtt_ms / 2.0, 50.0);
+                    let mut w = World::new([way, way], 1, Config::default(), 7);
+                    w.hosts[0].cost_ns = send_ns;
+                    w.hosts[1].cost_ns = take_ns;
+                    for h in &mut w.hosts {
+                        h.socket = socket;
+                    }
+                    let most = PACKET as f64 * 8.0 / send_ns.max(take_ns) as f64 * 1e3;
+                    let name = std::format!(
+                        "{send_ns}/{take_ns} ns {}K {rtt_ms} ms, {most:.0}M",
+                        socket / 1024
+                    );
+                    line(&name, &mut w, 300_000, 1_000_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "prints how the paths are used"]
+    fn matrix() {
+        let only = std::env::var("ONLY").unwrap_or_default();
+        for (mbit, rtt_ms) in [
+            (2.0, 40.0),
+            (10.0, 20.0),
+            (50.0, 60.0),
+            (200.0, 10.0),
+            (1000.0, 1.0),
+            (1000.0, 40.0),
+            (3000.0, 0.2),
+            (3000.0, 20.0),
+        ] {
+            for (kind, buffer_ms, lost) in [
+                ("deep", 500.0, 0.0),
+                ("bdp", rtt_ms, 0.0),
+                ("shallow", rtt_ms / 5.0, 0.0),
+                ("1% loss", 100.0, 0.01),
+                ("5% loss", 100.0, 0.05),
+                ("10% loss", 100.0, 0.1),
+            ] {
+                let name = std::format!("{mbit}M {rtt_ms}ms {kind}");
+                if !name.contains(&only) {
+                    continue;
+                }
+                let mut way = Way::new(mbit, rtt_ms / 2.0, buffer_ms);
+                way.lost = lost;
+                let mut w = World::new([way, way], 1, Config::default(), 7);
+                let secs = if mbit > 500.0 { 2 } else { 12 };
+                let start = std::time::Instant::now();
+                line(&name, &mut w, secs * 250_000, secs * 1_000_000);
+                println!("    took {:?}", start.elapsed());
+            }
+        }
+    }
+}

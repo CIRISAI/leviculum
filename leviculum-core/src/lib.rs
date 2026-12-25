@@ -102,6 +102,7 @@ pub(crate) mod tracing {
 pub(crate) mod announce;
 pub mod auto_wire;
 pub mod bounded_map;
+pub mod bulk;
 #[cfg(feature = "compression")]
 pub mod compression;
 pub mod constants;

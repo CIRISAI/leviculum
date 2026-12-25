@@ -1,0 +1,1771 @@
+//! One link's bulk session: its streams, and what it takes to deliver them.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use super::control::{Acked, Control};
+use super::ranges::Ranges;
+use super::wire::{self, Frame, Reader, Writer};
+use super::{FIRST_CREDIT, FIRST_STREAMS};
+
+/// Priorities a stream can have; 0 goes first.
+const PRIORITIES: usize = 4;
+/// An acknowledgement waits this long for a second packet to name.
+const ACK_DELAY_US: u64 = 5_000;
+/// Every this many packets one is due without waiting.
+const ACK_EVERY: u32 = 2;
+/// Ranges of received packets remembered; a packet older than all of them
+/// is taken for a repeat.
+const SEEN_RANGES_MAX: usize = 64;
+/// How many newer packets have to be acknowledged before one counts as lost,
+/// to begin with, and at most once the path has shown that it reorders.
+const REORDER_FIRST: u64 = 3;
+const REORDER_MAX: u64 = 4096;
+/// The clock's grain for loss and probe timers.
+const GRAIN_US: u64 = 1_000;
+/// The longest wait between two probes of a path that does not answer.
+const PROBE_WAIT_MAX_US: u64 = 3_000_000;
+/// What a received piece costs beside its bytes.
+const PIECE_COST: usize = 64;
+/// What a stream takes from its writer on however slow a path, and how many
+/// times what the path holds: a lost packet keeps everything behind it for
+/// another round trip or two.
+const SEND_BUFFER_MIN: u64 = 256 * 1024;
+const SEND_BUFFER_PATHS: u64 = 4;
+/// And how many times what arrives in a round trip a receiver is ready to
+/// hold, for the same reason, and because the peer is still speeding up.
+const WINDOW_PATHS: u64 = 6;
+/// A stream frame this small is not worth starting when more is to follow.
+const FRAGMENT_MIN: usize = 32;
+
+/// What all streams together may have when each may have `window`.
+const fn in_all(window: u64) -> u64 {
+    window + window / 2
+}
+
+/// What a session is ready to hold, and how much delay it may cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// Bytes one incoming stream may have on the way or unread, to begin
+    /// with and at most. In between it doubles while it holds the peer back,
+    /// each time with the host's leave ([`Session::window_wanted`]). All
+    /// streams together may have half as much again, so that one stream left
+    /// unread does not stop the others.
+    pub first_window: u64,
+    pub window: u64,
+    /// Incoming streams open at a time.
+    pub streams: u64,
+    /// The most bytes an outgoing stream takes from its writer before they
+    /// are acknowledged. It takes less where the path holds less.
+    pub send_buffer: u64,
+    /// The queueing delay this session may add to the path it shares,
+    /// microseconds.
+    pub queue_delay_us: u64,
+    /// The round trip to expect before one was measured, microseconds.
+    pub first_rtt_us: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            first_window: 1 << 20,
+            window: 32 << 20,
+            streams: 64,
+            send_buffer: 32 << 20,
+            queue_delay_us: 25_000,
+            first_rtt_us: 333_000,
+        }
+    }
+}
+
+/// Something the host may want to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// The peer opened a stream.
+    Incoming(u64),
+    /// A stream that had nothing to read has something: bytes, its end, or
+    /// the news that the peer gave it up.
+    Readable(u64),
+    /// A stream whose writer found no room has some.
+    Writable(u64),
+    /// Everything written to a stream, its end included, has reached the
+    /// peer. The stream is gone.
+    Delivered(u64),
+    /// The peer wants no more of a stream. The stream is gone.
+    Stopped { id: u64, code: u64 },
+    /// [`Session::open`] was refused and would be granted now.
+    MayOpen,
+}
+
+/// What [`Session::read`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Read {
+    /// The next bytes.
+    Chunk(Chunk),
+    /// Nothing yet; [`Event::Readable`] says when.
+    Pending,
+    /// Everything was read. The stream is gone.
+    End,
+    /// The peer gave the stream up. The stream is gone.
+    Reset(u64),
+    /// There is no such stream (any more).
+    Gone,
+}
+
+/// Bytes of a stream, in the buffer they arrived in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    buf: Vec<u8>,
+    at: usize,
+    end: usize,
+}
+
+impl Chunk {
+    /// Drop the first `n` bytes.
+    pub fn advance(&mut self, n: usize) {
+        self.at = (self.at + n).min(self.end);
+    }
+
+    /// The bytes alone.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        self.buf.truncate(self.end);
+        self.buf.drain(..self.at);
+        self.buf
+    }
+
+    fn cost(&self) -> usize {
+        self.buf.capacity() + PIECE_COST
+    }
+}
+
+impl core::ops::Deref for Chunk {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.at..self.end]
+    }
+}
+
+/// Why a session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The peer broke the protocol, in this way.
+    Broken(&'static str),
+    /// The peer says this end did, with the code it gave.
+    Closed(u64),
+}
+
+/// What [`Session::handle`] did with a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// It is the peer's, and new.
+    Fresh,
+    /// Seen before, or older than anything remembered.
+    Repeat,
+    /// This end's own, sent back to it.
+    Own,
+    /// Not a packet of this protocol.
+    Malformed,
+    /// The session has ended.
+    Ended,
+}
+
+/// A packet that [`Session::poll`] wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Packet {
+    /// Its length.
+    pub len: usize,
+    /// Whether it only says what has arrived. It takes no room to speak of,
+    /// and the peer's transfer waits for it: worth sending ahead of others.
+    pub quiet: bool,
+}
+
+/// What a session has done so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    /// Packets sent, and bytes in them.
+    pub sent_packets: u64,
+    pub sent_bytes: u64,
+    /// Bytes of them acknowledged, and bytes taken for lost and sent again.
+    pub delivered_bytes: u64,
+    pub lost_bytes: u64,
+    /// Packets taken for lost that had only been overtaken.
+    pub overtaken_packets: u64,
+    /// Fresh packets received.
+    pub received_packets: u64,
+    /// Stream bytes received and read.
+    pub received_bytes: u64,
+    /// The rate the path is believed to carry, bytes a second; 0 before one
+    /// was measured.
+    pub rate: u64,
+    /// The smoothed round trip and the shortest, microseconds.
+    pub rtt_us: u64,
+    pub min_rtt_us: u64,
+    /// Bytes in flight, and how many may be.
+    pub in_flight: u64,
+    pub window: u64,
+}
+
+/// What a packet carried, to be told of its fate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Stream {
+        id: u64,
+        start: u64,
+        end: u64,
+        fin: bool,
+    },
+    Hello,
+    MaxData,
+    MaxStreamData(u64),
+    MaxStreams,
+    Reset(u64),
+    Stop(u64),
+}
+
+/// The items of one packet; nearly always one.
+#[derive(Debug, Default)]
+struct Items {
+    first: Option<Item>,
+    more: Vec<Item>,
+}
+
+impl Items {
+    fn push(&mut self, item: Item) {
+        if self.first.is_none() {
+            self.first = Some(item);
+        } else {
+            self.more.push(item);
+        }
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = Item> {
+        self.first.into_iter().chain(self.more)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    InFlight,
+    Acked,
+    Lost,
+    /// Nothing in it asks for an acknowledgement.
+    Quiet,
+}
+
+#[derive(Debug)]
+struct Sent {
+    at: u64,
+    size: u64,
+    fate: Fate,
+    /// Which path it went out on.
+    path: u32,
+    items: Items,
+    mark: Mark,
+}
+
+/// Where delivery stood when a packet was sent, for the rate it shows.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    delivered: u64,
+    delivered_at: u64,
+    first_sent_at: u64,
+    held_back: bool,
+}
+
+#[derive(Debug, Default)]
+struct SendStream {
+    priority: usize,
+    /// What was written and not yet acknowledged, by the offset of each piece.
+    data: VecDeque<(u64, Vec<u8>)>,
+    /// Everything below is acknowledged and gone.
+    base: u64,
+    /// Everything from here on was never sent.
+    next: u64,
+    written: u64,
+    /// Acknowledged above `base`.
+    acked: Ranges,
+    /// Sent, lost, and to be sent again.
+    lost: Ranges,
+    finished: bool,
+    fin_sent: bool,
+    fin_acked: bool,
+    credit: u64,
+    /// The writer found no room and waits for an event.
+    waiting: bool,
+    /// Given up with this code: the only thing left to say.
+    reset: Option<u64>,
+    reset_due: bool,
+    /// In its priority's queue.
+    queued: bool,
+}
+
+impl SendStream {
+    fn buffered(&self) -> u64 {
+        self.written - self.base
+    }
+
+    /// Whether anything of it could go into a packet now.
+    fn has_work(&self, session_credit: u64) -> bool {
+        if self.reset.is_some() {
+            return self.reset_due;
+        }
+        !self.lost.is_empty()
+            || self.next < self.written && self.next < self.credit && session_credit > 0
+            || self.finished && !self.fin_sent && self.next == self.written
+    }
+
+    fn copy(&self, start: u64, out: &mut [u8]) {
+        let mut piece = self.data.partition_point(|(at, _)| *at <= start) - 1;
+        let mut from = (start - self.data[piece].0) as usize;
+        let mut done = 0;
+        while done < out.len() {
+            let bytes = &self.data[piece].1[from..];
+            let n = bytes.len().min(out.len() - done);
+            out[done..done + n].copy_from_slice(&bytes[..n]);
+            done += n;
+            piece += 1;
+            from = 0;
+        }
+    }
+
+    fn acked(&mut self, start: u64, end: u64) {
+        self.lost.remove(start, end);
+        self.acked.insert(start.max(self.base), end);
+        while let Some((from, to)) = self.acked.first().filter(|(from, _)| *from <= self.base) {
+            debug_assert!(from <= self.base);
+            self.base = to;
+            self.acked.pop_first();
+        }
+        while self
+            .data
+            .front()
+            .is_some_and(|(at, piece)| at + piece.len() as u64 <= self.base)
+        {
+            self.data.pop_front();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RecvStream {
+    /// Contiguous bytes not read yet.
+    ready: VecDeque<Chunk>,
+    /// Pieces that arrived ahead of a missing one, by offset.
+    early: BTreeMap<u64, Chunk>,
+    /// Everything below was read.
+    read: u64,
+    /// Everything below has arrived.
+    received: u64,
+    /// The highest byte seen: what the session's credit is charged with.
+    highest: u64,
+    size: Option<u64>,
+    credit: u64,
+    reset: Option<u64>,
+    /// The reader wants no more.
+    stop: Option<u64>,
+    /// The reader found nothing and waits for an event.
+    waiting: bool,
+}
+
+impl RecvStream {
+    fn is_readable(&self) -> bool {
+        !self.ready.is_empty() || self.reset.is_some() || self.size == Some(self.received)
+    }
+}
+
+/// One end of a link's bulk session. See the [module](super).
+#[derive(Debug)]
+pub struct Session {
+    role: u8,
+    config: Config,
+    control: Control,
+    failure: Option<Failure>,
+    close_due: bool,
+    stats: SessionStats,
+    events: VecDeque<Event>,
+
+    // Packets sent.
+    number: u64,
+    log: VecDeque<Sent>,
+    /// The number of the log's first packet.
+    log_from: u64,
+    /// Numbers in the log that are acknowledged.
+    acked: Ranges,
+    /// Every packet below this has been acknowledged or taken for lost.
+    settled: u64,
+    largest_acked: Option<u64>,
+    reorder: u64,
+    in_flight: u64,
+    /// Packets in the log whose fate is open, on whatever path they went.
+    waiting: usize,
+    path: u32,
+    delivered: u64,
+    delivered_at: u64,
+    first_sent_at: u64,
+    /// Until this many bytes are delivered, what is measured says how much
+    /// there was to send, not how much the path takes.
+    held_back_until: u64,
+    srtt_us: Option<f64>,
+    rttvar_us: f64,
+    latest_rtt_us: f64,
+    lost_at: Option<u64>,
+    last_sent_at: u64,
+    probes: u32,
+    unanswered: u32,
+
+    // Packets received.
+    seen: Ranges,
+    /// Everything below is taken for seen, whatever `seen` still says.
+    seen_floor: u64,
+    largest_at: u64,
+    unacked: u32,
+    ack_at: Option<u64>,
+    ack_now: bool,
+    answered: bool,
+
+    // Streams sent.
+    sends: BTreeMap<u64, SendStream>,
+    queues: [VecDeque<u64>; PRIORITIES],
+    opened: u64,
+    peer_streams: u64,
+    peer_credit: u64,
+    peer_stream_credit: u64,
+    /// Bytes sent for the first time, on all streams.
+    offered: u64,
+    open_refused: bool,
+    hello_due: bool,
+
+    // Streams received.
+    recvs: BTreeMap<u64, RecvStream>,
+    accepted: u64,
+    max_streams: u64,
+    max_data: u64,
+    /// Bytes received on all streams, as the peer's credit counts them, and
+    /// bytes read or thrown away.
+    arrived: u64,
+    consumed: u64,
+    /// Memory held by pieces not read yet.
+    held: usize,
+    /// What one stream may have now, and what it should have.
+    window: u64,
+    window_need: u64,
+    /// Since when, and from which byte on, arrivals are counted.
+    epoch_at: u64,
+    epoch_from: u64,
+    /// The last time the host mentioned.
+    now: u64,
+    credit_due: bool,
+    streams_due: bool,
+    stream_credit_due: Vec<u64>,
+    stops_due: Vec<u64>,
+}
+
+impl Session {
+    /// A session for the end that opened the link (`initiator`) or the other
+    /// one. `packet` is the largest plaintext the link takes; `dice` any
+    /// number that differs between sessions.
+    pub fn new(initiator: bool, config: Config, packet: usize, dice: u64) -> Self {
+        let mut config = config;
+        config.first_window = config.first_window.clamp(FIRST_CREDIT, 1 << 40);
+        config.window = config.window.clamp(config.first_window, 1 << 40);
+        config.streams = config.streams.clamp(FIRST_STREAMS, 1 << 32);
+        Session {
+            role: u8::from(!initiator),
+            control: Control::new(config.queue_delay_us, packet as u64, dice),
+            failure: None,
+            close_due: false,
+            stats: SessionStats::default(),
+            events: VecDeque::new(),
+            number: 0,
+            log: VecDeque::new(),
+            log_from: 0,
+            acked: Ranges::default(),
+            settled: 0,
+            largest_acked: None,
+            reorder: REORDER_FIRST,
+            in_flight: 0,
+            waiting: 0,
+            path: 0,
+            delivered: 0,
+            delivered_at: 0,
+            first_sent_at: 0,
+            held_back_until: 0,
+            srtt_us: None,
+            rttvar_us: 0.0,
+            latest_rtt_us: 0.0,
+            lost_at: None,
+            last_sent_at: 0,
+            probes: 0,
+            unanswered: 0,
+            seen: Ranges::default(),
+            seen_floor: 0,
+            largest_at: 0,
+            unacked: 0,
+            ack_at: None,
+            ack_now: false,
+            answered: false,
+            sends: BTreeMap::new(),
+            queues: Default::default(),
+            opened: 0,
+            peer_streams: FIRST_STREAMS,
+            peer_credit: FIRST_CREDIT,
+            peer_stream_credit: FIRST_CREDIT,
+            offered: 0,
+            open_refused: false,
+            hello_due: true,
+            recvs: BTreeMap::new(),
+            accepted: 0,
+            max_streams: config.streams,
+            max_data: in_all(config.first_window),
+            arrived: 0,
+            consumed: 0,
+            held: 0,
+            window: config.first_window,
+            window_need: 0,
+            epoch_at: 0,
+            epoch_from: 0,
+            now: 0,
+            credit_due: false,
+            streams_due: false,
+            stream_credit_due: Vec::new(),
+            stops_due: Vec::new(),
+            config,
+        }
+    }
+
+    /// Whether the peer has sent anything. An opener that has waited and
+    /// still reads `false` faces a peer without bulk streams.
+    pub fn answered(&self) -> bool {
+        self.answered
+    }
+
+    /// Why the session has ended, if it has.
+    pub fn failure(&self) -> Option<Failure> {
+        self.failure
+    }
+
+    /// The next thing that happened.
+    pub fn next_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    /// What the session has done and what it makes of the path.
+    pub fn stats(&self) -> SessionStats {
+        SessionStats {
+            rate: self.control.rate().unwrap_or(0.0) as u64,
+            rtt_us: self.srtt_us.unwrap_or(0.0) as u64,
+            min_rtt_us: self.control.min_rtt_us().unwrap_or(0),
+            in_flight: self.in_flight,
+            window: self.control.window(),
+            ..self.stats
+        }
+    }
+
+    /// The link moved to another path, or its packets have another size now.
+    /// What is under way is still acknowledged if it arrives, and says
+    /// nothing about the new path.
+    pub fn path_changed(&mut self, packet: usize, now_us: u64) {
+        self.path = self.path.wrapping_add(1);
+        self.in_flight = 0;
+        self.control.restart(packet as u64, now_us);
+        self.srtt_us = None;
+        self.reorder = REORDER_FIRST;
+        self.unanswered = 0;
+        self.probes = self.probes.max(u32::from(self.waiting > 0));
+    }
+
+    // Streams, sending.
+
+    /// Whether [`Self::open`] would be granted.
+    pub fn may_open(&self) -> bool {
+        self.failure.is_none() && self.opened < self.peer_streams
+    }
+
+    /// Open a stream. `None` when the peer takes no more at the moment;
+    /// [`Event::MayOpen`] says when to ask again. Streams of a lower
+    /// `priority` (0 to 3) go first.
+    pub fn open(&mut self, priority: u8) -> Option<u64> {
+        if self.failure.is_some() {
+            return None;
+        }
+        if self.opened >= self.peer_streams {
+            self.open_refused = true;
+            return None;
+        }
+        let id = self.opened << 1 | u64::from(self.role);
+        self.opened += 1;
+        let stream = SendStream {
+            priority: usize::from(priority).min(PRIORITIES - 1),
+            credit: self.peer_stream_credit,
+            ..Default::default()
+        };
+        self.sends.insert(id, stream);
+        Some(id)
+    }
+
+    /// Bytes stream `id` takes from its writer now. `None` when it is gone
+    /// or finished. At 0, [`Event::Writable`] says when to ask again.
+    pub fn room(&mut self, id: u64) -> Option<u64> {
+        let buffer = self.send_buffer();
+        let stream = self.sends.get_mut(&id)?;
+        if stream.finished || stream.reset.is_some() {
+            return None;
+        }
+        let room = buffer.saturating_sub(stream.buffered());
+        stream.waiting = room == 0;
+        Some(room)
+    }
+
+    fn send_buffer(&self) -> u64 {
+        let path = self.control.window().saturating_mul(SEND_BUFFER_PATHS);
+        path.max(SEND_BUFFER_MIN).min(self.config.send_buffer)
+    }
+
+    /// Append `data` to stream `id`. The host asks [`Self::room`] first;
+    /// a piece larger than the room is taken whole. `false` when the stream
+    /// is gone or finished.
+    pub fn write(&mut self, id: u64, data: Vec<u8>) -> bool {
+        let Some(stream) = self.sends.get_mut(&id) else {
+            return false;
+        };
+        if stream.finished || stream.reset.is_some() {
+            return false;
+        }
+        if !data.is_empty() {
+            let at = stream.written;
+            stream.written += data.len() as u64;
+            stream.data.push_back((at, data));
+            self.schedule(id);
+        }
+        true
+    }
+
+    /// Nothing more will be written to stream `id`. [`Event::Delivered`]
+    /// says when the peer has it all.
+    pub fn finish(&mut self, id: u64) {
+        if let Some(stream) = self.sends.get_mut(&id) {
+            stream.finished = true;
+            self.schedule(id);
+        }
+    }
+
+    /// Give stream `id` up; the peer's reader is told `code`.
+    pub fn reset(&mut self, id: u64, code: u64) {
+        let Some(stream) = self.sends.get_mut(&id) else {
+            return;
+        };
+        if stream.reset.is_none() {
+            stream.reset = Some(code.min(wire::VARINT_MAX));
+            stream.reset_due = true;
+            stream.data.clear();
+            stream.lost.clear();
+            self.schedule(id);
+        }
+    }
+
+    // Streams, receiving.
+
+    /// Take the next bytes of stream `id`.
+    pub fn read(&mut self, id: u64) -> Read {
+        let Some(stream) = self.recvs.get_mut(&id) else {
+            return Read::Gone;
+        };
+        if let Some(code) = stream.reset {
+            self.recv_done(id);
+            return Read::Reset(code);
+        }
+        if let Some(chunk) = stream.ready.pop_front() {
+            self.held -= chunk.cost();
+            stream.read += chunk.len() as u64;
+            let (read, size, credit) = (stream.read, stream.size, stream.credit);
+            // Credit goes out in steps, and none for a stream whose end is
+            // known.
+            if size.is_none() && read + self.window - credit >= self.window / 4 {
+                stream.credit = read + self.window;
+                if !self.stream_credit_due.contains(&id) {
+                    self.stream_credit_due.push(id);
+                }
+            }
+            self.consume(chunk.len() as u64);
+            self.stats.received_bytes += chunk.len() as u64;
+            return Read::Chunk(chunk);
+        }
+        if stream.size == Some(stream.read) {
+            self.recv_done(id);
+            return Read::End;
+        }
+        stream.waiting = true;
+        Read::Pending
+    }
+
+    /// Want no more of stream `id`; the peer is told `code`.
+    pub fn stop(&mut self, id: u64, code: u64) {
+        let Some(stream) = self.recvs.get_mut(&id) else {
+            return;
+        };
+        if stream.stop.is_some() {
+            return;
+        }
+        stream.stop = Some(code.min(wire::VARINT_MAX));
+        let unread = stream.highest - stream.read;
+        stream.read = stream.highest;
+        for chunk in stream.ready.drain(..) {
+            self.held -= chunk.cost();
+        }
+        for (_, chunk) in core::mem::take(&mut stream.early) {
+            self.held -= chunk.cost();
+        }
+        let over = stream.reset.is_some() || stream.size == Some(stream.received);
+        self.consume(unread);
+        if over {
+            self.recv_done(id);
+        } else {
+            self.stops_due.push(id);
+        }
+    }
+
+    fn consume(&mut self, bytes: u64) {
+        self.consumed += bytes;
+        let window = in_all(self.window);
+        if self.consumed + window - self.max_data >= window / 4 {
+            self.max_data = self.consumed + window;
+            self.credit_due = true;
+        }
+    }
+
+    /// Count what arrives in a round trip: the windows have to hold several
+    /// times that, or they and not the path limit the peer.
+    fn arrive(&mut self, bytes: u64) {
+        self.arrived += bytes;
+        let rtt = self.srtt_us.unwrap_or(self.config.first_rtt_us as f64) as u64;
+        let took = self.now - self.epoch_at;
+        if took >= rtt {
+            let came = self.arrived - self.epoch_from;
+            let came = (came as f64 * rtt as f64 / took.max(1) as f64) as u64;
+            self.window_need = self.window_need.max(came.saturating_mul(WINDOW_PATHS));
+            self.epoch_at = self.now;
+            self.epoch_from = self.arrived;
+        }
+    }
+
+    fn next_window(&self) -> u64 {
+        let mut window = self.window;
+        while window < self.window_need && window < self.config.window {
+            window *= 2;
+        }
+        window.min(self.config.window)
+    }
+
+    /// How many bytes more the session would promise its peer to hold, when
+    /// its windows hold the peer back. A host that agrees calls
+    /// [`Self::widen`].
+    pub fn window_wanted(&self) -> Option<u64> {
+        let next = self.next_window();
+        (next > self.window).then(|| in_all(next) - in_all(self.window))
+    }
+
+    /// Promise the peer what [`Self::window_wanted`] says.
+    pub fn widen(&mut self) {
+        self.window = self.next_window();
+        self.consume(0);
+        for (id, stream) in &mut self.recvs {
+            let credit = stream.read + self.window;
+            if stream.size.is_none() && stream.stop.is_none() && credit > stream.credit {
+                stream.credit = credit;
+                if !self.stream_credit_due.contains(id) {
+                    self.stream_credit_due.push(*id);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn describe(&self) -> alloc::string::String {
+        let stream = self.sends.values().next();
+        alloc::format!(
+            "{} | credit left {}K stream {}K buffered {}K room for {}K lost {} log {} waiting {}",
+            self.control.describe(),
+            self.session_credit() / 1024,
+            stream.map_or(0, |s| (s.credit - s.next) / 1024),
+            stream.map_or(0, |s| s.buffered() / 1024),
+            self.send_buffer() / 1024,
+            stream.map_or(0, |s| s.lost.len()),
+            self.log.len(),
+            self.waiting,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_unanswered(&self) -> bool {
+        self.waiting > 0
+    }
+
+    /// Memory taken by what was received and not read, for the tests.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held
+    }
+
+    /// Bytes the session has promised its peer to hold.
+    pub fn promised(&self) -> u64 {
+        in_all(self.window)
+    }
+
+    /// The reader is through with a stream; the peer may open another.
+    fn recv_done(&mut self, id: u64) {
+        let Some(stream) = self.recvs.remove(&id) else {
+            return;
+        };
+        for chunk in stream.ready.iter().chain(stream.early.values()) {
+            self.held -= chunk.cost();
+        }
+        self.consume(stream.highest - stream.read);
+        self.max_streams += 1;
+        self.streams_due = true;
+    }
+
+    // Packets, receiving.
+
+    /// Take in one packet, as the link opened it.
+    pub fn handle(&mut self, packet: Vec<u8>, now_us: u64) -> Taken {
+        let all = 0..packet.len();
+        self.handle_in(packet, all, now_us)
+    }
+
+    /// Take in the packet that lies at `at` in `buf`, as when the link opened
+    /// it where it arrived. What it carries stays in `buf` until it is read.
+    pub fn handle_in(&mut self, buf: Vec<u8>, at: Range<usize>, now_us: u64) -> Taken {
+        self.now = self.now.max(now_us);
+        let Some(packet) = buf.get(at.clone()) else {
+            return Taken::Malformed;
+        };
+        let Some((role, number, reader)) = Reader::new(packet) else {
+            return Taken::Malformed;
+        };
+        if role == self.role {
+            return Taken::Own;
+        }
+        if role > 1 || !reader.is_whole() {
+            return Taken::Malformed;
+        }
+        if number < self.seen_floor || self.seen.contains(number) {
+            return Taken::Repeat;
+        }
+        if self.failure.is_some() {
+            // Say it again to a peer that goes on, but not to one that has
+            // ended too: two such would tell each other for ever.
+            let mut reader = reader;
+            let closed = matches!(reader.frame(), Some(Frame::Close { .. }));
+            self.close_due |= !closed;
+            return Taken::Ended;
+        }
+        self.answered = true;
+        self.stats.received_packets += 1;
+        let next = self.seen.iter().next_back().map_or(0, |(_, end)| end);
+        self.seen.insert(number, number + 1);
+        while self.seen.len() > SEEN_RANGES_MAX {
+            if let Some((_, end)) = self.seen.pop_first() {
+                self.seen_floor = end;
+            }
+        }
+        if number >= next {
+            self.largest_at = now_us;
+        }
+
+        let mut reader = reader;
+        let mut asks = false;
+        // The stream frame that fills most of the packet keeps its buffer.
+        let mut keep: Option<(u64, u64, bool, Range<usize>)> = None;
+        while let Some(frame) = reader.frame() {
+            asks |= !matches!(frame, Frame::Ack { .. } | Frame::Close { .. });
+            let result = match frame {
+                Frame::Stream {
+                    id,
+                    offset,
+                    fin,
+                    data,
+                } => {
+                    // An end is worth an answer at once: the sender has
+                    // nothing more that would bring a second packet.
+                    self.ack_now |= fin;
+                    if data.len() * 2 >= buf.capacity() {
+                        let end = at.end - reader.left();
+                        keep = Some((id, offset, fin, end - data.len()..end));
+                        Ok(())
+                    } else {
+                        let chunk = Chunk {
+                            buf: data.to_vec(),
+                            at: 0,
+                            end: data.len(),
+                        };
+                        self.on_stream(id, offset, fin, chunk)
+                    }
+                }
+                Frame::Ack {
+                    largest,
+                    delay_us,
+                    ranges,
+                } => self.on_ack(largest, delay_us, ranges, now_us),
+                Frame::Hello {
+                    max_data,
+                    max_stream_data,
+                    max_streams,
+                    ..
+                } => {
+                    self.on_hello(max_data, max_stream_data, max_streams);
+                    Ok(())
+                }
+                Frame::MaxData { max } => {
+                    self.on_max_data(max);
+                    Ok(())
+                }
+                Frame::MaxStreamData { id, max } => self.on_max_stream_data(id, max),
+                Frame::MaxStreams { max } => {
+                    self.on_max_streams(max);
+                    Ok(())
+                }
+                Frame::Reset { id, code, size } => self.on_reset(id, code, size),
+                Frame::Stop { id, code } => self.on_stop(id, code),
+                Frame::Ping => Ok(()),
+                Frame::Close { code } => {
+                    self.end(Failure::Closed(code));
+                    return Taken::Fresh;
+                }
+            };
+            if let Err(why) = result {
+                self.end(Failure::Broken(why));
+                self.close_due = true;
+                return Taken::Fresh;
+            }
+        }
+        if let Some((id, offset, fin, at)) = keep {
+            let chunk = Chunk {
+                buf,
+                at: at.start,
+                end: at.end,
+            };
+            if let Err(why) = self.on_stream(id, offset, fin, chunk) {
+                self.end(Failure::Broken(why));
+                self.close_due = true;
+                return Taken::Fresh;
+            }
+        }
+        if asks {
+            self.unacked += 1;
+            if self.unacked >= ACK_EVERY || number != next {
+                self.ack_now = true;
+            } else if self.ack_at.is_none() {
+                self.ack_at = Some(now_us + ACK_DELAY_US);
+            }
+        }
+        Taken::Fresh
+    }
+
+    fn end(&mut self, failure: Failure) {
+        self.failure = Some(failure);
+        self.sends.clear();
+        self.recvs.clear();
+        self.queues = Default::default();
+        self.log.clear();
+        self.in_flight = 0;
+        self.waiting = 0;
+        self.held = 0;
+        self.events.clear();
+    }
+
+    fn on_stream(
+        &mut self,
+        id: u64,
+        offset: u64,
+        fin: bool,
+        mut chunk: Chunk,
+    ) -> Result<(), &'static str> {
+        if id & 1 == u64::from(self.role) {
+            return Err("sent on a stream of the other end");
+        }
+        let end = offset + chunk.len() as u64;
+        let Some(stream) = self.recv_stream(id)? else {
+            return Ok(()); // a late copy for a stream that is through
+        };
+        if end > stream.credit {
+            return Err("sent more than a stream's credit");
+        }
+        if stream
+            .size
+            .is_some_and(|size| end > size || fin && end != size)
+            || fin && end < stream.highest
+        {
+            return Err("changed the size of a stream");
+        }
+        let more = end.saturating_sub(stream.highest);
+        stream.highest = stream.highest.max(end);
+        if fin {
+            stream.size = Some(end);
+        }
+        let stopped = stream.stop.is_some() || stream.reset.is_some();
+        let (mut added, mut freed) = (0, 0);
+        if stopped {
+            // Nobody will read it: count it and let it go.
+            stream.read = stream.highest;
+            stream.received = stream
+                .received
+                .max(if offset <= stream.received { end } else { 0 });
+        } else if end > stream.received && !chunk.is_empty() {
+            added = chunk.cost();
+            if offset <= stream.received {
+                chunk.at += (stream.received - offset) as usize;
+                stream.received = end;
+                stream.ready.push_back(chunk);
+                while let Some(next) = stream.early.first_entry() {
+                    if *next.key() > stream.received {
+                        break;
+                    }
+                    let (at, mut piece) = next.remove_entry();
+                    let piece_end = at + piece.len() as u64;
+                    if piece_end <= stream.received {
+                        freed += piece.cost();
+                        continue;
+                    }
+                    piece.at += (stream.received - at) as usize;
+                    stream.received = piece_end;
+                    stream.ready.push_back(piece);
+                }
+            } else {
+                match stream.early.entry(offset) {
+                    alloc::collections::btree_map::Entry::Occupied(mut have) => {
+                        if have.get().len() < chunk.len() {
+                            chunk = have.insert(chunk);
+                        }
+                        freed += chunk.cost();
+                    }
+                    alloc::collections::btree_map::Entry::Vacant(free) => {
+                        free.insert(chunk);
+                    }
+                }
+            }
+        }
+        let over = stopped && stream.size.is_some();
+        if !stopped && stream.waiting && stream.is_readable() {
+            stream.waiting = false;
+            self.events.push_back(Event::Readable(id));
+        }
+        self.held = self.held + added - freed;
+        self.arrive(more);
+        if self.arrived > self.max_data {
+            return Err("sent more than the session's credit");
+        }
+        // A piece is held in a buffer at most twice its size, so only pieces
+        // that repeat each other, or none worth its keep, get this far.
+        if self.held as u64 > 2 * in_all(self.window) + FIRST_CREDIT {
+            return Err("cut its streams into pieces that cannot be held");
+        }
+        if stopped {
+            self.consume(more);
+        }
+        if over {
+            self.recv_done(id);
+        }
+        Ok(())
+    }
+
+    /// Stream `id` of the peer's, opened now if it and those before it are
+    /// new. `None` when it is through.
+    fn recv_stream(&mut self, id: u64) -> Result<Option<&mut RecvStream>, &'static str> {
+        let index = id >> 1;
+        if index >= self.max_streams {
+            return Err("opened more streams than it may");
+        }
+        while self.accepted <= index {
+            let id = self.accepted << 1 | u64::from(self.role ^ 1);
+            self.accepted += 1;
+            let stream = RecvStream {
+                // What HELLO said, whatever the window is by now: the first
+                // bytes read bring the rest.
+                credit: self.config.first_window,
+                waiting: true,
+                ..Default::default()
+            };
+            self.recvs.insert(id, stream);
+            self.events.push_back(Event::Incoming(id));
+        }
+        Ok(self.recvs.get_mut(&id))
+    }
+
+    fn on_reset(&mut self, id: u64, code: u64, size: u64) -> Result<(), &'static str> {
+        if id & 1 == u64::from(self.role) {
+            return Err("reset a stream of the other end");
+        }
+        let Some(stream) = self.recv_stream(id)? else {
+            return Ok(());
+        };
+        if size > stream.credit || size < stream.highest || stream.size.is_some_and(|s| s != size) {
+            return Err("reset a stream at an impossible size");
+        }
+        if stream.reset.is_some() {
+            return Ok(());
+        }
+        let more = size - stream.highest;
+        stream.highest = size;
+        if stream.size == Some(stream.received) && stream.stop.is_none() {
+            // It is all here: what the peer gave up was the wait for our
+            // acknowledgement. The reader gets the whole of it.
+            return Ok(());
+        }
+        stream.size = Some(size);
+        stream.reset = Some(code);
+        let stopped = stream.stop.is_some();
+        if core::mem::take(&mut stream.waiting) && !stopped {
+            self.events.push_back(Event::Readable(id));
+        }
+        self.arrive(more);
+        if self.arrived > self.max_data {
+            return Err("sent more than the session's credit");
+        }
+        if stopped {
+            self.recv_done(id);
+        }
+        Ok(())
+    }
+
+    fn on_stop(&mut self, id: u64, code: u64) -> Result<(), &'static str> {
+        if id & 1 != u64::from(self.role) || id >> 1 >= self.opened {
+            return Err("stopped a stream that was never opened");
+        }
+        if let Some(stream) = self.sends.get_mut(&id) {
+            if stream.reset.is_none() {
+                self.events.push_back(Event::Stopped { id, code });
+                self.reset(id, code);
+            }
+        }
+        Ok(())
+    }
+
+    fn on_hello(&mut self, max_data: u64, max_stream_data: u64, max_streams: u64) {
+        if max_stream_data > self.peer_stream_credit {
+            self.peer_stream_credit = max_stream_data;
+            for stream in self.sends.values_mut() {
+                stream.credit = stream.credit.max(max_stream_data);
+            }
+        }
+        self.on_max_streams(max_streams);
+        self.on_max_data(max_data.max(self.peer_credit));
+        self.schedule_all();
+    }
+
+    fn on_max_data(&mut self, max: u64) {
+        if max > self.peer_credit {
+            let was_out = self.offered >= self.peer_credit;
+            self.peer_credit = max;
+            if was_out {
+                self.schedule_all();
+            }
+        }
+    }
+
+    fn on_max_stream_data(&mut self, id: u64, max: u64) -> Result<(), &'static str> {
+        if id & 1 != u64::from(self.role) || id >> 1 >= self.opened {
+            return Err("credited a stream that was never opened");
+        }
+        if let Some(stream) = self.sends.get_mut(&id) {
+            stream.credit = stream.credit.max(max);
+            self.schedule(id);
+        }
+        Ok(())
+    }
+
+    fn on_max_streams(&mut self, max: u64) {
+        self.peer_streams = self.peer_streams.max(max);
+        if self.open_refused && self.opened < self.peer_streams {
+            self.open_refused = false;
+            self.events.push_back(Event::MayOpen);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        largest: u64,
+        delay_us: u64,
+        ranges: wire::AckRanges<'_>,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if largest >= self.number {
+            return Err("acknowledged a packet that was never sent");
+        }
+        let mut fresh: Vec<(u64, u64)> = Vec::new();
+        for (first, last) in ranges {
+            let first = first.max(self.log_from);
+            if first > last {
+                break;
+            }
+            fresh.extend(self.acked.missing(first, last + 1));
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut ack = Acked {
+            now_us: now,
+            in_flight: self.in_flight,
+            ..Default::default()
+        };
+        // The newest packet this one is the first to name.
+        let newest = fresh.iter().map(|(_, end)| end - 1).max().unwrap_or(0);
+        self.largest_acked = self.largest_acked.max(Some(largest));
+        for (start, end) in fresh {
+            self.acked.insert(start, end);
+            for number in start..end {
+                ack.bytes += self.on_acked(number);
+            }
+        }
+        self.unanswered_over(now);
+        let sent = &self.log[(newest - self.log_from) as usize];
+        let (sent_at, mark) = (sent.at, sent.mark);
+        if sent.path == self.path && sent.fate == Fate::Acked {
+            let rtt = now.saturating_sub(sent_at).max(1);
+            if newest == largest {
+                self.measure(rtt, delay_us);
+                ack.rtt_us = Some(self.latest_rtt_us as u64);
+            }
+            self.delivered += ack.bytes;
+            let sending = sent_at.saturating_sub(mark.first_sent_at);
+            let acking = now.saturating_sub(mark.delivered_at);
+            let took = sending.max(acking);
+            if took > 0 && took >= self.control.min_rtt_us().unwrap_or(0) {
+                let bytes = (self.delivered - mark.delivered) as f64;
+                ack.rate = Some((bytes * 1e6 / took as f64, mark.held_back));
+            }
+            ack.delivered = self.delivered;
+            ack.delivered_before = mark.delivered;
+            self.first_sent_at = sent_at;
+            self.delivered_at = now;
+            ack.lost = self.find_lost(now);
+            self.control.on_ack(&ack);
+        } else {
+            self.delivered += ack.bytes;
+            self.find_lost(now);
+        }
+        self.trim_log(now);
+        Ok(())
+    }
+
+    /// An ACK got through after the path had been probed in vain.
+    fn unanswered_over(&mut self, now: u64) {
+        if core::mem::take(&mut self.unanswered) >= 2 {
+            // Whatever was known of the path is older than the silence.
+            self.control.restart(self.packet_size(), now);
+        }
+        self.probes = 0;
+    }
+
+    fn packet_size(&self) -> u64 {
+        self.control.packet()
+    }
+
+    /// Packet `number` arrived. Returns the bytes it takes out of flight.
+    fn on_acked(&mut self, number: u64) -> u64 {
+        let sent = &mut self.log[(number - self.log_from) as usize];
+        let before = sent.fate;
+        if before == Fate::Quiet {
+            return 0;
+        }
+        sent.fate = Fate::Acked;
+        let bytes = if sent.path == self.path { sent.size } else { 0 };
+        self.stats.delivered_bytes += sent.size;
+        for item in core::mem::take(&mut sent.items).into_iter() {
+            self.item_acked(item);
+        }
+        if before == Fate::Lost {
+            // Only overtaken: be that much more patient on this path.
+            self.stats.overtaken_packets += 1;
+            let newer = self.largest_acked.unwrap_or(number) - number + 1;
+            self.reorder = self.reorder.max(newer.min(REORDER_MAX));
+            return 0;
+        }
+        self.waiting -= 1;
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+        bytes
+    }
+
+    fn item_acked(&mut self, item: Item) {
+        match item {
+            Item::Stream {
+                id,
+                start,
+                end,
+                fin,
+            } => {
+                let half = self.send_buffer() / 2;
+                let Some(stream) = self.sends.get_mut(&id).filter(|s| s.reset.is_none()) else {
+                    return;
+                };
+                stream.acked(start, end);
+                stream.fin_acked |= fin;
+                if stream.fin_acked && stream.base == stream.written {
+                    self.sends.remove(&id);
+                    self.events.push_back(Event::Delivered(id));
+                } else if stream.waiting && stream.buffered() <= half {
+                    stream.waiting = false;
+                    self.events.push_back(Event::Writable(id));
+                }
+            }
+            Item::Reset(id) => {
+                self.sends.remove(&id);
+            }
+            _ => {}
+        }
+    }
+
+    fn item_lost(&mut self, item: Item) {
+        match item {
+            Item::Stream {
+                id,
+                start,
+                end,
+                fin,
+            } => {
+                let Some(stream) = self.sends.get_mut(&id).filter(|s| s.reset.is_none()) else {
+                    return;
+                };
+                let from = start.max(stream.base);
+                for (s, e) in stream.acked.missing(from, end.max(from)) {
+                    stream.lost.insert(s, e);
+                }
+                if fin && !stream.fin_acked {
+                    stream.fin_sent = false;
+                }
+                self.schedule(id);
+            }
+            Item::Hello => self.hello_due = true,
+            Item::MaxData => self.credit_due = true,
+            Item::MaxStreams => self.streams_due = true,
+            Item::MaxStreamData(id) => {
+                let open = self.recvs.get(&id).is_some_and(|s| s.size.is_none());
+                if open && !self.stream_credit_due.contains(&id) {
+                    self.stream_credit_due.push(id);
+                }
+            }
+            Item::Reset(id) => {
+                if let Some(stream) = self.sends.get_mut(&id) {
+                    stream.reset_due = true;
+                    self.schedule(id);
+                }
+            }
+            Item::Stop(id) => {
+                if self.recvs.contains_key(&id) && !self.stops_due.contains(&id) {
+                    self.stops_due.push(id);
+                }
+            }
+        }
+    }
+
+    /// RFC 6298, less what the peer says it kept the packet for.
+    fn measure(&mut self, rtt: u64, delay_us: u64) {
+        let delay = delay_us.min(ACK_DELAY_US * 2);
+        let least = self.control.min_rtt_us().unwrap_or(rtt);
+        let rtt = if rtt >= least + delay {
+            rtt - delay
+        } else {
+            rtt
+        } as f64;
+        self.latest_rtt_us = rtt;
+        match self.srtt_us {
+            None => {
+                self.srtt_us = Some(rtt);
+                self.rttvar_us = rtt / 2.0;
+            }
+            Some(srtt) => {
+                let off = if srtt > rtt { srtt - rtt } else { rtt - srtt };
+                self.rttvar_us = self.rttvar_us * 0.75 + off * 0.25;
+                self.srtt_us = Some(srtt * 0.875 + rtt * 0.125);
+            }
+        }
+    }
+
+    /// Take for lost what newer packets have overtaken by too much, and what
+    /// has been out for longer than a round trip explains. Returns the bytes
+    /// lost on the present path.
+    fn find_lost(&mut self, now: u64) -> u64 {
+        self.lost_at = None;
+        let Some(largest) = self.largest_acked else {
+            return 0;
+        };
+        let srtt = self.srtt_us.unwrap_or(self.config.first_rtt_us as f64);
+        let patience = ((srtt.max(self.latest_rtt_us) * 1.125) as u64).max(GRAIN_US);
+        let mut bytes = 0;
+        self.settled = self.settled.max(self.log_from);
+        while self.settled < largest {
+            let sent = &mut self.log[(self.settled - self.log_from) as usize];
+            if sent.fate == Fate::InFlight {
+                if largest - self.settled < self.reorder && sent.at + patience > now {
+                    self.lost_at = Some(sent.at + patience);
+                    break;
+                }
+                sent.fate = Fate::Lost;
+                self.waiting -= 1;
+                if sent.path == self.path {
+                    self.in_flight = self.in_flight.saturating_sub(sent.size);
+                    bytes += sent.size;
+                }
+                self.stats.lost_bytes += sent.size;
+                // The items stay, in case the packet was only overtaken.
+                let first = sent.items.first;
+                let more = sent.items.more.clone();
+                for item in first.into_iter().chain(more) {
+                    self.item_lost(item);
+                }
+            }
+            self.settled += 1;
+        }
+        bytes
+    }
+
+    /// Drop from the log what needs no memory any more.
+    fn trim_log(&mut self, now: u64) {
+        let keep = 3 * self.probe_wait();
+        while let Some(sent) = self.log.front() {
+            let done = match sent.fate {
+                Fate::Acked | Fate::Quiet => true,
+                Fate::Lost => sent.at + keep < now,
+                Fate::InFlight => false,
+            };
+            if !done {
+                break;
+            }
+            self.log.pop_front();
+            self.log_from += 1;
+        }
+        while let Some((start, end)) = self.acked.first().filter(|(s, _)| *s < self.log_from) {
+            self.acked.pop_first();
+            self.acked.insert(start.max(self.log_from), end);
+        }
+    }
+
+    // Packets, sending.
+
+    fn session_credit(&self) -> u64 {
+        self.peer_credit - self.offered.min(self.peer_credit)
+    }
+
+    /// Put a stream in its queue if it has something to send.
+    fn schedule(&mut self, id: u64) {
+        let credit = self.session_credit();
+        if let Some(stream) = self.sends.get_mut(&id) {
+            if !stream.queued && stream.has_work(credit) {
+                stream.queued = true;
+                self.queues[stream.priority].push_back(id);
+            }
+        }
+    }
+
+    fn schedule_all(&mut self) {
+        let ids: Vec<u64> = self.sends.keys().copied().collect();
+        for id in ids {
+            self.schedule(id);
+        }
+    }
+
+    fn has_control(&self) -> bool {
+        self.hello_due
+            || self.credit_due
+            || self.streams_due
+            || !self.stream_credit_due.is_empty()
+            || !self.stops_due.is_empty()
+    }
+
+    fn has_streams(&self) -> bool {
+        self.queues.iter().any(|q| !q.is_empty())
+    }
+
+    /// Whether the path and its pace let stream data go at `now`.
+    fn may_send(&self, now: u64) -> bool {
+        self.probes > 0
+            || self.in_flight + self.packet_size() <= self.control.window()
+                && self.control.release_us() <= now
+    }
+
+    /// Whether [`Self::poll`] may have something to send at `now_us`; never
+    /// `false` when it has. After a read or a write it says if the session is
+    /// worth waking.
+    pub fn is_due(&self, now_us: u64) -> bool {
+        if self.failure.is_some() {
+            return self.close_due;
+        }
+        self.has_streams() && self.may_send(now_us)
+            || self.has_control()
+            || self.probes > 0
+            || self.ack_now
+            || self.ack_at.is_some_and(|at| at <= now_us)
+    }
+
+    /// Write the next packet into `buf`, whose length is the largest the link
+    /// takes. `None` when nothing may go now; until [`Self::next_timeout`],
+    /// or the next packet or write.
+    pub fn poll(&mut self, now_us: u64, buf: &mut [u8]) -> Option<Packet> {
+        self.now = self.now.max(now_us);
+        if self.failure.is_some() {
+            if !core::mem::take(&mut self.close_due) {
+                return None;
+            }
+            let code = matches!(self.failure, Some(Failure::Broken(_)));
+            let mut w = Writer::new(buf, self.role, self.number)?;
+            self.number += 1;
+            w.control(&Frame::Close {
+                code: u64::from(code),
+            });
+            let len = w.len();
+            return Some(Packet { len, quiet: true });
+        }
+        let data = self.has_streams() && self.may_send(now_us);
+        let asks = data || self.has_control() || self.probes > 0;
+        let answers = self.ack_now || self.ack_at.is_some_and(|at| at <= now_us);
+        if !asks && !answers {
+            return None;
+        }
+        let mut w = Writer::new(buf, self.role, self.number)?;
+        let head = w.len();
+        let mut items = Items::default();
+        if self.unacked > 0 {
+            let delay = now_us.saturating_sub(self.largest_at);
+            let ranges = self.seen.iter().rev().map(|(start, end)| (start, end - 1));
+            if w.ack(delay, ranges) {
+                self.unacked = 0;
+                self.ack_at = None;
+                self.ack_now = false;
+            }
+        }
+        let quiet = w.len();
+        self.write_control(&mut w, &mut items);
+        if data {
+            self.write_streams(&mut w, &mut items);
+        }
+        if self.probes > 0 {
+            if w.len() == quiet {
+                w.control(&Frame::Ping);
+            }
+            self.probes -= 1;
+        }
+        let len = w.len();
+        if len == head {
+            return None;
+        }
+        let quiet = len == quiet;
+        self.on_sent(len, !quiet, items, now_us);
+        Some(Packet { len, quiet })
+    }
+
+    fn write_control(&mut self, w: &mut Writer<'_>, items: &mut Items) {
+        if self.hello_due {
+            let hello = Frame::Hello {
+                version: wire::VERSION,
+                max_data: self.max_data,
+                max_stream_data: self.config.first_window,
+                max_streams: self.max_streams,
+            };
+            if w.control(&hello) {
+                self.hello_due = false;
+                self.credit_due = false;
+                self.streams_due = false;
+                items.push(Item::Hello);
+            }
+        }
+        if self.credit_due && w.control(&Frame::MaxData { max: self.max_data }) {
+            self.credit_due = false;
+            items.push(Item::MaxData);
+        }
+        let max = self.max_streams;
+        if self.streams_due && w.control(&Frame::MaxStreams { max }) {
+            self.streams_due = false;
+            items.push(Item::MaxStreams);
+        }
+        while let Some(id) = self.stream_credit_due.last().copied() {
+            if let Some(stream) = self.recvs.get(&id).filter(|s| s.stop.is_none()) {
+                let max = stream.credit;
+                if !w.control(&Frame::MaxStreamData { id, max }) {
+                    break;
+                }
+                items.push(Item::MaxStreamData(id));
+            }
+            self.stream_credit_due.pop();
+        }
+        while let Some(id) = self.stops_due.last().copied() {
+            if let Some(code) = self.recvs.get(&id).and_then(|s| s.stop) {
+                if !w.control(&Frame::Stop { id, code }) {
+                    break;
+                }
+                items.push(Item::Stop(id));
+            }
+            self.stops_due.pop();
+        }
+    }
+
+    fn write_streams(&mut self, w: &mut Writer<'_>, items: &mut Items) {
+        while let Some(queue) = self.queues.iter().position(|q| !q.is_empty()) {
+            let Some(id) = self.queues[queue].front().copied() else {
+                return;
+            };
+            let credit = self.session_credit();
+            let Some(stream) = self.sends.get_mut(&id) else {
+                self.queues[queue].pop_front();
+                continue;
+            };
+            if !stream.has_work(credit) {
+                stream.queued = false;
+                self.queues[queue].pop_front();
+                continue;
+            }
+            if let Some(code) = stream.reset {
+                let size = stream.next;
+                if !w.control(&Frame::Reset { id, code, size }) {
+                    return;
+                }
+                stream.reset_due = false;
+                items.push(Item::Reset(id));
+                continue;
+            }
+            let (start, limit) = match stream.lost.first() {
+                Some(lost) => lost,
+                None => {
+                    let most = stream.written.min(stream.credit);
+                    (stream.next, most.min(stream.next + credit).max(stream.next))
+                }
+            };
+            let want = (limit - start) as usize;
+            let room = match w.stream_room(id, start) {
+                // Rather none than a crumb of what is to follow.
+                Some(room) if room >= want || room >= FRAGMENT_MIN => room,
+                _ => break,
+            };
+            let len = want.min(room);
+            let end = start + len as u64;
+            let fin = stream.finished && !stream.fin_sent && end == stream.written;
+            w.stream(id, start, len, fin, |out| {
+                if !out.is_empty() {
+                    stream.copy(start, out);
+                }
+            });
+            stream.lost.remove(start, end);
+            if end > stream.next {
+                self.offered += end - stream.next;
+                stream.next = end;
+            }
+            stream.fin_sent |= fin;
+            items.push(Item::Stream {
+                id,
+                start,
+                end,
+                fin,
+            });
+        }
+        // The next packet is the turn of the next stream of this priority.
+        if let Some(queue) = self.queues.iter_mut().find(|q| !q.is_empty()) {
+            queue.rotate_left(1);
+        }
+    }
+
+    fn on_sent(&mut self, len: usize, asks: bool, items: Items, now: u64) {
+        let size = len as u64;
+        self.stats.sent_packets += 1;
+        self.stats.sent_bytes += size;
+        if asks {
+            if self.in_flight == 0 {
+                self.first_sent_at = now;
+                self.delivered_at = now;
+            }
+            self.in_flight += size;
+            self.last_sent_at = now;
+            self.control.on_sent(size, now);
+            if !self.has_streams() {
+                // Nothing left to send: until this is delivered the rate says
+                // how much there was, not how much would go.
+                self.held_back_until = self.delivered + self.in_flight;
+            }
+        }
+        self.log.push_back(Sent {
+            at: now,
+            size,
+            fate: if asks { Fate::InFlight } else { Fate::Quiet },
+            path: self.path,
+            items,
+            mark: Mark {
+                delivered: self.delivered,
+                delivered_at: self.delivered_at,
+                first_sent_at: self.first_sent_at,
+                held_back: self.delivered < self.held_back_until,
+            },
+        });
+        self.waiting += usize::from(asks);
+        self.number += 1;
+        if !asks && self.log.len() == 1 {
+            // An end that only receives keeps no log.
+            self.log.clear();
+            self.log_from = self.number;
+        }
+    }
+
+    // Time.
+
+    fn probe_wait(&self) -> u64 {
+        let wait = match self.srtt_us {
+            Some(srtt) => srtt + (4.0 * self.rttvar_us).max(GRAIN_US as f64),
+            None => 3.0 * self.config.first_rtt_us as f64,
+        };
+        wait as u64 + ACK_DELAY_US
+    }
+
+    fn probe_at(&self) -> Option<u64> {
+        let wait = self.probe_wait();
+        let wait = (wait << self.unanswered.min(10)).min(PROBE_WAIT_MAX_US.max(wait));
+        (self.waiting > 0).then(|| self.last_sent_at + wait)
+    }
+
+    /// When to call [`Self::on_timeout`] and [`Self::poll`] if nothing else
+    /// happens before. `None`: not at all.
+    pub fn next_timeout(&self) -> Option<u64> {
+        if self.failure.is_some() {
+            return None;
+        }
+        let open = self.in_flight + self.packet_size() <= self.control.window();
+        let release = (self.has_streams() && open).then(|| self.control.release_us());
+        [self.ack_at, self.lost_at, self.probe_at(), release]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Time has passed.
+    pub fn on_timeout(&mut self, now_us: u64) {
+        self.now = self.now.max(now_us);
+        if self.failure.is_some() {
+            return;
+        }
+        if self.lost_at.is_some_and(|at| at <= now_us) {
+            let bytes = self.find_lost(now_us);
+            self.control.on_lost(bytes);
+            self.trim_log(now_us);
+            return;
+        }
+        if self.probe_at().is_some_and(|at| at <= now_us) && self.probes == 0 {
+            // Nothing came back for what is out. Send the oldest of it once
+            // more: whichever copy arrives, its answer says what else is
+            // missing.
+            self.unanswered += 1;
+            self.probes = 2;
+            self.last_sent_at = now_us;
+            let oldest: Vec<Item> = self
+                .log
+                .iter()
+                .filter(|s| s.fate == Fate::InFlight)
+                .take(2)
+                .flat_map(|s| {
+                    s.items
+                        .first
+                        .into_iter()
+                        .chain(s.items.more.iter().copied())
+                })
+                .collect();
+            for item in oldest {
+                self.item_lost(item);
+            }
+        }
+    }
+}
