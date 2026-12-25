@@ -31,13 +31,14 @@
 //! still ahead (waiter parked) or already mirrored (immediate resolve), never
 //! lost between the two.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use leviculum_core::bounded_map::BoundedMap;
 use leviculum_core::link::{LinkCloseReason, LinkId};
 use leviculum_core::node::NodeEvent;
 use leviculum_core::resource::ResourceError;
@@ -266,8 +267,11 @@ struct RegistryInner {
     /// the cap, then doublings. Keeps a growing live set visible without a
     /// per-link flood (leviculum#60).
     mirror_alarm_at: usize,
-    /// Recent terminal outcomes; capped at [`RECENT_OUTCOMES_CAP`].
-    recent: VecDeque<(CompletionKey, RecentOutcome)>,
+    /// Recent terminal outcomes, the latest of each key; capped at
+    /// [`RECENT_OUTCOMES_CAP`]. Newest wins: a link id can in principle recur
+    /// (re-established then re-closed), and only the latest outcome describes
+    /// the object the caller can still observe.
+    recent: BoundedMap<CompletionKey, RecentOutcome>,
     /// Lazily-created event-tap fan-out. Kept across a zero-subscriber lull
     /// (only `tap_active` is cleared) so a later subscribe reuses it; dropped
     /// by `close()` so every tap sees end-of-stream.
@@ -302,25 +306,8 @@ impl RegistryInner {
         token
     }
 
-    fn push_recent(&mut self, key: CompletionKey, outcome: RecentOutcome) {
-        if self.recent.len() >= RECENT_OUTCOMES_CAP {
-            self.recent.pop_front();
-        }
-        self.recent.push_back((key, outcome));
-    }
-
-    /// Newest ring entry for `key`, if any. Newest wins: a link id can in
-    /// principle recur (re-established then re-closed), and only the latest
-    /// outcome describes the object the caller can still observe.
-    fn newest_recent(&self, key: CompletionKey) -> Option<&RecentOutcome> {
-        self.recent
-            .iter()
-            .rev()
-            .find_map(|(k, o)| (*k == key).then_some(o))
-    }
-
     fn recent_link_closed(&self, link_id: LinkId) -> Option<LinkCloseReason> {
-        match self.newest_recent(CompletionKey::LinkEstablished { link_id }) {
+        match self.recent.get(&CompletionKey::LinkEstablished { link_id }) {
             Some(RecentOutcome::LinkClosed { reason }) => Some(*reason),
             _ => None,
         }
@@ -371,7 +358,7 @@ impl CompletionRegistry {
                 established: HashSet::new(),
                 mirror_alarm_at: ESTABLISHED_MIRROR_CAP * MIRROR_WATERMARK_NUM
                     / MIRROR_WATERMARK_DEN,
-                recent: VecDeque::new(),
+                recent: BoundedMap::new(RECENT_OUTCOMES_CAP),
                 pending_sends: HashMap::new(),
                 tap: None,
                 next_token: 1,
@@ -482,7 +469,7 @@ impl CompletionRegistry {
         let swept = {
             let mut inner = self.inner.lock_recover();
             inner.established.remove(&link_id);
-            inner.push_recent(
+            inner.recent.insert(
                 CompletionKey::LinkEstablished { link_id },
                 RecentOutcome::LinkClosed { reason },
             );
@@ -547,7 +534,7 @@ impl CompletionRegistry {
             if sweep_ok {
                 ws.extend(inner.sweep_link(link_id, true));
             }
-            inner.push_recent(
+            inner.recent.insert(
                 CompletionKey::ResourceSent { resource_hash },
                 RecentOutcome::ResourceSent(info),
             );
@@ -569,7 +556,7 @@ impl CompletionRegistry {
             if sweep_ok {
                 ws.extend(inner.sweep_link(link_id, true));
             }
-            inner.push_recent(
+            inner.recent.insert(
                 CompletionKey::ResourceSent { resource_hash },
                 RecentOutcome::ResourceFailed { error },
             );
@@ -589,7 +576,7 @@ impl CompletionRegistry {
         let resolved = {
             let mut inner = self.inner.lock_recover();
             let ws = inner.take_waiters(CompletionKey::RequestResponse { request_id });
-            inner.push_recent(
+            inner.recent.insert(
                 CompletionKey::RequestResponse { request_id },
                 RecentOutcome::ResponseDelivered,
             );
@@ -609,7 +596,7 @@ impl CompletionRegistry {
         let resolved = {
             let mut inner = self.inner.lock_recover();
             let ws = inner.take_waiters(CompletionKey::RequestResponse { request_id });
-            inner.push_recent(
+            inner.recent.insert(
                 CompletionKey::RequestResponse { request_id },
                 RecentOutcome::RequestTimedOut,
             );
@@ -664,7 +651,7 @@ impl CompletionRegistry {
                 let _ = tx.send(Err(CompletionError::NodeStopped));
                 0
             } else {
-                match inner.newest_recent(key) {
+                match inner.recent.get(&key) {
                     Some(RecentOutcome::ResourceSent(info)) => {
                         let _ = tx.send(Ok(*info));
                         0
@@ -703,7 +690,7 @@ impl CompletionRegistry {
                 let _ = tx.send(Err(CompletionError::NodeStopped));
                 0
             } else {
-                match inner.newest_recent(key) {
+                match inner.recent.get(&key) {
                     Some(RecentOutcome::ResponseDelivered) => {
                         let _ = tx.send(Err(CompletionError::AlreadyCompleted));
                         0
@@ -1363,6 +1350,29 @@ mod tests {
                 reason: LinkCloseReason::Timeout
             }))
         );
+    }
+
+    /// +ciris (leviculum#124): what one link reports again and again takes one
+    /// place, and does not push out what the others reported.
+    #[test]
+    fn an_outcome_that_recurs_takes_one_place() {
+        let reg = CompletionRegistry::new();
+        reg.observe(&closed(link_n(1), LinkCloseReason::Timeout));
+        for _ in 0..RECENT_OUTCOMES_CAP {
+            reg.observe(&closed(link_n(2), LinkCloseReason::PeerClosed));
+        }
+        reg.observe(&closed(link_n(2), LinkCloseReason::Normal));
+        assert_eq!(reg.recent_len(), 2);
+        for (link_id, reason) in [
+            (link_n(1), LinkCloseReason::Timeout),
+            (link_n(2), LinkCloseReason::Normal),
+        ] {
+            let mut fut = reg.register_link_established(link_id);
+            assert_eq!(
+                poll_now(&mut fut),
+                Poll::Ready(Err(CompletionError::LinkClosed { reason }))
+            );
+        }
     }
 
     /// SUPERSEDED BEHAVIOUR (leviculum#56). This test used to assert that
