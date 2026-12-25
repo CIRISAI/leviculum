@@ -346,6 +346,11 @@ pub struct Channel {
     /// about the messages behind it. Not the longest ever: a queue that
     /// drained a while ago would keep lost messages waiting for it.
     path_rtt_max: Option<(u64, u64)>,
+    /// +ciris (leviculum#118): how often the sequence numbers sent have
+    /// wrapped, and the whole number of the message expected next, as of the
+    /// last frame ([`lap`]).
+    tx_laps: u64,
+    rx_number: u64,
     /// Cumulative bytes confirmed delivered on this channel: the packed size
     /// of every envelope removed from `tx_ring` by a delivery proof. The
     /// BBR-style delivery-rate numerator (leviculum#35); callers sample this
@@ -411,6 +416,8 @@ impl Channel {
             path_since_ms: None,
             old_path_rtt_ms: 0,
             path_rtt_max: None,
+            tx_laps: 0,
+            rx_number: 0,
             delivered_bytes: 0,
             busy_rejections: 0,
             pacing_rejections: 0,
@@ -825,6 +832,7 @@ impl Channel {
     fn next_sequence(&mut self) -> u16 {
         let seq = self.next_tx_sequence;
         self.next_tx_sequence = ((self.next_tx_sequence as u32 + 1) % CHANNEL_SEQ_MODULUS) as u16;
+        self.tx_laps += u64::from(self.next_tx_sequence == 0);
         seq
     }
 
@@ -1722,15 +1730,16 @@ impl Channel {
     ///   it had re-armed as queued (2 s on the fast tier, its 5th wait
     ///   elsewhere: 6 to 79 s at an RTT of 500 ms, 25 to 276 s at 2 s), then
     ///   is resent at its own timers as the oldest.
-    /// - the sequence lap (N2, leviculum#118): the 16-bit channel sequence
-    ///   wraps after 65,536 messages, and a frame is "backward" only when it
-    ///   is 32,768 or more behind, so on a link older than one lap a frame
-    ///   recorded a lap earlier is taken as NEW and counts. Only an on-path
-    ///   party that recorded that lap can do it, and the worst it gains is a
-    ///   dead peer detected at the stale bound instead of the cold ladder's
-    ///   time. (The same party can already freeze the stale check itself, by
-    ///   replaying anything addressed to the link: `record_inbound` runs
-    ///   before decrypt, as upstream does.)
+    /// - the sequence lap (N2), from a peer whose frames do not say which lap
+    ///   they are from (Python, leviculum before leviculum#118; see lap.rs):
+    ///   the 16-bit channel sequence wraps after 65,536 messages, and a frame
+    ///   is "backward" only when it is 32,768 or more behind, so on a link
+    ///   older than one lap a frame recorded a lap earlier is taken as NEW
+    ///   and counts. The worst it does here is a dead peer detected at the
+    ///   stale bound instead of the cold ladder's time. (Whoever recorded it
+    ///   can already freeze the stale check itself, by replaying anything
+    ///   addressed to the link: `record_inbound` runs before decrypt, as
+    ///   upstream does.)
     /// - not evidence, by design (N3): requests, responses, resource
     ///   advertisements, parts and their controls, LINKIDENTIFY and
     ///   keepalives (sent unencrypted). A link whose peer is busy with only
@@ -4929,6 +4938,9 @@ impl Channel {
         self.tx_ring.front().map(|o| o.envelope.sequence)
     }
 }
+
+// Which lap a frame belongs to (+ciris, leviculum#118).
+mod lap;
 
 // +ciris (leviculum#119, leviculum#113): the channel against a modelled
 // network, declared last so the fork moves no line an upstream citation

@@ -2407,6 +2407,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         plaintext.truncate(decrypted_len);
 
+        // +ciris (leviculum#118): recorded a lap ago, or sent by this end. Not
+        // delivered, not proved, and no word from the peer on this path.
+        if link.is_old_channel_frame(encrypted_data, &plaintext) {
+            self.drop_link_packet(packet, rx, DropReason::Duplicate);
+            return;
+        }
+
         // 2. Channel receive + proof, link borrow scoped in this block so that
         // route_link_packet (which needs &mut self) can run afterward.
         //

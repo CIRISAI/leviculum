@@ -15242,3 +15242,6 @@ mod send_seq;
 pub use send_seq::LinkSeqStats;
 // NAT type and direct-link outcomes (+ciris, leviculum#100).
 mod nat_report;
+// Channel frames of an earlier lap (+ciris, leviculum#118).
+#[cfg(test)]
+mod mvr_channel_lap;
