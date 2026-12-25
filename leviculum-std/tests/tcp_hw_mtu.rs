@@ -314,7 +314,7 @@ async fn refusal(builder: ReticulumNodeBuilder) -> String {
 
 #[tokio::test]
 async fn an_mtu_out_of_range_is_refused_before_the_start() {
-    let addr = "127.0.0.1:4242".parse().unwrap();
+    let addr = ports::LOOPBACK_ANY_PORT;
     for bytes in [0, 499, 524_289, u32::MAX] {
         let range = format!("fixed_mtu must be 500 to 524288 bytes, not {bytes}");
         let said = refusal(server(Some(bytes))).await;
@@ -328,7 +328,7 @@ async fn an_mtu_out_of_range_is_refused_before_the_start() {
             "{said}"
         );
     }
-    let udp = ReticulumNodeBuilder::new().add_udp_interface(addr, addr);
+    let udp = ReticulumNodeBuilder::new().add_udp_interface(ports::LOOPBACK_ANY_PORT, addr);
     for (what, builder) in [
         ("the least", server(Some(500))),
         ("the most", server(Some(524_288))),
