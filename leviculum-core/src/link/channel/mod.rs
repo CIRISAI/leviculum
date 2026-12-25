@@ -1698,6 +1698,12 @@ impl Channel {
     ///   at the stale bound.
     /// - no fresh evidence: exactly today's cold ladder, a resend at every
     ///   timeout; a silent link dies as fast as ever.
+    /// - after a path move (leviculum#119; docs/channel/PathMove.tla):
+    ///   observable, its last transmission went over a path the link has
+    ///   left. Action: out of tries, it is given one on the path the link is
+    ///   on before it can end the link. A relay that died under a message
+    ///   otherwise took the link with it after the direct path was up. A new
+    ///   path that is dead too is so found at most one held wait later.
     ///
     /// The stale bound still ends every hold. A peer (upstream Python
     /// included) sees nothing new on the wire, only fewer resends.
@@ -1813,7 +1819,11 @@ impl Channel {
             // method doc. Behind an oldest message that is not overdue, a
             // message's own timer says nothing about the peer.
             let behind_oldest = fresh && oldest != Some(i) && !oldest_overdue;
-            if !rack_only && !behind_oldest && tries >= self.max_tries && !alive {
+            // +ciris (leviculum#119): last sent over a path the link has
+            // left, it says nothing about the one the link is on.
+            let untried = !self.on_this_path(self.tx_ring[i].sent_at_ms)
+                && now_ms < first.saturating_add(hold_bound_ms);
+            if !rack_only && !behind_oldest && !untried && tries >= self.max_tries && !alive {
                 let seq = self.tx_ring[i].envelope.sequence;
                 crate::tracing::debug!(
                     seq,

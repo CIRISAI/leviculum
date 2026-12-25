@@ -253,6 +253,76 @@ fn an_upgrade_from_a_long_queue_does_not_end_the_link() {
     assert!(runs > 60, "{runs} runs");
 }
 
+/// A path dies with a window out, and the link moves, at whatever moment
+/// before its messages would have ended it, to a path that works: it lives,
+/// whether or not anything new is sent there. (The node that falls back to
+/// the relay always sends something: the COMPLETE of
+/// `release_direct_attachment`.) Before: a relay that died under a message
+/// and a direct path 3.1 to 5.0 s later, nothing new to send, and the link
+/// was torn down without having tried that message there once.
+#[test]
+fn a_link_that_moves_in_time_outlives_the_path_that_died() {
+    let run = |from: u64, to: Fate, moved: Option<u64>, new: bool| {
+        let mut sim = Sim::new(HANDSHAKE, BOUND);
+        sim.measure(HANDSHAKE);
+        if from == DIRECT {
+            sim.move_path();
+            sim.measure(DIRECT);
+        }
+        let died = sim.now;
+        let mut dead = |_| Fate::Lost;
+        for _ in 0..3 {
+            sim.send(&mut dead);
+        }
+        if let Some(after) = moved {
+            sim.run_until(died + after, &mut dead);
+            sim.move_path();
+            if new {
+                sim.send(&mut |_| to);
+            }
+        }
+        sim.run_until(died + 10 * BOUND, &mut |_| to);
+        (sim, died)
+    };
+    for (from, to, new) in [
+        (HANDSHAKE, DIRECT, false),
+        (HANDSHAKE, DIRECT, true),
+        (DIRECT, HANDSHAKE, true),
+        (DIRECT, 1_000, true),
+    ] {
+        let (sim, died) = run(from, Fate::Lost, None, new);
+        let end = sim.torn_at.expect("a dead link is torn down") - died;
+        for after in (0..end).step_by(13).chain([end - 1]) {
+            let (sim, _) = run(from, Fate::Proved(to), Some(after), new);
+            check(&sim, &[], 0);
+        }
+        // A new path that is dead as well costs the link one more try there.
+        for after in (0..end).step_by(97).chain([end - 1]) {
+            let (sim, _) = run(from, Fate::Lost, Some(after), new);
+            let torn = sim.torn_at.expect("torn down") - died;
+            let held = crate::constants::CHANNEL_HELD_RETRY_MAX_MS;
+            assert!(torn <= end.max(after) + 2 * held, "{}", sim.story());
+        }
+    }
+}
+
+/// The try on a new path does not add up: a link moved to and fro between
+/// two dead paths ends at the stale bound all the same.
+#[test]
+fn moving_between_dead_paths_does_not_keep_a_link() {
+    let mut sim = Sim::new(HANDSHAKE, BOUND);
+    let mut dead = |_| Fate::Lost;
+    let sent = sim.now;
+    sim.send(&mut dead);
+    while sim.torn_at.is_none() && sim.now < sent + 10 * BOUND {
+        sim.move_path();
+        sim.run_until(sim.now + 1_000, &mut dead);
+    }
+    let held = crate::constants::CHANNEL_HELD_RETRY_MAX_MS;
+    let torn = sim.torn_at.expect("torn down");
+    assert!(torn <= sent + BOUND + held, "{}", sim.story());
+}
+
 /// Item 4: the relay's four proofs arrive one millisecond before the point at
 /// which RACK gives them up, or one after. Before: nothing is resent. After:
 /// one resend each, and the late proofs give back the window it cost.
