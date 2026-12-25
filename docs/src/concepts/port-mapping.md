@@ -65,8 +65,10 @@ lease dies.
 On a clean stop (`stop` or `stop_shared`) the node deletes every mapping it
 holds and waits up to 12 seconds for the router to confirm. A stop sends no
 new request: it waits for at most the one already in flight (a few seconds
-on a silent network), so a mapping is never made behind its back. After an unclean
-exit a leased mapping lapses with its lease. A permanent UPnP mapping does
+on a silent network), so a mapping is never made behind its back. A host that
+gives up on the stop sooner, by dropping its future, leaves the router 0.7
+seconds more; a deletion not confirmed by then reads `RemoveFailed`. After an
+unclean exit a leased mapping lapses with its lease. A permanent UPnP mapping does
 not lapse: delete it on the router, or start the node again and stop it
 cleanly.
 

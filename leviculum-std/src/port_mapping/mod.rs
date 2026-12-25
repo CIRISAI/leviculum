@@ -57,7 +57,7 @@ pub mod netinfo;
 #[cfg_attr(not(feature = "port-mapping"), allow(dead_code))]
 pub(crate) mod session;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};

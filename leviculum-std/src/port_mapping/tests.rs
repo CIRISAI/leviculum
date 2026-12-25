@@ -633,7 +633,7 @@ fn validation_refuses_what_cannot_work() {
 // The real clients against fake gateways on loopback
 
 #[cfg(feature = "port-mapping")]
-mod against_fakes {
+pub(crate) mod against_fakes {
     use super::*;
     use crate::port_mapping::clients::{NatPmpClient, PcpClient, ReclaimOnce, UpnpClient};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -641,20 +641,20 @@ mod against_fakes {
 
     /// The fake NAT-PMP/PCP gateway needs UDP 5351 on loopback, which only
     /// one test can hold at a time.
-    static PMP_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static PMP_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[derive(Clone)]
-    struct PmpBehaviour {
-        speaks_pcp: bool,
-        external: Ipv4Addr,
+    pub(crate) struct PmpBehaviour {
+        pub(crate) speaks_pcp: bool,
+        pub(crate) external: Ipv4Addr,
         /// Assign this external port instead of the suggested one.
-        assign: Option<u16>,
-        lifetime: u32,
+        pub(crate) assign: Option<u16>,
+        pub(crate) lifetime: u32,
     }
 
     /// A NAT-PMP (RFC 6886) and PCP (RFC 6887) responder on
     /// 127.0.0.1:5351. Records every request.
-    struct FakePmp {
+    pub(crate) struct FakePmp {
         requests: Arc<Mutex<Vec<Vec<u8>>>>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -676,7 +676,7 @@ mod against_fakes {
     }
 
     impl FakePmp {
-        async fn start(b: PmpBehaviour) -> Option<FakePmp> {
+        pub(crate) async fn start(b: PmpBehaviour) -> Option<FakePmp> {
             let Some(socket) = bind_5351().await else {
                 eprintln!("UDP 127.0.0.1:5351 is taken on this host; skipping");
                 return None;
@@ -698,7 +698,7 @@ mod against_fakes {
             });
             Some(FakePmp { requests, task })
         }
-        fn requests(&self) -> Vec<Vec<u8>> {
+        pub(crate) fn requests(&self) -> Vec<Vec<u8>> {
             self.requests.lock_recover().clone()
         }
     }

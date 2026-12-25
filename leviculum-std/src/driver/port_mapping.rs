@@ -280,12 +280,20 @@ fn spawn_engine(_node: &ReticulumNode, _keys: Vec<PortKey>) -> Option<RunHandle>
 }
 
 /// Delete this run's mappings and end its task, on the node's runtime,
-/// before that runtime is shut down.
-pub(super) async fn stop(handle: Option<RunHandle>, runtime: Option<&tokio::runtime::Runtime>) {
-    stop_on(handle, runtime.map(|rt| rt.handle().clone())).await
+/// before that runtime is shut down. Not waited for once `given_up`.
+pub(super) async fn stop(
+    handle: Option<RunHandle>,
+    runtime: Option<&tokio::runtime::Runtime>,
+    given_up: impl std::future::Future<Output = ()>,
+) {
+    stop_on(handle, runtime.map(|rt| rt.handle().clone()), given_up).await
 }
 
-async fn stop_on(handle: Option<RunHandle>, runtime: Option<tokio::runtime::Handle>) {
+async fn stop_on(
+    handle: Option<RunHandle>,
+    runtime: Option<tokio::runtime::Handle>,
+    given_up: impl std::future::Future<Output = ()>,
+) {
     let Some(RunHandle {
         shutdown,
         task,
@@ -297,10 +305,13 @@ async fn stop_on(handle: Option<RunHandle>, runtime: Option<tokio::runtime::Hand
     let _ = shutdown.send(true);
     let abort = task.abort_handle();
     let waited = match runtime {
-        Some(rt) => rt
-            .spawn(async move { tokio::time::timeout(STOP_BOUND, task).await.is_ok() })
-            .await
-            .unwrap_or(false),
+        Some(rt) => tokio::select! {
+            biased;
+            waited = rt.spawn(async move { tokio::time::timeout(STOP_BOUND, task).await.is_ok() }) => {
+                waited.unwrap_or(false)
+            }
+            () = given_up => false,
+        },
         None => false,
     };
     if !waited {
@@ -315,9 +326,8 @@ async fn stop_on(handle: Option<RunHandle>, runtime: Option<tokio::runtime::Hand
             }
         }
         tracing::warn!(
-            "port mapping: the gateway did not confirm every deletion within {}s; a mapping \
-             left behind lapses when its lease runs out",
-            STOP_BOUND.as_secs()
+            "port mapping: the gateway did not confirm every deletion in time; a mapping left \
+             behind lapses when its lease runs out"
         );
     }
 }
@@ -380,10 +390,10 @@ impl ReticulumNode {
                 start(self)
             };
             let old = std::mem::replace(&mut self.run.lock_recover().port_mapping, handle);
-            stop_on(old, Some(running.runtime)).await;
+            stop_on(old, Some(running.runtime), std::future::pending()).await;
         } else {
             let handle = self.run.lock_recover().port_mapping.take();
-            stop_on(handle, Some(running.runtime)).await;
+            stop_on(handle, Some(running.runtime), std::future::pending()).await;
         }
         Ok(())
     }
