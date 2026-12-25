@@ -2173,6 +2173,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             PacketContext::LinkClose => self.handle_close_packet(link_id, packet),
             PacketContext::Channel => self.handle_channel_packet(link_id, packet, rx, now_ms),
             PacketContext::Datagram => self.handle_datagram_packet(link_id, packet, rx, now_ms),
+            PacketContext::Bulk => self.handle_bulk_packet(link_id, packet, rx),
             PacketContext::ResourceAdv => {
                 self.handle_resource_adv(link_id, packet, rx, now_ms);
             }
@@ -3427,7 +3428,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
     /// If the link is Stale and we receive any valid packet, recover to Active.
     /// Matches Python Link.py:983-984.
-    fn try_recover_stale(&mut self, link_id: &LinkId, now_ms: u64) -> bool {
+    pub(super) fn try_recover_stale(&mut self, link_id: &LinkId, now_ms: u64) -> bool {
         let Some(link) = self.links.get_mut(link_id) else {
             return false;
         };
@@ -5721,7 +5722,7 @@ mod receipt_tracker_tests {
 #[derive(Clone, Copy)]
 pub(super) struct LinkRx<'a> {
     raw_hash: Option<&'a [u8; 32]>,
-    interface_index: usize,
+    pub(super) interface_index: usize,
 }
 
 /// What [`NodeCore::handle_request_payload`] did with a decrypted request,

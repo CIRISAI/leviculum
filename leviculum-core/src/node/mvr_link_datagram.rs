@@ -28,6 +28,7 @@ use crate::memory_storage::MemoryStorage;
 use crate::node::{NodeCore, NodeCoreBuilder, NodeEvent, SendError};
 use crate::packet::{Packet, PacketContext};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
+use crate::traits::Storage as _;
 use crate::transport::{Action, InterfaceId, TickOutput};
 
 /// Real storage, so the transport's packet-hash dedup runs as in the field.
@@ -243,10 +244,11 @@ fn a_tampered_datagram_is_refused() {
     );
 }
 
-/// leviculum#102 review: a replay is refused even after the packet-hash
-/// dedup has forgotten it, and refused before it counts as liveness.
+/// leviculum#102 review: a replay is refused by the window, which forgets
+/// nothing it was told, and refused before it counts as liveness. The
+/// packet-hash dedup never hears of a datagram.
 #[test]
-fn a_replay_after_the_dedup_forgets_it_is_refused_by_the_window() {
+fn a_replay_is_refused_by_the_window_whenever_it_comes() {
     let mut pair = linked_pair();
     let (seq, raw) = send(&mut pair, b"frame");
     assert_eq!(
@@ -254,17 +256,14 @@ fn a_replay_after_the_dedup_forgets_it_is_refused_by_the_window() {
         std::vec![(seq, b"frame".to_vec())]
     );
 
-    // The dedup catches the immediate repeat.
+    // An immediate repeat.
     assert!(deliver(&mut pair, &raw).0.is_empty());
     let stats = pair.receiver.link_datagram_stats(&pair.link_id).unwrap();
-    assert_eq!(
-        (stats.received, stats.replayed),
-        (1, 0),
-        "dedup, not the window"
-    );
+    assert_eq!((stats.received, stats.replayed), (1, 1));
+    let hash = crate::packet::packet_hash(&raw);
+    assert!(!pair.receiver.transport.storage().has_packet_hash(&hash));
 
-    // Once the cache has turned over, only the window stands.
-    pair.receiver.transport.storage_mut().clear_packet_hashes();
+    // And one that comes later.
     let before = pair.receiver.link(&pair.link_id).unwrap().last_inbound_ms();
     pair.receiver.transport.clock().advance(1_000);
     let (got, back) = deliver(&mut pair, &raw);
@@ -276,7 +275,7 @@ fn a_replay_after_the_dedup_forgets_it_is_refused_by_the_window() {
         "a replay is no evidence the peer is alive"
     );
     let stats = pair.receiver.link_datagram_stats(&pair.link_id).unwrap();
-    assert_eq!((stats.received, stats.replayed), (1, 1));
+    assert_eq!((stats.received, stats.replayed), (1, 2));
 }
 
 /// leviculum#102 review: a datagram flood never takes the host's last

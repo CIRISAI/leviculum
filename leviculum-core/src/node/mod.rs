@@ -630,6 +630,7 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     /// +ciris (leviculum#102): the event slots the host keeps for Channel
     /// messages; a datagram arriving with no more room than this is shed.
     datagram_sink_reserve: usize,
+    bulk_intake: bulk::BulkIntake, // +ciris
     /// Count of channel packets held for a full host sink since last log
     channel_backpressure_count: u64,
     /// Timestamp (ms) when the last host-backpressure log was emitted
@@ -838,6 +839,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             rx_ring_full_last_log_ms: 0,
             channel_delivery_budget: None,
             datagram_sink_reserve: datagram::DATAGRAM_SINK_RESERVE,
+            bulk_intake: bulk::BulkIntake::default(),
             channel_backpressure_count: 0,
             channel_backpressure_last_log_ms: 0,
             destinations: BTreeMap::new(),
@@ -15229,6 +15231,11 @@ mod datagram;
 mod mvr_link_datagram;
 pub use crate::link::datagram::{DatagramStats, ReplayWindow, WindowVerdict};
 pub use datagram::{datagram_sink_reserve_for, DATAGRAM_SINK_RESERVE};
+// Bulk packets handled by the host (+ciris).
+mod bulk;
+pub use bulk::{bulk_link_of, BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN};
+#[cfg(test)]
+mod mvr_bulk_lane;
 pub use event::FrameExpiry;
 #[cfg(test)]
 mod mvr_relay_route;

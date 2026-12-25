@@ -875,8 +875,7 @@ pub fn dispatch_actions<I: crate::traits::AsInterface>(
                 // frame's `PKT_TX` named (T-0013).
                 let tag = frame_tag(&data);
                 let hint = crate::egress::classify_frame(&data); // +ciris: before the IFAC wrap
-                let is_datagram =
-                    wire_context(&data) == Some(crate::packet::PacketContext::Datagram);
+                let is_datagram = wire_context(&data).is_some_and(|c| c.is_numbered());
                 let send_data = match ifac_configs.get(&iface.0) {
                     Some(cfg) => match cfg.apply_ifac(&data) {
                         Ok(wrapped) => wrapped,
@@ -2275,7 +2274,8 @@ pub enum DropReason {
     /// +ciris (leviculum#102): an unordered link datagram the interface had
     /// no room for. Never queued for retry: a datagram is worth its moment
     /// only, and a retry queue it filled would evict Channel frames, proofs
-    /// and keepalives behind it.
+    /// and keepalives behind it. Bulk packets are shed the same way; what
+    /// they carried goes again when their session finds them lost.
     DatagramShed,
 }
 
@@ -4638,6 +4638,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 self.stats.record_drop(DropReason::PlainGroupMultihop);
                 return Ok(());
             }
+        }
+
+        // +ciris: a packet with a number of its own needs neither.
+        if let Some(way) = self.numbered_way(&packet, interface_index) {
+            return self.take_numbered(packet, interface_index, way, journey_hash.as_ref());
         }
 
         // Compute full packet hash (for deduplication and proofs) and truncated hash
@@ -38347,6 +38352,8 @@ mod table_export_tests {
 }
 
 mod received_announce;
+
+mod numbered; // +ciris
 
 mod fresh_announce_pacing;
 #[cfg(test)]

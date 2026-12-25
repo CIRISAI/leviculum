@@ -2538,6 +2538,13 @@ impl Link {
         self.link_key
     }
 
+    /// +ciris: the link key, ready to seal and open many packets with.
+    pub(crate) fn token_cipher(&self) -> Option<crate::crypto::TokenCipher> {
+        self.token_key()
+            .as_ref()
+            .map(crate::crypto::TokenCipher::new)
+    }
+
     /// Encrypt data for transmission over this link
     ///
     /// Returns the encrypted token: \[IV (16)\]\[ciphertext\]\[HMAC (32)\]
