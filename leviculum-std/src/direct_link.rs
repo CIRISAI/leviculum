@@ -3522,19 +3522,52 @@ fn log_probe_diag(
     );
 }
 
-/// +ciris (leviculum#104): how long a path-MTU probe sends, and how long it
-/// keeps answering the peer's own probes. The peer starts probing within a
+/// +ciris (leviculum#104): the least time a path-MTU probe takes, for it
+/// answers the peer's own probes meanwhile. The peer starts probing within a
 /// punch interval or two of this end (both finish punching on each other's
-/// acks), so a window this much longer than the sending phase covers it.
-const MTU_PROBE_SEND: Duration = Duration::from_millis(400);
+/// acks).
 const MTU_PROBE_WINDOW: Duration =
     Duration::from_millis(leviculum_core::direct_link::session::MTU_PROBE_WINDOW_MS);
-const MTU_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+/// +ciris (leviculum#133): when a round of probes goes out, from the start: the
+/// largest size alone, then with the next one, then all three. On a line of
+/// 200 kbit/s all three every 100 ms held up their own answers.
+const MTU_PROBE_AT: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(700),
+    Duration::from_millis(1_500),
+];
+/// How long the probe waits where nothing comes back at all, if the punch left
+/// as much of its window: a slow line under load answers after a second and
+/// more, and a path that drops every size never.
+const MTU_PROBE_LONGEST: Duration = Duration::from_secs(3);
+/// How long the probe goes on answering the peer once its own is done.
+const MTU_PROBE_LINGER: Duration = Duration::from_millis(200);
+
+/// When a probe begun at `start` is over: once the largest size was acked, or
+/// as long again after the first ack as that took, for every larger size went
+/// out before the one it is of; and where nothing was, late.
+fn mtu_probe_end(
+    start: tokio::time::Instant,
+    first_ack: Option<tokio::time::Instant>,
+    largest_acked: bool,
+    until: tokio::time::Instant,
+) -> tokio::time::Instant {
+    let least = start + MTU_PROBE_WINDOW;
+    let end = match first_ack {
+        None => start + MTU_PROBE_LONGEST,
+        Some(at) if largest_acked => at + MTU_PROBE_LINGER,
+        Some(at) => at + (at - start),
+    };
+    end.min(until).max(least)
+}
 
 /// +ciris (leviculum#104): find the largest of [`wire::MTU_PROBE_STEPS`] the
 /// punched path to `peer` carries, by sending padded probes of each size
-/// (acked through the punch frames' sequence numbers) for
-/// [`MTU_PROBE_SEND`]. `None` when none was acked: a path that drops
+/// (acked through the punch frames' sequence numbers) at [`MTU_PROBE_AT`], and
+/// waiting for as long as the path's own answers take, up to `until`, the end of
+/// the punch's window. `None` when none was acked: a path that drops
 /// datagrams near 1400 (WireGuard, IPsec, some APNs, 464XLAT) while the
 /// small punch frames pass, or a peer that predates probes. The interface
 /// then signals no MTU and links born on it hold the base 500.
@@ -3547,30 +3580,36 @@ pub(crate) async fn probe_path_mtu(
     session: &SessionId,
     token: &[u8; 32],
     early: &mut Vec<Vec<u8>>,
+    until: tokio::time::Instant,
 ) -> Option<u32> {
     let start = tokio::time::Instant::now();
     let largest = wire::MTU_PROBE_STEPS[0];
     let mut acked: Option<u32> = None;
-    let mut tick = tokio::time::interval(MTU_PROBE_INTERVAL);
+    let mut first_ack: Option<tokio::time::Instant> = None;
+    let mut round = 0usize;
     let mut buf = vec![0u8; 65_535];
     let send_to = on_socket(socket, peer);
     let mut early_bytes: usize = early.iter().map(Vec::len).sum();
     let fragmenting = pmtu::dont_fragment(socket);
     loop {
+        let end = mtu_probe_end(start, first_ack, acked == Some(largest), until);
+        let send = MTU_PROBE_AT
+            .get(round)
+            .filter(|_| acked != Some(largest))
+            .map(|at| start + *at);
         tokio::select! {
-            _ = tokio::time::sleep_until(start + MTU_PROBE_WINDOW) => {
+            _ = tokio::time::sleep_until(end) => {
                 pmtu::restore(socket, fragmenting);
                 return acked;
             }
-            _ = tick.tick() => {
-                if start.elapsed() < MTU_PROBE_SEND && acked != Some(largest) {
-                    for size in wire::MTU_PROBE_STEPS {
-                        if acked.is_some_and(|a| a >= size) {
-                            continue;
-                        }
-                        let probe = wire::mtu_probe_frame(session, token, size);
-                        let _ = socket.send_to(&probe, send_to).await;
+            _ = tokio::time::sleep_until(send.unwrap_or(end)), if send.is_some() => {
+                round += 1;
+                for size in wire::MTU_PROBE_STEPS.into_iter().take(round) {
+                    if acked.is_some_and(|a| a >= size) {
+                        continue;
                     }
+                    let probe = wire::mtu_probe_frame(session, token, size);
+                    let _ = socket.send_to(&probe, send_to).await;
                 }
             }
             result = socket.recv_from(&mut buf) => {
@@ -3593,6 +3632,7 @@ pub(crate) async fn probe_path_mtu(
                         if let Some(size) = wire::mtu_probe_acked_size(seq) {
                             if wire::MTU_PROBE_STEPS.contains(&size) {
                                 acked = acked.max(Some(size));
+                                first_ack.get_or_insert_with(tokio::time::Instant::now);
                             }
                         }
                     }
@@ -4843,6 +4883,8 @@ impl DirectLinkRuntime {
                 reversal = reversal.as_str(),
                 "direct link: punching"
             );
+            let window = plan.window;
+            let began = tokio::time::Instant::now();
             let (seen, mut counts) =
                 punch_with_counted(&socket, &targets, &predicted, &session, &token, plan).await;
             // +ciris (gap 1): did the path settle on the peer's reachable
@@ -4874,7 +4916,11 @@ impl DirectLinkRuntime {
             let (peer, early, mtu, winner) = match seen {
                 Some((mut p, winner)) => {
                     let on = winner.as_deref().unwrap_or(&socket);
-                    let mtu = probe_path_mtu(on, p.peer, &session, &token, &mut p.early).await;
+                    // What the punch left of its window: the verdict is in by
+                    // its end, as before.
+                    let until = began + window;
+                    let mtu =
+                        probe_path_mtu(on, p.peer, &session, &token, &mut p.early, until).await;
                     tracing::info!(
                         link = %label.link,
                         session = %tag,
@@ -6973,7 +7019,7 @@ mod tests {
                 // initiator's late punches, nominations among them.
                 if let Some((p, _)) = &r {
                     let mut early = Vec::new();
-                    let _ = probe_path_mtu(b, p.peer, &session, &token, &mut early).await;
+                    let _ = probe_path_mtu(b, p.peer, &session, &token, &mut early, soon()).await;
                 }
                 r
             }
@@ -7332,6 +7378,89 @@ mod tests {
         );
     }
 
+    /// A probe's latest end, well past any wait of its own.
+    fn soon() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(10)
+    }
+
+    /// A line between two sockets, each way at `rate` bytes a second and
+    /// `delay` long: what each sends to the address returned reaches the other
+    /// from there.
+    async fn slow_line(
+        a: SocketAddr,
+        b: SocketAddr,
+        rate: u64,
+        delay: Duration,
+    ) -> (SocketAddr, AbortOnDrop) {
+        let line = std::sync::Arc::new(loopback().await);
+        let addr = line.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let now = tokio::time::Instant::now();
+            let mut free = [now; 2];
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                let Ok((len, src)) = line.recv_from(&mut buf).await else {
+                    return;
+                };
+                let (way, to) = if src == a { (0, b) } else { (1, a) };
+                let takes = Duration::from_micros(len as u64 * 1_000_000 / rate);
+                free[way] = free[way].max(tokio::time::Instant::now()) + takes;
+                let (at, frame) = (free[way] + delay, buf[..len].to_vec());
+                let line = std::sync::Arc::clone(&line);
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(at).await;
+                    let _ = line.send_to(&frame, to).await;
+                });
+            }
+        });
+        (addr, AbortOnDrop(task.abort_handle()))
+    }
+
+    /// +ciris (leviculum#133): both ends of a slow line probe at once, as they do
+    /// after a punch, and both find what it carries. Would catch: a probe that
+    /// gives up before an answer can be there, or holds the answers up by its own
+    /// frames; the link then moved at 500 and carried a fraction of the line.
+    #[tokio::test]
+    async fn a_slow_line_is_found_to_carry_full_datagrams() {
+        for (rate, delay_ms) in [(25_000, 300), (25_000, 600), (12_500, 300)] {
+            let (a, b) = (loopback().await, loopback().await);
+            let (line, _task) = slow_line(
+                a.local_addr().unwrap(),
+                b.local_addr().unwrap(),
+                rate,
+                Duration::from_millis(delay_ms),
+            )
+            .await;
+            let (mut ea, mut eb) = (Vec::new(), Vec::new());
+            let (session, token) = ([5u8; 16], [6u8; 32]);
+            let found = tokio::join!(
+                probe_path_mtu(&a, line, &session, &token, &mut ea, soon()),
+                probe_path_mtu(&b, line, &session, &token, &mut eb, soon())
+            );
+            assert_eq!(
+                found,
+                (Some(1400), Some(1400)),
+                "{rate} bytes a second, {delay_ms} ms each way"
+            );
+        }
+    }
+
+    /// Would catch: a probe that runs past the punch's window, on which every
+    /// wait of the peer rests.
+    #[test]
+    fn a_probe_never_outlasts_the_window_it_was_left() {
+        let start = tokio::time::Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let end = |ack, largest, until| mtu_probe_end(start, ack, largest, ms(until));
+        assert_eq!(end(None, false, 60_000), start + MTU_PROBE_LONGEST);
+        assert_eq!(end(None, false, 2_000), ms(2_000), "nothing came back");
+        assert_eq!(end(None, false, 0), ms(600), "what the punch always leaves");
+        assert_eq!(end(Some(ms(5)), true, 60_000), ms(600), "a fast path");
+        assert_eq!(end(Some(ms(900)), true, 60_000), ms(1_100));
+        assert_eq!(end(Some(ms(900)), false, 60_000), ms(1_800));
+        assert_eq!(end(Some(ms(900)), false, 1_000), ms(1_000));
+    }
+
     /// +ciris (leviculum#104): a peer that answers probes as a direct
     /// interface does, behind a path that drops every datagram over
     /// `path_mtu` bytes on the way to it.
@@ -7355,7 +7484,7 @@ mod tests {
             }
         });
         let mut early = Vec::new();
-        let found = probe_path_mtu(&a, b_addr, &session, &token, &mut early).await;
+        let found = probe_path_mtu(&a, b_addr, &session, &token, &mut early, soon()).await;
         answering.abort();
         let _ = a_addr;
         found
@@ -7678,7 +7807,7 @@ mod tests {
         let mut early = Vec::new();
         let nobody = loopback().await.local_addr().unwrap();
         assert_eq!(
-            probe_path_mtu(&dual, nobody, &[7; 16], &[8; 32], &mut early).await,
+            probe_path_mtu(&dual, nobody, &[7; 16], &[8; 32], &mut early, soon()).await,
             None
         );
         assert_eq!(pmtu::current(&dual), before);
@@ -8425,7 +8554,8 @@ mod tests {
                     .await;
                     if let Some((p, _)) = &r {
                         let mut early = Vec::new();
-                        let _ = probe_path_mtu(&b, p.peer, &session, &token, &mut early).await;
+                        let _ =
+                            probe_path_mtu(&b, p.peer, &session, &token, &mut early, soon()).await;
                     }
                     r
                 }
