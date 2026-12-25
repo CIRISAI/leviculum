@@ -612,6 +612,14 @@ async fn main() {
                 // (Re)open the link when there is none.
                 if link.is_none() {
                     let t = Instant::now();
+                    // The announce heard over a direct path replaced the
+                    // route over the relay and left with that path, and no
+                    // relay carries a link request that names no route.
+                    if !node.has_path(&hash) {
+                        let _ = node
+                            .wait_for_path(&hash, Duration::from_secs(30), Duration::from_secs(5))
+                            .await;
+                    }
                     let opened = match node.connect(&hash, &key).await {
                         Ok(h) => {
                             let id = *h.link_id();
@@ -625,17 +633,26 @@ async fn main() {
                                     // Identify, so the listener's allowlist
                                     // can admit this dialer.
                                     let _ = node.identify_link(&id, &me).await;
-                                    Some((id, h))
+                                    Ok((id, h))
                                 }
-                                _ => None,
+                                Ok(Err(e)) => Err(e.to_string()),
+                                Err(_) => Err("not established in 30 s".to_string()),
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => Err(e.to_string()),
                     };
+                    let ms = t.elapsed().as_millis() as u64;
                     out(
-                        json!({"role": role, "kind": "link", "established": opened.is_some(), "ms": t.elapsed().as_millis() as u64}),
+                        json!({"role": role, "kind": "link", "established": opened.is_ok(), "ms": ms}),
                     );
-                    link = opened;
+                    if let Err(why) = &opened {
+                        // Without a link the attempt is spent, and says so.
+                        out(json!({
+                            "role": role, "kind": "attempt", "attempt": attempt,
+                            "outcome": "no_link", "failure": why, "ms": ms, "diag": [],
+                        }));
+                    }
+                    link = opened.ok();
                     // Let the link settle (identify, first keepalive).
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
@@ -674,8 +691,9 @@ async fn main() {
                                     failure = json!(format!("{f:?}"));
                                     break;
                                 }
-                                Some(NodeEvent::LinkClosed { link_id: l, .. }) if l == link_id => {
+                                Some(NodeEvent::LinkClosed { link_id: l, reason, .. }) if l == link_id => {
                                     outcome = json!("link_closed");
+                                    failure = json!(format!("{reason:?}"));
                                     link = None;
                                     break;
                                 }
