@@ -15262,3 +15262,9 @@ mod nat_report;
 #[cfg(test)]
 mod mvr_never_announce;
 mod never_announce;
+// A link request only the named neighbour hears (+ciris, leviculum#72),
+// declared last for the same reason.
+mod connect_toward;
+#[cfg(test)]
+mod mvr_connect_toward;
+pub use connect_toward::{ConnectTowardError, NextHop};

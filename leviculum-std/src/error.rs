@@ -78,6 +78,18 @@ pub enum Error {
     /// (+ciris, leviculum#91)
     #[error("the destination was not heard through that relay")]
     NoRouteViaRelay,
+
+    /// `connect_toward`: no way to the named next hop (+ciris, leviculum#72)
+    #[error("no way to the named next hop")]
+    NoRouteToHop,
+
+    /// `connect_toward`: the named next hop is behind another node (+ciris,
+    /// leviculum#72)
+    #[error("the named next hop is not a neighbour ({hops} hops)")]
+    HopNotDirect {
+        /// The length of the path to it.
+        hops: u8,
+    },
 }
 
 impl From<AnnounceError> for Error {
@@ -115,6 +127,17 @@ impl From<leviculum_core::node::ConnectViaError> for Error {
         match e {
             leviculum_core::node::ConnectViaError::NoRouteViaRelay => Error::NoRouteViaRelay,
             leviculum_core::node::ConnectViaError::Link(e) => Error::Link(e),
+        }
+    }
+}
+
+impl From<leviculum_core::node::ConnectTowardError> for Error {
+    fn from(e: leviculum_core::node::ConnectTowardError) -> Self {
+        use leviculum_core::node::ConnectTowardError;
+        match e {
+            ConnectTowardError::NoRouteToHop => Error::NoRouteToHop,
+            ConnectTowardError::HopNotDirect { hops } => Error::HopNotDirect { hops },
+            ConnectTowardError::Link(e) => Error::Link(e),
         }
     }
 }

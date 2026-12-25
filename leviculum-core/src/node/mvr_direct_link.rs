@@ -19,10 +19,10 @@ use crate::destination::{Destination, DestinationType, Direction};
 use crate::direct_link::wire::{self, REJECT_POLICY};
 use crate::direct_link::{Failure, ProbeProtocol};
 use crate::identity::Identity;
-use crate::link::LinkId;
+use crate::link::{LinkCloseReason, LinkId};
 use crate::node::{
-    DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, NodeCore, NodeCoreBuilder,
-    NodeEvent,
+    DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, NextHop, NodeCore,
+    NodeCoreBuilder, NodeEvent,
 };
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::transport::{Action, InterfaceId, TickOutput};
@@ -3710,4 +3710,84 @@ fn the_closing_event_carries_the_punch_counts() {
         e,
         NodeEvent::DirectLinkFailed { punch, .. } if *punch == counts
     )));
+}
+
+/// +ciris (leviculum#72): the initiator of a link that has moved onto a punched
+/// path asks there for the way to the destination it dialled. Not if it dialled
+/// toward one neighbour: that is not the interface it named.
+#[test]
+fn a_link_dialled_toward_one_neighbour_asks_for_nothing_on_its_direct_path() {
+    for confined in [false, true] {
+        let mut pair = Pair::new();
+        if confined {
+            let on_the_mesh = NextHop::Interface(InterfaceId(pair.a_mesh));
+            let (link, out) = pair
+                .a
+                .connect_toward(pair.dest, &pair.signing_key, on_the_mesh, None)
+                .unwrap();
+            pair.pump_from_a(packets(&out));
+            pair.link = link;
+        }
+        let (session, _) = to_punch(&mut pair);
+        b_commits_first(&mut pair, &session);
+        let a_direct = add_direct_iface(&mut pair.a, "A_direct");
+        let out = pair.a.direct_link_punched(&session, Some(a_direct));
+        assert_eq!(pair.a.direct_link_interface(&pair.link), Some(a_direct));
+        let names_it = |frame: &[u8]| frame.windows(16).any(|w| w == pair.dest.as_bytes());
+        let asked = sent(&out)
+            .iter()
+            .any(|(iface, frame)| *iface == Some(a_direct) && names_it(frame));
+        assert_eq!(asked, !confined, "confined={confined}");
+    }
+}
+
+/// +ciris (leviculum#72): the direct path is lost while a dial toward the
+/// neighbour behind it waits for its answer. The dial ends with the path, and
+/// the interfaces that are left hear nothing of it.
+#[test]
+fn a_dial_over_a_direct_path_ends_with_the_path() {
+    let mut pair = Pair::new();
+    let (a_direct, _) = established(&mut pair);
+    let hidden = crate::DestinationHash::new([0x72; 16]);
+    let on_the_path = NextHop::Interface(InterfaceId(a_direct));
+    let (dial, _) = pair
+        .a
+        .connect_toward(hidden, &pair.signing_key, on_the_path, None)
+        .unwrap();
+    let mut out = pair.a.handle_interface_down(InterfaceId(a_direct));
+    assert!(out.events.iter().any(|e| matches!(
+        e,
+        NodeEvent::LinkClosed { link_id, reason: LinkCloseReason::InterfaceRemoved, .. }
+            if *link_id == dial
+    )));
+    for _ in 0..60 {
+        pair.a.transport.clock().advance(1_000);
+        out.merge(pair.a.handle_timeout());
+    }
+    let named = |frame: &[u8]| frame.windows(16).any(|w| w == hidden.as_bytes());
+    assert!(!packets(&out).iter().any(|frame| named(frame)));
+}
+
+/// +ciris (leviculum#72): the link that was punched is closed while such a dial
+/// waits. The path does not pass to the dial, as it would to a link that is up:
+/// the dial takes a new id with its next request, and nothing would close the
+/// interface after it.
+#[test]
+fn a_waiting_dial_does_not_inherit_a_direct_path() {
+    let mut pair = Pair::new();
+    let (a_direct, _) = established(&mut pair);
+    let _ = pair.a.take_direct_link_jobs();
+    let on_the_path = NextHop::Interface(InterfaceId(a_direct));
+    let (dial, _) = pair
+        .a
+        .connect_toward(pair.dest, &pair.signing_key, on_the_path, None)
+        .unwrap();
+    let _ = pair.a.close_link(&pair.link);
+    assert_eq!(pair.a.direct_link_interface(&dial), None);
+    assert!(pair
+        .a
+        .take_direct_link_jobs()
+        .contains(&DirectLinkJob::CloseInterface {
+            interface_index: a_direct
+        }));
 }

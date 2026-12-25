@@ -33,7 +33,7 @@ use crate::direct_link::wire::{
 use crate::direct_link::{Failure, ProbeProtocol, Role, Session, SessionId, Signal, Step};
 use crate::hex_fmt::HexShort;
 use crate::link::channel::ChannelError;
-use crate::link::{LinkId, LinkState};
+use crate::link::{LinkId, LinkPhase, LinkState};
 use crate::packet::PacketContext;
 use crate::traits::{Clock, Storage};
 
@@ -1405,6 +1405,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             link.set_state(LinkState::Active);
         }
         let is_initiator = link.is_initiator();
+        let confined = link.toward().is_some();
         let destination = *link.destination_hash();
         self.direct_links.attached.insert(
             index,
@@ -1448,8 +1449,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // the new interface, so the owner's announce answer installs a
         // one-hop path and fresh traffic to it (not just this link) goes
         // direct. Best effort; the responder side learns the initiator's
-        // destinations from whatever the initiator announces.
-        if is_initiator {
+        // destinations from whatever the initiator announces. +ciris
+        // (leviculum#72): not for a link that was dialled toward one neighbour,
+        // whose address is for the interface the host named and not for this
+        // one.
+        if is_initiator && !confined {
             let mut tag = [0u8; TRUNCATED_HASHBYTES];
             tag[..8].copy_from_slice(&now_ms.to_be_bytes());
             tag[8..].copy_from_slice(&destination.as_bytes()[..8]);
@@ -2472,7 +2476,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // the other with it, and neither end was told: where both had
             // dialled at once and the punched link was the one too many, the
             // link that was kept was dead.
-            let heir = self.links_on(index).into_iter().find(|id| id != link_id);
+            // Not a dial that still waits for its answer (leviculum#72): it takes
+            // a new id with every repeat, and the path would lose track of it.
+            let dialling = |id: &LinkId| {
+                self.links
+                    .get(id)
+                    .is_some_and(|l| matches!(l.phase(), LinkPhase::PendingOutgoing { .. }))
+            };
+            let heir = self
+                .links_on(index)
+                .into_iter()
+                .find(|id| id != link_id && !dialling(id));
             match (left, heir) {
                 (Some(attachment), Some(heir)) => {
                     crate::tracing::info!(

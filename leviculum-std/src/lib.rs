@@ -154,3 +154,6 @@ pub use egress::{
     EgressClass, EgressClassCounters, EgressClassDepth, EgressDepth, EgressFloor, EgressStats,
     MediaKind,
 };
+/// Where `ReticulumNode::connect_toward` sends its link request (+ciris,
+/// leviculum#72). Last for the same reason.
+pub use leviculum_core::node::NextHop;

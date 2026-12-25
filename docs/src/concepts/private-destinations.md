@@ -7,7 +7,8 @@ existence is itself private, such as one derived for the members of a group.
 They compute the hash and the key themselves, and nobody else should learn
 that there is something to compute.
 
-This page is about that kind of destination (`+ciris`, leviculum#47).
+This page is about that kind of destination (`+ciris`, leviculum#47): what the
+node that has it does, and how to dial it without telling anybody (leviculum#72).
 
 ## Marking it
 
@@ -83,13 +84,75 @@ before a *scheduled* announce only: not when the host announces by itself, and
 not when it answers a path request. For a destination that must never be
 announced, use the mark.
 
+## Dialling one
+
+A destination nobody announces has no path, and `connect` sends the request for
+a destination without a path on every interface. Everybody attached to the node
+then reads the address, once for each try, and once more when the node gives up
+and asks all of them for the way. A path does not make `connect` safe either:
+while its interface is down or busy, the request goes out on all of them.
+
+`connect_toward` sends it to one neighbour, or not at all:
+
+```rust,ignore
+// `member` is a destination of the same node that does announce itself.
+let link = node
+    .connect_toward(&hash, &signing_key, NextHop::Neighbour(member), None)
+    .await?;
+```
+
+| Next hop | The request goes |
+|---|---|
+| `NextHop::Neighbour(known)` | to the neighbour that has this destination, on the interface the path to it runs over |
+| `NextHop::Interface(id)` | out on this interface, to whoever is on it |
+
+Where that is, is settled by the call and does not change. Every repeat goes the
+same way, and an answer that arrives anywhere else is not taken. The node never
+asks for the way to the address, neither when the dial times out nor when the
+link has moved onto a direct path, and it does not use one that turns up. If the
+line is lost and comes back, the tries that are left go out on it again. If the
+interface is removed, the dial ends with `InterfaceRemoved`.
+
+The last argument is a budget: one request, that long, and no repeat.
+
+### When there is no way
+
+Nothing is sent, on any interface, and the call says why:
+
+- `Error::NoRouteToHop`: no path to the known destination, or its line is down.
+  `request_path` for the known destination names only that one.
+- `Error::HopNotDirect`: the known destination is behind another node, a relay
+  or the shared instance this node is a client of. That node would have to pass
+  the request on, and it has no path to the address, because paths come from
+  announces. A relay of ours would then ask all *its* interfaces for one. So a
+  request through a relay cannot arrive, and shows the address to strangers.
+
+### What the neighbour does with it
+
+If it has the destination, it answers. If it does not, it drops the request like
+any other that is not for it: it passes nothing on, asks nobody, and keeps only
+the hash of the packet, to know a second copy. Its log names the address from the
+`debug` level on, and its host gets a `NodeEvent::PacketDropped` that does, too.
+The side that dials sees its own timeout.
+
+### Who else hears it
+
+The node picks the interface, and the medium does the rest. On LoRa and on a UDP
+broadcast everybody in reach hears the request. Bluetooth gives it to the one
+peer if the path says which, but peers that share a notification channel with it
+read along.
+
+An interface is what it was configured to be. When a TCP client has lost its
+connection, whoever answers at its address next is on that interface. For one of
+`lnsd`'s automatic servers that is the next one on its list.
+
 ## What it does not hide
 
 - **Whoever knows the hash can use it.** The destination answers a link request
   with a proof. Decide after the link is up who may stay, or refuse the request.
 - **A request travels in the clear.** Every node that carries a link request or
-  a packet to the destination reads the hash in its header. That is up to the
-  side that dials.
+  a packet to the destination reads the hash in its header. Who that is, is up to
+  the side that dials, see [Dialling one](#dialling-one).
 - **An identity shared with another destination.** The public key belongs to the
   identity. If another destination on the same one is announced, the key is
   public, and the hash can be computed from it and the name. Give a private

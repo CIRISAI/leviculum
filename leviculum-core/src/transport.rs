@@ -721,11 +721,11 @@ pub struct SendRetry {
     ///
     /// Carried so the answer is not thrown away at the boundary: a
     /// driver that re-sends this packet can address the same one peer
-    /// the first attempt was addressed to. **No driver reads it yet** —
-    /// lnsd's retry queue keeps the bytes and the [`Self::ph`] tag but not
-    /// this hint, so a `BufferFull` retry on a multi-peer interface still floods, which
-    /// is the pre-#376 behaviour and safe. Threading it through that
-    /// queue is a driver change, not a core one.
+    /// the first attempt was addressed to. **lnsd's retry queue keeps it**
+    /// (+ciris, leviculum#72). A driver that does not floods a `BufferFull`
+    /// retry on a multi-peer interface, which is safe for traffic (the
+    /// pre-#376 behaviour) and not for a link request that was confined to
+    /// one neighbour: every other peer there reads its destination.
     pub peer: Option<[u8; TRUNCATED_HASHBYTES]>,
     /// The journey correlator the failed attempt was tagged with
     /// ([`crate::traits::Interface::tag_next_frame`]), or `None` when the
@@ -38374,6 +38374,9 @@ pub(crate) use fresh_announce_pacing::FRESH_ANNOUNCE_SPACING_MS;
 
 // +ciris (leviculum#47): destinations that are never announced.
 mod never_announce;
+
+// +ciris (leviculum#72): one neighbour, whatever the path table says.
+mod neighbour;
 
 // +ciris (leviculum#91): the relay table, kept at the end of the file so the
 // fork moves no line an upstream citation points at.

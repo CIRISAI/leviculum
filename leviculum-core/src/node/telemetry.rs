@@ -147,13 +147,20 @@ impl LinkLifecycle {
     }
 }
 
-/// The node's telemetry state: the counters, and whether the link being
-/// torn down right now had been established (noted when it leaves the
-/// table, read when its close is reported).
+/// The node's telemetry state: the counters, and what the report of a close
+/// needs to know of the link being torn down right now (noted when it leaves
+/// the table, read when its close is reported).
 #[derive(Debug, Default)]
 pub(crate) struct LinkTelemetry {
     pub(super) lifecycle: LinkLifecycle,
-    pub(super) removing_was_established: Option<bool>,
+    pub(super) removing: Option<Removing>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Removing {
+    established: bool,
+    /// Dialled toward one neighbour (leviculum#72).
+    confined: bool,
 }
 
 impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
@@ -221,24 +228,32 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Called by `reject_link`: a request refused before it established,
     /// which reports no close (Codex review on #76).
     pub(super) fn note_link_rejected(&mut self) {
-        self.link_telemetry.removing_was_established = None;
+        self.link_telemetry.removing = None;
         self.link_telemetry.lifecycle.rejected += 1;
     }
 
     /// Called by `remove_link` as a link leaves the table.
-    pub(super) fn note_link_removing(&mut self, was_established: bool) {
-        self.link_telemetry.removing_was_established = Some(was_established);
+    pub(super) fn note_link_removing(&mut self, established: bool, confined: bool) {
+        self.link_telemetry.removing = Some(Removing {
+            established,
+            confined,
+        });
     }
 
-    /// Called by `emit_link_closed`, right after the matching removal.
-    pub(super) fn note_link_closed(&mut self, reason: LinkCloseReason) {
+    /// Called by `emit_link_closed`, right after the matching removal. Returns
+    /// whether the link had been confined to one hop, which its destination
+    /// must not be named outside of (leviculum#72).
+    pub(super) fn note_link_closed(&mut self, reason: LinkCloseReason) -> bool {
         // Every close follows its removal; an unmatched one is counted as an
-        // established link closing, the conservative reading.
-        let established = self
-            .link_telemetry
-            .removing_was_established
-            .take()
-            .unwrap_or(true);
+        // established link closing, the conservative reading, and taken for a
+        // confined one, which nothing is asked for.
+        let Removing {
+            established,
+            confined,
+        } = self.link_telemetry.removing.take().unwrap_or(Removing {
+            established: true,
+            confined: true,
+        });
         let lc = &mut self.link_telemetry.lifecycle;
         let slot = reason_slot(reason);
         if established {
@@ -246,6 +261,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         } else {
             lc.handshake_failed[slot] += 1;
         }
+        confined
     }
 }
 
