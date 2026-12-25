@@ -60,7 +60,7 @@ implementation, so embedding is a matter of choosing a backend
 |---------|-------|-----------|
 | `NoStorage` | tiny / stateless | no-op |
 | `MemoryStorage` | host / tests | `BTreeMap`, RAM only (inner store of `FileStorage`) |
-| `EmbeddedStorage` | embedded (nRF52) | `heapless::FnvIndexMap`, fixed capacity, no allocator for maps |
+| `EmbeddedStorage` | embedded (nRF52) | `heapless::index_map::FnvIndexMap`, fixed capacity, no allocator for maps |
 | `FileStorage` | host (`leviculum-std`) | wraps `MemoryStorage` + disk |
 
 `FileStorage` persists only what must survive a restart — known

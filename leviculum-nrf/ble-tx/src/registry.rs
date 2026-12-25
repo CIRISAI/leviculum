@@ -44,6 +44,7 @@
 use leviculum_core::framing::ble::KEEPALIVE_INTERVAL_MS;
 
 use crate::adv::{identity_hint, IDENTITY_HINT_LEN};
+#[cfg(feature = "drain")]
 use crate::drain::DrainRouter;
 
 /// One interface's live links, indexed by the link's drain-table slot —
@@ -1050,6 +1051,7 @@ pub enum Delivery {
 /// is the same decision as [`TxFanout::NoLink`]: a miss, not a flood
 /// and not a queue nobody drains. A flood takes the claimed slots and
 /// leaves out the ones its mask skips (the #422 ingress link).
+#[cfg(feature = "drain")]
 pub fn resolve_fanout<const N: usize>(drain: &DrainRouter<N>, fanout: TxFanout) -> Delivery {
     let live_except = |skip: SlotMask| {
         (0..N)
@@ -2813,7 +2815,7 @@ mod duel {
 /// The fan-out read against the drain table (leviculum#413, census rows
 /// 85 and 86): the inputs are the claims and releases the connection
 /// tasks make, in the order the air makes them.
-#[cfg(test)]
+#[cfg(all(test, feature = "drain"))]
 mod delivery {
     use super::*;
 

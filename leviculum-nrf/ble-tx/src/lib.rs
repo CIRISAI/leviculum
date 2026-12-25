@@ -39,6 +39,7 @@ pub mod carrier;
 pub mod churn_ledger;
 pub mod conn_params;
 pub mod dial_ledger;
+#[cfg(feature = "drain")]
 pub mod drain;
 pub mod gap;
 pub mod gatt_bytes;
@@ -74,6 +75,7 @@ pub use conn_params::{
     SUPERVISION_TIMEOUT_FLOOR_MS,
 };
 pub use dial_ledger::{DialLedger, LedgerPolicy, Noted, LEDGER_SLOTS};
+#[cfg(feature = "drain")]
 pub use drain::{DrainRouter, DrainSlot, NO_CONN_HANDLE};
 pub use gap::{effective_tx_gap_ms, TxGap, DEFAULT_TX_GAP_MS};
 pub use gatt_bytes::{
@@ -89,11 +91,12 @@ pub use peer::{
     ScanMode,
 };
 pub use pump::{pump_fragments, FragmentPort};
+#[cfg(feature = "drain")]
+pub use registry::resolve_fanout;
 pub use registry::{
-    judge_duplicate, plan_fanout, preferred_ble_role, resolve_fanout, usable_mtu, BleRole,
-    DataSilence, Delivery, DupRule, DupVerdict, LinkUp, LinkVerdict, Origin, PeerRegistry,
-    SlotMask, TxAim, TxFanout, HANDSHAKE_TIMEOUT_MS, LINK_ABANDONED_MS, LINK_TIMEOUT_MS,
-    MIN_USABLE_MTU,
+    judge_duplicate, plan_fanout, preferred_ble_role, usable_mtu, BleRole, DataSilence, Delivery,
+    DupRule, DupVerdict, LinkUp, LinkVerdict, Origin, PeerRegistry, SlotMask, TxAim, TxFanout,
+    HANDSHAKE_TIMEOUT_MS, LINK_ABANDONED_MS, LINK_TIMEOUT_MS, MIN_USABLE_MTU,
 };
 pub use saturation::{
     drain_table_refusal, incoming_verdict, link_queue_verdict, outbound_verdict,

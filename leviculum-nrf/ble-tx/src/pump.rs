@@ -50,7 +50,7 @@ pub async fn pump_fragments<P: FragmentPort>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "drain"))]
 mod tests {
     use core::cell::{Cell, RefCell};
     use core::future::{poll_fn, Future};
