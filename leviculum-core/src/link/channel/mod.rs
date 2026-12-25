@@ -230,6 +230,9 @@ struct OutboundEnvelope {
     /// +ciris (leviculum#94): past this, retransmit a [`timed::MSG_EXPIRED`]
     /// in the frame's place.
     deadline_ms: Option<u64>,
+    /// +ciris (leviculum#131): sent past the window
+    /// ([`Channel::send_system_raw_now`]), so it takes no place in it.
+    past_window: bool,
 }
 
 impl OutboundEnvelope {
@@ -246,6 +249,7 @@ impl OutboundEnvelope {
             window_at_send: 0,
             applied_decrements: [0; 8],
             deadline_ms: None,
+            past_window: false,
         }
     }
 }
@@ -420,7 +424,7 @@ impl Channel {
     ///
     /// Returns false if the send window is full.
     pub fn is_ready_to_send(&self) -> bool {
-        self.tx_ring.len() < self.window
+        self.tx_ring.iter().filter(|o| !o.past_window).count() < self.window
     }
 
     /// Estimated heap bytes this channel pins: both ring spines plus the
@@ -909,7 +913,41 @@ impl Channel {
                 ready_at_ms: self.next_send_at_ms,
             });
         }
+        self.send_ungated(msgtype, data, now_ms, rtt_ms)
+    }
 
+    /// +ciris (leviculum#131): [`Self::send_system_raw`] past a full window
+    /// and the pacing, for the word that this end left its direct path. What
+    /// fills the window then was sent into that path, and nothing proves it
+    /// before the peer has heard the word. It takes no place in the window
+    /// from the application either. One message a fallback, and the peer keeps
+    /// [`CHANNEL_RX_RING_MAX`] out of order, ten windows' worth.
+    pub(crate) fn send_system_raw_now(
+        &mut self,
+        msgtype: u16,
+        data: &[u8],
+        link_mdu: usize,
+        now_ms: u64,
+        rtt_ms: u64,
+    ) -> Result<Vec<u8>, ChannelError> {
+        if data.len() > self.mdu(link_mdu) {
+            return Err(ChannelError::TooLarge);
+        }
+        let packed = self.send_ungated(msgtype, data, now_ms, rtt_ms)?;
+        if let Some(out) = self.tx_ring.back_mut() {
+            out.past_window = true;
+        }
+        Ok(packed)
+    }
+
+    /// The send itself, once [`Self::send_raw`]'s gates are passed.
+    fn send_ungated(
+        &mut self,
+        msgtype: u16,
+        data: &[u8],
+        now_ms: u64,
+        rtt_ms: u64,
+    ) -> Result<Vec<u8>, ChannelError> {
         self.last_seen_ms = self.last_seen_ms.max(now_ms);
         let sequence = self.next_sequence();
         // Unreachable while the mdu() cap holds (checked above), but a length

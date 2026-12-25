@@ -814,6 +814,13 @@ An upgrade is never automatic: the application calls
 Python RNS peer cannot skip the request, and every later channel message on
 that link stalls behind it.
 
+A link on its direct path goes back to its relayed one when the direct path has
+been silent for 15 s (two minutes with an rns-rs peer), when the link goes
+stale, when the application retires it (`retire_direct_link`), or when the peer
+says that it went back. The peer's packets that still arrive over the relay
+after the move, however late, do not bring it back. The application sees
+`DirectLinkLost`, and the link stays open on the relay.
+
 ```ini
 [reticulum]
   # On the public transport node:

@@ -31,8 +31,10 @@ pub const MSG_UPGRADE_ACCEPT: u16 = 0xFE01;
 pub const MSG_UPGRADE_REJECT: u16 = 0xFE02;
 /// Responder to initiator: the responder's reflexive address; both punch now.
 pub const MSG_UPGRADE_READY: u16 = 0xFE03;
-/// Defined by the protocol and accepted, never sent: neither implementation
-/// needs a confirmation once both sides have seen the other's punch ack.
+/// Defined by the protocol; rns-rs never sends one. +ciris: under the
+/// two-sided commit (leviculum#89) each side's word that its punch succeeded;
+/// for the session that made the link direct, its sender's word that it went
+/// back to the relay (leviculum#131).
 pub const MSG_UPGRADE_COMPLETE: u16 = 0xFE04;
 
 /// Whether a channel MSGTYPE belongs to the direct-link upgrade.

@@ -2315,7 +2315,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         link.record_keepalive_inbound(now_ms);
         if should_echo {
             if let Ok(echo_packet) = link.build_keepalive_packet() {
-                self.route_link_packet(&link_id, &echo_packet);
+                self.answer_link_packet(&link_id, &echo_packet);
             }
         } else {
             // Initiator side: a valid responder echo reset the watchdog.
@@ -2422,6 +2422,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let mut rx_ring_full = false;
         // +ciris (leviculum#113): whether the channel took a NEW sequence.
         let mut advanced = false;
+        // +ciris (leviculum#131): and whether that one waits in the ring.
+        let mut waits = false;
         // Direct-link signals (leviculum#70) are delivered and proofed like
         // any message, then handled by the node instead of the application.
         let mut direct_link_signals: Vec<(u16, Vec<u8>)> = Vec::new();
@@ -2483,6 +2485,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 }
                 Ok(ReceiveOutcome::Buffered) => {
                     advanced = true;
+                    waits = true;
                     crate::tracing::debug!(
                         held = hold,
                         "link_mgr: channel message buffered (out-of-order or held for the host)"
@@ -2526,22 +2529,29 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // The packet decrypted under the link key: authenticated traffic
         // (leviculum#70).
         self.direct_link_authenticated(&link_id, now_ms);
+        if waits {
+            self.direct_link_message_waits(&link_id, &plaintext);
+        }
         if hold {
             self.update_channel_backpressure(now_ms);
+        }
+        for proof in proof_packets {
+            self.answer_link_packet(&link_id, &proof);
         }
         // +ciris (leviculum#94): in order, ahead of what the drain adds.
         for envelope in timed_frames {
             self.deliver_timed_frame(link_id, envelope);
         }
+        // +ciris (leviculum#131): and so is this packet's own signal. The
+        // COMPLETE that moves the link names the MTU it moves at; behind it in
+        // the ring may wait the peer's word that it went back again, a
+        // COMPLETE too, without one.
+        for (msgtype, data) in direct_link_signals {
+            self.on_direct_link_signal(link_id, msgtype, &data, now_ms);
+        }
         self.drain_ready_channel_messages(link_id);
         if rx_ring_full {
             self.update_rx_ring_full(now_ms);
-        }
-        for proof in proof_packets {
-            self.route_link_packet(&link_id, &proof);
-        }
-        for (msgtype, data) in direct_link_signals {
-            self.on_direct_link_signal(link_id, msgtype, &data, now_ms);
         }
     }
 
@@ -2738,7 +2748,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                                 &full_packet_hash,
                                 signing_key,
                             ) {
-                                self.route_link_packet(&link_id, &proof_packet);
+                                self.answer_link_packet(&link_id, &proof_packet);
                             }
                         }
                     }
