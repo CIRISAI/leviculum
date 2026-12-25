@@ -338,7 +338,9 @@ async fn datagrams(name: &'static str, pair: Pair) -> Row {
 /// One resource of `BULK_MIB`, from the call to the peer's completion proof.
 async fn bulk(name: &'static str, pair: Pair) -> Row {
     let mib = env_u64("BULK_MIB", 64) as usize;
-    let data: Vec<u8> = (0..mib * 1024 * 1024).map(|i| (i * 31 >> 3) as u8).collect();
+    let data: Vec<u8> = (0..mib * 1024 * 1024)
+        .map(|i| ((i * 31) >> 3) as u8)
+        .collect();
     let mut a_rx = pair.a_rx;
     let mut b_rx = pair.b_rx;
     pair.a

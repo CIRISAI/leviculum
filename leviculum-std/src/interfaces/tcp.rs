@@ -6,6 +6,8 @@
 //! Both use HDLC framing to delimit packets on the TCP stream,
 //! matching Python Reticulum's `TCPClientInterface` / `TCPServerInterface`.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 #[cfg(test)]
@@ -22,7 +24,7 @@ use super::tcp_admission::{
 use super::{IncomingPacket, InterfaceCounters, InterfaceInfo, OutgoingPacket, ReadySignal};
 use crate::sync_ext::MutexRecover;
 use leviculum_core::constants::MTU;
-use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
+use leviculum_core::framing::hdlc::{append_frame, DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
 use tokio::io::AsyncWriteExt;
@@ -476,14 +478,22 @@ fn maybe_corrupt(buf: &mut [u8], every_n: u64, rng: &mut Xorshift64) -> usize {
     corrupted
 }
 
-/// Frame buffer multiplier (accounts for HDLC escaping overhead)
-const FRAME_BUFFER_MULTIPLIER: usize = 2;
+/// What one read takes at most. The buffer is the thread's, not the
+/// connection's: nothing stays in it between two reads.
+const READ_BUFFER_LEN: usize = 64 * 1024;
 
-/// Read buffer multiplier (handles multiple packets per read)
-const READ_BUFFER_MULTIPLIER: usize = 4;
+/// About how much one write carries: whatever is queued, framed until this
+/// is reached.
+const WRITE_BUFFER_LEN: usize = 64 * 1024;
 
-/// Read buffer of a server connection before its first valid frame (1190).
-const PRE_FRAME_READ_BUFFER: usize = 256;
+/// The most packets taken from the event loop's queue at a time.
+const WRITE_BATCH: usize = 32;
+
+thread_local! {
+    static READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// A frame buffer no connection is writing from.
+    static WRITE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Create channels, spawn the I/O task for an already-connected TCP stream,
 /// and return the resulting `InterfaceHandle`.
@@ -512,7 +522,7 @@ pub(crate) fn spawn_tcp_interface_from_stream(
             task_name,
             stream,
             incoming_tx,
-            outgoing_rx,
+            &mut Outbox::new(outgoing_rx),
             corrupt_every,
             task_counters,
             false,
@@ -1326,7 +1336,7 @@ async fn tcp_client_reconnect_loop(
     resolver: Option<crate::resolver::HostResolver>,
     name: String,
     incoming_tx: mpsc::Sender<IncomingPacket>,
-    mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
+    outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     corrupt_every: Option<u64>,
     reconnect_interval: Duration,
     max_reconnect_tries: Option<u64>,
@@ -1357,6 +1367,7 @@ async fn tcp_client_reconnect_loop(
     // +ciris: and after a connection that had stood, three quick dials come
     // before all of it (see [`reconnect_delay`]).
     let mut stood: Option<Duration> = None;
+    let mut outbox = Outbox::new(outgoing_rx);
     let mut attempt = 0u64;
     let mut has_connected_before = false;
     // Set on the first failed cycle of an outage, cleared on the next success,
@@ -1443,22 +1454,21 @@ async fn tcp_client_reconnect_loop(
                     let _ = notify.try_send(id);
                 }
 
-                // Packets queued in outgoing_rx during disconnect will be sent on
+                // Packets queued in the outbox during disconnect will be sent on
                 // the new stream. If the channel overflowed (capacity limited),
                 // excess packets were dropped by the event loop (BufferFull).
                 let served = std::time::Instant::now();
-                let (rx, end) = tcp_interface_task(
+                let end = tcp_interface_task(
                     name.clone(),
                     stream,
                     incoming_tx.clone(),
-                    outgoing_rx,
+                    &mut outbox,
                     corrupt_every,
                     Arc::clone(&counters),
                     true,
                     None,
                 )
                 .await;
-                outgoing_rx = rx;
                 stood = Some(served.elapsed());
                 match end {
                     ServeEnd::Lost(why) => {
@@ -1655,53 +1665,175 @@ async fn socks5_connect(
     Ok(())
 }
 
+/// Packets on their way out of a stream interface, across its connections:
+/// what the event loop queued, and in front of it what a connection took from
+/// that queue. A lost connection costs the frame it was in the middle of; the
+/// ones it had not begun are here for the next.
+struct Outbox {
+    queued: mpsc::Receiver<OutgoingPacket>,
+    taken: VecDeque<OutgoingPacket>,
+}
+
+impl Outbox {
+    fn new(queued: mpsc::Receiver<OutgoingPacket>) -> Self {
+        Outbox {
+            queued,
+            taken: VecDeque::new(),
+        }
+    }
+}
+
+/// The frames one connection is writing.
+#[derive(Default)]
+struct Writing {
+    /// The frames, written up to `at`. Empty when nothing is being written.
+    frames: Vec<u8>,
+    at: usize,
+    /// Where each frame that has not begun starts. They are the first ones
+    /// of [`Outbox::taken`].
+    starts: VecDeque<usize>,
+}
+
+impl Writing {
+    /// Write what `outbox` has taken for as long as the socket takes it,
+    /// never waiting for it. `true` once everything is written; until then
+    /// call again when the socket is writable.
+    fn go_on(
+        &mut self,
+        writer: &tokio::net::tcp::OwnedWriteHalf,
+        outbox: &mut Outbox,
+        mut framed: impl FnMut(&mut [u8]),
+    ) -> io::Result<bool> {
+        loop {
+            if self.at == self.frames.len() {
+                self.frames.clear();
+                self.at = 0;
+                if outbox.taken.is_empty() {
+                    // The buffer goes back to the thread for the next
+                    // connection that writes; a connection waiting for its
+                    // peer had one to itself.
+                    let buf = std::mem::take(&mut self.frames);
+                    WRITE_BUFFER.with_borrow_mut(|kept| {
+                        if kept.capacity() < buf.capacity() {
+                            *kept = buf;
+                        }
+                    });
+                    return Ok(true);
+                }
+                if self.frames.capacity() == 0 {
+                    self.frames = WRITE_BUFFER.take();
+                }
+                for packet in &outbox.taken {
+                    if self.frames.len() >= WRITE_BUFFER_LEN {
+                        break;
+                    }
+                    self.starts.push_back(self.frames.len());
+                    append_frame(&packet.data, &mut self.frames);
+                }
+                framed(&mut self.frames);
+            }
+            match writer.try_write(&self.frames[self.at..]) {
+                Ok(n) => {
+                    self.at += n;
+                    while self.starts.front().is_some_and(|start| *start < self.at) {
+                        self.starts.pop_front();
+                        outbox.taken.pop_front();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// One read's worth of `reader`, deframed: the bytes read (0 is the end of
+/// the stream) and what they completed. The deframer is made with the first
+/// byte that needs one.
+fn read_frames(
+    reader: &tokio::net::tcp::OwnedReadHalf,
+    deframer: &mut Option<Deframer>,
+) -> io::Result<(usize, Vec<DeframeResult>)> {
+    READ_BUFFER.with_borrow_mut(|buf| {
+        buf.resize(READ_BUFFER_LEN, 0);
+        let n = reader.try_read(buf)?;
+        if n == 0 {
+            return Ok((0, Vec::new()));
+        }
+        let results = deframer
+            .get_or_insert_with(|| Deframer::with_max_frame(TCP_HW_MTU as usize))
+            .process(&buf[..n]);
+        Ok((n, results))
+    })
+}
+
 /// Interface task owning the TCP stream
 ///
 /// Handles bidirectional I/O:
-/// - Read path: poll_read_ready → try_read → HDLC deframe → incoming_tx.send()
-/// - Write path: outgoing_rx.recv() → HDLC frame → stream.write_all()
+/// - Read path: readable → try_read → HDLC deframe → incoming_tx.send()
+/// - Write path: outbox → HDLC frames → try_write, again when writable
 ///
-/// Returns the `outgoing_rx` when the connection is lost, enabling the
-/// reconnect wrapper to reuse the channel with a new stream. Packets
-/// queued during disconnect are sent on the new connection.
+/// It never waits for a write (+ciris). One can carry more than the kernel's
+/// buffers hold, and two ends sending hard would then each wait for the other
+/// to read.
+///
+/// `outbox` outlives the connection, so the reconnect wrapper can hand it to
+/// the next one. Packets queued during disconnect are sent on the new
+/// connection.
 #[allow(clippy::too_many_arguments)]
 async fn tcp_interface_task(
     name: String,
     stream: tokio::net::TcpStream,
     incoming_tx: mpsc::Sender<IncomingPacket>,
-    mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
+    outbox: &mut Outbox,
     corrupt_every: Option<u64>,
     counters: Arc<InterfaceCounters>,
     honour_kick: bool,
     mut lease: Option<ConnLease>,
-) -> (mpsc::Receiver<OutgoingPacket>, ServeEnd) {
-    let (reader, mut writer) = stream.into_split();
+) -> ServeEnd {
+    let (reader, writer) = stream.into_split();
 
-    // A server connection that has not delivered a frame yet holds only a
-    // small read buffer: no deframer until its first byte, the full read
-    // buffer from its first frame on, and the frame buffer grows on the
-    // first send (1190; the incident's flood never sent a byte).
+    // A connection holds no buffer until it needs one: no deframer until its
+    // first byte, and the read and write buffers are the thread's (1190; the
+    // incident's flood never sent a byte).
     let mut close = lease.as_mut().and_then(|l| l.close.take());
     let mut spoken = false;
     let mut deframer: Option<Deframer> = None;
-    let full_read = MTU * READ_BUFFER_MULTIPLIER;
-    let mut read_buf = vec![
-        0u8;
-        if lease.is_some() {
-            PRE_FRAME_READ_BUFFER
-        } else {
-            full_read
-        }
-    ];
-    let mut frame_buf = if lease.is_some() {
-        Vec::new()
-    } else {
-        Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER)
-    };
+    let mut writing = Writing::default();
+    let mut batch: Vec<OutgoingPacket> = Vec::new();
     let mut corrupt_rng = Xorshift64::from_entropy();
+    // Every batch of frames before the first byte of it is written.
+    let mut framed = |frames: &mut [u8]| {
+        if let Some(n) = corrupt_every {
+            if CORRUPT_ACTIVE.load(Ordering::Relaxed) {
+                let count = maybe_corrupt(frames, n, &mut corrupt_rng);
+                if count > 0 {
+                    tracing::trace!(
+                        "TCP {} corrupted {} byte(s) in {} bytes of frames",
+                        name,
+                        count,
+                        frames.len()
+                    );
+                }
+            }
+        }
+        // Counted before the write: the moment the peer can
+        // observe any byte of these frames, the counter must
+        // already cover it, or a stats snapshot synchronized
+        // through peer-side state reads 0 for traffic that
+        // provably moved (Codeberg #389). On a write error the
+        // frames are charged although their tail never left — the
+        // connection is torn down right here, so the
+        // overcount is bounded by one buffer.
+        counters
+            .tx_bytes
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+    };
     // When the far end last sent anything: a loss line says how long it had
     // been quiet.
     let mut heard = std::time::Instant::now();
+    // The first turn writes what an earlier connection left behind.
+    let mut idle = outbox.taken.is_empty();
 
     loop {
         tokio::select! {
@@ -1709,7 +1841,7 @@ async fn tcp_interface_task(
             // halves of the stream, which closes the socket.
             _ = counters.reconnect_kicked(), if honour_kick => {
                 tracing::debug!("TCP interface {} dropped on host request", name);
-                return (outgoing_rx, ServeEnd::Kicked);
+                return ServeEnd::Kicked;
             }
             // The listener's admission tracker closed this connection as
             // silent, or to make room for a newcomer.
@@ -1722,103 +1854,76 @@ async fn tcp_interface_task(
                 }
             } => {
                 tracing::debug!("TCP interface {} closed by admission control", name);
-                return (outgoing_rx, ServeEnd::Lost("closed by admission control".into()));
+                return ServeEnd::Lost("closed by admission control".into());
             }
 
-            // Read path: wait for socket readability, then try_read + deframe
+            // Read path: wait for socket readability, then one read, so a
+            // fast sender cannot keep this task from its other branches
             result = reader.readable() => {
-                match result {
-                    Ok(()) => {
-                        // Drain all available data from the socket
-                        loop {
-                            match reader.try_read(&mut read_buf) {
-                                Ok(0) => {
-                                    tracing::debug!("TCP interface {} disconnected (EOF)", name);
-                                    return (outgoing_rx, ServeEnd::Lost(quiet("closed by the far end".into(), heard)));
-                                }
-                                Ok(n) => {
-                                    heard = std::time::Instant::now();
-                                    counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                                    let results = deframer
-                                        .get_or_insert_with(|| Deframer::with_max_frame(TCP_HW_MTU as usize))
-                                        .process(&read_buf[..n]);
-                                    if let Some(l) = lease.as_ref().filter(|_| !spoken) {
-                                        if results.iter().any(|r| matches!(r, DeframeResult::Frame(_))) {
-                                            // Spoken once is spoken for good; the lease
-                                            // stays until the task ends, so the connection
-                                            // keeps counting against its source's cap.
-                                            l.tracker.lock_recover().mark_spoken(l.id);
-                                            read_buf.resize(full_read, 0);
-                                            spoken = true;
-                                        }
-                                    }
-                                    for r in results {
-                                        // HW_MTU enforcement lives in the deframer now.
-                                        if matches!(r, DeframeResult::Oversized) {
-                                            tracing::trace!(
-                                                "TCP {}: frame exceeds HW_MTU, discarded", name);
-                                            continue;
-                                        }
-                                        if let DeframeResult::Frame(data) = r {
-                                            if incoming_tx.send(IncomingPacket { data, peer: None, radio: None }).await.is_err() {
-                                                // Event loop dropped its receiver
-                                                return (outgoing_rx, ServeEnd::Lost("node stopping".into()));
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                    // No more data, go back to select!
-                                    break;
-                                }
-                                Err(e) => {
-                                    tracing::debug!("TCP interface {} read error: {}", name, e);
-                                    return (outgoing_rx, ServeEnd::Lost(quiet(lost_by("read", &e), heard)));
+                match result.and_then(|()| read_frames(&reader, &mut deframer)) {
+                    Ok((0, _)) => {
+                        tracing::debug!("TCP interface {} disconnected (EOF)", name);
+                        return ServeEnd::Lost(quiet("closed by the far end".into(), heard));
+                    }
+                    Ok((n, results)) => {
+                        heard = std::time::Instant::now();
+                        counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        if let Some(l) = lease.as_ref().filter(|_| !spoken) {
+                            if results.iter().any(|r| matches!(r, DeframeResult::Frame(_))) {
+                                // Spoken once is spoken for good; the lease
+                                // stays until the task ends, so the connection
+                                // keeps counting against its source's cap.
+                                l.tracker.lock_recover().mark_spoken(l.id);
+                                spoken = true;
+                            }
+                        }
+                        for r in results {
+                            // HW_MTU enforcement lives in the deframer now.
+                            if matches!(r, DeframeResult::Oversized) {
+                                tracing::trace!("TCP {}: frame exceeds HW_MTU, discarded", name);
+                                continue;
+                            }
+                            if let DeframeResult::Frame(data) = r {
+                                if incoming_tx.send(IncomingPacket { data, peer: None, radio: None }).await.is_err() {
+                                    // Event loop dropped its receiver
+                                    return ServeEnd::Lost("node stopping".into());
                                 }
                             }
                         }
                     }
+                    // Readable no more, go back to select!
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
-                        tracing::debug!("TCP interface {} readability error: {}", name, e);
-                        return (outgoing_rx, ServeEnd::Lost(quiet(lost_by("read", &e), heard)));
+                        tracing::debug!("TCP interface {} read error: {}", name, e);
+                        return ServeEnd::Lost(quiet(lost_by("read", &e), heard));
                     }
                 }
             }
 
-            // Write path: receive outgoing packets and write to stream
-            msg = outgoing_rx.recv() => {
-                match msg {
-                    Some(pkt) => {
-                        frame(&pkt.data, &mut frame_buf);
-                        if let Some(n) = corrupt_every {
-                            if CORRUPT_ACTIVE.load(Ordering::Relaxed) {
-                                let count = maybe_corrupt(&mut frame_buf, n, &mut corrupt_rng);
-                                if count > 0 {
-                                    tracing::trace!(
-                                        "TCP {} corrupted {} byte(s) in {} byte frame",
-                                        name, count, frame_buf.len()
-                                    );
-                                }
-                            }
-                        }
-                        // Counted before the write: the moment the peer can
-                        // observe any byte of this frame, the counter must
-                        // already cover it, or a stats snapshot synchronized
-                        // through peer-side state reads 0 for traffic that
-                        // provably moved (Codeberg #389). On a write error the
-                        // frame is charged although its tail never left — the
-                        // connection is torn down right here, so the
-                        // overcount is bounded by one frame.
-                        counters.tx_bytes.fetch_add(frame_buf.len() as u64, Ordering::Relaxed);
-                        if let Err(e) = writer.write_all(&frame_buf).await {
-                            tracing::debug!("TCP interface {} write error: {}", name, e);
-                            return (outgoing_rx, ServeEnd::Lost(quiet(lost_by("write", &e), heard)));
-                        }
+            // Write path: whatever the event loop has queued by now goes out
+            // with as few calls as it fits in...
+            taken = outbox.queued.recv_many(&mut batch, WRITE_BATCH), if idle => {
+                if taken == 0 {
+                    // Event loop dropped its sender, shut down
+                    tracing::debug!("TCP interface {} outgoing channel closed", name);
+                    return ServeEnd::Lost("node stopping".into());
+                }
+                outbox.taken.extend(batch.drain(..));
+                match writing.go_on(&writer, outbox, &mut framed) {
+                    Ok(done) => idle = done,
+                    Err(e) => {
+                        tracing::debug!("TCP interface {} write error: {}", name, e);
+                        return ServeEnd::Lost(quiet(lost_by("write", &e), heard));
                     }
-                    None => {
-                        // Event loop dropped its sender, shut down
-                        tracing::debug!("TCP interface {} outgoing channel closed", name);
-                        return (outgoing_rx, ServeEnd::Lost("node stopping".into()));
+                }
+            }
+            // ...and what the socket had no room for once it has.
+            result = writer.writable(), if !idle => {
+                match result.and_then(|()| writing.go_on(&writer, outbox, &mut framed)) {
+                    Ok(done) => idle = done,
+                    Err(e) => {
+                        tracing::debug!("TCP interface {} write error: {}", name, e);
+                        return ServeEnd::Lost(quiet(lost_by("write", &e), heard));
                     }
                 }
             }
@@ -3014,7 +3119,7 @@ mod tests {
                 "mvr_389".to_string(),
                 iface_stream,
                 incoming_tx,
-                outgoing_rx,
+                &mut Outbox::new(outgoing_rx),
                 None,
                 task_counters,
                 false,
@@ -3048,5 +3153,166 @@ mod tests {
             tx > 0,
             "peer observed {n} bytes but the tx counter reads {tx}"
         );
+    }
+
+    /// Two ends that both send hard: each fills the other's kernel buffers
+    /// while its own reads wait. Every frame of both directions arrives, in
+    /// order, and takes the time a transfer takes.
+    async fn both_ends_send(buffer: usize, frames: usize) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (dialled, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let payload = |i: usize| -> Vec<u8> { (0..8000).map(|j| (i * 7 + j) as u8).collect() };
+        let got = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        for (side, stream) in [dialled.unwrap(), accepted.unwrap().0]
+            .into_iter()
+            .enumerate()
+        {
+            let sock = socket2::SockRef::from(&stream);
+            sock.set_send_buffer_size(buffer).unwrap();
+            sock.set_recv_buffer_size(buffer).unwrap();
+            let mut end = spawn_tcp_interface_from_stream(
+                InterfaceId(side),
+                format!("end {side}"),
+                stream,
+                256,
+                None,
+                None,
+            );
+            let outgoing = end.outgoing.clone();
+            senders.push(tokio::spawn(async move {
+                for i in 0..frames {
+                    let packet = OutgoingPacket {
+                        ph: None,
+                        data: payload(i).into(),
+                        high_priority: false,
+                        peer: None,
+                    };
+                    outgoing.send(packet).await.unwrap();
+                }
+            }));
+            let got = Arc::clone(&got);
+            receivers.push(tokio::spawn(async move {
+                for i in 0..frames {
+                    let frame = end.incoming.recv().await.expect("the connection stands");
+                    assert!(frame.data == payload(i), "frame {i}");
+                    got[side].store(i + 1, Ordering::Relaxed);
+                }
+                end
+            }));
+        }
+        let all = async {
+            let mut ends = Vec::new();
+            for task in receivers {
+                ends.push(task.await.unwrap());
+            }
+            ends
+        };
+        let done = tokio::time::timeout(Duration::from_secs(20), all).await;
+        assert!(
+            done.is_ok(),
+            "stuck after {got:?} of {frames} frames each way"
+        );
+        for task in senders {
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn both_ends_sending_at_once_do_not_wait_for_each_other() {
+        both_ends_send(128 << 10, 2000).await;
+    }
+
+    /// One frame is more than both kernel buffers hold, so an end that waits
+    /// for its write before it reads again parks both for good.
+    #[tokio::test]
+    async fn both_ends_sending_more_than_the_buffers_hold_do_not_wait_for_each_other() {
+        both_ends_send(2048, 10).await;
+    }
+
+    /// A connection that dies with packets waiting costs the frame it was in
+    /// the middle of and what the kernel held. The packets behind those go
+    /// out on the next connection, in order, though the first one had
+    /// already taken them from the queue.
+    #[tokio::test]
+    async fn packets_a_lost_connection_had_not_begun_go_out_on_the_next() {
+        const PACKETS: usize = 24;
+        const LEN: usize = 16_000;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (queue, queued) = mpsc::channel(PACKETS);
+        let mut outbox = Outbox::new(queued);
+        for i in 0..PACKETS {
+            let packet = OutgoingPacket {
+                ph: None,
+                data: vec![i as u8; LEN].into(),
+                high_priority: false,
+                peer: None,
+            };
+            queue.send(packet).await.unwrap();
+        }
+        let (incoming, _packets) = mpsc::channel(4);
+        let mut seen: Vec<Vec<usize>> = Vec::new();
+        for round in 0..2 {
+            let (dialled, accepted) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            let (dialled, mut peer) = (dialled.unwrap(), accepted.unwrap().0);
+            if round == 0 {
+                let sock = socket2::SockRef::from(&dialled);
+                sock.set_send_buffer_size(2048).unwrap();
+                let sock = socket2::SockRef::from(&peer);
+                sock.set_recv_buffer_size(2048).unwrap();
+            }
+            let serve = tcp_interface_task(
+                "retry".to_string(),
+                dialled,
+                incoming.clone(),
+                &mut outbox,
+                None,
+                Arc::new(InterfaceCounters::new()),
+                false,
+                None,
+            );
+            let read = async move {
+                use tokio::io::AsyncReadExt;
+                let mut deframer = Deframer::new();
+                let mut whole = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The first peer leaves after three frames, the second has
+                // them all.
+                while whole.last() != Some(&(PACKETS - 1)) && (round > 0 || whole.len() < 3) {
+                    let n = peer.read(&mut buf).await.unwrap();
+                    for result in deframer.process(&buf[..n]) {
+                        if let DeframeResult::Frame(frame) = result {
+                            assert_eq!(frame.len(), LEN);
+                            whole.push(usize::from(frame[0]));
+                        }
+                    }
+                }
+                whole
+            };
+            let both = async {
+                let (end, whole) = tokio::join!(serve, read);
+                assert!(matches!(end, ServeEnd::Lost(_)));
+                whole
+            };
+            seen.push(
+                tokio::time::timeout(Duration::from_secs(20), both)
+                    .await
+                    .expect("the connection ends"),
+            );
+        }
+        assert_eq!(seen[0], [0, 1, 2]);
+        // The kernel takes up to 64 KB of a write whatever the buffer size,
+        // and the far end's as much again: eight frames, and the cut one.
+        let first = seen[1][0];
+        assert!(
+            (3..=12).contains(&first),
+            "the second connection starts at {first}"
+        );
+        assert_eq!(seen[1], (first..PACKETS).collect::<Vec<_>>());
     }
 }

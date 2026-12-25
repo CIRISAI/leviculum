@@ -43,6 +43,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::udp_batch::{self, RunSender};
 use super::{IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket};
 
 /// How often the pinhole is refreshed, with a peer that does not run the
@@ -62,12 +63,18 @@ pub(crate) const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const FAST_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const FAST_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Largest datagram accepted: anything UDP can carry. The link is lowered to
-/// `DIRECT_LINK_MTU` or below when it moves here, but a part sized for its
-/// earlier, larger MTU may still be in flight, and a truncated datagram is
-/// a silently lost packet.
-const DATAGRAM_MAX: usize = 65_535;
 const CHANNEL_DEPTH: usize = 256;
+
+/// The most packets one turn of the task takes from the event loop, and
+/// about the most datagrams one turn takes from the socket, before the other
+/// direction and the keepalive get theirs.
+const BATCH: usize = 64;
+
+/// What the kernel may queue for this socket while the node's one thread is
+/// busy: 10 ms at 3 Gbit/s. Asked for, not relied on (Linux caps it at
+/// `net.core.rmem_max`), and used only while something is queued. The send
+/// buffer keeps its default on purpose: what waits there is delay for a call.
+const RECV_BUFFER: usize = 4 << 20;
 
 /// +ciris (leviculum#100): NAT probes answered at once, and the wait that
 /// earns one more. A probing peer sends at most three per server per probe.
@@ -230,98 +237,94 @@ async fn direct_io_task(
     let peer = crate::direct_link::canonical(peer);
     let send_to = crate::direct_link::on_socket(&socket, peer);
     let mut probe_seq: u32 = 0;
-    let mut buf = vec![0u8; DATAGRAM_MAX];
-    let mut last_heard = Instant::now();
-    let mut answers = crate::direct_link::nat::Bucket::new(PROBE_ANSWER_BURST, PROBE_ANSWER_REFILL);
+    let mut ear = Ear {
+        peer,
+        session,
+        token,
+        answers: timing
+            .answer_probes
+            .then(|| crate::direct_link::nat::Bucket::new(PROBE_ANSWER_BURST, PROBE_ANSWER_REFILL)),
+        last_heard: Instant::now(),
+    };
     let mut keepalive_tick = tokio::time::interval(timing.keepalive);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    udp_batch::receive_runs(&socket);
+    let mut size = RECV_BUFFER;
+    while size > 1 << 18
+        && socket2::SockRef::from(&*socket)
+            .set_recv_buffer_size(size)
+            .is_err()
+    {
+        size /= 2;
+    }
+    let mut sender = RunSender::default();
+    let mut leaving: Vec<OutgoingPacket> = Vec::with_capacity(BATCH);
+    let mut arrived: Vec<Vec<u8>> = Vec::with_capacity(BATCH);
+    let mut replies: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
 
     loop {
         tokio::select! {
-            result = socket.recv_from(&mut buf) => {
-                let (len, src) = match result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        // ICMP unreachable surfaces here on some platforms as
-                        // a one-off error; the inactivity timer decides death.
-                        tracing::debug!("{name}: recv error: {e}");
-                        continue;
-                    }
-                };
-                if crate::direct_link::canonical(src) != peer {
-                    // +ciris (leviculum#100): the peer probing its NAT from
-                    // a fresh socket; nobody else is answered.
-                    let src = crate::direct_link::canonical(src);
-                    if timing.answer_probes && src.ip() == peer.ip() {
-                        if let Some(answer) =
-                            leviculum_core::direct_link::nat::answer_peer_probe(&buf[..len], &src)
-                        {
-                            if answers.take(std::time::Instant::now()) {
-                                let to = crate::direct_link::on_socket(&socket, src);
-                                let _ = socket.send_to(&answer, to).await;
-                            }
+            ready = socket.readable() => {
+                if let Err(e) = ready {
+                    tracing::debug!("{name}: recv error: {e}");
+                    return;
+                }
+                let now = Instant::now();
+                while arrived.len() < BATCH {
+                    let read = udp_batch::try_recv(&socket, |frame, src| {
+                        match ear.hear(frame, src, now) {
+                            Heard::Packet => arrived.push(frame.to_vec()),
+                            Heard::Reply(frame, to) => replies.push((frame, to)),
+                            Heard::Nothing => {}
+                        }
+                    });
+                    match read {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            // ICMP unreachable surfaces here on some platforms
+                            // as a one-off error; the inactivity timer decides
+                            // death.
+                            tracing::debug!("{name}: recv error: {e}");
+                            break;
                         }
                     }
-                    continue;
                 }
-                let frame = &buf[..len];
-                // +ciris (re-review D/E): a knock is never data; drop it.
-                if wire::is_knock(frame) {
-                    continue;
+                for (frame, to) in replies.drain(..) {
+                    let to = crate::direct_link::on_socket(&socket, to);
+                    let _ = socket.send_to(&frame, to).await;
                 }
-                // +ciris (leviculum#104): the peer probing the path's MTU.
-                if wire::is_mtu_probe(frame) {
-                    if let Some(seq) = wire::parse_mtu_probe(frame, &session, &token) {
-                        last_heard = Instant::now();
-                        let ack = wire::punch_frame(PunchKind::Ack, &session, &token, seq);
-                        let _ = socket.send_to(&ack, send_to).await;
-                    }
-                    continue;
-                }
-                if wire::punch_frame_kind(frame).is_some() {
-                    // Only a frame carrying this session's token is the peer
-                    // speaking; a stale or forged one must not keep a dead
-                    // path looking alive.
-                    if let Some((kind, seq)) = wire::parse_punch_frame(frame, &session, &token) {
-                        last_heard = Instant::now();
-                        if kind == PunchKind::Punch && seq != wire::KEEPALIVE_SEQ {
-                            let ack = wire::punch_frame(PunchKind::Ack, &session, &token, seq);
-                            let _ = socket.send_to(&ack, send_to).await;
-                        }
-                    }
-                    continue;
-                }
-                last_heard = Instant::now();
-                if len == 0 {
-                    continue;
-                }
-                counters.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                if incoming_tx
-                    .send(IncomingPacket {
-                        data: frame.to_vec(),
+                for data in arrived.drain(..) {
+                    counters
+                        .rx_bytes
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    let packet = IncomingPacket {
+                        data,
                         peer: None,
                         radio: None,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
+                    };
+                    if incoming_tx.send(packet).await.is_err() {
+                        return;
+                    }
                 }
             }
-            packet = outgoing_rx.recv() => {
-                let Some(packet) = packet else {
+            taken = outgoing_rx.recv_many(&mut leaving, BATCH) => {
+                if taken == 0 {
                     // The loop dropped the handle: the interface was removed.
                     return;
-                };
-                match socket.send_to(&packet.data, send_to).await {
-                    Ok(n) => {
-                        counters.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(e) => tracing::debug!("{name}: send error: {e}"),
                 }
+                let refused = sender
+                    .send_all(&socket, send_to, &leaving, |n| {
+                        counters.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    })
+                    .await;
+                if let Some(e) = refused {
+                    tracing::debug!("{name}: send error: {e}");
+                }
+                leaving.clear();
             }
             _ = keepalive_tick.tick() => {
-                if last_heard.elapsed() >= timing.inactivity {
+                if ear.last_heard.elapsed() >= timing.inactivity {
                     // No address in the line (review item 9).
                     tracing::info!(
                         "{name}: nothing from the peer for {:?}, direct path down",
@@ -341,5 +344,294 @@ async fn direct_io_task(
                 let _ = socket.send_to(&keepalive, send_to).await;
             }
         }
+    }
+}
+
+/// What one datagram on the punched socket turned out to be.
+enum Heard {
+    /// A Reticulum packet of the peer's, for the node.
+    Packet,
+    /// Something to answer, with the answer and where it goes.
+    Reply(Vec<u8>, SocketAddr),
+    /// Nothing to pass on: a frame of the path itself, or not the peer's.
+    Nothing,
+}
+
+/// Tells the datagrams on the punched socket apart, and remembers when the
+/// peer was last heard.
+struct Ear {
+    /// The punched peer, in canonical form.
+    peer: SocketAddr,
+    session: SessionId,
+    token: [u8; 32],
+    /// +ciris (leviculum#100): the budget for answering the peer's NAT
+    /// probes; `None` when the host turned answering off.
+    answers: Option<crate::direct_link::nat::Bucket>,
+    last_heard: Instant,
+}
+
+impl Ear {
+    fn hear(&mut self, frame: &[u8], src: SocketAddr, now: Instant) -> Heard {
+        let src = crate::direct_link::canonical(src);
+        if src != self.peer {
+            // +ciris (leviculum#100): the peer probing its NAT from
+            // a fresh socket; nobody else is answered.
+            if let Some(budget) = self.answers.as_mut().filter(|_| src.ip() == self.peer.ip()) {
+                if let Some(answer) =
+                    leviculum_core::direct_link::nat::answer_peer_probe(frame, &src)
+                {
+                    if budget.take(now.into_std()) {
+                        return Heard::Reply(answer, src);
+                    }
+                }
+            }
+            return Heard::Nothing;
+        }
+        // +ciris (re-review D/E): a knock is never data; drop it.
+        if wire::is_knock(frame) {
+            return Heard::Nothing;
+        }
+        let ack = |seq| {
+            let frame = wire::punch_frame(PunchKind::Ack, &self.session, &self.token, seq);
+            Heard::Reply(frame.to_vec(), self.peer)
+        };
+        // +ciris (leviculum#104): the peer probing the path's MTU.
+        if wire::is_mtu_probe(frame) {
+            let Some(seq) = wire::parse_mtu_probe(frame, &self.session, &self.token) else {
+                return Heard::Nothing;
+            };
+            self.last_heard = now;
+            return ack(seq);
+        }
+        if wire::punch_frame_kind(frame).is_some() {
+            // Only a frame carrying this session's token is the peer
+            // speaking; a stale or forged one must not keep a dead
+            // path looking alive.
+            let Some((kind, seq)) = wire::parse_punch_frame(frame, &self.session, &self.token)
+            else {
+                return Heard::Nothing;
+            };
+            self.last_heard = now;
+            return if kind == PunchKind::Punch && seq != wire::KEEPALIVE_SEQ {
+                ack(seq)
+            } else {
+                Heard::Nothing
+            };
+        }
+        self.last_heard = now;
+        if frame.is_empty() {
+            Heard::Nothing
+        } else {
+            Heard::Packet
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leviculum_core::direct_link::nat::rnsp_peer_request;
+
+    const SESSION: SessionId = [1; 16];
+    const TOKEN: [u8; 32] = [2; 32];
+    const OTHER: [u8; 32] = [3; 32];
+
+    fn punch(kind: PunchKind, token: &[u8; 32], seq: u32) -> Vec<u8> {
+        wire::punch_frame(kind, &SESSION, token, seq).to_vec()
+    }
+
+    /// Every kind of datagram: what it is taken for, and whether it shows the
+    /// path alive. A forged or stale frame must do neither.
+    #[test]
+    fn every_kind_of_datagram_is_taken_for_what_it_is() {
+        let peer: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:4000".parse().unwrap();
+        let fresh: SocketAddr = "192.0.2.1:4001".parse().unwrap();
+        let stranger: SocketAddr = "192.0.2.2:4000".parse().unwrap();
+        let probe = wire::mtu_probe_frame(&SESSION, &TOKEN, 1400);
+        let probe_seq = wire::parse_mtu_probe(&probe, &SESSION, &TOKEN).unwrap();
+        let mut cut = probe.clone();
+        cut.truncate(1300);
+        let ack = |seq| Some((punch(PunchKind::Ack, &TOKEN, seq), peer));
+        let nat = rnsp_peer_request(&[9; 16]).to_vec();
+        let nat_answer = leviculum_core::direct_link::nat::answer_peer_probe(&nat, &fresh).unwrap();
+        // What arrives, from where: is it a packet, what is answered, and
+        // does it show the peer alive.
+        type Case = (
+            Vec<u8>,
+            SocketAddr,
+            bool,
+            Option<(Vec<u8>, SocketAddr)>,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
+            (vec![7; 200], peer, true, None, true),
+            (vec![7; 200], mapped, true, None, true),
+            (vec![7; 200], fresh, false, None, false),
+            (vec![7; 200], stranger, false, None, false),
+            (Vec::new(), peer, false, None, true),
+            (vec![7; wire::KNOCK_LEN], peer, false, None, false),
+            (
+                punch(PunchKind::Punch, &TOKEN, 5),
+                peer,
+                false,
+                ack(5),
+                true,
+            ),
+            (
+                punch(PunchKind::Punch, &TOKEN, wire::KEEPALIVE_SEQ),
+                peer,
+                false,
+                None,
+                true,
+            ),
+            (punch(PunchKind::Ack, &TOKEN, 5), peer, false, None, true),
+            (punch(PunchKind::Punch, &OTHER, 5), peer, false, None, false),
+            (probe, peer, false, ack(probe_seq), true),
+            (cut, peer, false, None, false),
+            (
+                wire::mtu_probe_frame(&SESSION, &OTHER, 1400),
+                peer,
+                false,
+                None,
+                false,
+            ),
+            (nat.clone(), fresh, false, Some((nat_answer, fresh)), false),
+            (nat, stranger, false, None, false),
+        ];
+        let start = Instant::now();
+        for (n, (frame, src, packet, answer, alive)) in cases.into_iter().enumerate() {
+            let mut ear = Ear {
+                peer,
+                session: SESSION,
+                token: TOKEN,
+                answers: Some(crate::direct_link::nat::Bucket::new(1, PROBE_ANSWER_REFILL)),
+                last_heard: start,
+            };
+            let now = start + Duration::from_secs(1);
+            let heard = ear.hear(&frame, src, now);
+            assert_eq!(matches!(heard, Heard::Packet), packet, "case {n}");
+            let replied = match heard {
+                Heard::Reply(frame, to) => Some((frame, to)),
+                _ => None,
+            };
+            assert_eq!(replied, answer, "case {n}");
+            assert_eq!(ear.last_heard == now, alive, "case {n}");
+        }
+    }
+
+    /// Frames of the path itself inside a burst of the peer's packets, one
+    /// as long as they are, so the kernel hands it over in the same run:
+    /// the packets arrive alone and in order, and the frames get their acks.
+    #[tokio::test]
+    async fn a_burst_is_sorted_datagram_by_datagram() {
+        let iface = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let to = iface.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut handle, task) = spawn_direct_udp_interface(
+            InterfaceId(9),
+            iface,
+            peer.local_addr().unwrap(),
+            SESSION,
+            TOKEN,
+            vec![vec![0xEE; 1400]],
+            DirectUdpTiming::default(),
+            None,
+        );
+        let packet = |n: u8| vec![n; 1400];
+        let probe = wire::mtu_probe_frame(&SESSION, &TOKEN, 1400);
+        let probe_seq = wire::parse_mtu_probe(&probe, &SESSION, &TOKEN).unwrap();
+        let mut burst: Vec<Vec<u8>> = (1..40).map(packet).collect();
+        burst.insert(20, probe);
+        burst.insert(30, punch(PunchKind::Punch, &TOKEN, 5));
+        burst.insert(31, Vec::new());
+        burst.insert(32, vec![7; wire::KNOCK_LEN]);
+        let mut sender = RunSender::default();
+        assert!(sender.send_all(&peer, to, &burst, |_| {}).await.is_none());
+        // The one held from before the interface existed comes first.
+        for n in std::iter::once(0xEE).chain(1..40) {
+            let got = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv())
+                .await
+                .expect("every packet arrives")
+                .unwrap();
+            assert!(got.data == packet(n), "packet {n}");
+        }
+        assert_eq!(
+            handle.counters.rx_bytes.load(Ordering::Relaxed),
+            40 * 1400,
+            "packets are counted, frames of the path are not"
+        );
+        let mut acked = Vec::new();
+        let mut buf = [0u8; 2048];
+        while acked.len() < 2 {
+            let len = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut buf))
+                .await
+                .expect("both are acked")
+                .unwrap();
+            if let Some((PunchKind::Ack, seq)) =
+                wire::parse_punch_frame(&buf[..len], &SESSION, &TOKEN)
+            {
+                acked.push(seq);
+            }
+        }
+        assert_eq!(acked, [probe_seq, 5]);
+        assert!(handle.incoming.try_recv().is_err(), "nothing else arrived");
+        task.abort();
+    }
+
+    /// The other direction: what the event loop queued leaves in order and is
+    /// counted, a packet over the path's size among them.
+    #[tokio::test]
+    async fn queued_packets_leave_in_order_and_are_counted() {
+        let iface = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (handle, task) = spawn_direct_udp_interface(
+            InterfaceId(9),
+            iface,
+            peer.local_addr().unwrap(),
+            SESSION,
+            TOKEN,
+            Vec::new(),
+            DirectUdpTiming::default(),
+            None,
+        );
+        let lens: Vec<usize> = (0..200usize)
+            .map(|n| match n % 10 {
+                9 => 300,
+                5 => 3000,
+                _ => 1400,
+            })
+            .collect();
+        let mut buf = [0u8; 4096];
+        for (n, want) in lens.iter().enumerate() {
+            // Fifty at a time, which any receive buffer holds.
+            if n % 50 == 0 {
+                for (n, len) in lens.iter().enumerate().skip(n).take(50) {
+                    let packet = OutgoingPacket {
+                        ph: None,
+                        data: vec![n as u8; *len].into(),
+                        high_priority: false,
+                        peer: None,
+                    };
+                    handle.outgoing.send(packet).await.unwrap();
+                }
+            }
+            // Keepalive frames of the path come in between.
+            let len = loop {
+                let len = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut buf))
+                    .await
+                    .expect("every packet arrives")
+                    .unwrap();
+                if wire::punch_frame_kind(&buf[..len]).is_none() {
+                    break len;
+                }
+            };
+            assert_eq!((len, buf[0]), (*want, n as u8), "packet {n}");
+        }
+        assert_eq!(
+            handle.counters.tx_bytes.load(Ordering::Relaxed),
+            lens.iter().sum::<usize>() as u64
+        );
+        task.abort();
     }
 }

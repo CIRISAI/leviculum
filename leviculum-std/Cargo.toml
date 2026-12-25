@@ -161,6 +161,7 @@ igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"
 ignored = ["md-5", "dbus", "critical-section"]
 
 [dev-dependencies]
+proptest.workspace = true
 # The exact channel type the LNode firmware hands radio configs to its LoRa
 # task through (`leviculum-nrf/src/usb.rs::apply_radio_config`). The mvr for
 # the 2026-09-22 corpus wedge reproduces that channel's consumerless

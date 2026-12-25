@@ -62,6 +62,7 @@ pub(crate) mod tcp;
 pub(crate) mod tcp_admission;
 pub use tcp::{disable_fault_injection, enable_fault_injection, TcpClientHandle};
 pub(crate) mod udp;
+pub(crate) mod udp_batch;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -735,6 +736,12 @@ pub(crate) struct OutgoingPacket {
     /// there is no RNode interface to print it.
     #[cfg_attr(not(feature = "serial"), allow(dead_code))]
     pub ph: Option<leviculum_core::traits::FrameTag>,
+}
+
+impl AsRef<[u8]> for OutgoingPacket {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 /// Metadata describing a registered interface
