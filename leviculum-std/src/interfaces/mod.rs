@@ -20,6 +20,7 @@ pub(crate) mod byte_channel;
 pub(crate) mod census;
 pub(crate) mod direct_udp;
 pub(crate) mod firmware_request;
+pub(crate) mod frame_out;
 pub use byte_channel::ByteChannelHandle;
 pub use firmware_request::{
     request_firmware, request_firmware_announce, request_firmware_media_restore,
@@ -903,6 +904,15 @@ pub(crate) struct InterfaceInfo {
     /// never rebroadcasts announces across them. `true` for every interface
     /// that doesn't declare otherwise (relay-by-default, leviculum#48).
     pub transit: bool,
+}
+
+/// +ciris (leviculum#81): the longest frame taken from the peer of an interface
+/// with this MTU. An access code (IFAC, a whole signature at the most) comes on
+/// top of the packet the MTU counts. The reference allows for it too
+/// (`HW_MTU + ifac_size`, `check_frame_len` of 1.5.2). Without that room every
+/// full packet is lost where there is one.
+pub(crate) const fn max_frame(hw_mtu: u32) -> usize {
+    hw_mtu as usize + leviculum_core::constants::ED25519_SIGNATURE_SIZE
 }
 
 /// Event loop's handle to a spawned interface task

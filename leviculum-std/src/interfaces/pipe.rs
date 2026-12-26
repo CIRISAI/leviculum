@@ -17,13 +17,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use leviculum_core::constants::MTU;
-use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
+use leviculum_core::framing::hdlc::{DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use super::frame_out::FrameOut;
 use super::{
     IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket, ReadySignal,
 };
@@ -33,9 +33,6 @@ const PIPE_HW_MTU: u32 = 1064;
 
 /// Default channel buffer size for pipe interfaces.
 pub(crate) const PIPE_DEFAULT_BUFFER_SIZE: usize = 64;
-
-/// Frame buffer multiplier (accounts for HDLC escaping overhead).
-const FRAME_BUFFER_MULTIPLIER: usize = 2;
 
 /// Read buffer size for pulling bytes off the child's stdout.
 const READ_BUF_SIZE: usize = 1024;
@@ -334,10 +331,11 @@ fn spawn_child(command: &str) -> std::io::Result<Child> {
 /// Read path:  child stdout → HDLC deframe → incoming channel
 /// Write path: outgoing channel → HDLC frame → child stdin → flush
 ///
-/// Enforces `HW_MTU`: a deframer buffer growing past the limit is reset,
-/// matching Python's `len(data_buffer) < self.HW_MTU` guard (bounds memory on
-/// a misbehaving peer). Unlike serial there is no frame timeout — a pipe is a
-/// reliable stream, so a partial frame simply completes when the rest arrives.
+/// Enforces `HW_MTU` and room for an access code: a deframer buffer growing
+/// past the limit is reset, as Python's `len(data_buffer) < self.HW_MTU` guard
+/// does (bounds memory on a misbehaving peer). Unlike serial there is no frame
+/// timeout — a pipe is a reliable stream, so a partial frame simply completes
+/// when the rest arrives.
 ///
 /// Returns `outgoing_rx` on child exit so the supervisor can reuse it.
 async fn pipe_io_task(
@@ -348,9 +346,9 @@ async fn pipe_io_task(
     mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     counters: Arc<InterfaceCounters>,
 ) -> mpsc::Receiver<OutgoingPacket> {
-    let mut deframer = Deframer::with_max_frame(PIPE_HW_MTU as usize);
+    let mut deframer = Deframer::with_max_frame(super::max_frame(PIPE_HW_MTU));
     let mut read_buf = vec![0u8; READ_BUF_SIZE];
-    let mut frame_buf = Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER);
+    let mut out = FrameOut::default();
 
     loop {
         tokio::select! {
@@ -385,31 +383,31 @@ async fn pipe_io_task(
                 }
             }
 
-            // Write path
-            msg = outgoing_rx.recv() => {
+            // Write path: the next packet, once the frame before it is out
+            msg = outgoing_rx.recv(), if !out.is_under_way() => {
                 match msg {
                     Some(pkt) => {
                         tracing::debug!("Pipe interface {} TX {} bytes", name, pkt.data.len());
-                        frame(&pkt.data, &mut frame_buf);
+                        let len = out.begin(&pkt.data);
                         // Counted before the write: the moment the child can
                         // observe any byte of this frame, the counter must
                         // already cover it (Codeberg #389, same ordering as
                         // TCP). On a write error the dying pipe charges one
                         // frame whose tail never left — bounded by that frame.
-                        counters.tx_bytes.fetch_add(frame_buf.len() as u64, Ordering::Relaxed);
-                        if let Err(e) = stdin.write_all(&frame_buf).await {
-                            tracing::debug!("Pipe interface {}: stdin write error: {}", name, e);
-                            return outgoing_rx;
-                        }
-                        if let Err(e) = stdin.flush().await {
-                            tracing::debug!("Pipe interface {}: stdin flush error: {}", name, e);
-                            return outgoing_rx;
-                        }
+                        counters.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
                     }
                     None => {
                         tracing::debug!("Pipe interface {}: outgoing channel closed", name);
                         return outgoing_rx;
                     }
+                }
+            }
+
+            // Write path: what is left of that frame, beside the reads
+            result = out.go_on(&mut stdin), if out.is_under_way() => {
+                if let Err(e) = result {
+                    tracing::debug!("Pipe interface {}: stdin write error: {}", name, e);
+                    return outgoing_rx;
                 }
             }
         }
@@ -627,6 +625,34 @@ mod tests {
             got.data, payload,
             "payload must survive the HDLC round-trip"
         );
+    }
+
+    /// The child reads on only when what it wrote is read. So more than the two
+    /// pipes hold goes round only if the interface reads while it writes.
+    #[tokio::test]
+    async fn a_child_that_answers_much_does_not_stop_the_interface() {
+        let mut handle = spawn_pipe_interface(PipeInterfaceConfig {
+            id: InterfaceId(0),
+            name: "pipe-much".to_string(),
+            command: bridge_command(None),
+            respawn_delay: PIPE_DEFAULT_RESPAWN_DELAY,
+            buffer_size: PIPE_DEFAULT_BUFFER_SIZE,
+            reconnect_notify: None,
+            shutdown: None,
+        });
+        let ready = handle.ready.wait(Duration::from_secs(5)).await;
+        ready.expect("pipe interface should become ready");
+
+        // The first is one write that fills both pipes. It is too long to come
+        // back as a packet, the second does.
+        for data in [&[1; 1_000_000][..], &[2; 100]] {
+            handle.try_send(data).expect("room for both");
+        }
+        let got = tokio::time::timeout(Duration::from_secs(20), handle.incoming.recv())
+            .await
+            .expect("the child and the interface wait for each other")
+            .expect("channel open");
+        assert_eq!(got.data, [2; 100]);
     }
 
     /// Robustness: when the child exits, the supervisor respawns it and the

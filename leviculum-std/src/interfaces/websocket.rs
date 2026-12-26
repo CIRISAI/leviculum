@@ -54,9 +54,10 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
+use super::max_frame;
 use super::tcp::{
-    apply_liveness_options, deframer, max_frame, reconnect_delay, should_log_failure, Outbox,
-    TcpLiveness, TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
+    apply_liveness_options, deframer, reconnect_delay, should_log_failure, Outbox, TcpLiveness,
+    TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
 };
 use super::tcp_admission::{
     effective_total_cap, fd_usage, open_fds, raise_nofile_limit, AcceptBackoff, Admission,

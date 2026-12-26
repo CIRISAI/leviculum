@@ -645,7 +645,7 @@ where
         }
 
         // Wait for ACK
-        let mut deframer = Deframer::with_max_frame(SERIAL_HW_MTU as usize);
+        let mut deframer = Deframer::with_max_frame(super::max_frame(SERIAL_HW_MTU));
         let mut buf = [0u8; 64];
         let deadline = tokio::time::Instant::now() + CONFIG_ACK_TIMEOUT;
 
@@ -772,7 +772,7 @@ where
         return RadioReport::Unavailable;
     }
 
-    let mut deframer = Deframer::with_max_frame(SERIAL_HW_MTU as usize);
+    let mut deframer = Deframer::with_max_frame(super::max_frame(SERIAL_HW_MTU));
     let mut buf = vec![0u8; READ_BUF_SIZE];
     let deadline = tokio::time::Instant::now() + RADIO_REPORT_TIMEOUT;
     loop {
@@ -884,7 +884,7 @@ where
         return None;
     }
 
-    let mut deframer = Deframer::with_max_frame(SERIAL_HW_MTU as usize);
+    let mut deframer = Deframer::with_max_frame(super::max_frame(SERIAL_HW_MTU));
     let mut buf = vec![0u8; READ_BUF_SIZE];
     let deadline = tokio::time::Instant::now() + MEDIA_QUERY_ANSWER_TIMEOUT;
     loop {
@@ -1925,7 +1925,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     super::log_direct_ingress_filter_armed(drop_direct_ingress, &name);
-    let mut deframer = Deframer::with_max_frame(SERIAL_HW_MTU as usize);
+    let mut deframer = Deframer::with_max_frame(super::max_frame(SERIAL_HW_MTU));
     let mut read_buf = vec![0u8; READ_BUF_SIZE];
     let mut frame_buf = Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER);
     let mut last_read_at = Instant::now();

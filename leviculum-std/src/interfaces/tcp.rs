@@ -23,7 +23,7 @@ use super::tcp_admission::{
 };
 use super::{IncomingPacket, InterfaceCounters, InterfaceInfo, OutgoingPacket, ReadySignal};
 use crate::sync_ext::MutexRecover;
-use leviculum_core::constants::{ED25519_SIGNATURE_SIZE, HEADER_MINSIZE, MTU};
+use leviculum_core::constants::{HEADER_MINSIZE, MTU};
 use leviculum_core::framing::hdlc::{append_frame, DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
@@ -68,21 +68,12 @@ pub(crate) const MAX_TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(i64::MAX)
     None => TCP_HW_MTU,
 };
 
-/// +ciris (leviculum#81): the longest frame taken from the peer of an interface
-/// with this MTU. An access code (IFAC, a whole signature at the most) comes on
-/// top of the packet the MTU counts. The reference allows for it too
-/// (`HW_MTU + ifac_size`, `check_frame_len` of 1.5.2). Without that room every
-/// full packet is lost where there is one.
-pub(super) const fn max_frame(hw_mtu: u32) -> usize {
-    hw_mtu as usize + ED25519_SIGNATURE_SIZE
-}
-
 /// +ciris: what cuts a peer's byte stream into packets. A frame too short for
 /// one is left out, as in the reference (`TCPInterface.read_loop`): a full read
 /// of the shortest frames is twenty thousand packets that say nothing, and
 /// takes twenty times its size.
 pub(super) fn deframer(hw_mtu: u32) -> Deframer {
-    Deframer::with_max_frame(max_frame(hw_mtu)).with_min_frame(HEADER_MINSIZE)
+    Deframer::with_max_frame(super::max_frame(hw_mtu)).with_min_frame(HEADER_MINSIZE)
 }
 
 /// Default channel buffer size for TCP interfaces.

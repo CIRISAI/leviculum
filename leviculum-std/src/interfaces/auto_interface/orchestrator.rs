@@ -26,8 +26,8 @@ use crate::interfaces::{
 };
 use leviculum_core::transport::InterfaceId;
 
-/// Maximum datagram size for AutoInterface (matches Python HW_MTU = 1196).
-const MAX_DATAGRAM_SIZE: usize = 1196;
+/// Largest datagram taken: Python's HW_MTU = 1196 and room for an access code.
+const MAX_DATAGRAM_SIZE: usize = crate::interfaces::max_frame(AUTO_HW_MTU);
 
 /// Per-peer channel buffer size
 const PEER_CHANNEL_BUFFER: usize = 64;
@@ -2016,5 +2016,75 @@ mod tests {
             result.is_none(),
             "no matching NIC must be a waiting state, not a bound interface"
         );
+    }
+
+    /// The access code comes on top of the packet the MTU counts, and the
+    /// kernel cuts a datagram that does not fit the receive buffer: what is
+    /// left of it fails the access check. So the buffer has to hold both.
+    #[tokio::test]
+    async fn test_full_packet_with_access_code_is_not_cut() {
+        let config = AutoInterfaceConfig::default();
+        let mcast_addr = derive_multicast_address(
+            &config.group_id,
+            &config.discovery_scope,
+            config.multicast_address_type,
+        )
+        .unwrap();
+
+        let (new_iface_tx, mut new_iface_rx) = mpsc::channel(8);
+        let (peer_count_tx, _peer_count_rx) = watch::channel(0usize);
+
+        let (sockets, mcast_port) = fake_bound_sockets();
+        let data_port = match sockets.data.local_addr().unwrap() {
+            std::net::SocketAddr::V6(v6) => v6.port(),
+            _ => panic!("expected v6"),
+        };
+        let mut sockets = Some(sockets);
+        let group_id = config.group_id.clone();
+        let setup = move |_attempt: u64, nonce: &[u8; NONCE_SIZE]| {
+            sockets.take().map(|s| {
+                vec![Nic::new(
+                    &adopted("full0", "fe80::1", 0),
+                    s,
+                    &group_id,
+                    nonce,
+                    data_port,
+                )]
+            })
+        };
+
+        let run_config = config.clone();
+        let task = tokio::spawn(run_auto_interface_with(
+            run_config,
+            Arc::new(AtomicUsize::new(7)),
+            new_iface_tx,
+            peer_count_tx,
+            mcast_addr,
+            setup,
+            Duration::from_millis(20),
+        ));
+
+        // The peer announces itself, then sends one packet as long as they get.
+        let peer_socket = bind_test_socket();
+        let token = make_discovery_token(&config.group_id, "::1");
+        let hello = build_discovery_packet(&token, &[0x99u8; NONCE_SIZE], config.data_port);
+        let dest = SocketAddrV6::new("::1".parse().unwrap(), mcast_port, 0, 0);
+        peer_socket.send_to(&hello, dest).await.unwrap();
+        let mut handle = tokio::time::timeout(Duration::from_secs(5), new_iface_rx.recv())
+            .await
+            .expect("the peer must be registered")
+            .expect("the orchestrator must be running");
+
+        let full =
+            [0x42u8; AUTO_HW_MTU as usize + leviculum_core::constants::ED25519_SIGNATURE_SIZE];
+        let dest = SocketAddrV6::new("::1".parse().unwrap(), data_port, 0, 0);
+        peer_socket.send_to(&full, dest).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv())
+            .await
+            .expect("the datagram must come in")
+            .expect("the interface must be up");
+        assert_eq!(got.data.len(), full.len(), "the datagram was cut");
+
+        task.abort();
     }
 }

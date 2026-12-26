@@ -33,13 +33,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use leviculum_core::constants::MTU;
-use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
+use leviculum_core::framing::hdlc::{DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
+use super::frame_out::FrameOut;
 use super::inventory::{
     self as inventory_names, I2pEndpoint, I2pTunnelState, InterfaceIdentity, SharedInventory,
     TunnelState,
@@ -136,7 +136,6 @@ const WATCHDOG_MAX_PERIOD: Duration = Duration::from_secs(1);
 
 /// Read buffer sizing, mirroring the TCP interface.
 const READ_BUFFER_MULTIPLIER: usize = 4;
-const FRAME_BUFFER_MULTIPLIER: usize = 2;
 
 /// The two time bounds an I2P sub-interface runs under. Grouped so both the
 /// client and the server config carry them, and so tests can shorten them
@@ -711,9 +710,9 @@ async fn i2p_stream_task(
     tunnel.set(TunnelState::Active);
     let mut stale_since: Option<tokio::time::Instant> = None;
 
-    let mut deframer = Deframer::with_max_frame(I2P_HW_MTU as usize);
+    let mut deframer = Deframer::with_max_frame(super::max_frame(I2P_HW_MTU));
     let mut read_buf = vec![0u8; MTU * READ_BUFFER_MULTIPLIER];
-    let mut frame_buf = Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER);
+    let mut out = FrameOut::default();
     let mut last_read = tokio::time::Instant::now();
     let mut keepalive = tokio::time::interval(I2P_KEEPALIVE);
     // The first tick fires immediately; skip it so we do not emit a keepalive
@@ -773,20 +772,25 @@ async fn i2p_stream_task(
                 }
             }
 
-            msg = outgoing_rx.recv() => {
+            msg = outgoing_rx.recv(), if !out.is_under_way() => {
                 match msg {
                     Some(pkt) => {
-                        frame(&pkt.data, &mut frame_buf);
-                        if let Err(e) = writer.write_all(&frame_buf).await {
-                            tracing::debug!("I2P interface {} write error: {}", name, e);
-                            return outgoing_rx;
-                        }
-                        counters.tx_bytes.fetch_add(frame_buf.len() as u64, Ordering::Relaxed);
+                        let len = out.begin(&pkt.data);
+                        counters.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
                     }
                     None => {
                         tracing::debug!("I2P interface {} outgoing channel closed", name);
                         return outgoing_rx;
                     }
+                }
+            }
+
+            // Beside the watchdog: once a dead tunnel's socket is full, no
+            // write ends, and only the watchdog gets out of that.
+            result = out.go_on(&mut writer), if out.is_under_way() => {
+                if let Err(e) = result {
+                    tracing::debug!("I2P interface {} write error: {}", name, e);
+                    return outgoing_rx;
                 }
             }
 
@@ -826,10 +830,10 @@ async fn i2p_stream_task(
 
             _ = keepalive.tick() => {
                 // Empty HDLC frame: two FLAG bytes. The peer's deframer treats
-                // it as a no-op, and it feeds the peer's own read watchdog.
-                if let Err(e) = writer.write_all(&[leviculum_core::framing::hdlc::FLAG, leviculum_core::framing::hdlc::FLAG]).await {
-                    tracing::debug!("I2P interface {} keepalive write error: {}", name, e);
-                    return outgoing_rx;
+                // it as a no-op, and it feeds the peer's own read watchdog. So
+                // does a frame that is on its way.
+                if !out.is_under_way() {
+                    out.begin(&[]);
                 }
             }
         }

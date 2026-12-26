@@ -160,4 +160,66 @@ mod tests {
             "payload must survive the HDLC round-trip"
         );
     }
+
+    /// The access code comes on top of the packet the MTU counts: a frame of
+    /// the MTU and the longest code comes in, and one byte more does not.
+    #[tokio::test]
+    async fn a_full_packet_with_an_access_code_comes_in() {
+        let (iface_side, mut peer) = tokio::io::duplex(8192);
+        let mut handle = spawn_byte_channel_interface(
+            ByteChannelConfig {
+                id: InterfaceId(0),
+                name: "bc-test".into(),
+                buffer_size: BYTE_CHANNEL_DEFAULT_BUFFER_SIZE,
+                shutdown: None,
+            },
+            iface_side,
+        );
+
+        let longest =
+            BYTE_CHANNEL_HW_MTU as usize + leviculum_core::constants::ED25519_SIGNATURE_SIZE;
+        let mut framed = Vec::new();
+        for len in [longest + 1, longest] {
+            leviculum_core::framing::hdlc::frame(&vec![0x42u8; len], &mut framed);
+            peer.write_all(&framed).await.expect("the interface reads");
+        }
+
+        let got = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv())
+            .await
+            .expect("incoming packet within timeout")
+            .expect("channel open");
+        assert_eq!(got.data.len(), longest, "the longer frame is dropped");
+    }
+
+    /// Two ends that send at once, more than the stream between them holds.
+    #[tokio::test]
+    async fn both_ends_sending_at_once_do_not_wait_for_each_other() {
+        const PACKETS: usize = 100;
+        let (one, other) = tokio::io::duplex(1000);
+        let mut ends = [one, other].map(|stream| {
+            spawn_byte_channel_interface(
+                ByteChannelConfig {
+                    id: InterfaceId(0),
+                    name: "both".into(),
+                    buffer_size: PACKETS,
+                    shutdown: None,
+                },
+                stream,
+            )
+        });
+        for end in &mut ends {
+            for n in 0..PACKETS {
+                end.try_send(&[n as u8; 900]).expect("room for all of them");
+            }
+        }
+        for end in &mut ends {
+            for n in 0..PACKETS {
+                let got = tokio::time::timeout(Duration::from_secs(20), end.incoming.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("both ends wait for each other at packet {n}"))
+                    .expect("the stream stands");
+                assert_eq!(got.data, [n as u8; 900]);
+            }
+        }
+    }
 }

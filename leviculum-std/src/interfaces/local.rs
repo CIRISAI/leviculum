@@ -15,11 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use leviculum_core::constants::{HEADER_MINSIZE, MTU};
-use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
+use leviculum_core::framing::hdlc::{DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
+use super::frame_out::FrameOut;
 use super::inventory::{self as inventory_names, InterfaceIdentity, ListenerRow, SharedInventory};
 use super::{IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket};
 use crate::sync_ext::MutexRecover;
@@ -169,9 +170,6 @@ const LOCAL_HW_MTU: u32 = 262_144;
 /// Bitrate a shared-instance interface reports: 1 Gbps, as the reference sets
 /// on both the server and every accepted client (LocalInterface.py:431).
 pub(crate) const LOCAL_BITRATE: i64 = 1_000_000_000;
-
-/// Frame buffer multiplier (accounts for HDLC escaping overhead)
-const FRAME_BUFFER_MULTIPLIER: usize = 2;
 
 /// Read buffer multiplier (handles multiple packets per read)
 const READ_BUFFER_MULTIPLIER: usize = 4;
@@ -759,7 +757,7 @@ async fn local_interface_task(
 
     let mut deframer = Deframer::with_max_frame(LOCAL_HW_MTU as usize);
     let mut read_buf = vec![0u8; MTU * READ_BUFFER_MULTIPLIER];
-    let mut frame_buf = Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER);
+    let mut out = FrameOut::default();
     // Frames dropped for being shorter than any packet, on this connection.
     let mut short_frames = 0u64;
 
@@ -807,27 +805,31 @@ async fn local_interface_task(
                 }
             }
 
-            // Write path: receive outgoing packets and write HDLC-framed to stream
-            msg = outgoing_rx.recv() => {
+            // Write path: the next packet, once the frame before it is out
+            msg = outgoing_rx.recv(), if !out.is_under_way() => {
                 counters.made_room();
                 match msg {
                     Some(pkt) => {
-                        frame(&pkt.data, &mut frame_buf);
+                        let len = out.begin(&pkt.data);
                         // Counted before the write: the moment the peer can
                         // observe any byte of this frame, the counter must
                         // already cover it (Codeberg #389, same ordering as
                         // TCP). On a write error the dying stream charges one
                         // frame whose tail never left — bounded by that frame.
-                        counters.tx_bytes.fetch_add(frame_buf.len() as u64, Ordering::Relaxed);
-                        if let Err(e) = writer.write_all(&frame_buf).await {
-                            tracing::debug!("Local interface {} write error: {}", name, e);
-                            break 'io;
-                        }
+                        counters.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
                     }
                     None => {
                         tracing::debug!("Local interface {} outgoing channel closed", name);
                         break 'io;
                     }
+                }
+            }
+
+            // Write path: what is left of that frame, beside the reads
+            result = out.go_on(&mut writer), if out.is_under_way() => {
+                if let Err(e) = result {
+                    tracing::debug!("Local interface {} write error: {}", name, e);
+                    break 'io;
                 }
             }
         }
@@ -859,6 +861,7 @@ mod tests {
         )
     }
     use super::*;
+    use leviculum_core::framing::hdlc::frame;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1721,5 +1724,41 @@ mod tests {
             "an accepted TCP client is named by its peer port: {client_short:?}"
         );
         assert_eq!(client_name, format!("LocalInterface[{client_short}]"));
+    }
+
+    /// Two ends that send at once, each a frame longer than the socket holds:
+    /// the write of either is through only when the other end reads, so an
+    /// end that reads nothing before its write is done parks both for good.
+    #[tokio::test]
+    async fn both_ends_sending_at_once_do_not_wait_for_each_other() {
+        const LEN: usize = 100_000;
+        let (one, other) = tokio::net::UnixStream::pair().unwrap();
+        let mut ends = [one, other].map(|stream| {
+            // The kernel clamps this to its floor, far below the frame.
+            socket2::SockRef::from(&stream)
+                .set_send_buffer_size(4096)
+                .unwrap();
+            let stream = IpcStream::Unix(stream);
+            spawn_local_interface_from_stream(InterfaceId(0), "both".to_string(), stream, 4)
+        });
+
+        for end in &ends {
+            end.outgoing
+                .send(OutgoingPacket {
+                    ph: None,
+                    data: vec![0x42u8; LEN].into(),
+                    high_priority: false,
+                    peer: None,
+                })
+                .await
+                .unwrap();
+        }
+        for end in &mut ends {
+            let got = tokio::time::timeout(Duration::from_secs(20), end.incoming.recv())
+                .await
+                .expect("both ends wait for each other")
+                .expect("the connection stands");
+            assert_eq!(got.data.len(), LEN);
+        }
     }
 }

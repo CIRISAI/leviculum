@@ -249,7 +249,7 @@ where
     // An AX.25 frame carries the 16-byte UI header on top of the packet, so the
     // KISS payload budget grows by the header size (Python bounds its RX buffer
     // at `HW_MTU + AX25.HEADER_SIZE`).
-    let max_frame = KISS_HW_MTU as usize
+    let max_frame = super::max_frame(KISS_HW_MTU)
         + ax25
             .map(|_| leviculum_core::framing::ax25::HEADER_SIZE)
             .unwrap_or(0);

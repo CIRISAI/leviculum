@@ -117,9 +117,9 @@ pub const CAPABILITY_QUERY_ATTEMPTS: u8 = 2;
 /// have been in any bring-up wait.
 const HEARD_CAP: usize = 16 * 1024;
 
-/// The largest frame the detection deframes: the serial interface's
-/// `SERIAL_HW_MTU` (Python `SerialInterface.HW_MTU`).
-const DETECT_MAX_FRAME: usize = 564;
+/// The largest frame the detection deframes: what the serial interface takes
+/// at its `SERIAL_HW_MTU` (Python `SerialInterface.HW_MTU`).
+const DETECT_MAX_FRAME: usize = super::max_frame(564);
 
 /// What the board said about its UART when asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

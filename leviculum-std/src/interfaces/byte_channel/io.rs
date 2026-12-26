@@ -3,16 +3,13 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use leviculum_core::constants::MTU;
-use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use leviculum_core::framing::hdlc::{DeframeResult, Deframer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
-use super::super::{IncomingPacket, InterfaceCounters, OutgoingPacket};
+use super::super::frame_out::FrameOut;
+use super::super::{max_frame, IncomingPacket, InterfaceCounters, OutgoingPacket};
 use super::BYTE_CHANNEL_HW_MTU;
-
-/// Frame buffer multiplier (accounts for HDLC escaping overhead).
-const FRAME_BUFFER_MULTIPLIER: usize = 2;
 
 /// Read buffer size for pulling bytes off the caller's stream.
 const READ_BUF_SIZE: usize = 1024;
@@ -30,9 +27,9 @@ async fn wait_shutdown(shutdown: &mut Option<oneshot::Receiver<()>>) {
 /// Read path:  stream → HDLC deframe → incoming channel
 /// Write path: outgoing channel → HDLC frame → stream → flush
 ///
-/// Enforces `HW_MTU` by handing it to the deframer, which discards a frame
-/// growing past the limit — bounding memory on a misbehaving peer (matching
-/// the pipe interface).
+/// Enforces `HW_MTU` by handing it, with room for an access code, to the
+/// deframer, which discards a frame growing past the limit — bounding memory on
+/// a misbehaving peer (matching the pipe interface).
 pub(super) async fn run<R, W>(
     name: String,
     mut read: R,
@@ -45,9 +42,9 @@ pub(super) async fn run<R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut deframer = Deframer::with_max_frame(BYTE_CHANNEL_HW_MTU as usize);
+    let mut deframer = Deframer::with_max_frame(max_frame(BYTE_CHANNEL_HW_MTU));
     let mut read_buf = vec![0u8; READ_BUF_SIZE];
-    let mut frame_buf = Vec::with_capacity(MTU * FRAME_BUFFER_MULTIPLIER);
+    let mut out = FrameOut::default();
 
     loop {
         tokio::select! {
@@ -86,24 +83,23 @@ pub(super) async fn run<R, W>(
                 }
             }
 
-            msg = outgoing_rx.recv() => {
+            msg = outgoing_rx.recv(), if !out.is_under_way() => {
                 match msg {
                     Some(pkt) => {
-                        frame(&pkt.data, &mut frame_buf);
-                        if let Err(e) = write.write_all(&frame_buf).await {
-                            tracing::debug!("Byte-channel interface {}: write error: {}", name, e);
-                            return;
-                        }
-                        if let Err(e) = write.flush().await {
-                            tracing::debug!("Byte-channel interface {}: flush error: {}", name, e);
-                            return;
-                        }
-                        counters.tx_bytes.fetch_add(frame_buf.len() as u64, Ordering::Relaxed);
+                        let len = out.begin(&pkt.data);
+                        counters.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
                     }
                     None => {
                         tracing::debug!("Byte-channel interface {}: outgoing channel closed", name);
                         return;
                     }
+                }
+            }
+
+            result = out.go_on(&mut write), if out.is_under_way() => {
+                if let Err(e) = result {
+                    tracing::debug!("Byte-channel interface {}: write error: {}", name, e);
+                    return;
                 }
             }
         }

@@ -428,6 +428,57 @@ async fn read_watchdog_tears_down_a_silent_stream() {
     .expect("the stream task must return on the read watchdog, not run forever");
 }
 
+/// The same with a bridge that no longer takes anything either, as one does
+/// when its dead tunnel has all it can hold. The write that waits for it must
+/// not keep the watchdog from running.
+#[tokio::test]
+async fn read_watchdog_tears_down_a_stream_that_takes_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    // The bridge's side stands open and is never read.
+    let _bridge = listener.accept().await.unwrap();
+    socket2::SockRef::from(&stream)
+        .set_send_buffer_size(4096)
+        .unwrap();
+
+    let (incoming_tx, _incoming_rx) = mpsc::channel(8);
+    let (outgoing_tx, outgoing_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        loop {
+            let packet = OutgoingPacket {
+                ph: None,
+                data: vec![0x42; 1000].into(),
+                high_priority: false,
+                peer: None,
+            };
+            if outgoing_tx.send(packet).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let timeouts = I2pTimeouts {
+        read_idle: Duration::from_secs(1),
+        stale_after: Duration::from_secs(1),
+        ..I2pTimeouts::default()
+    };
+    let task = i2p_stream_task(
+        "full".to_string(),
+        stream,
+        incoming_tx,
+        outgoing_rx,
+        Arc::new(InterfaceCounters::new()),
+        timeouts,
+        Arc::new(I2pTunnelState::default()),
+    );
+    let unsent = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the stream task must return on the read watchdog, not wait for its write");
+    // It had more to send than the bridge took, or this shows nothing.
+    assert_eq!(unsent.len(), 8);
+}
+
 /// A SAM bridge that completes the whole handshake and then delivers nothing on
 /// the stream: the tunnel behind the loopback socket is dead, the socket is not.
 /// Counts `STREAM CONNECT` commands, i.e. tunnel builds.
