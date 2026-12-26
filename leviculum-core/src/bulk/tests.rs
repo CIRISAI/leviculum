@@ -26,6 +26,10 @@ enum Meddle {
     /// The reader wants no more of it, or does not look at it for a while.
     Stop(usize, usize),
     Ignore(usize, usize),
+    /// The writer gives it another priority and group, or so many
+    /// microseconds to arrive.
+    Shift(usize, usize, u8, Option<u64>),
+    Hurry(usize, usize, u64),
     /// The path moves, and packets have another size from now on.
     Move(usize),
     /// Nothing gets through any more, or again.
@@ -56,6 +60,9 @@ fn meddle() -> impl Strategy<Value = Meddle> {
         (0usize..2, 0usize..12).prop_map(|(h, j)| Meddle::Reset(h, j)),
         (0usize..2, 0usize..12).prop_map(|(h, j)| Meddle::Stop(h, j)),
         (0usize..2, 0usize..12).prop_map(|(h, j)| Meddle::Ignore(h, j)),
+        (0usize..2, 0usize..12, 0u8..5, proptest::option::of(0u64..3))
+            .prop_map(|(h, j, priority, group)| Meddle::Shift(h, j, priority, group)),
+        (0usize..2, 0usize..12, 0u64..1_000_000).prop_map(|(h, j, us)| Meddle::Hurry(h, j, us)),
         prop_oneof![350usize..500, 500usize..8900].prop_map(Meddle::Move),
         any::<bool>().prop_map(Meddle::Silence),
     ]
@@ -82,7 +89,13 @@ proptest! {
     fn every_byte_arrives_once_whatever_the_path_does(
         ways in (way(), way()),
         jobs in proptest::collection::vec(
-            (0usize..2, 0u64..3_000_000, prop_oneof![0u64..3000, 0u64..400_000], 0u8..4),
+            (
+                0usize..2,
+                0u64..3_000_000,
+                prop_oneof![0u64..3000, 0u64..400_000],
+                0u8..4,
+                proptest::option::of(0u64..3),
+            ),
             1..24,
         ),
         meddles in proptest::collection::vec((0u64..4_000_000, meddle()), 0..8),
@@ -105,8 +118,9 @@ proptest! {
             h.ahead_us = ahead;
             h.clock_rate = rate;
         }
-        for (host, at, bytes, priority) in &jobs {
-            w.send(*host, *at, *bytes, *priority);
+        for (host, at, bytes, priority, group) in &jobs {
+            let job = w.send(*host, *at, *bytes, *priority);
+            w.hosts[*host].jobs[job].group = *group;
         }
         let mut meddles = meddles;
         meddles.sort_by_key(|(at, _)| *at);
@@ -129,6 +143,23 @@ proptest! {
                     if let Some(id) = id {
                         w.hosts[host].session.stop(id, 9);
                         w.hosts[host].got.get_mut(&id).unwrap().stopped = true;
+                        given_up.push(id);
+                        w.wake(host, 0);
+                    }
+                }
+                Meddle::Shift(host, job, priority, group) => {
+                    let id = w.hosts[host].jobs.get(job).and_then(|j| j.id);
+                    if let Some(id) = id {
+                        w.hosts[host].session.set_priority(id, priority);
+                        w.hosts[host].session.set_group(id, group);
+                        w.wake(host, 0);
+                    }
+                }
+                Meddle::Hurry(host, job, us) => {
+                    let id = w.hosts[host].jobs.get(job).and_then(|j| j.id);
+                    if let Some(id) = id {
+                        let at = w.hosts[host].ahead_us + w.now_us() + us;
+                        w.hosts[host].session.set_deadline(id, Some(at));
                         given_up.push(id);
                         w.wake(host, 0);
                     }
@@ -170,7 +201,7 @@ proptest! {
                 if given_up.contains(&id) {
                     // Whoever gave it up, both ends know how it ended.
                     let got = got.cloned().unwrap_or_default();
-                    let reset = job.reset || job.stopped.is_some();
+                    let reset = job.reset || job.stopped.is_some() || job.late_us.is_some();
                     prop_assert!(job.delivered_us.is_some() || reset, "job {}: {:?}", n, job);
                     prop_assert!(
                         got.ended_us.is_some() || got.reset.is_some() || got.stopped,
@@ -585,6 +616,43 @@ fn a_reader_that_stops_holds_up_only_its_own_stream() {
     assert_eq!(w.hosts[1].read, 16_000_000);
 }
 
+/// Bytes that the host holds on to, such as the names of streams nobody has
+/// taken yet, count against what the peer may send until it lets them go.
+#[test]
+fn bytes_kept_leave_the_peer_no_room() {
+    let config = Config {
+        first_window: 100_000,
+        window: 100_000,
+        ..Config::default()
+    };
+    let mut w = World::new(both(Way::new(100.0, 5.0, 100.0)), 1, config, 3);
+    w.hosts[1].unread.push(0);
+    w.send(0, 0, 400_000, 1);
+    let keep = |w: &mut World| {
+        let mut bytes = 0;
+        for _ in 0..5 {
+            while let Read::Chunk(chunk) = w.hosts[1].session.read_keep(0) {
+                bytes += chunk.len() as u64;
+            }
+            w.wake(1, 0);
+            w.run_until_us(w.now_us() + SEC);
+        }
+        bytes
+    };
+    w.run_until_us(SEC);
+    let kept = keep(&mut w);
+    // All that both windows allow, a packet more or less.
+    assert!((148_000..=150_000).contains(&kept), "{kept}");
+    assert!(w.hosts[1].session.held() as u64 >= kept);
+    assert!(w.hosts[1].session.starved([0]).is_some());
+    w.hosts[1].session.release(kept);
+    assert_eq!(w.hosts[1].session.held(), 0);
+    let more = keep(&mut w);
+    assert!((148_000..=151_000).contains(&more), "{more}");
+    w.hosts[1].session.release(more);
+    assert_eq!(kept + more + keep(&mut w), 400_000);
+}
+
 /// Whoever gives a stream up, the reader's memory and the session's credit
 /// come back: many of them leave as much room as there was.
 #[test]
@@ -661,6 +729,25 @@ fn a_quiet_spell_does_not_slow_what_follows() {
     let took = w.now_us() - start - 4 * SEC;
     // Half a second at the path's rate.
     assert!(took < 700_000, "{took} us");
+}
+
+/// Pictures with sound between them never fill the path, so the first packets
+/// after a pause say nothing about it. Taken for what it carries, they would
+/// slow every picture.
+#[test]
+fn small_things_between_do_not_slow_what_follows() {
+    for (mbit, rtt_ms) in [(1000.0, 4.0), (100.0, 20.0)] {
+        let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        for n in 0..500 {
+            w.send(0, 2 * SEC + n * 20_000, 160, 0);
+        }
+        let sent = pictures(&mut w, 0, 2 * SEC, 12 * SEC, 160_000);
+        w.run_until_us(13 * SEC);
+        let best = 160_000.0 / way.rate * 1e3 + rtt_ms / 2.0;
+        let took = waits(&w, 0, &sent);
+        assert!(took.0 < 1.1 * best, "{mbit} Mbit/s: {took:?}, not {best}");
+    }
 }
 
 /// More streams than the peer takes at a time: the rest wait their turn,
@@ -794,6 +881,63 @@ fn a_file_makes_room_for_a_call_with_many_viewers() {
             let took = waits(&w, 2 * v, sent);
             assert!(took.0 < 50.0, "viewer {v}, file {file}: {took:?} ms");
             assert!(took.1 < 150.0, "viewer {v}, file {file}: {took:?} ms");
+        }
+    }
+}
+
+/// Have every session send packets of `packet` bytes.
+fn cut_packets(w: &mut World, packet: usize) {
+    for (n, host) in w.hosts.iter_mut().enumerate() {
+        host.packet = packet;
+        host.session = Session::new(n % 2 == 0, Config::default(), packet, n as u64 + 1);
+    }
+}
+
+/// What the file of a node gets of what a call on another of its links leaves,
+/// between two times. Everything waits at the node's own uplink.
+fn left_for_a_file(w: &mut World, from: u64, to: u64, call: f64) -> f64 {
+    w.run_until_us(from);
+    let before = w.hosts[3].read;
+    w.run_until_us(to);
+    let took = (w.hosts[3].read - before) as f64 / ((to - from) as f64 / 1e6);
+    took / (w.ways[0].rate * (1.0 - call))
+}
+
+/// A call takes all there is for a while, and then less. The file, which had
+/// nothing but a packet now and then, is back soon.
+#[test]
+fn a_file_is_back_soon_when_a_call_takes_less() {
+    for (mbit, rtt_ms) in [(20.0, 1.0), (20.0, 20.0), (100.0, 20.0), (100.0, 60.0)] {
+        for packet in [PACKET, 16_000] {
+            let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+            let mut w = World::new(both(way), 2, Config::default(), 3);
+            w.node = vec![0, 1, 0, 2];
+            w.quiet_first = true;
+            cut_packets(&mut w, packet);
+            w.send(2, 0, FILE, 3);
+            pictures(&mut w, 0, 2 * SEC, 5 * SEC, (way.rate * 1.1 / 30.0) as u64);
+            pictures(&mut w, 0, 5 * SEC, 12 * SEC, (way.rate * 0.4 / 30.0) as u64);
+            let share = left_for_a_file(&mut w, 7 * SEC, 9 * SEC, 0.4);
+            let name = std::format!("{mbit} Mbit/s, {rtt_ms} ms, packets of {packet}");
+            assert!(share > 0.7, "{name}: {share} of what is left");
+        }
+    }
+}
+
+/// What only acknowledges goes ahead of the data that waits at the node's
+/// uplink. The data it overtakes is not lost.
+#[test]
+fn what_its_own_answers_overtake_is_not_lost() {
+    for packet in [PACKET, 16_000] {
+        let mut w = World::new(both(Way::new(20.0, 5.0, 500.0)), 1, Config::default(), 3);
+        w.quiet_first = true;
+        cut_packets(&mut w, packet);
+        w.send(0, 0, 5_000_000, 2);
+        w.send(1, 0, 5_000_000, 2);
+        assert!(w.run(20 * SEC, |w| w.hosts.iter().all(|h| h.all_delivered())));
+        for host in &w.hosts {
+            let stats = host.session.stats();
+            assert_eq!(stats.lost_bytes, 0, "packets of {packet}: {stats:?}");
         }
     }
 }
@@ -956,6 +1100,142 @@ fn an_older_peer_is_told_only_what_it_knows() {
         assert_eq!(news > 0, version > 1, "version {version}: {news}");
         assert_eq!(s.failure(), None);
     }
+}
+
+/// The pictures of a camera that all wait for the path go one after another
+/// if they are a group, and each is through as early as can be. Taking turns,
+/// all would be late. A stream beside them gets its half either way.
+#[test]
+fn of_a_group_the_oldest_goes_first() {
+    // 125 ms for each picture.
+    let way = Way::new(20.0, 10.0, 100.0);
+    for group in [None, Some(7)] {
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        w.send(0, 0, 1_500_000, 2);
+        w.run_until_us(SEC);
+        let sent: Vec<_> = (0..4)
+            .map(|n| w.send(0, SEC + n * 1000, 312_500, 1))
+            .collect();
+        for n in &sent {
+            w.hosts[0].jobs[*n].group = group;
+        }
+        let beside = w.send(0, SEC, 1_250_000, 1);
+        assert!(w.run(4 * SEC, |w| w.hosts[0].all_delivered()));
+        let took = |n: usize| (w.hosts[0].jobs[n].delivered_us.unwrap() - SEC) as f64 / 1e3;
+        let took_all: Vec<f64> = sent.iter().map(|n| took(*n)).collect();
+        // Behind one another they get every other packet, side by side each
+        // every fifth.
+        for (n, took) in took_all.iter().enumerate() {
+            let expected = match group {
+                Some(_) => 250.0 * (n + 1) as f64,
+                None => 625.0,
+            };
+            let off = took - expected;
+            assert!((-20.0..150.0).contains(&off), "{group:?}: {took_all:?}");
+        }
+        assert!(took(beside) < 1200.0, "{group:?}: {}", took(beside));
+    }
+}
+
+/// A stream can be given another priority on its way: who speaks is seen
+/// first, whoever was before.
+#[test]
+fn a_stream_can_change_its_priority() {
+    let way = Way::new(50.0, 10.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, FILE, 1);
+    w.send(0, 0, FILE, 2);
+    let got = |w: &World| [0u64, 2].map(|id| w.hosts[1].got.get(&id).map_or(0, |g| g.bytes));
+    w.run_until_us(2 * SEC);
+    let before = got(&w);
+    assert!(before[0] > 20 * before[1], "{before:?}");
+    w.hosts[0].session.set_priority(2, 0);
+    w.wake(0, 0);
+    w.run_until_us(2 * SEC + 100_000);
+    let before = got(&w);
+    w.run_until_us(3 * SEC);
+    let after = got(&w);
+    let share = |i: usize| (after[i] - before[i]) as f64 / 0.9 / way.rate;
+    assert!(share(1) > 0.9, "{} and {}", share(0), share(1));
+}
+
+/// A stream that has not arrived in time takes no more of the path, and both
+/// ends know.
+#[test]
+fn a_late_stream_is_given_up() {
+    let way = Way::new(20.0, 20.0, 200.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 500_000, 1);
+    assert!(w.run(2 * SEC, |w| w.hosts[0].all_delivered()));
+    // Takes 220 ms.
+    let picture = |w: &mut World, at, within| {
+        let job = w.send(0, at, 500_000, 1);
+        w.hosts[0].jobs[job].within_us = Some(within);
+        job
+    };
+    let start = w.now_us() + 1000;
+    let late = picture(&mut w, start, 100_000);
+    let next = picture(&mut w, start + 100_000, 300_000);
+    w.run_until_us(start + SEC);
+    let job = &w.hosts[0].jobs[late];
+    let given_up = job.late_us.unwrap() - start;
+    assert!((100_000..102_000).contains(&given_up), "{given_up}");
+    assert_eq!(w.hosts[1].got[&job.id.unwrap()].reset, Some(LATE));
+    // What was under way of the first is all that the second had to wait for.
+    let job = &w.hosts[0].jobs[next];
+    let took = job.delivered_us.unwrap() - start - 100_000;
+    assert!(took < 280_000, "{took} us");
+    assert_eq!(job.late_us, None);
+    // The writer had said all, and nothing was lost: it may arrive after its
+    // time. If something was lost, it is not sent again.
+    for lost in [false, true] {
+        let start = w.now_us() + 1000;
+        let last = w.send(0, start, 20_000, 1);
+        w.hosts[0].jobs[last].within_us = Some(25_000);
+        w.run_until_us(start + 2_000);
+        let sent = w.hosts[0].session.stats().sent_bytes;
+        w.ways[0].lost = f64::from(u8::from(lost));
+        w.run_until_us(start + 12_000);
+        w.ways[0].lost = 0.0;
+        w.run_until_us(start + SEC);
+        let job = &w.hosts[0].jobs[last];
+        assert_eq!(job.late_us.is_some(), lost);
+        assert_eq!(job.delivered_us.is_some(), !lost);
+        let again = w.hosts[0].session.stats().sent_bytes - sent;
+        assert!(again < 20_000, "{again} bytes after the first");
+    }
+    assert!(w.quiet());
+}
+
+/// A host with nothing else to wait for has to come back by then.
+#[test]
+fn a_deadline_wakes_the_host() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let id = a.open(0).unwrap();
+    a.set_deadline(id, Some(40_000));
+    let mut buf = [0u8; PACKET];
+    while a.poll(0, &mut buf).is_some() {}
+    assert_eq!(a.next_timeout(), Some(40_000));
+    a.on_timeout(40_000);
+    assert_eq!(a.next_event(), Some(Event::Late(id)));
+}
+
+/// What came in time leaves nothing to wake up for.
+#[test]
+fn a_deadline_goes_with_its_stream() {
+    let mut w = World::new(both(Way::new(50.0, 5.0, 100.0)), 1, Config::default(), 3);
+    let on_time = w.send(0, 0, 10_000, 1);
+    let given_up = w.send(0, 0, FILE, 1);
+    for job in &mut w.hosts[0].jobs {
+        job.within_us = Some(60 * SEC);
+    }
+    w.run_until_us(SEC);
+    assert!(w.hosts[0].jobs[on_time].delivered_us.is_some());
+    let id = w.hosts[0].jobs[given_up].id.unwrap();
+    w.hosts[0].session.reset(id, 7);
+    w.wake(0, 0);
+    w.run_until_us(2 * SEC);
+    assert!(w.quiet(), "{:?}", w.hosts[0].session.next_timeout());
 }
 
 // The rules.
@@ -1351,7 +1631,7 @@ fn read_one_at_a_time(relieves: bool) -> (usize, usize) {
                     }
                 }
                 Read::Pending => {
-                    if let Some(bytes) = b.starved(id).filter(|_| relieves) {
+                    if let Some(bytes) = b.starved([id]).filter(|_| relieves) {
                         assert_eq!(bytes, window);
                         b.relieve(bytes);
                     }

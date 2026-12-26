@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use leviculum_core::bulk::{Config, Session};
-use leviculum_core::node::{bulk_link_of, BulkLane, BulkRoute, BULK_HEADER_LEN};
+use leviculum_core::bulk::{Company, Config, Session, Traffic};
+use leviculum_core::node::{bulk_link_of, is_link_datagram};
+use leviculum_core::node::{BulkLane, BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::traits::InterfaceKind;
 use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
@@ -15,7 +16,7 @@ use tokio::sync::mpsc;
 
 use super::lane::{Inbound, Lane};
 use super::stream::{BulkIncoming, BulkReader, BulkWriter};
-use super::{task, BulkError, BulkStats};
+use super::{task, BulkError, BulkOptions, BulkStats};
 use crate::driver::{ActionTx, StdNodeCore};
 use crate::egress::{exempt, EgressScheduler};
 use crate::interfaces::IncomingPacket;
@@ -32,11 +33,19 @@ const ANSWER_MAX: Duration = Duration::from_secs(30);
 const ANSWER_ROUND_TRIPS: u32 = 8;
 /// Threads the sessions run on, at most.
 const THREADS_MAX: usize = 4;
+/// Who the node's calls are among its sessions, and for how long after its
+/// last datagram there is a call.
+const CALLS: u64 = 0;
+const CALL_LASTS: Duration = Duration::from_secs(1);
+/// What a call's datagrams count as. The peer does not say which of them are
+/// audio.
+const AUDIO: usize = 0;
+const VIDEO: usize = 1;
 
 /// Every link's session, and what they share. One per node.
 ///
-/// Locks are taken in this order: the core, `lanes`, `run`; a lane's own last
-/// and alone.
+/// Locks are taken in this order: the core, `lanes`, `run`, a lane's own,
+/// `company`.
 pub(crate) struct Hub {
     pub(super) core: Arc<Mutex<StdNodeCore>>,
     pub(super) egress: Arc<EgressScheduler>,
@@ -46,6 +55,14 @@ pub(crate) struct Hub {
     /// Where incoming streams go; `None` while the application takes none.
     acceptor: Mutex<Option<mpsc::UnboundedSender<BulkReader>>>,
     memory: Arc<Memory>,
+    /// What the sessions have to know of each other, by a clock that counts
+    /// from `born`.
+    company: Mutex<Company>,
+    born: Instant,
+    /// The number of the next lane.
+    next: AtomicU64,
+    /// When a call's datagram last came in; 0 for never.
+    called_at: AtomicU64,
 }
 
 /// What there is only while the node runs.
@@ -113,6 +130,24 @@ impl Drop for Share {
     }
 }
 
+impl Memory {
+    fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Memory {
+            limit: AtomicU64::new(limit),
+            promised: AtomicU64::new(0),
+        })
+    }
+
+    /// A share of nothing yet.
+    fn share(self: &Arc<Self>) -> Share {
+        Share {
+            memory: Arc::clone(self),
+            bytes: 0,
+            over: false,
+        }
+    }
+}
+
 impl Hub {
     pub(crate) fn new(core: Arc<Mutex<StdNodeCore>>, egress: Arc<EgressScheduler>) -> Arc<Self> {
         Arc::new(Hub {
@@ -121,11 +156,16 @@ impl Hub {
             lanes: Mutex::default(),
             run: Mutex::default(),
             acceptor: Mutex::default(),
-            memory: Arc::new(Memory {
-                limit: AtomicU64::new(MEMORY),
-                promised: AtomicU64::new(0),
-            }),
+            memory: Memory::new(MEMORY),
+            company: Mutex::default(),
+            born: Instant::now(),
+            next: AtomicU64::new(CALLS + 1),
+            called_at: AtomicU64::new(0),
         })
+    }
+
+    fn now_us(&self) -> u64 {
+        self.born.elapsed().as_micros() as u64 + 1
     }
 
     // The node's life.
@@ -188,6 +228,29 @@ impl Hub {
         }
     }
 
+    // What shares the way.
+
+    /// Lane `who` has `own` under way. Returns what all else has that this
+    /// node sends or gets.
+    pub(super) fn meet(&self, who: u64, own: Traffic) -> Traffic {
+        let now = self.now_us();
+        let mut calls = Traffic::default();
+        let [audio, video] = self.egress.media_within(CALL_LASTS);
+        if audio {
+            calls.sends.add(AUDIO, false);
+        }
+        if video {
+            calls.sends.add(VIDEO, false);
+        }
+        let called_at = self.called_at.load(Ordering::Relaxed);
+        if called_at > 0 && now < called_at + CALL_LASTS.as_micros() as u64 {
+            calls.gets.add(VIDEO, false);
+        }
+        let mut company = self.company.lock_recover();
+        company.meet(CALLS, calls, now);
+        company.meet(who, own, now)
+    }
+
     // Links.
 
     /// Open a stream on a link once the peer takes one.
@@ -195,9 +258,12 @@ impl Hub {
         self: &Arc<Self>,
         link_id: &LinkId,
         meta: &[u8],
-        priority: u8,
+        options: BulkOptions,
     ) -> Result<BulkWriter, BulkError> {
-        BulkWriter::open(self.lane(link_id)?, priority, meta).await
+        let by = options
+            .within
+            .and_then(|time| Instant::now().checked_add(time));
+        BulkWriter::open(self.lane(link_id)?, meta, options, by).await
     }
 
     /// The session of an established link, begun if there is none.
@@ -234,11 +300,7 @@ impl Hub {
         let answer = Duration::from_micros(config.first_rtt_us) * ANSWER_ROUND_TRIPS;
         let dice = rand_core::OsRng.next_u64();
         let mut session = Session::new(link.is_initiator, config, route.mdu, dice);
-        let mut share = Share {
-            memory: Arc::clone(&self.memory),
-            bytes: 0,
-            over: false,
-        };
+        let mut share = self.memory.share();
         if !share.grow(session.promised()) {
             // A little beyond the limit: a link without a window would not
             // work at all.
@@ -247,7 +309,8 @@ impl Hub {
             share.insist(session.promised());
         }
         let answer = answer.clamp(ANSWER_MIN, ANSWER_MAX);
-        let lane = Arc::new(Lane::new(link, route, session, share, answer));
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let lane = Arc::new(Lane::new(number, link, route, session, share, answer));
         lanes.insert(lane.wire_id, Arc::clone(&lane));
         drop(lanes);
         self.spawn(&lane);
@@ -370,6 +433,10 @@ impl Sorter<'_> {
         packet: IncomingPacket,
     ) -> Option<IncomingPacket> {
         let Some(link) = bulk_link_of(&packet.data) else {
+            if is_link_datagram(&packet.data) {
+                let now = self.hub.now_us();
+                self.hub.called_at.store(now, Ordering::Relaxed);
+            }
             return Some(packet);
         };
         if self.last.as_ref().is_none_or(|lane| lane.wire_id != link) {
@@ -400,5 +467,84 @@ impl Sorter<'_> {
 impl Drop for Sorter<'_> {
     fn drop(&mut self) {
         self.wake();
+    }
+}
+
+#[cfg(test)]
+impl Share {
+    /// One of a node with nothing else to promise for.
+    pub(super) fn alone() -> Self {
+        Memory::new(MEMORY).share()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use leviculum_core::node::NodeCoreBuilder;
+    use leviculum_core::packet::PacketContext;
+
+    use super::*;
+    use crate::egress::EgressClass;
+    use crate::storage::Storage;
+
+    /// A datagram of some link, as it is on the wire.
+    fn datagram() -> Vec<u8> {
+        let mut raw = vec![0x0c, 0];
+        raw.extend([9; 16]);
+        raw.push(PacketContext::Datagram.to_byte());
+        raw.extend([1; 64]);
+        raw
+    }
+
+    /// A call's datagrams have a session's streams make room, sent or
+    /// received, though no session knows of them.
+    #[test]
+    fn a_call_of_datagrams_is_company() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(&dir).unwrap();
+        let clock = crate::clock::SystemClock::new();
+        let core = NodeCoreBuilder::new().build(rand_core::OsRng, clock, storage);
+        let hub = Hub::new(Arc::new(Mutex::new(core)), EgressScheduler::new());
+        let alone = Traffic::default();
+        assert_eq!(hub.meet(1, alone), alone);
+
+        let mut sends = Traffic::default();
+        sends.sends.add(AUDIO, false);
+        hub.egress.note_media(EgressClass::Audio, Instant::now());
+        assert_eq!(hub.meet(1, alone), sends);
+
+        let packet = IncomingPacket {
+            data: datagram(),
+            peer: None,
+            radio: None,
+        };
+        let mut sorter = hub.sorter();
+        assert!(sorter.sort(InterfaceId(1), packet).is_some());
+        let mut both = sends;
+        both.gets.add(VIDEO, false);
+        assert_eq!(hub.meet(1, alone), both);
+    }
+
+    #[test]
+    fn shares_never_exceed_the_limit_and_come_back() {
+        let memory = Memory::new(100);
+        let promised = || memory.promised.load(Ordering::Relaxed);
+        let mut a = memory.share();
+        let mut b = memory.share();
+        assert!(a.grow(60) && !b.grow(41) && b.grow(40));
+        assert!(!a.grow(1) && !a.grow(u64::MAX));
+        // A link without any would not work: a little goes beyond.
+        b.insist(5);
+        assert_eq!(promised(), 105);
+        a.shrink(10);
+        assert!(!b.grow(6) && b.grow(5));
+        // No more than it has.
+        a.shrink(1000);
+        assert_eq!(promised(), 50);
+        b.give_back();
+        assert!(!b.grow(1), "it is over");
+        assert!(a.grow(100));
+        drop((a, b));
+        assert_eq!(promised(), 0);
     }
 }

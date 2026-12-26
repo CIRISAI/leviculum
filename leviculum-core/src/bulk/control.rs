@@ -52,6 +52,10 @@ const PROBE_LEAST: f64 = 0.05;
 /// full.
 const YIELD: f64 = 0.5;
 const YIELD_A_LITTLE: f64 = 0.7;
+/// And at the least a packet in a round trip, or in this long.
+const CUT_TRIP_MIN_US: f64 = 100_000.0;
+/// With so little left of its rate it starts over when there is room again.
+const CUT_FAR: f64 = 0.125;
 /// How long a round-trip minimum is believed before it is measured anew.
 const MIN_RTT_AGE_US: u64 = 10_000_000;
 /// The shortest step of a probe: below it a round is made of the hosts' own
@@ -144,6 +148,10 @@ pub(super) struct Acked {
     /// sent: how rounds are told apart.
     pub(super) delivered: u64,
     pub(super) delivered_before: u64,
+    /// Bytes no longer in flight when that packet was sent, delivered or not,
+    /// and how many there will be once all is that is in flight now.
+    pub(super) gone_before: u64,
+    pub(super) under_way: u64,
 }
 
 /// What one round trip brought together.
@@ -181,8 +189,10 @@ pub(super) struct Control {
     rates: [f64; 2],
     /// A lower rate an overloaded round forced, until the next probe.
     rate_cap: f64,
-    /// Once so many bytes are delivered, what is measured shows the rate since
-    /// it was last cut: before, it shows what was sent at the old one.
+    /// The highest rate it was cut from since it last started over.
+    cut_from: f64,
+    /// Once so many bytes are out of flight, what is measured shows the rate
+    /// since it was last cut: before, it shows what was sent at the old one.
     cut_shows_from: u64,
     /// Bytes in flight that a round overflowed at; probes grow it back.
     flight_cap: f64,
@@ -232,6 +242,7 @@ impl Control {
             mode_at: 0,
             rates: [0.0; 2],
             rate_cap: f64::INFINITY,
+            cut_from: 0.0,
             cut_shows_from: 0,
             flight_cap: f64::INFINITY,
             own_loss: 0.0,
@@ -276,17 +287,18 @@ impl Control {
     /// whoever keeps less gives way, without knowing where the path is narrow
     /// or who else is there.
     ///
-    /// `under_way`: the bytes delivered once all is that is in flight.
+    /// `under_way`: as in [`Acked`].
     pub(super) fn make_room(&mut self, room: Room, under_way: u64, now_us: u64) {
         let before = core::mem::replace(&mut self.room, room);
         self.queue_us = self.queue_for(room.here.max(room.elsewhere));
         if room.elsewhere == 0 && before.elsewhere > 0 && self.min_rtt_us.is_some() {
             // The path is ours again, and what it carries is not known.
             self.enter(Mode::Startup, now_us);
-        } else if room.elsewhere > 0 && before.elsewhere == 0 {
+        } else if room.elsewhere > 0 && before.elsewhere == 0 && self.mode != Mode::Startup {
             // Half of the path is free a round trip from now, before the
             // other has found out how much there is. What it leaves is soon
-            // found again.
+            // found again. In startup there is no rate to halve yet, and it
+            // ends as soon as anything queues.
             if let Some(rate) = self.rate() {
                 self.cut(rate * YIELD, under_way);
                 self.enter(Mode::Drain, now_us);
@@ -305,8 +317,14 @@ impl Control {
     }
 
     /// Take the path for one that carries `rate`, whatever was measured, or is
-    /// before `under_way` bytes are delivered.
+    /// before all that is under way is out of flight. Never for less than a
+    /// packet now and then: from nothing there is no way back.
     fn cut(&mut self, rate: f64, under_way: u64) {
+        let before = self.rate().unwrap_or(0.0);
+        let trip = (self.rest_us + self.queued_us).max(CUT_TRIP_MIN_US);
+        let least = self.packet as f64 * 1e6 / trip;
+        let rate = rate.max(least.min(before));
+        self.cut_from = self.cut_from.max(before);
         self.rates = [rate; 2];
         self.rate_cap = f64::INFINITY;
         self.best = rate;
@@ -325,6 +343,11 @@ impl Control {
 
     pub(super) fn min_rtt_us(&self) -> Option<u64> {
         self.min_rtt_us
+    }
+
+    /// The queue on the way there, as the last few answers show it.
+    pub(super) fn queue_now_us(&self) -> u64 {
+        self.queued_us as u64
     }
 
     #[cfg(test)]
@@ -379,10 +402,15 @@ impl Control {
         // beside a big one.
         let queue = rate * queue_us / 1e6 + self.crumb();
         let window = match self.mode {
-            Mode::Startup => self
-                .startup_window
-                .min(STARTUP_WINDOW * path + queue)
-                .max((FIRST_WINDOW_PACKETS * self.packet) as f64),
+            Mode::Startup => {
+                let first = match self.gives_way() {
+                    true => WINDOW_MIN_PACKETS,
+                    false => FIRST_WINDOW_PACKETS,
+                };
+                self.startup_window
+                    .min(STARTUP_WINDOW * path + queue)
+                    .max((first * self.packet) as f64)
+            }
             Mode::Empty => self.empty_window,
             Mode::Probe => (path + queue)
                 .max(self.probe_gain * path + self.crumb())
@@ -436,7 +464,7 @@ impl Control {
             self.on_trip(trip, now);
         }
         let round = &mut self.round;
-        let shows = ack.delivered_before >= self.cut_shows_from;
+        let shows = ack.gone_before >= self.cut_shows_from;
         if let Some((rate, held_back)) = ack.rate.filter(|_| shows) {
             round.rate = round.rate.max(rate);
             round.held_back |= held_back;
@@ -466,7 +494,7 @@ impl Control {
                 };
                 if left < 1.0 {
                     let rate = self.rate().unwrap_or(0.0);
-                    self.cut(rate * left, ack.delivered + ack.in_flight);
+                    self.cut(rate * left, ack.under_way);
                 }
             }
             self.end_round(&done, now);
@@ -534,6 +562,9 @@ impl Control {
                 self.startup_pace = STARTUP_GAIN * rate;
                 self.best = rate;
                 self.flat = 0;
+                self.cut_from = 0.0;
+                // What stood in the queue lately was somebody else's.
+                self.queued_us = 0.0;
             }
             Mode::Probe => {
                 // A cycle that measured nothing keeps what the last one did.
@@ -599,7 +630,14 @@ impl Control {
             if now >= self.best * growth {
                 self.best = now;
                 self.flat = 0;
-                let more = (2.0 * self.probe_gain - 1.0).min(PROBE_GAIN);
+                // One that gives way may have been cut far below what there
+                // is by now; it stops at the first sign of a queue.
+                let most = if self.gives_way() {
+                    PUSH_GAIN
+                } else {
+                    PROBE_GAIN
+                };
+                let more = (2.0 * self.probe_gain - 1.0).min(most);
                 self.probe_gain = self.probe_gain.max(more);
             } else {
                 self.flat += 1;
@@ -614,6 +652,16 @@ impl Control {
             if full || self.flat >= 3 {
                 self.enter(Mode::Drain, now);
             }
+            return;
+        }
+        if self.gives_way()
+            && !self.room.urgent
+            && queued <= self.queue_us
+            && self.rate().unwrap_or(0.0) < self.cut_from * CUT_FAR
+        {
+            // There is room again, and with a packet now and then it would
+            // take for ever to find out how much.
+            self.enter(Mode::Startup, now);
             return;
         }
         if self.mode == Mode::Hold && self.rounds_here > 1 {

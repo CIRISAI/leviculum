@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use leviculum_core::bulk::{Chunk, Event, Failure, Read, Session};
+use leviculum_core::bulk::{Chunk, Event, Failure, Read, Session, LATE, REFUSED};
 use leviculum_core::crypto::TokenCipher;
 use leviculum_core::node::{BulkLane, BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::transport::InterfaceId;
@@ -13,7 +13,7 @@ use leviculum_core::LinkId;
 use tokio::sync::Notify;
 
 use super::hub::Share;
-use super::{BulkError, BulkStats, BULK_META_MAX};
+use super::{BulkError, BulkOptions, BulkStats, BULK_META_MAX};
 use crate::sync_ext::MutexRecover;
 
 /// Sealed packets that may wait for the task, in bytes: 20 ms at 3 Gbit/s.
@@ -22,9 +22,6 @@ const INBOX_MAX: usize = 8 << 20;
 /// What one call of a reader takes at most, so that what is read ahead of
 /// the application stays small.
 const READ_MAX: usize = 256 * 1024;
-/// The code a stream is stopped with that nobody takes. Codes up to
-/// `u32::MAX` are the applications'.
-pub(super) const REFUSED: u64 = 1 << 32;
 /// How long a peer that did not answer is not asked again.
 const ASK_AGAIN_US: u64 = 60_000_000;
 
@@ -47,6 +44,8 @@ struct Inbox {
 }
 
 pub(super) struct Lane {
+    /// Which of the node's it is, of all there ever were.
+    pub(super) number: u64,
     /// The link, as the application knows it.
     pub(super) link_id: LinkId,
     /// And as its packets name it.
@@ -80,24 +79,38 @@ pub(super) struct State {
     /// then on when the next may ask again.
     answer_by: Option<u64>,
     ask_again_at: u64,
-    openers: Vec<Waker>,
+    openers: Vec<Opener>,
     writers: HashMap<u64, Writing>,
     readers: HashMap<u64, Reading>,
+    /// Incoming streams whose head is whole and that nobody has taken.
+    untaken: usize,
+}
+
+/// Somebody waits for a stream to open, until this time at the longest.
+struct Opener {
+    waker: Waker,
+    by: Option<u64>,
 }
 
 #[derive(Default)]
 struct Writing {
     waker: Option<Waker>,
-    /// Delivered, or stopped by the peer with this code.
+    /// Delivered, or over with this code: stopped by the peer, or [`LATE`].
     outcome: Option<Result<(), u64>>,
 }
 
 #[derive(Default)]
 struct Reading {
     waker: Option<Waker>,
-    /// The stream's head as far as it is here; `None` once the application
-    /// has the stream.
-    head: Option<Vec<u8>>,
+    /// The stream's head as far as it is here; `None` once that is whole.
+    head: Option<Head>,
+}
+
+#[derive(Default)]
+struct Head {
+    bytes: Vec<u8>,
+    /// Bytes read that the peer has no credit for again.
+    kept: u64,
 }
 
 /// An incoming stream whose head has arrived.
@@ -106,6 +119,9 @@ pub(super) struct Arrival {
     pub(super) meta: Vec<u8>,
     /// What came with the head.
     pub(super) rest: Chunk,
+    /// The bytes of both: they count against what the peer may send until the
+    /// application takes the stream ([`Lane::release`]).
+    pub(super) kept: u64,
 }
 
 /// What is left to do for the task when it has let the state go.
@@ -117,6 +133,7 @@ pub(super) struct Happened {
 
 impl Lane {
     pub(super) fn new(
+        number: u64,
         link: BulkLane,
         first_route: BulkRoute,
         session: Session,
@@ -124,6 +141,7 @@ impl Lane {
         answer: Duration,
     ) -> Self {
         Lane {
+            number,
             link_id: link.link_id,
             wire_id: link.wire_id,
             header: link.header(),
@@ -144,6 +162,7 @@ impl Lane {
                 openers: Vec::new(),
                 writers: HashMap::new(),
                 readers: HashMap::new(),
+                untaken: 0,
             }),
         }
     }
@@ -154,6 +173,11 @@ impl Lane {
 
     pub(super) fn at(&self, us: u64) -> Instant {
         self.born + Duration::from_micros(us)
+    }
+
+    /// What the session's clock says at `at`.
+    fn us(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.born).as_micros() as u64
     }
 
     pub(super) fn state(&self) -> crate::sync_ext::TrackedGuard<'_, State> {
@@ -223,23 +247,30 @@ impl Lane {
     }
 
     /// Open a stream, once the peer has answered on this link and takes one
-    /// more.
+    /// more, and before `by`.
     pub(super) fn poll_open(
         &self,
         cx: &mut Context<'_>,
-        priority: u8,
+        options: BulkOptions,
+        by: Option<Instant>,
     ) -> Poll<Result<u64, BulkError>> {
         let mut state = self.state();
         if let Some(why) = state.over() {
             return Poll::Ready(Err(why));
         }
+        let now = self.now_us();
+        let by = by.map(|by| self.us(by));
+        if by.is_some_and(|by| now >= by) {
+            return Poll::Ready(Err(BulkError::Late));
+        }
         if state.session.answered() {
-            if let Some(id) = state.session.open(priority) {
+            if let Some(id) = state.session.open(options.priority) {
+                state.session.set_group(id, options.group);
+                state.session.set_deadline(id, by);
                 state.writers.insert(id, Writing::default());
                 return Poll::Ready(Ok(id));
             }
         } else {
-            let now = self.now_us();
             match state.answer_by {
                 Some(by) if now >= by => {
                     if now < state.ask_again_at {
@@ -255,8 +286,18 @@ impl Lane {
                 self.wake.notify_one();
             }
         }
-        remember(&mut state.openers, cx);
+        state.remember_opener(cx, by);
+        // The task tells the openers when their time is over.
+        if by.is_some_and(|by| by < state.sleeps_until) {
+            self.wake.notify_one();
+        }
         Poll::Pending
+    }
+
+    pub(super) fn set_priority(&self, id: u64, priority: u8) {
+        let mut state = self.state();
+        state.session.set_priority(id, priority);
+        self.nudge(&state);
     }
 
     /// How much a stream takes now; more than nothing.
@@ -350,6 +391,10 @@ impl Lane {
                     state.readers.remove(&id);
                     break Poll::Ready(Ok(false));
                 }
+                Read::Reset(LATE) => {
+                    state.readers.remove(&id);
+                    break Poll::Ready(Err(BulkError::Late));
+                }
                 Read::Reset(code) => {
                     state.readers.remove(&id);
                     let code = u32::try_from(code).unwrap_or(u32::MAX);
@@ -365,6 +410,16 @@ impl Lane {
         found
     }
 
+    /// The application took a stream: the peer may send others in place of
+    /// what was kept of its beginning.
+    pub(super) fn release(&self, bytes: u64) {
+        let mut state = self.state();
+        state.untaken = state.untaken.saturating_sub(1);
+        state.session.release(bytes);
+        state.relieve();
+        self.nudge(&state);
+    }
+
     /// Want no more of a stream; the writer is told `code`.
     pub(super) fn stop(&self, id: u64, code: u64) {
         let mut state = self.state();
@@ -374,14 +429,20 @@ impl Lane {
     }
 }
 
-/// Keep `cx`'s waker among `wakers`, once.
-fn remember(wakers: &mut Vec<Waker>, cx: &Context<'_>) {
-    if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-        wakers.push(cx.waker().clone());
-    }
-}
-
 impl State {
+    /// Whoever polls with `cx` waits for a stream. One that waits for several
+    /// is told when the first of them is late.
+    fn remember_opener(&mut self, cx: &Context<'_>, by: Option<u64>) {
+        let known = |o: &&mut Opener| o.waker.will_wake(cx.waker());
+        match self.openers.iter_mut().find(known) {
+            Some(opener) => opener.by = opener.by.into_iter().chain(by).min(),
+            None => self.openers.push(Opener {
+                waker: cx.waker().clone(),
+                by,
+            }),
+        }
+    }
+
     /// Why nothing more comes of the session, if so.
     fn over(&self) -> Option<BulkError> {
         self.ended.or_else(|| {
@@ -394,6 +455,7 @@ impl State {
 
     fn writer_over(&self, id: u64) -> Option<BulkError> {
         match self.writers.get(&id).and_then(|w| w.outcome) {
+            Some(Err(LATE)) => Some(BulkError::Late),
             Some(Err(code)) => {
                 Some(u32::try_from(code).map_or(BulkError::Refused, BulkError::Stopped))
             }
@@ -414,14 +476,18 @@ impl State {
     /// uses up all the session takes would wait for ever: it reads its
     /// streams one after another. Give it room, as long as the node has
     /// memory to promise, and take back what was read since.
+    ///
+    /// The same goes for a stream whose head is not whole yet, for then
+    /// nobody can take it: unless others are there to be taken first, which
+    /// makes room as well.
     pub(super) fn relieve(&mut self) {
         let left = self.session.relief();
         self.share.shrink(self.relieved.saturating_sub(left));
         self.relieved = left;
-        let waiting = self.readers.iter().filter(|(_, r)| r.waker.is_some());
-        let wanted = waiting
-            .map(|(id, _)| *id)
-            .find_map(|id| self.session.starved(id));
+        let heads = self.untaken == 0;
+        let waits = |r: &Reading| r.waker.is_some() || heads && r.head.is_some();
+        let waiting = self.readers.iter().filter(|(_, r)| waits(r));
+        let wanted = self.session.starved(waiting.map(|(id, _)| *id));
         if let Some(bytes) = wanted.filter(|bytes| self.share.grow(*bytes)) {
             self.session.relieve(bytes);
             self.relieved += bytes;
@@ -429,9 +495,13 @@ impl State {
     }
 
     /// When the task has to look at the openers again.
-    pub(super) fn answer_deadline(&self) -> Option<u64> {
+    pub(super) fn openers_deadline(&self) -> Option<u64> {
+        let first = self.openers.iter().filter_map(|o| o.by).min();
         self.answer_by
             .filter(|_| !self.openers.is_empty() && !self.session.answered())
+            .into_iter()
+            .chain(first)
+            .min()
     }
 
     /// Whether the session is to say nothing, for a peer that did not answer
@@ -446,7 +516,7 @@ impl State {
         while let Some(event) = self.session.next_event() {
             match event {
                 Event::Incoming(id) if accepts => {
-                    let head = Some(Vec::new());
+                    let head = Some(Head::default());
                     self.readers.insert(id, Reading { waker: None, head });
                     self.read_head(id, happened);
                 }
@@ -463,6 +533,7 @@ impl State {
                 }
                 Event::Delivered(id) => self.writer_done(id, Ok(()), happened),
                 Event::Stopped { id, code } => self.writer_done(id, Err(code), happened),
+                Event::Late(id) => self.writer_done(id, Err(LATE), happened),
                 Event::MayOpen => {}
             }
         }
@@ -473,8 +544,10 @@ impl State {
         };
         if self.over().is_some() {
             self.wake_all(happened);
-        } else if decided {
-            happened.wakers.append(&mut self.openers);
+        } else {
+            let over = |o: &mut Opener| decided || o.by.is_some_and(|by| now >= by);
+            let over = self.openers.extract_if(.., over);
+            happened.wakers.extend(over.map(|o| o.waker));
         }
     }
 
@@ -490,7 +563,9 @@ impl State {
         happened.wakers.extend(writers);
         let readers = self.readers.values_mut().filter_map(|r| r.waker.take());
         happened.wakers.extend(readers);
-        happened.wakers.append(&mut self.openers);
+        happened
+            .wakers
+            .extend(self.openers.drain(..).map(|o| o.waker));
     }
 
     /// Go on with the head of an incoming stream: the length of its metadata
@@ -500,17 +575,23 @@ impl State {
             return;
         };
         loop {
-            match self.session.read(id) {
+            match self.session.read_keep(id) {
                 Read::Chunk(mut chunk) => {
-                    while let Some(more) = head_wants(head).filter(|_| !chunk.is_empty()) {
+                    head.kept += chunk.len() as u64;
+                    let bytes = &mut head.bytes;
+                    while let Some(more) = head_wants(bytes).filter(|_| !chunk.is_empty()) {
                         let more = more.min(chunk.len());
-                        head.extend_from_slice(&chunk[..more]);
+                        bytes.extend_from_slice(&chunk[..more]);
                         chunk.advance(more);
                     }
-                    if head_wants(head).is_none() {
-                        let meta = head.split_off(2);
-                        let rest = chunk;
-                        happened.arrivals.push(Arrival { id, meta, rest });
+                    if head_wants(bytes).is_none() {
+                        self.untaken += 1;
+                        happened.arrivals.push(Arrival {
+                            id,
+                            meta: bytes.split_off(2),
+                            rest: chunk,
+                            kept: head.kept,
+                        });
                         self.readers.insert(id, Reading::default());
                         return;
                     }
@@ -518,6 +599,7 @@ impl State {
                 Read::Pending => return,
                 // Over before it began: nothing to give the application.
                 Read::End | Read::Reset(_) | Read::Gone => {
+                    self.session.release(head.kept);
                     self.readers.remove(&id);
                     return;
                 }

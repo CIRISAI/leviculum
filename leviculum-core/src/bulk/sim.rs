@@ -63,6 +63,11 @@ pub(super) struct Job {
     pub(super) stopped: Option<u64>,
     /// Given up by the writer itself.
     pub(super) reset: bool,
+    /// Shares its turns with others of this group.
+    pub(super) group: Option<u64>,
+    /// Given up this long after `at_us`, and when that was.
+    pub(super) within_us: Option<u64>,
+    pub(super) late_us: Option<u64>,
 }
 
 /// What a reader got of one stream.
@@ -106,6 +111,7 @@ enum What {
     Enter {
         to: usize,
         packet: Vec<u8>,
+        quiet: bool,
     },
     /// It arrives.
     Arrive {
@@ -159,6 +165,9 @@ pub(super) struct World {
     pub(super) queue_us: [Vec<f32>; 2],
     /// What the path carries beside each packet's plaintext.
     pub(super) headers: usize,
+    /// The narrow place is the sender's own uplink, and there packets that
+    /// only acknowledge go ahead of the others that wait.
+    pub(super) quiet_first: bool,
     pub(super) timer_ns: u64,
     events: BinaryHeap<Entry>,
     order: u64,
@@ -182,6 +191,7 @@ impl World {
             company: BTreeMap::new(),
             queue_us: Default::default(),
             headers: 0,
+            quiet_first: false,
             timer_ns: MS,
             events: BinaryHeap::new(),
             order: 0,
@@ -260,6 +270,9 @@ impl World {
             delivered_us: None,
             stopped: None,
             reset: false,
+            group: None,
+            within_us: None,
+            late_us: None,
         });
         self.wake(host, (at_us * 1000).max(self.now));
         self.hosts[host].jobs.len() - 1
@@ -290,7 +303,7 @@ impl World {
             };
             self.now = event.at;
             match event.what {
-                What::Enter { to, packet } => self.enter(to, packet),
+                What::Enter { to, packet, quiet } => self.enter(to, packet, quiet),
                 What::Arrive { to, packet } => {
                     let host = &mut self.hosts[to];
                     if host.inbox_bytes + packet.len() > host.socket {
@@ -323,7 +336,7 @@ impl World {
         false
     }
 
-    fn enter(&mut self, to: usize, packet: Vec<u8>) {
+    fn enter(&mut self, to: usize, packet: Vec<u8>, quiet: bool) {
         let way = 1 - to % 2;
         let w = self.ways[way];
         self.entered[way] += 1;
@@ -335,10 +348,15 @@ impl World {
             return;
         }
         self.free_at[way] = start + size * 1e9 / w.rate;
+        let mut left = self.free_at[way];
+        if quiet && self.quiet_first {
+            // Behind the one that is leaving.
+            left = left.min(now + (size + PACKET as f64) * 1e9 / w.rate);
+        }
         let copies =
             usize::from(self.random() >= w.lost) * (1 + usize::from(self.random() < w.twice));
         for _ in 0..copies {
-            let mut at = self.free_at[way] + w.delay_us * 1e3;
+            let mut at = left + w.delay_us * 1e3;
             if w.late > 0.0 && self.random() < w.late {
                 at += self.random() * w.late_us * 1e3;
             }
@@ -375,7 +393,7 @@ impl World {
         host.session
             .set_company(company.meet(h as u64, own, t / 1000));
         host.most_held = host.most_held.max(host.session.held());
-        let mut buf = [0u8; 9000];
+        let mut buf = [0u8; 20_000];
         let mut sent = 0;
         let mut out = Vec::new();
         while sent < BATCH {
@@ -384,12 +402,12 @@ impl World {
             let due = host.session.is_due(clock);
             let packet = host.session.poll(clock, &mut buf[..size]);
             assert!(due || packet.is_none(), "a host may ask before it polls");
-            let Some(Packet { len, .. }) = packet else {
+            let Some(Packet { len, quiet }) = packet else {
                 break;
             };
             assert!(len <= size);
             t += host.cost_ns;
-            out.push((t, buf[..len].to_vec()));
+            out.push((t, buf[..len].to_vec(), quiet));
             sent += 1;
         }
         host.polled += 1;
@@ -402,8 +420,9 @@ impl World {
             .filter(|j| j.id.is_none() && j.at_us * 1000 > t)
             .map(|j| j.at_us * 1000)
             .min();
-        for (at, packet) in out {
-            self.at(at, What::Enter { to: h ^ 1, packet });
+        for (at, packet, quiet) in out {
+            let to = h ^ 1;
+            self.at(at, What::Enter { to, packet, quiet });
         }
         if busy {
             self.wake(h, t);
@@ -455,11 +474,15 @@ impl World {
     }
 }
 
+fn clock(ahead_us: u64, rate: f64, ns: u64) -> u64 {
+    ahead_us + (ns as f64 * rate / 1e3) as u64
+}
+
 impl Host {
     /// What its clock says at `ns` of the world's, microseconds, and when it
     /// says so.
     fn clock(&self, ns: u64) -> u64 {
-        self.ahead_us + (ns as f64 * self.clock_rate / 1e3) as u64
+        clock(self.ahead_us, self.clock_rate, ns)
     }
 
     fn when(&self, clock_us: u64) -> u64 {
@@ -484,6 +507,12 @@ impl Host {
                         job.delivered_us = Some(now_us);
                     }
                 }
+                Event::Late(id) => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == Some(id)) {
+                        assert!(job.late_us.is_none(), "late twice");
+                        job.late_us = Some(now_us);
+                    }
+                }
                 Event::Stopped { id, code } => {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == Some(id)) {
                         assert!(job.stopped.is_none(), "stopped twice");
@@ -501,6 +530,12 @@ impl Host {
             }
             if job.id.is_none() {
                 job.id = self.session.open(job.priority);
+                if let Some(id) = job.id {
+                    self.session.set_group(id, job.group);
+                    let deadline = job.within_us.map(|us| (job.at_us + us) * 1000);
+                    let deadline = deadline.map(|ns| clock(self.ahead_us, self.clock_rate, ns));
+                    self.session.set_deadline(id, deadline);
+                }
             }
             let Some(id) = job.id else {
                 continue;

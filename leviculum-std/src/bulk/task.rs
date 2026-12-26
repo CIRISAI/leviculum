@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use super::hub::Hub;
 use super::lane::{Happened, Inbound, Lane};
 use super::stream::BulkReader;
+use super::BulkError;
 use crate::driver::{dispatch_committed, ActionTx};
 use crate::egress::{EgressClass, Offered, Port};
 use crate::sync_ext::MutexRecover;
@@ -42,6 +43,7 @@ const GONE_WAIT: Duration = Duration::from_millis(50);
 
 /// Run `lane`'s session until its link closes.
 pub(super) async fn run(hub: Arc<Hub>, lane: Arc<Lane>, actions: ActionTx) {
+    let _served = Served(Arc::clone(&lane));
     let mut worker = Worker {
         route: lane.first_route,
         route_at: None,
@@ -186,6 +188,10 @@ impl Worker {
             }
             state.widen();
             state.relieve();
+            let own = state.session.traffic(now);
+            state
+                .session
+                .set_company(self.hub.meet(self.lane.number, own));
             let silent = state.is_silent(now);
             // One batch at a time: what waits here was sent as far as the
             // session knows, and ages.
@@ -214,7 +220,7 @@ impl Worker {
                 Next::Batch
             } else {
                 let timeout = state.session.next_timeout().filter(|_| !silent);
-                let deadlines = [timeout, state.answer_deadline()];
+                let deadlines = [timeout, state.openers_deadline()];
                 Next::At(deadlines.into_iter().flatten().min())
             };
             state.sleeps_until = match next {
@@ -388,10 +394,18 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
-    /// Also when the node stops and this never gets another turn: whoever
-    /// waits for a stream of a closed link has to hear of it.
+/// A lane that has a task. When it loses that, whoever waits for a stream of a
+/// closed link has to hear of it, also when the node stops and the task never
+/// gets another turn. If it panicked everybody has to, for nobody will do its
+/// work.
+pub(super) struct Served(pub(super) Arc<Lane>);
+
+impl Drop for Served {
     fn drop(&mut self) {
-        self.lane.end_if_closed();
+        if std::thread::panicking() {
+            let why = BulkError::Failed("its task panicked");
+            self.0.close(why, true);
+        }
+        self.0.end_if_closed();
     }
 }

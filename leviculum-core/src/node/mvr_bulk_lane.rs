@@ -19,7 +19,8 @@ use crate::destination::{Destination, DestinationType, Direction, ProofStrategy}
 use crate::identity::Identity;
 use crate::link::{LinkId, LinkState};
 use crate::memory_storage::MemoryStorage;
-use crate::node::{bulk_link_of, BulkLane, NodeCore, NodeCoreBuilder, NodeEvent, BULK_HEADER_LEN};
+use crate::node::{bulk_link_of, is_link_datagram, BULK_HEADER_LEN};
+use crate::node::{BulkLane, NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::packet::{packet_hash, PacketContext};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::traits::Storage;
@@ -425,6 +426,12 @@ fn only_a_bulk_packet_with_an_open_header_names_its_link() {
     };
     assert_eq!(with(1, 5), Some(lane.wire_id), "whatever the hops");
     assert_eq!(with(18, PacketContext::Datagram.to_byte()), None);
+    let mut datagram = raw.clone();
+    datagram[18] = PacketContext::Datagram.to_byte();
+    assert!(is_link_datagram(&datagram) && !is_link_datagram(&raw));
+    assert!(!is_link_datagram(&datagram[..BULK_HEADER_LEN - 1]));
+    datagram[0] |= 0x40;
+    assert!(!is_link_datagram(&datagram), "a second address");
     assert_eq!(with(0, raw[0] | 0x80), None, "an access code");
     assert_eq!(with(0, raw[0] | 0x40), None, "a second address");
     assert_eq!(with(0, raw[0] & !0x0c), None, "not a link");

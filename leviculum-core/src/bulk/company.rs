@@ -23,8 +23,10 @@ pub struct Flows(u8);
 impl Flows {
     const ALL: u8 = (1 << PRIORITIES) - 1;
 
-    pub(super) fn add(&mut self, priority: usize, short: bool) {
-        self.0 |= (1 | u8::from(short) << PRIORITIES) << priority;
+    /// One of `priority` (0 to 3) is under way, and maybe short.
+    pub fn add(&mut self, priority: usize, short: bool) {
+        let bits = 1 | u8::from(short) << PRIORITIES;
+        self.0 |= bits << priority.min(PRIORITIES - 1);
     }
 
     pub(super) fn with(self, other: Flows) -> Flows {
@@ -91,8 +93,9 @@ impl Last {
     }
 }
 
-/// What all sessions of a node have under way. The host keeps one, with a
-/// clock that all of them can be told by.
+/// What all sessions of a node have under way. The host keeps one, and tells
+/// it the time by one clock for all of them. What the node sends besides, such
+/// as a call's datagrams, can be entered like a session.
 #[derive(Debug, Default)]
 pub struct Company {
     /// One for each bit of [`Flows`].
@@ -101,8 +104,11 @@ pub struct Company {
 }
 
 impl Company {
-    /// Session `who` has `own` under way at `now_us`. Returns what the others
-    /// have.
+    /// Session `who` has `own` under way at `now_us` ([`Session::traffic`]).
+    /// Returns what the others have, for [`Session::set_company`].
+    ///
+    /// [`Session::traffic`]: super::Session::traffic
+    /// [`Session::set_company`]: super::Session::set_company
     pub fn meet(&mut self, who: u64, own: Traffic, now_us: u64) -> Traffic {
         // From 1 on, so that what is said at 0 counts as well.
         let now = now_us + 1;

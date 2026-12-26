@@ -26,7 +26,7 @@
 //! loopback client at the uplink's rate would be wrong.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -371,6 +371,10 @@ struct State {
 pub(crate) struct EgressScheduler {
     state: Mutex<State>,
     ports: ports::Ports,
+    born: Instant,
+    /// When the last audio and the last video datagram came by, milliseconds
+    /// after `born`, plus one; 0 for none.
+    media_at: [AtomicU64; 2],
     /// Changed with `state` locked, except by a pump that dies ([`Pumping`]).
     pump_running: AtomicBool,
     /// Where the pump runs; `None`: where the first packet that waits is
@@ -409,6 +413,8 @@ impl EgressScheduler {
                 next_seq: 0,
             }),
             ports: Default::default(),
+            born: Instant::now(),
+            media_at: Default::default(),
             pump_running: AtomicBool::new(false),
             home: Mutex::default(),
             notify: Notify::new(),
@@ -504,6 +510,28 @@ impl EgressScheduler {
         st.media_hint_order.push_back(fingerprint);
     }
 
+    /// A packet of `class` came by at `now`.
+    pub(crate) fn note_media(&self, class: EgressClass, now: Instant) {
+        let at = match class {
+            EgressClass::Audio => &self.media_at[0],
+            EgressClass::Video => &self.media_at[1],
+            _ => return,
+        };
+        let ms = now.saturating_duration_since(self.born).as_millis() as u64;
+        at.store(ms + 1, Ordering::Relaxed);
+    }
+
+    /// Whether audio and video datagrams came by in the last `span`: whether
+    /// there is a call.
+    pub(crate) fn media_within(&self, span: Duration) -> [bool; 2] {
+        let now = self.born.elapsed().as_millis() as u64 + 1;
+        let since = now.saturating_sub(span.as_millis() as u64);
+        [0, 1].map(|kind| match self.media_at[kind].load(Ordering::Relaxed) {
+            0 => false,
+            at => at >= since,
+        })
+    }
+
     /// The queue depth now.
     pub(crate) fn depth(&self) -> EgressDepth {
         self.depth_at(Instant::now())
@@ -553,6 +581,7 @@ impl EgressScheduler {
     ) -> Result<(), InterfaceError> {
         let mut st = self.state.lock_recover();
         let (class, droppable) = st.resolve(hint, &pkt.data);
+        self.note_media(class, now);
         let len = pkt.data.len();
         st.refill(now);
         let idx = st.ifaces.iter().position(|q| q.id == id);
@@ -1403,6 +1432,34 @@ mod tests {
         }
         let got: Vec<Vec<u8>> = got.iter().map(|d| d.to_vec()).collect();
         assert_eq!(got, frames);
+    }
+
+    /// Datagrams of a call are remembered for a while, by kind, and nothing
+    /// else is.
+    #[test]
+    fn a_call_shows_while_its_datagrams_come_by() {
+        let s = EgressScheduler::new();
+        let (tx, _rx) = mpsc::channel(8);
+        let send = |class: EgressClass, ms: u64| {
+            let frame = pkt(frame_of(class, 100, ms as u8));
+            let hint = hint(&frame.data);
+            if let (EgressClass::Audio, Some(hint)) = (class, &hint) {
+                s.hint_media(hint.fingerprint, MediaKind::Audio);
+            }
+            let at = s.born + Duration::from_millis(ms);
+            s.submit_at(at, InterfaceId(1), &tx, hint, frame).unwrap();
+        };
+        let long = Duration::from_secs(3600);
+        send(EgressClass::Bulk, 0);
+        send(EgressClass::Control, 0);
+        assert_eq!(s.media_within(long), [false; 2]);
+        send(EgressClass::Audio, 0);
+        assert_eq!(s.media_within(long), [true, false]);
+        send(EgressClass::Video, 0);
+        assert_eq!(s.media_within(long), [true; 2]);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(s.media_within(Duration::from_millis(10)), [false; 2]);
+        assert_eq!(s.media_within(long), [true; 2]);
     }
 
     /// Per-send and per-link hints: an audio-tagged datagram is Audio, an

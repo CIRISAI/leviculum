@@ -45,10 +45,14 @@
 //! [`ReticulumNode::open_bulk`]: crate::ReticulumNode::open_bulk
 //! [`ReticulumNode::bulk_incoming`]: crate::ReticulumNode::bulk_incoming
 
+use std::time::Duration;
+
 mod hub;
 mod lane;
 mod stream;
 mod task;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use hub::Hub;
 pub use leviculum_core::bulk::{Chunk, SessionStats as BulkStats};
@@ -56,6 +60,81 @@ pub use stream::{BulkIncoming, BulkReader, BulkWriter};
 
 /// The most bytes of `meta` a stream can begin with.
 pub const BULK_META_MAX: usize = u16::MAX as usize;
+
+/// How a stream goes among others ([`ReticulumNode::open_bulk_with`]).
+///
+/// ```
+/// # use std::time::Duration;
+/// # use leviculum_std::bulk::BulkOptions;
+/// # let camera = 7;
+/// // One picture of a call.
+/// let picture = BulkOptions::new()
+///     .priority(1)
+///     .group(camera)
+///     .within(Duration::from_millis(250));
+/// # let _ = picture;
+/// ```
+///
+/// [`ReticulumNode::open_bulk_with`]: crate::ReticulumNode::open_bulk_with
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BulkOptions {
+    priority: u8,
+    group: Option<u64>,
+    within: Option<Duration>,
+}
+
+impl BulkOptions {
+    /// Priority 2, no group, all the time in the world.
+    pub fn new() -> Self {
+        BulkOptions {
+            priority: 2,
+            group: None,
+            within: None,
+        }
+    }
+
+    /// 0 goes first, 3 last. Nothing of a stream is sent while the link has
+    /// something of a more important one, and streams of one priority take
+    /// turns.
+    ///
+    /// Streams on the node's other links count too, and what reaches the peer
+    /// from elsewhere: a less important one keeps out of the way of a more
+    /// important one wherever the two may meet, and takes what that leaves.
+    /// The datagrams of a call count as priority 0 (audio) and 1.
+    pub fn priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// The stream shares its turns with the link's others of this group and
+    /// priority, and of those the one opened first goes first.
+    ///
+    /// For streams that are worth nothing half done, such as one for each
+    /// picture of a camera: when the path is too slow for all of them, taking
+    /// turns would make all of them late.
+    pub fn group(mut self, group: u64) -> Self {
+        self.group = Some(group);
+        self
+    }
+
+    /// Give the stream up if the peer's node does not have all of it this long
+    /// after it was asked for. Both ends get [`BulkError::Late`], and the path
+    /// is free for what comes next.
+    ///
+    /// The wait for the stream to open counts. If at the end of the time all
+    /// of the stream is on its way it may still arrive.
+    pub fn within(mut self, time: Duration) -> Self {
+        self.within = Some(time);
+        self
+    }
+}
+
+impl Default for BulkOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Why a bulk stream cannot go on, or could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -80,6 +159,10 @@ pub enum BulkError {
     /// The writer gave the stream up, with the code it gave.
     #[error("the writer gave the stream up ({0})")]
     Reset(u32),
+    /// The stream had not arrived in the time its writer gave it
+    /// ([`BulkOptions::within`]) and was given up.
+    #[error("the stream did not arrive in time")]
+    Late,
     /// The link closed.
     #[error("the link closed")]
     LinkClosed,
@@ -101,6 +184,7 @@ impl From<BulkError> for std::io::Error {
             BulkError::Refused => ErrorKind::ConnectionRefused,
             BulkError::Stopped(_) => ErrorKind::BrokenPipe,
             BulkError::Reset(_) => ErrorKind::ConnectionReset,
+            BulkError::Late => ErrorKind::TimedOut,
             BulkError::LinkClosed => ErrorKind::ConnectionAborted,
             BulkError::Failed(_) => ErrorKind::InvalidData,
         };

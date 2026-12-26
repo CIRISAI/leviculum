@@ -59,6 +59,16 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the open streams by their number",
     ),
     (
+        "leviculum-core/src/bulk/session.rs",
+        "deadlines",
+        "each stream has a time of its own, so they do not end in the order they were opened",
+    ),
+    (
+        "leviculum-core/src/bulk/turns.rs",
+        "groups",
+        "the streams of each group by their number, of which the oldest has the turn",
+    ),
+    (
         "leviculum-core/src/bulk/sim.rs",
         "got",
         "the test network's own record of what arrived",

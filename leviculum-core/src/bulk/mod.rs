@@ -38,6 +38,7 @@ mod session;
 mod sim;
 #[cfg(test)]
 mod tests;
+mod turns;
 pub mod wire;
 
 pub use company::{Company, Flows, Traffic};
@@ -48,3 +49,10 @@ pub use session::{Chunk, Config, Event, Failure, Packet, Read, Session, SessionS
 pub const FIRST_CREDIT: u64 = 64 * 1024;
 /// And how many streams.
 pub const FIRST_STREAMS: u64 = 16;
+
+/// Why a stream was given up. Codes up to `u32::MAX` are the applications';
+/// this one says that nobody takes it,
+pub const REFUSED: u64 = 1 << 32;
+/// and this one that it has not arrived by the time its writer set
+/// ([`Session::set_deadline`]).
+pub const LATE: u64 = REFUSED + 1;

@@ -3,10 +3,7 @@
 use leviculum_core::LinkId;
 
 use super::ReticulumNode;
-use crate::bulk::{BulkError, BulkIncoming, BulkStats, BulkWriter};
-
-/// The priority [`ReticulumNode::open_bulk`] gives a stream.
-const USUAL_PRIORITY: u8 = 2;
+use crate::bulk::{BulkError, BulkIncoming, BulkOptions, BulkStats, BulkWriter};
 
 impl ReticulumNode {
     /// Open a stream to the peer of `link_id` and tell it `meta` (at most
@@ -16,22 +13,34 @@ impl ReticulumNode {
     /// The first stream of a link waits for the peer's answer, one round
     /// trip. [`BulkError::Unsupported`] after some seconds without one: send
     /// a resource then. While the peer has as many streams open as it takes
-    /// (64), this waits for one to end.
+    /// (1024), this waits for one to end.
     pub async fn open_bulk(&self, link_id: &LinkId, meta: &[u8]) -> Result<BulkWriter, BulkError> {
-        self.open_bulk_with_priority(link_id, meta, USUAL_PRIORITY)
-            .await
+        self.open_bulk_with(link_id, meta, BulkOptions::new()).await
     }
 
-    /// [`open_bulk`](Self::open_bulk) for a stream that goes ahead of the
-    /// link's others, or behind them: 0 is the first, 3 the last, 2 the
-    /// usual. Streams of one priority share the path evenly.
+    /// [`open_bulk`](Self::open_bulk) for a stream that goes ahead of others,
+    /// or behind them, or is worth something for a while only: `options` say
+    /// how.
+    pub async fn open_bulk_with(
+        &self,
+        link_id: &LinkId,
+        meta: &[u8],
+        options: BulkOptions,
+    ) -> Result<BulkWriter, BulkError> {
+        self.bulk.open(link_id, meta, options).await
+    }
+
+    /// [`open_bulk_with`](Self::open_bulk_with) for a caller that only has a
+    /// [`priority`](BulkOptions::priority) to give: 0 is the first, 3 the
+    /// last, 2 the usual.
     pub async fn open_bulk_with_priority(
         &self,
         link_id: &LinkId,
         meta: &[u8],
         priority: u8,
     ) -> Result<BulkWriter, BulkError> {
-        self.bulk.open(link_id, meta, priority).await
+        let options = BulkOptions::new().priority(priority);
+        self.open_bulk_with(link_id, meta, options).await
     }
 
     /// Take the streams that peers open, from now on and until the
