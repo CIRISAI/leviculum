@@ -200,6 +200,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// was routed; `false` is a broadcast on every interface.
     pub(super) fn send_link_request(
         &mut self,
+        link_id: &LinkId,
         route: Option<&LinkRoute>,
         dest: &[u8; TRUNCATED_HASHBYTES],
         packet: &[u8],
@@ -215,7 +216,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .is_ok(),
             None => {
                 let routed = self.transport.send_to_destination(dest, packet).is_ok();
-                if !routed {
+                if routed {
+                    self.direct_link_dialled(link_id, dest); // (leviculum#136)
+                } else {
                     self.send_link_request_broadcast(packet);
                 }
                 routed

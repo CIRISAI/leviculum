@@ -856,9 +856,18 @@ busy right then, the link moves at 500 bytes. It is then asked again after 5 s,
 it answers, if both run a leviculum that knows how. So read the link's MDU
 (`link_mdu`) when you cut something to it, and do not remember it.
 
+Other links to the peer may run over the direct path too: one opened after the
+move takes it by itself. When the link the path was made for is closed, a link
+that is up there keeps the path. If none is, the path stays for two more
+seconds, because one may be on its way there at either end, and then both ends
+close it. When the path itself is given up, because it is silent or was retired,
+the links opened over it are closed with it, and one that is still being opened
+goes another way.
+
 The route to the peer's destination that was learned over the direct path goes
-with it. The link does not need one, but before you open another link, ask for
-the route again (`wait_for_path`).
+with it, and the one through the relay is back at once (`PathFound`). Only where
+the node knows no relay for that destination (`PathLost`), ask for the route
+before you open another link (`wait_for_path`).
 
 ```ini
 [reticulum]

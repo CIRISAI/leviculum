@@ -94,6 +94,17 @@ git tag, not the version string. -->
 - **A direct path whose size could not be measured while it was punched is
   asked again later**, and both ends raise the link's MTU to what it carries
   (#133). `NodeCore::direct_link_path_carries`.
+- **Both ends keep a direct path for the next link, or neither does** (#136).
+  Two links to one peer, and the one the path was punched for is closed as the
+  double: where the other had only just been dialled, or the punched one had not
+  moved yet, one end closed the path. The other link was dead then, and each end
+  found out by itself, one after two seconds and the other after up to twenty.
+  The path now stays for the link that is up on it, or comes up within two
+  seconds. Beside a peer without this version it can still happen.
+- **After a direct path the peer can be dialled again at once** (#136). The
+  route over the path had replaced the relay's and went with it, so a new link
+  got nowhere until somebody asked for the route. The relay's is back at once
+  (`PathFound`), and a link that was just being dialled over the path goes there.
 - **When no facilitator answers**, a direct link can still be made over IPv6 or
   a port a router opened, and otherwise fails at once; IPv6 is preferred where
   both ends have it (#121). The addresses of every interface are offered to the

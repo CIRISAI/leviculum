@@ -3687,6 +3687,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             Teardown::Transient => 0,
         };
 
+        // +ciris (leviculum#136): from a direct path the routes go back to the
+        // relay, where one is known.
+        if self.direct_links.knows(iface_idx) {
+            self.leave_direct_routes(iface_idx);
+        }
+
         // Remove path entries referencing this interface
         let lost_paths = self.transport.remove_paths_for_interface(iface_idx);
 
@@ -5021,11 +5027,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 hops,
                 interface_index,
             } => {
-                self.events.push(NodeEvent::PathFound {
-                    destination_hash: DestinationHash::new(destination_hash),
-                    hops,
-                    interface_index,
-                });
+                // +ciris (leviculum#136): not by a direct path no link has.
+                if let Some((hops, interface_index)) =
+                    self.direct_link_route(&destination_hash, hops, interface_index)
+                {
+                    self.events.push(NodeEvent::PathFound {
+                        destination_hash: DestinationHash::new(destination_hash),
+                        hops,
+                        interface_index,
+                    });
+                }
             }
 
             TransportEvent::PathLost { destination_hash } => {
@@ -15237,6 +15248,8 @@ pub use direct_link::{
     FALLBACK_GRACE_MS, MAX_DEFAULT_ESCALATIONS, MAX_NOT_YET_LIFTS, PROPOSAL_COOLDOWN_MS,
     RESPONDER_START_DELAY_MAX_MS, RETRY_BACKOFF_MS, UNSUPPORTED_RETRY_MS,
 };
+#[cfg(test)]
+mod mvr_direct_heir;
 #[cfg(test)]
 mod mvr_direct_link;
 #[cfg(test)]

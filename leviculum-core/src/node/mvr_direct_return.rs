@@ -21,7 +21,7 @@ use rand_core::OsRng;
 use super::mvr_direct_link::{
     a_public, add_direct_iface_at, add_iface, b_public, facilitator, Node,
 };
-use crate::destination::{Destination, DestinationType, Direction};
+use crate::destination::{Destination, DestinationHash, DestinationType, Direction};
 use crate::direct_link::wire::SessionId;
 use crate::direct_link::ProbeProtocol;
 use crate::identity::Identity;
@@ -32,7 +32,7 @@ use crate::node::{
 };
 use crate::storage_types::LinkEntry;
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
-use crate::traits::Storage as _;
+use crate::traits::{NoStorage, Storage};
 use crate::transport::{Action, InterfaceId, TickOutput};
 
 /// The driver's direct interface with a peer that runs the two-sided commit
@@ -53,6 +53,10 @@ const PUNCH_EVERY_MS: u64 = 100;
 const MTU_PROBE_MS: u64 = 600;
 /// How much later than usual a late packet arrives: past the old grace.
 const LATE_MS: u64 = 11_000;
+/// A late one on the direct path: what was sent next has long overtaken it.
+const OVERTAKEN_MS: u64 = 100;
+/// The driver announces over a new direct interface, and again so long after.
+const REANNOUNCE_AFTER_MS: [u64; 2] = [1_000, 4_000];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Who {
@@ -104,12 +108,15 @@ pub(super) enum Fate {
 }
 
 /// A direct interface as the driver runs it.
-struct DirectIface {
-    index: usize,
-    session: SessionId,
+pub(super) struct DirectIface {
+    pub(super) index: usize,
+    pub(super) session: SessionId,
     last_heard: u64,
     next_probe: u64,
-    closes_at: Option<u64>,
+    /// Announced over again then.
+    announces: Vec<u64>,
+    /// The node asked to close it.
+    pub(super) closes_at: Option<u64>,
 }
 
 /// A punch as the driver runs it.
@@ -124,11 +131,11 @@ struct Punching {
     early: Vec<Vec<u8>>,
 }
 
-pub(super) struct End {
-    pub(super) node: Node,
-    mesh: usize,
+pub(super) struct End<S: Storage = NoStorage> {
+    pub(super) node: Node<S>,
+    pub(super) mesh: usize,
     next_poll: u64,
-    direct: Vec<DirectIface>,
+    pub(super) direct: Vec<DirectIface>,
     punching: Option<Punching>,
     /// What the path from here carries, and what the MTU probe finds of it.
     pub(super) carries: usize,
@@ -158,9 +165,9 @@ struct Relay {
     next_poll: u64,
 }
 
-pub(super) struct World {
+pub(super) struct World<S: Storage = NoStorage> {
     pub(super) now: u64,
-    ends: [End; 2],
+    ends: [End<S>; 2],
     relay: Option<Relay>,
     pub(super) link: LinkId,
     flight: Vec<InFlight>,
@@ -177,6 +184,9 @@ pub(super) struct World {
     /// n-th.
     pub(super) counted: Option<usize>,
     pub(super) fates: Vec<(usize, Fate)>,
+    /// The same for the packets on the direct path.
+    pub(super) counted_direct: Option<usize>,
+    pub(super) direct_fates: Vec<(usize, Fate)>,
     /// How often each end says something, or not at all: a message and a
     /// datagram.
     pub(super) say_every: Option<u64>,
@@ -191,26 +201,148 @@ pub(super) struct World {
     again: Option<Who>,
 }
 
+/// When the driver calls again: at the core's next deadline, at most a second
+/// away, and set only when it calls.
+fn poll_after(out: &TickOutput, now: u64) -> u64 {
+    out.next_deadline_ms
+        .map_or(1_000, |at| at.saturating_sub(now).clamp(1, 1_000))
+}
+
+/// What `action` puts on `iface`.
+fn bytes_for(action: &Action, iface: usize) -> Option<&Vec<u8>> {
+    match action {
+        Action::SendPacket {
+            iface: to, data, ..
+        } => (to.0 == iface).then_some(data),
+        Action::Broadcast {
+            data,
+            exclude_iface,
+            exclude_ifaces,
+            ..
+        } => {
+            let kept_out = exclude_ifaces.iter().chain(exclude_iface);
+            let mut kept_out = kept_out.map(|i| i.0);
+            (!kept_out.any(|i| i == iface)).then_some(data)
+        }
+    }
+}
+
+/// A destination at an end that takes links, and the key to dial it with.
+fn takes_links<S: Storage>(node: &mut Node<S>) -> (DestinationHash, [u8; 32]) {
+    let identity = Identity::generate(&mut OsRng);
+    let signing_key = identity.ed25519_verifying().to_bytes();
+    let mut dest = Destination::new(
+        Some(identity),
+        Direction::In,
+        DestinationType::Single,
+        "mvrapp",
+        &["directreturn"],
+    )
+    .unwrap();
+    dest.set_accepts_links(true);
+    let hash = *dest.hash();
+    node.register_destination(dest);
+    (hash, signing_key)
+}
+
 impl World {
     pub(super) fn new(relay_ms: u64, direct_ms: u64) -> Self {
-        let identity = Identity::generate(&mut OsRng);
-        let signing_key = identity.ed25519_verifying().to_bytes();
-        let mut dest = Destination::new(
-            Some(identity),
-            Direction::In,
-            DestinationType::Single,
-            "mvrapp",
-            &["directreturn"],
-        )
-        .unwrap();
-        dest.set_accepts_links(true);
-        let dest_hash = *dest.hash();
-        let end = |name| {
-            let mut node = NodeCoreBuilder::new().build(
-                OsRng,
-                MockClock::new(TEST_TIME_MS),
-                crate::traits::NoStorage,
-            );
+        let mut world = Self::of(relay_ms, direct_ms, || NoStorage);
+        let (dest_hash, signing_key) = takes_links(&mut world.end_mut(Who::B).node);
+        let a = &mut world.end_mut(Who::A).node;
+        let (link, _, out) = a.connect(dest_hash, &signing_key).expect("connect");
+        world.link = link;
+        world.absorb(Who::A, out);
+        world.run(8 * relay_ms + 2_000);
+        for who in BOTH {
+            assert_eq!(world.end(who).node.active_link_count(), 1, "{who:?}");
+        }
+        world
+    }
+
+    /// [`Self::new`], with a real transport node between the two ends that
+    /// has the link in its table.
+    fn with_relay(relay_ms: u64, direct_ms: u64) -> Self {
+        let mut world = Self::new(relay_ms, direct_ms);
+        let mut relay = Relay::new(world.now);
+        relay.node.transport.storage_mut().set_link_entry(
+            *world.link.as_bytes(),
+            LinkEntry {
+                timestamp_ms: world.now,
+                next_hop_interface_index: relay.to[Who::B as usize],
+                remaining_hops: 1,
+                received_interface_index: relay.to[Who::A as usize],
+                hops: 1,
+                validated: true,
+                proof_timeout_ms: world.now,
+                destination_hash: [0; 16],
+                peer_signing_key: None,
+                received_peer: None,
+                next_hop_peer: None,
+            },
+        );
+        world.relay = Some(relay);
+        world
+    }
+}
+
+impl World<MemoryStorage> {
+    /// Two ends that dial each other: each has a destination, and has heard
+    /// the other's announce through a real transport node. No link yet. Also
+    /// what to dial each end with.
+    pub(super) fn of_two_that_dial(
+        relay_ms: u64,
+        direct_ms: u64,
+    ) -> (Self, [(DestinationHash, [u8; 32]); 2]) {
+        let mut world = Self::of(relay_ms, direct_ms, MemoryStorage::with_defaults);
+        for end in &mut world.ends {
+            // As the driver sets it.
+            end.node.set_relay_route_bounds(4, 1_024);
+        }
+        world.relay = Some(Relay::new(world.now));
+        let dests = BOTH.map(|who| takes_links(&mut world.end_mut(who).node));
+        for who in BOTH {
+            world.act(who, |node, _| {
+                node.announce_destination(&dests[who as usize].0, None)
+                    .unwrap()
+            });
+        }
+        // The relay passes an announce on after a pause of its own.
+        world.run(relay_ms + 5_000);
+        for who in BOTH {
+            let peer = dests[who.other() as usize].0;
+            assert!(world.end(who).node.has_path(&peer), "{who:?}");
+        }
+        (world, dests)
+    }
+}
+
+impl Relay {
+    fn new(now: u64) -> Self {
+        let mut node = NodeCoreBuilder::new().enable_transport(true).build(
+            OsRng,
+            MockClock::new(now),
+            MemoryStorage::with_defaults(),
+        );
+        let to = ["R_to_A", "R_to_B"].map(|name| {
+            let iface = MockInterface::new(name, 0);
+            node.transport
+                .register_interface(std::boxed::Box::new(iface))
+        });
+        Relay {
+            node,
+            to,
+            next_poll: now,
+        }
+    }
+}
+
+impl<S: Storage> World<S> {
+    /// Two ends that know nothing of each other yet, on a relay that is a line.
+    fn of(relay_ms: u64, direct_ms: u64, storage: impl Fn() -> S) -> Self {
+        let ends = ["A_mesh", "B_mesh"].map(|name| {
+            let mut node =
+                NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), storage());
             let mesh = add_iface(&mut node, name);
             node.set_direct_link_config(DirectLinkConfig::new(
                 DirectLinkPolicy::AcceptAll,
@@ -236,15 +368,12 @@ impl World {
                 heard: Vec::new(),
                 next_say: 0,
             }
-        };
-        let (mut a, mut b) = (end("A_mesh"), end("B_mesh"));
-        b.node.register_destination(dest);
-        let (link, _, out) = a.node.connect(dest_hash, &signing_key).expect("connect");
-        let mut world = World {
+        });
+        World {
             now: TEST_TIME_MS,
-            ends: [a, b],
+            ends,
             relay: None,
-            link,
+            link: LinkId::new([0; 16]),
             flight: Vec::new(),
             order: 0,
             relay_ms,
@@ -254,63 +383,21 @@ impl World {
             direct_dead: [None; 2],
             counted: None,
             fates: Vec::new(),
+            counted_direct: None,
+            direct_fates: Vec::new(),
             say_every: None,
             oversize: Vec::new(),
             record: None,
             no_refresh: None,
             again: None,
-        };
-        world.absorb(Who::A, out);
-        world.run(8 * relay_ms + 2_000);
-        for who in BOTH {
-            assert_eq!(world.end(who).node.active_link_count(), 1, "{who:?}");
         }
-        world
     }
 
-    /// [`Self::new`], with a real transport node between the two ends that
-    /// has the link in its table.
-    fn with_relay(relay_ms: u64, direct_ms: u64) -> Self {
-        let mut world = Self::new(relay_ms, direct_ms);
-        let mut node = NodeCoreBuilder::new().enable_transport(true).build(
-            OsRng,
-            MockClock::new(world.now),
-            MemoryStorage::with_defaults(),
-        );
-        let to = ["R_to_A", "R_to_B"].map(|name| {
-            let iface = MockInterface::new(name, 0);
-            node.transport
-                .register_interface(std::boxed::Box::new(iface))
-        });
-        node.transport.storage_mut().set_link_entry(
-            *world.link.as_bytes(),
-            LinkEntry {
-                timestamp_ms: world.now,
-                next_hop_interface_index: to[Who::B as usize],
-                remaining_hops: 1,
-                received_interface_index: to[Who::A as usize],
-                hops: 1,
-                validated: true,
-                proof_timeout_ms: world.now,
-                destination_hash: [0; 16],
-                peer_signing_key: None,
-                received_peer: None,
-                next_hop_peer: None,
-            },
-        );
-        world.relay = Some(Relay {
-            node,
-            to,
-            next_poll: world.now,
-        });
-        world
-    }
-
-    pub(super) fn end(&self, who: Who) -> &End {
+    pub(super) fn end(&self, who: Who) -> &End<S> {
         &self.ends[who as usize]
     }
 
-    pub(super) fn end_mut(&mut self, who: Who) -> &mut End {
+    pub(super) fn end_mut(&mut self, who: Who) -> &mut End<S> {
         &mut self.ends[who as usize]
     }
 
@@ -343,28 +430,40 @@ impl World {
         }
     }
 
-    fn over_the_relay(&mut self, from: Who, mut data: Vec<u8>) {
+    fn over_the_relay(&mut self, from: Who, data: Vec<u8>) {
         if self.no_refresh == Some(from) && self.is_direct(from) {
             return;
         }
-        if let Some(relay) = &mut self.relay {
-            let (iface, onward) = (relay.to[from as usize], relay.to[from.other() as usize]);
-            let out = relay.node.handle_packet(InterfaceId(iface), &data);
-            let mut forwarded = out.actions.into_iter().filter_map(|a| match a {
-                Action::SendPacket { iface, data, .. } if iface.0 == onward => Some(data),
-                _ => None,
-            });
-            match forwarded.next() {
-                Some(d) => data = d,
-                None => return,
+        let Some(relay) = &mut self.relay else {
+            self.relay_to(from.other(), data);
+            return;
+        };
+        let iface = InterfaceId(relay.to[from as usize]);
+        let out = relay.node.handle_packet(iface, &data);
+        self.relay_sends(out);
+    }
+
+    /// What the relay's node sends goes to each end it is for.
+    fn relay_sends(&mut self, out: TickOutput) {
+        let Some(to) = self.relay.as_ref().map(|r| r.to) else {
+            return;
+        };
+        for action in &out.actions {
+            for who in BOTH {
+                if let Some(data) = bytes_for(action, to[who as usize]) {
+                    self.relay_to(who, data.clone());
+                }
             }
         }
+    }
+
+    fn relay_to(&mut self, to: Who, data: Vec<u8>) {
         if let Some(record) = &mut self.record {
-            record.push((from.other(), data.clone()));
+            record.push((to, data.clone()));
         }
         let mut at = self.now + self.relay_ms;
         if let Some(rate) = self.relay_bits_per_s {
-            let busy = &mut self.relay_busy[from as usize];
+            let busy = &mut self.relay_busy[to.other() as usize];
             *busy = self.now.max(*busy) + data.len() as u64 * 8 * 1_000 / rate;
             at = *busy + self.relay_ms;
         }
@@ -376,7 +475,7 @@ impl World {
                 None => {}
             }
         }
-        self.put(at, from.other(), Via::Relay, Wire::Packet(data));
+        self.put(at, to, Via::Relay, Wire::Packet(data));
     }
 
     fn over_the_direct_path(&mut self, from: Who, session: SessionId, wire: Wire) {
@@ -389,12 +488,17 @@ impl World {
                 return;
             }
         }
-        self.put(
-            self.now + self.direct_ms,
-            from.other(),
-            Via::Direct(session),
-            wire,
-        );
+        let mut at = self.now + self.direct_ms;
+        if let (Wire::Packet(_), Some(n)) = (&wire, self.counted_direct) {
+            self.counted_direct = Some(n + 1);
+            let fate = self.direct_fates.iter().find(|(i, _)| *i == n);
+            match fate.map(|(_, f)| *f) {
+                Some(Fate::Late) => at += OVERTAKEN_MS + 2 * self.direct_ms,
+                Some(Fate::Lost) => return,
+                None => {}
+            }
+        }
+        self.put(at, from.other(), Via::Direct(session), wire);
     }
 
     fn send(&mut self, from: Who, iface: usize, data: Vec<u8>) {
@@ -449,25 +553,12 @@ impl World {
     // ─── the driver ──────────────────────────────────────────────────────
 
     fn absorb(&mut self, who: Who, out: TickOutput) {
-        for action in out.actions {
-            match action {
-                Action::SendPacket { iface, data, .. } => self.send(who, iface.0, data),
-                Action::Broadcast {
-                    data,
-                    exclude_iface,
-                    ..
-                } => {
-                    let end = self.end(who);
-                    let all: Vec<usize> = end
-                        .direct
-                        .iter()
-                        .map(|d| d.index)
-                        .chain([end.mesh])
-                        .filter(|i| exclude_iface != Some(InterfaceId(*i)))
-                        .collect();
-                    for iface in all {
-                        self.send(who, iface, data.clone());
-                    }
+        for action in &out.actions {
+            let end = self.end(who);
+            let direct = end.direct.iter().map(|d| d.index);
+            for iface in direct.chain([end.mesh]).collect::<Vec<usize>>() {
+                if let Some(data) = bytes_for(action, iface) {
+                    self.send(who, iface, data.clone());
                 }
             }
         }
@@ -529,9 +620,11 @@ impl World {
 
     /// The direct interface at `at` of this end's list is gone.
     fn interface_gone(&mut self, who: Who, at: usize) {
+        let now = self.now;
         let end = self.end_mut(who);
         let gone = end.direct.remove(at);
         let out = end.node.handle_interface_down(InterfaceId(gone.index));
+        end.next_poll = now;
         self.absorb(who, out);
     }
 
@@ -563,6 +656,14 @@ impl World {
             self.interface_gone(who, at);
         }
         for at in (0..self.end(who).direct.len()).rev() {
+            let end = self.end_mut(who);
+            let d = &mut end.direct[at];
+            let due = d.announces.iter().any(|at| *at <= now);
+            d.announces.retain(|at| *at > now);
+            if due && d.closes_at.is_none() {
+                let out = end.node.handle_interface_up(d.index);
+                self.absorb(who, out);
+            }
             let d = &mut self.end_mut(who).direct[at];
             if d.next_probe > now {
                 continue;
@@ -580,12 +681,7 @@ impl World {
         }
         if self.end(who).next_poll <= now {
             let out = self.end_mut(who).node.handle_timeout();
-            // The driver's timer: the core's next deadline, at most a second
-            // away, and set only here.
-            let wait = out
-                .next_deadline_ms
-                .map_or(1_000, |at| at.saturating_sub(now).clamp(1, 1_000));
-            self.end_mut(who).next_poll = now + wait;
+            self.end_mut(who).next_poll = now + poll_after(&out, now);
             self.absorb(who, out);
         }
         if let Some(every) = self.say_every.filter(|_| self.end(who).next_say <= now) {
@@ -626,9 +722,15 @@ impl World {
                 session,
                 last_heard: now,
                 next_probe: now,
+                announces: REANNOUNCE_AFTER_MS.map(|after| now + after).to_vec(),
                 closes_at: None,
             });
-            let out = end.node.direct_link_punched(&session, Some(index));
+            let out = end.node.handle_interface_up(index);
+            self.absorb(who, out);
+            let out = self
+                .end_mut(who)
+                .node
+                .direct_link_punched(&session, Some(index));
             self.absorb(who, out);
             for data in early {
                 let out = self
@@ -653,10 +755,13 @@ impl World {
                 .punching
                 .iter()
                 .flat_map(|p| [Some(p.next_knock), Some(p.until), p.up_at]);
-            let direct = end
-                .direct
-                .iter()
-                .flat_map(|d| [Some(d.next_probe), d.closes_at]);
+            let direct = end.direct.iter().flat_map(|d| {
+                [
+                    Some(d.next_probe),
+                    d.closes_at,
+                    d.announces.first().copied(),
+                ]
+            });
             [
                 Some(end.next_poll),
                 end.probed.map(|(at, _)| at),
@@ -686,11 +791,17 @@ impl World {
         }
         if let Some(relay) = &mut self.relay {
             relay.node.transport.clock().set(now);
-            if relay.next_poll <= now {
-                relay.next_poll = now + 1_000;
-                let _ = relay.node.handle_timeout();
-            }
         }
+    }
+
+    fn drive_relay(&mut self) {
+        let now = self.now;
+        let Some(relay) = self.relay.as_mut().filter(|r| r.next_poll <= now) else {
+            return;
+        };
+        let out = relay.node.handle_timeout();
+        relay.next_poll = now + poll_after(&out, now);
+        self.relay_sends(out);
     }
 
     pub(super) fn run_until(&mut self, until: u64) {
@@ -711,6 +822,7 @@ impl World {
             for who in BOTH {
                 self.drive(who);
             }
+            self.drive_relay();
         }
     }
 
@@ -719,7 +831,7 @@ impl World {
     }
 
     /// The host of `who` calls into its node.
-    pub(super) fn act(&mut self, who: Who, call: impl FnOnce(&mut Node, &LinkId) -> TickOutput) {
+    pub(super) fn act(&mut self, who: Who, call: impl FnOnce(&mut Node<S>, &LinkId) -> TickOutput) {
         let link = self.link;
         let out = call(&mut self.end_mut(who).node, &link);
         self.absorb(who, out);
@@ -1286,6 +1398,31 @@ fn a_full_window_and_what_it_lost_do_not_hold_the_word_up() {
     assert!(!world.is_direct(Who::A) && world.is_direct(Who::B));
     world.run(world.relay_ms);
     assert!(!world.is_direct(Who::B), "one relay trip later");
+}
+
+/// leviculum#136: nor do they hold up the word that this end's direct
+/// interface is lost, when the peer has only just moved on its COMPLETE.
+#[test]
+fn a_full_window_does_not_hold_up_that_the_path_is_lost_before_the_move() {
+    for lost_after_ms in [0, 10, 300, 550] {
+        let mut world = World::new(600, 20);
+        world.propose(Who::A);
+        while BOTH.iter().any(|who| world.end(*who).direct.is_empty()) {
+            world.run(5);
+        }
+        // More than a window takes in a round trip.
+        world.say_every = Some(300);
+        world.run(lost_after_ms);
+        assert!(!world.is_direct(Who::A) && !world.is_direct(Who::B));
+        world.lose_direct(Who::A);
+        let lost = world.now;
+        let mut alone = 0;
+        while world.now < lost + 10_000 {
+            world.run(50);
+            alone += u64::from(world.is_direct(Who::B)) * 50;
+        }
+        assert!(alone <= 600 + 50, "{lost_after_ms}: B alone for {alone} ms");
+    }
 }
 
 /// Every way a link loses its direct path.
