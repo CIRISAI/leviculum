@@ -5226,7 +5226,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // the same packet arriving for someone else is relayed
                 // untouched, and dedup, hop accounting, rate limiting and IFAC
                 // all ran before this point exactly as for a known context.
-                if !packet.context.is_known() {
+                //
+                // +ciris (leviculum#48): nor is there one for a packet to a
+                // link that is not labelled as a link's. For why that has to
+                // be asked, see `is_meant` below.
+                let on_link = packet.flags.packet_type == crate::packet::PacketType::Data
+                    && self.links.contains_key(&LinkId::new(destination_hash));
+                let is_links = packet.flags.dest_type == crate::destination::DestinationType::Link
+                    && packet.context.is_link_data();
+                if !packet.context.is_known() || on_link && !is_links {
                     self.transport.record_node_layer_drop(
                         raw_hash.as_ref(),
                         &packet,
@@ -5245,8 +5253,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // Check if this is a link-related packet
                 if packet.flags.packet_type == crate::packet::PacketType::LinkRequest
                     || packet.flags.packet_type == crate::packet::PacketType::Proof
-                    || (packet.flags.packet_type == crate::packet::PacketType::Data
-                        && self.links.contains_key(&LinkId::new(destination_hash)))
+                    || on_link
                 {
                     // Route to link packet handler
                     let now_ms = self.transport.clock().now_ms();
@@ -15525,7 +15532,7 @@ pub use datagram::{datagram_sink_reserve_for, DATAGRAM_SINK_RESERVE};
 // Bulk packets handled by the host (+ciris).
 mod bulk;
 pub use bulk::bulk_link_of;
-pub use bulk::{BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN};
+pub use bulk::{BulkCipher, BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN};
 #[cfg(test)]
 mod mvr_bulk_lane;
 pub use event::FrameExpiry;

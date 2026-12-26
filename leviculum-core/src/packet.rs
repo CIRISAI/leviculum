@@ -199,6 +199,16 @@ impl PacketContext {
         matches!(self, PacketContext::Datagram | PacketContext::Bulk)
     }
 
+    /// +ciris (leviculum#48): whether data of this context says something on a
+    /// link. The rest are proofs, or say something elsewhere.
+    pub const fn is_link_data(self) -> bool {
+        use PacketContext::*;
+        !matches!(
+            self,
+            ResourcePrf | PathResponse | Command | CommandStatus | LinkProof | Lrproof | Unknown(_)
+        )
+    }
+
     /// Whether this implementation assigns a meaning to the context byte.
     ///
     /// Relaying must NOT consult this — only local interpretation may.

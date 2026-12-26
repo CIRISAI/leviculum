@@ -11,10 +11,10 @@ use std::boxed::Box;
 use std::string::String;
 use std::vec::Vec;
 
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 
 use crate::bulk::{Config, Packet, Read, Session, Taken};
-use crate::crypto::{token_len, Unsealed};
+use crate::crypto::{encrypt_token, token_len, Unsealed};
 use crate::destination::{Destination, DestinationType, Direction, ProofStrategy};
 use crate::identity::Identity;
 use crate::link::{LinkId, LinkState};
@@ -163,10 +163,9 @@ fn seal(lane: &BulkLane, plaintext: &[u8]) -> Vec<u8> {
     let mut raw = lane.header().to_vec();
     let at = raw.len();
     raw.resize(at + token_len(plaintext.len()), 0);
-    OsRng.fill_bytes(&mut raw[at..at + 16]);
     raw[at + 16..at + 16 + plaintext.len()].copy_from_slice(plaintext);
     let token = Unsealed::new(&mut raw[at..], plaintext.len()).unwrap();
-    lane.cipher.seal(&mut [token]);
+    lane.cipher.seal(&mut [token], &mut OsRng);
     raw
 }
 
@@ -174,6 +173,39 @@ fn open(lane: &BulkLane, raw: &[u8]) -> Vec<u8> {
     assert_eq!(bulk_link_of(raw), Some(lane.wire_id));
     let mut token = raw[BULK_HEADER_LEN..].to_vec();
     lane.cipher.open(&mut token).unwrap().to_vec()
+}
+
+/// A host opens what never passes its node: only what the peer sealed as a
+/// bulk packet, and what one seals that does not say what it is.
+#[test]
+fn a_lane_opens_only_the_peers_bulk_packets() {
+    let mut rig = Rig::new(false);
+    for end in [0, 1] {
+        let (own, peer) = (rig.lane(end), rig.lane(end ^ 1));
+        let opens = |raw: &[u8]| {
+            let mut token = raw[BULK_HEADER_LEN..].to_vec();
+            own.cipher
+                .open(&mut token)
+                .map(|plaintext| plaintext.to_vec())
+        };
+        assert_eq!(opens(&seal(&peer, b"theirs")).unwrap(), b"theirs");
+        assert_eq!(opens(&seal(&own, b"ours")), None);
+        for from in [end, end ^ 1] {
+            let node = &mut rig.ends[from];
+            let message = node.send_on_link(&rig.link, b"said").unwrap();
+            let (_, datagram) = node.send_unordered(&rig.link, b"said").unwrap();
+            let (_, plain) = node.send_packet_on_link(&rig.link, b"said").unwrap();
+            for out in [message, datagram, plain] {
+                assert_eq!(opens(&packets(&out)[0]), None);
+            }
+        }
+        let mut raw = peer.header().to_vec();
+        raw.resize(BULK_HEADER_LEN + token_len(5), 0);
+        let key = rig.ends[end].link(&rig.link).unwrap().link_key().copied();
+        let token = &mut raw[BULK_HEADER_LEN..];
+        encrypt_token(&key.unwrap(), &[0xA5; 16], b"drawn", token).unwrap();
+        assert_eq!(opens(&raw).unwrap(), b"drawn");
+    }
 }
 
 #[test]

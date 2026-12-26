@@ -453,6 +453,50 @@ fn a_packet_said_again_under_another_label_is_not_delivered() {
     }
 }
 
+/// The same for a packet of a link, from a peer that does not say what it
+/// seals: any other type, and each context that says nothing on a link. Under
+/// one that does, it says itself that it is not of that kind
+/// (`mvr_link_reflection.rs`), if the peer knows how.
+#[test]
+fn a_link_packet_said_again_under_another_label_is_not_delivered() {
+    let (mut server, side, sent) = server_with(1, 1);
+    let raw = sent.last().unwrap();
+    let link = LinkId::new(*raw[2..].first_chunk().unwrap());
+    let key = *server.link(&link).unwrap().link_key().unwrap();
+    let mut packet = Packet::unpack(raw).unwrap();
+    let mut token = std::vec![0; crate::crypto::token_len(4)];
+    crate::crypto::encrypt_token(&key, &[0xA5; 16], b"once", &mut token).unwrap();
+    packet.context = PacketContext::None;
+    packet.data = PacketData::Owned(token);
+    let mut deliver = |packet: &Packet| {
+        let mut raw = [0; crate::constants::MTU];
+        let len = packet.pack(&mut raw).unwrap();
+        let out = server.handle_packet(side, &raw[..len]);
+        let is_data = |e: &&NodeEvent| matches!(e, NodeEvent::LinkDataReceived { .. });
+        let events = out.events.iter().filter(is_data).count();
+        (events, packets(&out).len())
+    };
+    assert_eq!(deliver(&packet), (1, 1));
+    assert_eq!(deliver(&packet), (0, 0));
+    for kind in [
+        DestinationType::Single,
+        DestinationType::Link,
+        DestinationType::Group,
+        DestinationType::Plain,
+    ] {
+        for context in (0..=255).map(PacketContext::from_byte) {
+            packet.flags.dest_type = kind;
+            packet.context = context;
+            if kind == DestinationType::Link && context.is_link_data() {
+                continue;
+            }
+            for _ in 0..3 {
+                assert_eq!(deliver(&packet), (0, 0), "{kind:?} {context:?}");
+            }
+        }
+    }
+}
+
 fn destination(identity: &Identity) -> (Destination, crate::DestinationHash) {
     let own = Identity::from_private_key_bytes(&identity.private_key_bytes().unwrap()).unwrap();
     let (aspects, kind) = (["lane"], DestinationType::Single);

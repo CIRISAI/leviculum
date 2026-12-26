@@ -9,8 +9,13 @@
 //! blocks of several tokens do not depend on each other and go through the
 //! cipher side by side.
 //!
-//! The tokens are the same ones, byte for byte
-//! (`a_batch_seals_what_encrypt_token_seals`).
+//! Nor does it draw IVs. A token begins with a block that is never used twice
+//! and is encrypted with the rest: that is an IV as good as a random one (NIST
+//! SP 800-38A, appendix C), and says something to whoever opens it
+//! (`link/label.rs`).
+//!
+//! The tokens are the ones [`encrypt_token`](super::encrypt_token) makes with
+//! that IV, byte for byte (`a_batch_seals_what_encrypt_token_seals`).
 
 use aes::cipher::consts::U16;
 use aes::cipher::generic_array::GenericArray;
@@ -26,7 +31,7 @@ use crate::constants::{AES_BLOCK_SIZE, HMAC_SIZE, TOKEN_HMAC_KEY_SIZE, TOKEN_KEY
 
 /// A token key (64 bytes: 32 HMAC, 32 AES), ready to seal and open with.
 #[derive(Clone)]
-pub struct TokenCipher {
+pub(crate) struct TokenCipher {
     seal: Aes256Enc,
     open: Aes256Dec,
     mac: HmacSha256,
@@ -39,18 +44,17 @@ impl core::fmt::Debug for TokenCipher {
     }
 }
 
-/// A token about to be sealed where it lies: IV and padded plaintext, and
-/// room for the HMAC.
+/// A token about to be sealed where it lies: the block its IV is made of, the
+/// padded plaintext, and room for the HMAC.
 pub struct Unsealed<'a> {
-    /// The IV, then the blocks to encrypt.
     blocks: &'a mut [[u8; AES_BLOCK_SIZE]],
     tag: &'a mut [u8; HMAC_SIZE],
 }
 
 impl<'a> Unsealed<'a> {
-    /// `token` holds 16 bytes of IV and `plaintext_len` bytes of plaintext,
-    /// and is [`token_len`]`(plaintext_len)` long; the padding is written
-    /// here. `None` for any other length.
+    /// `token` holds `plaintext_len` bytes of plaintext from the 17th on, and
+    /// is [`token_len`]`(plaintext_len)` long; the padding is written here.
+    /// `None` for any other length.
     pub fn new(token: &'a mut [u8], plaintext_len: usize) -> Option<Self> {
         if token.len() != token_len(plaintext_len) {
             return None;
@@ -61,11 +65,17 @@ impl<'a> Unsealed<'a> {
         let (blocks, _) = body.as_chunks_mut::<AES_BLOCK_SIZE>();
         Some(Self { blocks, tag })
     }
+
+    /// The block the IV is made of. No two tokens under one key may have the
+    /// same.
+    pub(crate) fn first_block(&mut self) -> &mut [u8; AES_BLOCK_SIZE] {
+        &mut self.blocks[0]
+    }
 }
 
 impl TokenCipher {
     /// Expand `key` (32 bytes HMAC key, 32 bytes AES key).
-    pub fn new(key: &[u8; TOKEN_KEY_SIZE]) -> Self {
+    pub(crate) fn new(key: &[u8; TOKEN_KEY_SIZE]) -> Self {
         let (hmac_key, aes_key) = key.split_at(TOKEN_HMAC_KEY_SIZE);
         Self {
             seal: Aes256Enc::new(GenericArray::from_slice(aes_key)),
@@ -77,7 +87,7 @@ impl TokenCipher {
 
     /// Seal every token in `tokens` where it lies. The slice comes back in
     /// another order: tokens of one length are encrypted side by side.
-    pub fn seal(&self, tokens: &mut [Unsealed<'_>]) {
+    pub(crate) fn seal(&self, tokens: &mut [Unsealed<'_>]) {
         tokens.sort_unstable_by_key(|t| core::cmp::Reverse(t.blocks.len()));
         self.seal.encrypt_with_backend(CbcLanes {
             tokens: &mut *tokens,
@@ -89,9 +99,13 @@ impl TokenCipher {
         }
     }
 
-    /// Check a token and decrypt it where it lies, returning the plaintext.
-    /// Nothing is decrypted, or changed, unless the HMAC is right.
-    pub fn open<'a>(&self, token: &'a mut [u8]) -> Result<&'a mut [u8], TokenError> {
+    /// Check a token and decrypt it where it lies, returning the block its IV
+    /// was made of and the plaintext. Nothing is decrypted, or changed, unless
+    /// the HMAC is right.
+    pub(crate) fn open<'a>(
+        &self,
+        token: &'a mut [u8],
+    ) -> Result<(&'a [u8; AES_BLOCK_SIZE], &'a mut [u8]), TokenError> {
         if token.len() < MIN_TOKEN_SIZE {
             return Err(TokenError::TokenTooShort);
         }
@@ -103,15 +117,15 @@ impl TokenCipher {
         if !constant_time_eq(&mac.finalize().into_bytes(), tag) {
             return Err(TokenError::HmacVerificationFailed);
         }
-        let (iv, ciphertext) = body
-            .split_first_chunk_mut::<AES_BLOCK_SIZE>()
-            .ok_or(TokenError::TokenTooShort)?;
-        if !ciphertext.len().is_multiple_of(AES_BLOCK_SIZE) {
+        if !body.len().is_multiple_of(AES_BLOCK_SIZE) {
             return Err(TokenError::DecryptionFailed);
         }
-        cbc_decrypt_in_place(&self.open, iv, ciphertext);
-        let len = pkcs7_unpad(ciphertext).map_err(|_| TokenError::DecryptionFailed)?;
-        Ok(&mut ciphertext[..len])
+        cbc_decrypt_in_place(&self.open, &[0; AES_BLOCK_SIZE], body);
+        let (first, plaintext) = body
+            .split_first_chunk_mut::<AES_BLOCK_SIZE>()
+            .ok_or(TokenError::TokenTooShort)?;
+        let len = pkcs7_unpad(plaintext).map_err(|_| TokenError::DecryptionFailed)?;
+        Ok((first, &mut plaintext[..len]))
     }
 }
 
@@ -133,13 +147,11 @@ impl BlockClosure for CbcLanes<'_, '_> {
     #[inline(always)]
     fn call<B: BlockBackend<BlockSize = U16>>(self, backend: &mut B) {
         for lanes in self.tokens.chunks_mut(B::ParBlocksSize::USIZE) {
-            // Each lane's last ciphertext block, the IV to begin with.
+            // Each lane's last ciphertext block. The first block is encrypted
+            // as it is.
             let mut chain = ParBlocks::<B>::default();
-            for (chain, lane) in chain.iter_mut().zip(lanes.iter()) {
-                chain.copy_from_slice(&lane.blocks[0]);
-            }
-            // Blocks 1..at are done in every lane; `running` lanes have more.
-            let mut at = 1;
+            // Blocks ..at are done in every lane; `running` lanes have more.
+            let mut at = 0;
             let mut running = lanes.len();
             loop {
                 while running > 0 && lanes[running - 1].blocks.len() == at {
@@ -191,12 +203,20 @@ mod tests {
     use alloc::vec::Vec;
     use proptest::prelude::*;
 
-    /// `iv`, `plaintext` and room for the rest, as [`Unsealed::new`] wants it.
-    fn laid_out(iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    /// `first`, `plaintext` and room for the rest, as [`Unsealed`] wants it.
+    fn laid_out(first: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
         let mut token = vec![0xEE; token_len(plaintext.len())];
-        token[..16].copy_from_slice(iv);
+        token[..16].copy_from_slice(first);
         token[16..16 + plaintext.len()].copy_from_slice(plaintext);
         token
+    }
+
+    /// The IV made of `first`.
+    fn iv_of(key: &[u8], first: &[u8; 16]) -> [u8; 16] {
+        let mut iv = *first;
+        Aes256Enc::new(GenericArray::from_slice(key))
+            .encrypt_block(GenericArray::from_mut_slice(&mut iv));
+        iv
     }
 
     proptest! {
@@ -224,19 +244,21 @@ mod tests {
             full[32..].copy_from_slice(&key);
             let cipher = TokenCipher::new(&full);
             let mut tokens: Vec<Vec<u8>> =
-                packets.iter().map(|(iv, p)| laid_out(iv, p)).collect();
+                packets.iter().map(|(first, p)| laid_out(first, p)).collect();
             let mut batch: Vec<Unsealed> = tokens
                 .iter_mut()
                 .zip(&packets)
                 .map(|(t, (_, p))| Unsealed::new(t, p.len()).unwrap())
                 .collect();
             cipher.seal(&mut batch);
-            for (token, (iv, plaintext)) in tokens.iter_mut().zip(&packets) {
+            for (token, (first, plaintext)) in tokens.iter_mut().zip(&packets) {
                 let mut want = vec![0u8; token_len(plaintext.len())];
-                let n = encrypt_token(&full, iv, plaintext, &mut want).unwrap();
+                let iv = iv_of(&key, first);
+                let n = encrypt_token(&full, &iv, plaintext, &mut want).unwrap();
                 prop_assert_eq!(n, want.len());
                 prop_assert_eq!(&*token, &want);
-                prop_assert_eq!(&*cipher.open(token).unwrap(), &plaintext[..]);
+                let (opened, plain) = cipher.open(token).unwrap();
+                prop_assert_eq!((opened, &*plain), (first, &plaintext[..]));
             }
         }
 

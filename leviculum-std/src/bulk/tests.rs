@@ -7,8 +7,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Config, Session};
-use leviculum_core::crypto::TokenCipher;
-use leviculum_core::node::{BulkLane, BulkRoute, NodeCoreBuilder};
+use leviculum_core::node::{BulkCipher, BulkLane, BulkRoute, NodeCoreBuilder};
 use leviculum_core::LinkId;
 
 use super::hub::{Hub, Share};
@@ -37,7 +36,7 @@ pub(super) fn lane(first: bool, config: Config) -> Arc<Lane> {
         wire_id: LinkId::new([1; 16]),
         is_initiator: first,
         rtt_us: Some(1000),
-        cipher: TokenCipher::new(&[7; 64]),
+        cipher: BulkCipher::new(&[7; 64], first),
     };
     let route = BulkRoute {
         interface: None,

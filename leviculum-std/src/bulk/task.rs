@@ -14,7 +14,6 @@ use leviculum_core::constants::AES_BLOCK_SIZE;
 use leviculum_core::crypto::{token_len, Unsealed};
 use leviculum_core::node::{BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::transport::InterfaceId;
-use rand_core::RngCore;
 use tokio::time::Instant;
 
 use super::hub::Hub;
@@ -289,22 +288,17 @@ impl Worker {
             return;
         }
         self.sent = true;
-        let mut ivs = [0u8; BATCH * IV];
-        let ivs = &mut ivs[..self.lens.len() * IV];
-        rand_core::OsRng.fill_bytes(ivs);
         let mut tokens = Vec::with_capacity(self.lens.len());
-        let rooms = plain.chunks_exact_mut(stride);
-        for ((room, iv), packet) in rooms.zip(ivs.chunks_exact(IV)).zip(&self.lens) {
+        for (room, packet) in plain.chunks_exact_mut(stride).zip(&self.lens) {
             let (header, token) = room.split_at_mut(BULK_HEADER_LEN);
             header.copy_from_slice(&self.lane.header);
-            token[..IV].copy_from_slice(iv);
             tokens.extend(Unsealed::new(
                 &mut token[..token_len(packet.len)],
                 packet.len,
             ));
         }
         debug_assert_eq!(tokens.len(), self.lens.len());
-        self.lane.cipher.seal(&mut tokens);
+        self.lane.cipher.seal(&mut tokens, &mut rand_core::OsRng);
         for (room, packet) in plain.chunks_exact(stride).zip(self.lens.drain(..)) {
             let sealed = StreamPacket {
                 data: Arc::from(&room[..BULK_HEADER_LEN + token_len(packet.len)]),

@@ -2186,6 +2186,22 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if self.refuse_off_link_interface(&link_id, packet, raw_hash, interface_index) {
             return;
         }
+        let rx = LinkRx {
+            raw_hash,
+            interface_index,
+        };
+
+        // +ciris (leviculum#48): it says itself that this end sealed it, or
+        // the peer as another kind of packet or a lap ago (`link/label.rs`).
+        // No word from the peer, and no sign that it is there.
+        if self
+            .links
+            .get_mut(&link_id)
+            .is_some_and(|link| link.is_out_of_place(packet.context, packet.data.as_slice()))
+        {
+            self.drop_link_packet(packet, rx, DropReason::Duplicate);
+            return;
+        }
 
         // Recover stale links on any inbound traffic (Python Link.py:983-984).
         // A keepalive recovers only once its byte validates, in its handler.
@@ -2193,10 +2209,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             self.try_recover_stale(&link_id, now_ms);
         }
 
-        let rx = LinkRx {
-            raw_hash,
-            interface_index,
-        };
         if !self.links.contains_key(&link_id) {
             crate::tracing::trace!(
                 link = %HexShort(link_id.as_bytes()),
@@ -2505,13 +2517,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         };
         plaintext.truncate(decrypted_len);
-
-        // +ciris (leviculum#118): recorded a lap ago, or sent by this end. Not
-        // delivered, not proved, and no word from the peer on this path.
-        if link.is_old_channel_frame(encrypted_data, &plaintext) {
-            self.drop_link_packet(packet, rx, DropReason::Duplicate);
-            return;
-        }
 
         // 2. Channel receive + proof, link borrow scoped in this block so that
         // route_link_packet (which needs &mut self) can run afterward.

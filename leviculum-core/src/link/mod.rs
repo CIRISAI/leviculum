@@ -39,7 +39,7 @@
 
 pub mod channel;
 pub mod datagram;
-mod own_mark;
+pub(crate) mod label;
 
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
@@ -2575,13 +2575,6 @@ impl Link {
         self.link_key
     }
 
-    /// +ciris: the link key, ready to seal and open many packets with.
-    pub(crate) fn token_cipher(&self) -> Option<crate::crypto::TokenCipher> {
-        self.token_key()
-            .as_ref()
-            .map(crate::crypto::TokenCipher::new)
-    }
-
     /// Encrypt data for transmission over this link
     ///
     /// Returns the encrypted token: \[IV (16)\]\[ciphertext\]\[HMAC (32)\]
@@ -2594,8 +2587,8 @@ impl Link {
         use crate::crypto::encrypt_token;
 
         let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
-        // +ciris: the IV says which end sealed this, see `own_mark`.
-        let iv = own_mark::OwnMark::new(&token_key, self.initiator).iv(rng);
+        let mut iv = [0u8; 16];
+        rng.fill_bytes(&mut iv);
 
         encrypt_token(&token_key, &iv, plaintext, output).map_err(|_| LinkError::KeyExchangeFailed)
     }
@@ -2606,23 +2599,6 @@ impl Link {
     ///
     /// Returns the plaintext length written to output.
     pub fn decrypt(&self, token: &[u8], output: &mut [u8]) -> Result<usize, LinkError> {
-        let len = self.decrypt_from_either_end(token, output)?;
-        // +ciris: a packet this end sealed itself was handed back, and is not
-        // the peer's, see `own_mark`. Only asked of a token that is genuine.
-        let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
-        if own_mark::OwnMark::new(&token_key, self.initiator).is_own(token) {
-            return Err(LinkError::InvalidProof);
-        }
-        Ok(len)
-    }
-
-    /// +ciris: [`Self::decrypt`] without asking which end sealed the token,
-    /// for whoever looks at what this very end wrote, as tests do.
-    pub fn decrypt_from_either_end(
-        &self,
-        token: &[u8],
-        output: &mut [u8],
-    ) -> Result<usize, LinkError> {
         use crate::crypto::decrypt_token;
 
         let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
@@ -2914,7 +2890,7 @@ impl Link {
         // Encrypt the RTT data
         let encrypted_len = Self::encrypted_size(rtt_data.len());
         let mut encrypted = alloc::vec![0u8; encrypted_len];
-        let enc_len = self.encrypt(&rtt_data, &mut encrypted, rng)?;
+        let enc_len = self.encrypt_payload(PacketContext::Lrrtt, &rtt_data, &mut encrypted, rng)?;
 
         // Build flags for link RTT packet
         let flags = PacketFlags {
@@ -3003,7 +2979,8 @@ impl Link {
         // Close payload is the encrypted link_id
         let encrypted_len = Self::encrypted_size(TRUNCATED_HASHBYTES);
         let mut encrypted = alloc::vec![0u8; encrypted_len];
-        let enc_len = self.encrypt(self.id.as_bytes(), &mut encrypted, rng)?;
+        let id = self.id.as_bytes();
+        let enc_len = self.encrypt_payload(PacketContext::LinkClose, id, &mut encrypted, rng)?;
 
         // Build flags for close packet
         let flags = PacketFlags {
@@ -3367,7 +3344,7 @@ mod tests {
 
         let mut decrypted = vec![0u8; plaintext.len() + 16];
         let dec_len = initiator
-            .decrypt_from_either_end(&encrypted[..enc_len], &mut decrypted)
+            .decrypt(&encrypted[..enc_len], &mut decrypted)
             .unwrap();
 
         assert_eq!(dec_len, plaintext.len());
@@ -3437,9 +3414,7 @@ mod tests {
         // Decrypt payload to verify round-trip
         let encrypted_data = &packet[19..];
         let mut decrypted = vec![0u8; message.len() + 16];
-        let dec_len = initiator
-            .decrypt_from_either_end(encrypted_data, &mut decrypted)
-            .unwrap();
+        let dec_len = initiator.decrypt(encrypted_data, &mut decrypted).unwrap();
         assert_eq!(dec_len, message.len());
         assert_eq!(&decrypted[..dec_len], message);
     }

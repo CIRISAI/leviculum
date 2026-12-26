@@ -48,6 +48,15 @@ git tag, not the version string. -->
   new connection its paths again. On a medium that many send on, such as LoRa or
   a local network, the paths are not one peer's. A host that drives the core
   itself declares its connections with `set_interface_carries_tunnel`.
+- **A packet of a link is delivered once, and as what it is** (#48). What kind of
+  packet it is stands outside of what a link seals. Whoever passes packets on, or
+  can record and send them on the same network, could therefore have one
+  delivered again as another kind: a request served once more, or a Channel
+  message handed to the application as a datagram, of either end. Each packet
+  now says in its IV who sealed it and as what, and one that comes under another
+  name is dropped. The wire format stays, so this protects between two nodes with
+  this version. A packet under a type or context that means nothing on a link is
+  dropped whoever the peer is.
 - **A connection that closes leaves nothing behind** (#131). Every connection a
   server accepts is a new interface to it, and of each it kept about 160 bytes
   for as long as it ran.

@@ -607,11 +607,10 @@ fn data_packet_live_bytes() {
 fn interfaces_that_come_and_go_live_bytes() {
     let _guard = measure_guard();
     let clock = StepClock::new(START_MS);
-    let mut node = NodeCoreBuilder::new().enable_transport(true).build(
-        OsRng,
-        clock.clone(),
-        NoStorage,
-    );
+    let mut node =
+        NodeCoreBuilder::new()
+            .enable_transport(true)
+            .build(OsRng, clock.clone(), NoStorage);
     let mut come_and_go = |indices: std::ops::Range<usize>| {
         for i in indices {
             declare_all(&mut node, i);

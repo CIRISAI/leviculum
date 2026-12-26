@@ -368,7 +368,7 @@ pub struct Channel {
     path_rtt_max: Option<(u64, u64)>,
     /// +ciris (leviculum#118): how often the sequence numbers sent have
     /// wrapped, and the whole number of the message expected next, as of the
-    /// last frame ([`lap`]).
+    /// last frame that said its own ([`lap`]).
     tx_laps: u64,
     rx_number: u64,
     /// Cumulative bytes confirmed delivered on this channel: the packed size
@@ -5063,6 +5063,7 @@ impl Channel {
 
 // Which lap a frame belongs to (+ciris, leviculum#118).
 mod lap;
+pub(super) use lap::HALF_A_LAP;
 
 // +ciris (leviculum#119, leviculum#113): the channel against a modelled
 // network, declared last so the fork moves no line an upstream citation

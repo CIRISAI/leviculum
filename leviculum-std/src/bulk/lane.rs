@@ -6,8 +6,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Chunk, Event, Failure, Read, Session, LATE, REFUSED};
-use leviculum_core::crypto::TokenCipher;
-use leviculum_core::node::{BulkLane, BulkRoute, BULK_HEADER_LEN};
+use leviculum_core::node::{BulkCipher, BulkLane, BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
 use tokio::sync::Notify;
@@ -51,7 +50,7 @@ pub(super) struct Lane {
     /// And as its packets name it.
     pub(super) wire_id: LinkId,
     pub(super) header: [u8; BULK_HEADER_LEN],
-    pub(super) cipher: TokenCipher,
+    pub(super) cipher: BulkCipher,
     /// Where its packets went when the session began.
     pub(super) first_route: BulkRoute,
     /// The session's clock counts from here.

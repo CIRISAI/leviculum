@@ -20,9 +20,10 @@ use rand_core::CryptoRngCore;
 
 use super::link_management::LinkRx;
 use super::NodeCore;
-use crate::constants::TRUNCATED_HASHBYTES;
-use crate::crypto::TokenCipher;
+use crate::constants::{TOKEN_KEY_SIZE, TRUNCATED_HASHBYTES};
+use crate::crypto::{TokenCipher, Unsealed};
 use crate::destination::DestinationType;
+use crate::link::label::{Label, What, RANDOM};
 use crate::link::{LinkId, LinkState};
 use crate::packet::{HeaderType, Packet, PacketContext, PacketFlags, PacketType, TransportType};
 use crate::traits::{Clock, Storage};
@@ -48,7 +49,70 @@ pub struct BulkLane {
     /// The round trip the link's handshake showed, microseconds.
     pub rtt_us: Option<u64>,
     /// Seals and opens under the link key.
-    pub cipher: TokenCipher,
+    pub cipher: BulkCipher,
+}
+
+/// Seals and opens the bulk packets of a link, many of them side by side.
+#[derive(Debug, Clone)]
+pub struct BulkCipher {
+    tokens: TokenCipher,
+    is_initiator: bool,
+}
+
+impl BulkCipher {
+    /// How many packets get their random part at once.
+    const BATCH: usize = 64;
+
+    /// For the end that asked for the link with `link_key` (`is_initiator`),
+    /// or the other one.
+    pub fn new(link_key: &[u8; TOKEN_KEY_SIZE], is_initiator: bool) -> Self {
+        Self {
+            tokens: TokenCipher::new(link_key),
+            is_initiator,
+        }
+    }
+
+    /// Seal every token in `tokens` where it lies, its first 16 bytes
+    /// included, which are written here. The slice comes back in another
+    /// order.
+    pub fn seal(&self, tokens: &mut [Unsealed<'_>], rng: &mut impl CryptoRngCore) {
+        let label = Label {
+            by_initiator: self.is_initiator,
+            what: What::Other(PacketContext::Bulk.to_byte()),
+        };
+        let label = label.to_bytes();
+        for tokens in tokens.chunks_mut(Self::BATCH) {
+            let mut random = [[0; RANDOM]; Self::BATCH];
+            let random = &mut random[..tokens.len()];
+            rng.fill_bytes(random.as_flattened_mut());
+            for (token, random) in tokens.iter_mut().zip(random) {
+                let first = token.first_block();
+                first[..RANDOM].copy_from_slice(random);
+                first[RANDOM..].copy_from_slice(&label);
+            }
+        }
+        self.tokens.seal(tokens);
+    }
+
+    /// Check a token and decrypt it where it lies, returning the plaintext.
+    /// `None` for one that is not authentic, and for one that says it is no
+    /// bulk packet of the peer's.
+    pub fn open<'a>(&self, token: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        let (first, plaintext) = self.tokens.open(token).ok()?;
+        let is_bulk = match Label::of(first) {
+            // From a peer that says nothing.
+            None => true,
+            Some(said) => match said.what {
+                What::Other(context) => {
+                    context == PacketContext::Bulk.to_byte()
+                        && said.by_initiator != self.is_initiator
+                }
+                // No link gets to so many Channel messages.
+                What::Message(number) => number >= 1 << 40,
+            },
+        };
+        is_bulk.then_some(plaintext)
+    }
 }
 
 impl BulkLane {
@@ -133,7 +197,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             wire_id,
             is_initiator: link.is_initiator(),
             rtt_us: link.rtt_us(),
-            cipher: link.token_cipher()?,
+            cipher: BulkCipher::new(link.link_key()?, link.is_initiator()),
         })
     }
 

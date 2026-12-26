@@ -391,7 +391,7 @@ impl Hub {
                 let route = Self::route(core, &packet.wire_id)?;
                 // Anybody on the way knows a link's id. Only the peer begins
                 // a session.
-                link.cipher.open(&mut packet.token.clone()).ok()?;
+                link.cipher.open(&mut packet.token.clone())?;
                 self.adopt(link, route).ok()
             });
             if let Some(lane) = lane {

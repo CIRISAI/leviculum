@@ -22,7 +22,8 @@ pub use hashes::{full_hash, full_hash_parts, sha256, sha512, truncated_hash, Str
 pub use hkdf_impl::derive_key;
 pub use hmac_impl::{hmac_sha256, verify_hmac};
 pub use token::{decrypt_token, encrypt_token, token_len, TokenEncryptor, TokenError, TokenSink};
-pub use token_cipher::{TokenCipher, Unsealed};
+pub(crate) use token_cipher::TokenCipher;
+pub use token_cipher::Unsealed;
 
 // Re-export key types from dalek crates
 pub use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
