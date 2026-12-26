@@ -1,6 +1,7 @@
 //! +ciris (leviculum#101): the protocol clients behind [`MappingClient`]:
-//! PCP and NAT-PMP through `crab_nat`, UPnP-IGD through `igd-next`, and the
-//! [`Discover`] that builds them from the host's routing table.
+//! PCP and NAT-PMP through `crab_nat`, UPnP-IGD through `igd-next` behind
+//! [`super::upnp`], and the [`Discover`] that builds them from the host's
+//! routing table.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -9,19 +10,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crab_nat::{natpmp, pcp, GatewayAddress, InternetProtocol, PortMappingOptions, TimeoutConfig};
-use igd_next::aio::tokio::{search_gateway, Tokio};
-use igd_next::aio::Gateway;
 use igd_next::{
     AddAnyPortError, AddPortError, GetGenericPortMappingEntryError as GenericError,
-    PortMappingProtocol, RequestError, SearchOptions,
+    PortMappingProtocol, RequestError,
 };
 
 use super::engine::{
     BoxFut, Discover, Discovered, Lease, MapError, MapRequest, MappingClient, NamedGateway, PortKey,
 };
+use super::upnp::{self, Router};
 use super::{netinfo, FailReason, MappingMethod, MappingProtocol, PortMappingConfig};
 use crate::sync_ext::MutexRecover;
 
+/// How long a search for a UPnP router waits for one.
+const SEARCH: Duration = Duration::from_secs(3);
 /// How many entries of the router's UPnP table the start-up reclaim reads
 /// at most.
 const RECLAIM_MAX_ENTRIES: u32 = 128;
@@ -288,17 +290,17 @@ impl MappingClient for NatPmpClient {
     }
 }
 
-/// UPnP-IGD, found by SSDP from this host's LAN address. igd-next takes the
-/// WAN connection service the device offers (WANIPConnection v2 or v1, or
+/// UPnP-IGD, found by SSDP from this host's LAN address, over the WAN
+/// connection service the device offers (WANIPConnection v2 or v1, or
 /// WANPPPConnection); `AddAnyPortMapping`, IGDv2's call for a router-chosen
 /// port, is used when the internal port is taken.
 pub(crate) struct UpnpClient {
     local_ip: Ipv4Addr,
     ssdp: SocketAddr,
     /// Addresses trusted as a device's location beyond the SSDP responder's
-    /// own (igd-next refuses loopback ones otherwise; the tests need it).
+    /// own (loopback ones are refused otherwise; the tests need it).
     trusted: Vec<IpAddr>,
-    gateway: tokio::sync::Mutex<Option<Gateway<Tokio>>>,
+    gateway: tokio::sync::Mutex<Option<Router>>,
     /// This node's tag (`super::upnp_tag`): the description prefix that
     /// marks a mapping in the router's table as ours.
     tag: String,
@@ -398,7 +400,7 @@ impl UpnpClient {
     /// router that cannot list its table gets the plain path, which
     /// re-adds the same external port for the same client and so replaces
     /// the stale entry on most IGDs.
-    async fn reclaim(&self, gw: &Gateway<Tokio>) {
+    async fn reclaim(&self, gw: &Router) {
         if let Some(once) = &self.session {
             return self.reclaim_sessions(gw, once).await;
         }
@@ -479,7 +481,7 @@ impl UpnpClient {
     /// description carries our session prefix and its internal client is
     /// this host's LAN address; nothing else, the listener mappings and
     /// another leviculum node's included, is touched.
-    async fn reclaim_sessions(&self, gw: &Gateway<Tokio>, once: &ReclaimOnce) {
+    async fn reclaim_sessions(&self, gw: &Router, once: &ReclaimOnce) {
         {
             let mut done = once.done.lock_recover();
             if done.contains(&gw.addr.ip()) {
@@ -543,23 +545,17 @@ impl UpnpClient {
         self
     }
 
-    async fn gateway(&self) -> Result<Gateway<Tokio>, MapError> {
+    async fn gateway(&self) -> Result<Router, MapError> {
         let mut cached = self.gateway.lock().await;
         if let Some(gw) = cached.as_ref() {
             return Ok(gw.clone());
         }
-        let mut search = SearchOptions::default();
-        search.bind_addr = SocketAddr::new(IpAddr::V4(self.local_ip), 0);
-        search.broadcast_address = self.ssdp;
-        search.timeout = Some(Duration::from_secs(3));
-        search.single_search_timeout = Some(Duration::from_secs(2));
-        search.allowed_gateway_ips = self.trusted.clone();
-        let gw = search_gateway(search).await.map_err(|e| match e {
-            igd_next::SearchError::NoResponseWithinTimeout => {
+        let found = upnp::search(self.local_ip, self.ssdp, &self.trusted, SEARCH).await;
+        let gw = found
+            .map_err(|e| MapError::Unsupported(FailReason::Unsupported, format!("UPnP-IGD: {e}")))?
+            .ok_or_else(|| {
                 MapError::Unsupported(FailReason::Timeout, "UPnP-IGD: no gateway answered".into())
-            }
-            other => MapError::Unsupported(FailReason::Unsupported, format!("UPnP-IGD: {other}")),
-        })?;
+            })?;
         tracing::debug!(
             "port mapping: UPnP gateway at {} offers {}",
             gw.addr,
@@ -572,7 +568,7 @@ impl UpnpClient {
 
     async fn add(
         &self,
-        gw: &Gateway<Tokio>,
+        gw: &Router,
         protocol: PortMappingProtocol,
         external_port: u16,
         local: SocketAddr,

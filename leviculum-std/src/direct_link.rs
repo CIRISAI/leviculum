@@ -3936,17 +3936,21 @@ fn host_candidates(socket: &UdpSocket, server: SocketAddr) -> Vec<SocketAddr> {
 
 /// +ciris (leviculum#121): which of this host's addresses the peer is told, at
 /// most [`wire::MAX_LOCAL_CANDIDATES`]: the `default` ones, then of every other
-/// interface its first IPv4 address, then its first IPv6 one. IPv4 first there,
-/// since such an address helps where the peer is on that network too. Left out
-/// is what no other host reaches: unspecified, loopback and link-local
-/// addresses, IPv6 that is not global, and the bridges of containers.
+/// interface its first private IPv4 address, which helps where the peer is on
+/// that network too. A public one of another interface is not told: with a VPN
+/// as the default route it is what the VPN hides. Left out is also what no
+/// other host reaches: unspecified, loopback and link-local addresses, IPv6
+/// that is not global, and the bridges of containers.
 fn pick_candidates(default: [Option<IpAddr>; 2], interfaces: &[(String, IpAddr)]) -> Vec<IpAddr> {
     let usable = |ip: &IpAddr| match ip {
         IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local(),
         IpAddr::V6(ip) => leviculum_core::direct_link::session::is_global_v6(ip),
     };
+    let private = |ip: &IpAddr| {
+        ip.is_ipv4() && crate::port_mapping::netinfo::non_public_reason(*ip).is_some()
+    };
     let mut out: Vec<IpAddr> = default.into_iter().flatten().filter(usable).collect();
-    let done: Vec<&str> = interfaces
+    let mut done: Vec<&str> = interfaces
         .iter()
         .filter(|(_, ip)| out.contains(ip))
         .map(|(name, _)| name.as_str())
@@ -3956,20 +3960,12 @@ fn pick_candidates(default: [Option<IpAddr>; 2], interfaces: &[(String, IpAddr)]
             .iter()
             .any(|p| name.starts_with(p))
     };
-    for v4 in [true, false] {
-        let mut taken: Vec<&str> = Vec::new();
-        for (name, ip) in interfaces {
-            let name = name.as_str();
-            if ip.is_ipv4() == v4
-                && usable(ip)
-                && !bridge(name)
-                && !done.contains(&name)
-                && !taken.contains(&name)
-                && !out.contains(ip)
-            {
-                taken.push(name);
-                out.push(*ip);
-            }
+    for (name, ip) in interfaces {
+        let name = name.as_str();
+        if usable(ip) && private(ip) && !bridge(name) && !done.contains(&name) && !out.contains(ip)
+        {
+            done.push(name);
+            out.push(*ip);
         }
     }
     out.truncate(wire::MAX_LOCAL_CANDIDATES);
@@ -8974,8 +8970,9 @@ mod tests {
         Duration::from_millis(ms)
     }
 
-    /// leviculum#121: the default route's addresses first, then one of each
-    /// family from every other interface, as many as the wire carries.
+    /// leviculum#121: the default route's addresses first, then a private one
+    /// from every other interface, as many as the wire carries. What a VPN hides
+    /// is not among them.
     #[test]
     fn host_candidates_come_from_every_interface() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -9000,20 +8997,29 @@ mod tests {
             ("eth1", "fe80::1"),
             ("eth1", "fd00::1"),
             ("eth1", "2001:4860:1::5"),
+            ("eth1", "203.0.113.5"),
             ("eth1", "10.0.0.5"),
             ("eth1", "10.0.0.6"),
         ]);
         assert_eq!(
             picked(home, &list),
-            ["2001:4860::5", "192.168.1.5", "10.0.0.5", "2001:4860:1::5"]
+            ["2001:4860::5", "192.168.1.5", "10.0.0.5"]
         );
-        list.push(("tun0", "10.8.0.2"));
+        list.extend([("tun0", "100.101.102.103"), ("eth2", "10.1.0.5")]);
         assert_eq!(
             picked(home, &list),
-            ["2001:4860::5", "192.168.1.5", "10.0.0.5", "10.8.0.2"],
+            ["2001:4860::5", "192.168.1.5", "10.0.0.5", "100.101.102.103"],
             "no more than the peer reads"
         );
-        assert_eq!(picked([None, None], &list[2..4]), ["192.168.1.6"]);
+        let behind_vpn = [None, Some("10.2.0.2")];
+        let list = [
+            ("wg0", "10.2.0.2"),
+            ("eth0", "192.168.1.5"),
+            ("eth0", "2001:4860::5"),
+            ("eth1", "203.0.113.5"),
+        ];
+        assert_eq!(picked(behind_vpn, &list), ["10.2.0.2", "192.168.1.5"]);
+        assert_eq!(picked([None, None], &list[1..3]), ["192.168.1.5"]);
         assert_eq!(picked([None, Some("127.0.0.1")], &[]), [""; 0]);
     }
 

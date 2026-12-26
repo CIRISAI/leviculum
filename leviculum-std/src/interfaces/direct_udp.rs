@@ -280,7 +280,13 @@ async fn direct_io_task(
                     return;
                 }
                 let now = Instant::now();
-                while arrived.len() < BATCH {
+                let mut more = true;
+                // Counted by what is read, not by what is the peer's: anyone
+                // can send here without a pause.
+                for _ in 0..BATCH {
+                    if arrived.len() >= BATCH {
+                        break;
+                    }
                     let read = udp_batch::try_recv(&socket, |frame, src| {
                         match ear.hear(frame, src, now) {
                             Heard::Packet => arrived.push(frame.to_vec()),
@@ -290,7 +296,10 @@ async fn direct_io_task(
                     });
                     match read {
                         Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            more = false;
+                            break;
+                        }
                         Err(e) => {
                             // ICMP unreachable surfaces here on some platforms
                             // as a one-off error; the inactivity timer decides
@@ -316,6 +325,10 @@ async fn direct_io_task(
                     if incoming_tx.send(packet).await.is_err() {
                         return;
                     }
+                }
+                if more {
+                    // The rest of the node has its turn before the next batch.
+                    tokio::task::yield_now().await;
                 }
             }
             taken = outgoing_rx.recv_many(&mut leaving, BATCH) => {
@@ -597,6 +610,51 @@ mod tests {
         }
         assert_eq!(acked, [probe_seq, 5]);
         assert!(handle.incoming.try_recv().is_err(), "nothing else arrived");
+        task.abort();
+    }
+
+    /// Strangers who send to the port without a pause do not keep the rest of
+    /// the node from running: between two of the peer's packets with many
+    /// datagrams of others in between, other tasks have their turn.
+    #[tokio::test]
+    async fn what_strangers_send_does_not_hold_the_node_up() {
+        let bound = || UdpSocket::bind("127.0.0.1:0");
+        let iface = Arc::new(bound().await.unwrap());
+        let to = iface.local_addr().unwrap();
+        let peer = bound().await.unwrap();
+        // Two, so that the kernel makes no runs of what they send.
+        let strangers = [bound().await.unwrap(), bound().await.unwrap()];
+        peer.send_to(&[1; 100], to).await.unwrap();
+        for n in 0..BATCH * 5 / 2 {
+            strangers[n % 2].send_to(&[7; 20], to).await.unwrap();
+        }
+        peer.send_to(&[2; 100], to).await.unwrap();
+        let (mut handle, task) = spawn_direct_udp_interface(
+            InterfaceId(9),
+            iface,
+            peer.local_addr().unwrap(),
+            SESSION,
+            TOKEN,
+            Vec::new(),
+            DirectUdpTiming::default(),
+            None,
+            watch::channel(0).0,
+        );
+        let mut turns = Vec::new();
+        for n in [1, 2] {
+            let mut waited = 0;
+            let packet = loop {
+                match handle.incoming.try_recv() {
+                    Ok(packet) => break packet,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+                waited += 1;
+                assert!(waited < 1_000_000, "packet {n} is lost");
+            };
+            assert_eq!(packet.data[0], n);
+            turns.push(waited);
+        }
+        assert!(turns[1] > 1, "{turns:?}");
         task.abort();
     }
 

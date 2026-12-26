@@ -93,6 +93,14 @@ git tag, not the version string. -->
 - **A named shared instance on Windows whose port the system has reserved**
   listens on a second port, where clients look next (#110, #117). A daemon that
   cannot open its RPC channel no longer starts.
+- **A device on the network cannot hold a node up through the search for a
+  router** (#101). Anybody there can answer it and say it is the router, and what
+  it sent was read by a parser that writes out entities of the sender's own: 1 MB
+  could stand for 90 GB. The search is leviculum's own now, and finds the router
+  also behind a device that does not answer.
+- **A stranger with many links starts at most 64 direct connections at once**
+  (`MAX_ATTEMPTS_FOR_PEERS`) at a node that accepts them without asking its host.
+  Each takes a socket, and sends to addresses the stranger names.
 - **A peer cannot confirm larger packets than a link asked for.** It could name
   up to 2 MB, and both ends' buffers follow that number.
 - **A packet that is only late on the relay no longer ends a good direct path**
@@ -107,8 +115,9 @@ git tag, not the version string. -->
   (#133). `NodeCore::direct_link_path_carries`.
 - **When no facilitator answers**, a direct link can still be made over IPv6 or
   a port a router opened, and otherwise fails at once; IPv6 is preferred where
-  both ends have it (#121). The addresses of every interface are offered to the
-  peer, VPN and second networks included.
+  both ends have it (#121). The peer is also told the private addresses of
+  interfaces beside the default route's, for where it is on that network too.
+  Their public ones it is not told: behind a VPN they are what the VPN hides.
 - **A link behind a long uplink queue stays up** (#113). A link whose uplink
   queued for longer than its stale time was closed with `ChannelExhausted`
   while its messages still arrived. A dead link is noticed as before, somewhat

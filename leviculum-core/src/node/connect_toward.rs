@@ -57,6 +57,9 @@ pub enum NextHop {
     /// to it runs over, and to the one peer behind that interface if the path
     /// says which. The destination is one that does announce itself, such as
     /// the one a group member is known by.
+    ///
+    /// How far away it is, is what the nodes on the way say. One that lies can
+    /// pass for the neighbour and read the request.
     Neighbour(DestinationHash),
     /// On this interface, to whoever is on it.
     Interface(InterfaceId),

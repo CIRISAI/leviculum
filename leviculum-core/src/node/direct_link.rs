@@ -78,6 +78,13 @@ pub const DIRECT_LINK_DIAG_TARGET: &str = "direct_link_diag";
 /// counted against it.
 pub const MAX_DEFAULT_ESCALATIONS: usize = 2;
 
+/// +ciris: attempts that run at once because a peer asked and nobody was asked
+/// about it here ([`DirectLinkPolicy::AcceptAll`],
+/// [`DirectLinkPolicy::IdentifiedOnly`]). Each costs a socket, and some hundred
+/// packets to addresses the peer names, and a stranger has as many links as it
+/// likes. One more is refused [`wire::REJECT_TOO_MANY`], a "not now".
+pub const MAX_ATTEMPTS_FOR_PEERS: usize = 64;
+
 /// +ciris: the responder starts punching this long after it sends READY, at
 /// most: half the link's round trip, so both ends start together instead of
 /// the initiator a one-way relay delay behind (the READY's trip).
@@ -1726,6 +1733,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .last_proposal_ms
             .get(&link_id)
             .is_some_and(|last| now_ms.saturating_sub(*last) < PROPOSAL_COOLDOWN_MS);
+        let full = || {
+            let sessions = self.direct_links.sessions.values();
+            let for_peers = sessions.filter(|s| s.role() == Role::Responder);
+            for_peers.count() >= MAX_ATTEMPTS_FOR_PEERS
+        };
         let reject = if !allowed {
             Some(REJECT_POLICY)
         } else if keep_ours {
@@ -1734,6 +1746,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             Some(REJECT_BUSY)
         } else if cooling && !give_way {
             Some(REJECT_COOLING_DOWN)
+        } else if !ask_host && !give_way && full() {
+            Some(wire::REJECT_TOO_MANY)
         } else {
             None
         };

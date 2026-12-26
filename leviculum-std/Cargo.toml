@@ -47,11 +47,12 @@ heap-accounting = ["dep:backtrace"]
 websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots"]
 # +ciris (#101): router port mapping (`port_mapping`), so a home node behind
 # an ordinary router can be reached directly. PCP and NAT-PMP through
-# crab_nat, UPnP-IGD through igd-next. Compiled in by default, but a node
+# crab_nat, UPnP-IGD through igd-next, with a search of our own over the HTTP
+# client and URLs that igd-next brings along. Compiled in by default, but a node
 # maps nothing unless its config or builder turns it on. Off, turning it on
 # is a config error naming this feature. +ciris (gap 1): the punch's session
 # sockets map on the same clients, off unless `punch_port_mapping` is on.
-port-mapping = ["dep:crab_nat", "dep:igd-next"]
+port-mapping = ["dep:crab_nat", "dep:igd-next", "dep:http-body-util", "dep:hyper-util", "dep:url"]
 # INTERNAL. Enables the `cf_*` test targets, which exist to NOT compile: they
 # are the enforcement of the two prohibitions the core-lock budget places on
 # anything the event loop calls (Codeberg #196). Never enable it in a build you
@@ -140,7 +141,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1", optional = true }
 # `port-mapping` only (#101); see it.
 crab_nat = { version = "0.8", optional = true }
-igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"], optional = true }
+# `ipv6` is on because it adds a field to the struct we fill in: with it off
+# here and on in another crate of the same build, ours would not compile.
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio", "ipv6"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"], optional = true }
+url = { version = "2", optional = true }
 
 # md-5 is imported as `use md5::Md5`; cargo-machete flags the hyphenated
 # package name as unused because grepping the sources finds `md5::` but

@@ -60,6 +60,8 @@ pub mod netinfo;
 pub(crate) mod session;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(feature = "port-mapping")]
+mod upnp;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};

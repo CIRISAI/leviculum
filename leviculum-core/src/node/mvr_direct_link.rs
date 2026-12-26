@@ -23,7 +23,7 @@ use crate::link::{LinkCloseReason, LinkId};
 use crate::link_admission::LinkDecision;
 use crate::node::{
     DirectLinkConfig, DirectLinkError, DirectLinkJob, DirectLinkPolicy, NextHop, NodeCore,
-    NodeCoreBuilder, NodeEvent,
+    NodeCoreBuilder, NodeEvent, MAX_ATTEMPTS_FOR_PEERS,
 };
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::transport::{Action, InterfaceId, TickOutput};
@@ -823,6 +823,51 @@ fn a_third_default_rule_escalation_runs_plain() {
         "two on the default rule, the third plain; the host's yes is not capped"
     );
     assert_eq!(super::direct_link::MAX_DEFAULT_ESCALATIONS, 2);
+}
+
+/// +ciris: a stranger with many links does not start as many attempts, each a
+/// socket of this node's and packets to an address the stranger chose. One too
+/// many hears "not now"; the end of another makes room.
+#[test]
+fn a_stranger_with_many_links_starts_only_so_many_attempts() {
+    let asks = |pair: &mut Pair| {
+        let (link, _, out) = pair
+            .a
+            .connect(pair.dest, &pair.signing_key)
+            .expect("connect");
+        pair.pump_from_a(packets(&out));
+        let out = pair.a.propose_direct_link(&link).expect("propose");
+        pair.pump_from_a(packets(&out));
+        let session = only_probe(&pair.a.take_direct_link_jobs());
+        let out = pair.a.direct_link_probed(&session, Some(a_public()));
+        pair.pump_from_a(packets(&out));
+        (link, session, pair.b.take_direct_link_jobs())
+    };
+    let mut pair = Pair::new();
+    pair.configure(DirectLinkPolicy::AcceptAll);
+    let mut last = None;
+    for n in 0..MAX_ATTEMPTS_FOR_PEERS {
+        let (_, session, jobs) = asks(&mut pair);
+        assert_eq!(only_probe(&jobs), session, "attempt {n}");
+        last = Some(session);
+    }
+    for _ in 0..2 {
+        let (link, _, jobs) = asks(&mut pair);
+        assert!(jobs.is_empty(), "{jobs:?}");
+        assert!(pair.a_events.iter().any(|e| matches!(
+            e,
+            NodeEvent::DirectLinkFailed { link_id, failure, .. }
+                if *link_id == link && *failure == Failure::Rejected(wire::REJECT_TOO_MANY)
+        )));
+        let retry = pair.a.direct_links.retries.get(&link);
+        assert!(retry.is_some_and(|r| r.due_ms.is_some()), "it asks again");
+        let _ = pair.a.take_direct_link_jobs();
+    }
+
+    let _ = pair.b.direct_link_probed(&last.unwrap(), None);
+    let _ = pair.b.take_direct_link_jobs();
+    let (_, session, jobs) = asks(&mut pair);
+    assert_eq!(only_probe(&jobs), session);
 }
 
 /// +ciris (fourth review E): "b" asks the peer to spray toward us, which
