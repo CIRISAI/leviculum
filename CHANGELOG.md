@@ -47,6 +47,13 @@ git tag, not the version string. -->
   over one.
 - **Port mapping finds the router on iPhones**, and a host can name it while
   the node runs: `ReticulumNode::set_port_mapping_gateway` (#125).
+- **What a full table gives up is counted** (#48): `BoundedMap::evicted()`,
+  `evicted` in `lnstatus -j --tables`, and the metrics
+  `leviculum.table.evictions` and `leviculum.link.refused`.
+- **A push guard for working copies of the fork** (#53, #119):
+  `git config core.hooksPath .githooks/ciris`. It lets nothing through to
+  upstream's own repository, no Claude files anywhere, and no AI credit to
+  Codeberg.
 
 ### Changed
 
@@ -57,6 +64,8 @@ git tag, not the version string. -->
 - An exhaustive `match` on `Error` or `AnnounceError` has new variants to name:
   `SharedInstancePortReserved`, `NoRouteToHop`, `HopNotDirect`,
   `AnnounceError::NeverAnnounced`.
+- TCP and WebSocket interfaces leave out frames of fewer than 19 bytes, which
+  are too short for any packet, as Python does.
 
 ### Fixed
 
@@ -108,6 +117,20 @@ git tag, not the version string. -->
 - **A link that moves to another path** (#119) no longer resends what the old
   path is still delivering, no longer wakes the node every millisecond for
   nothing, and gives a message a try on the new path before it gives up.
+- **A neighbour cannot fill the tunnel table** (#48). Every tunnel it named was
+  kept for eight hours, with all its paths, over a single connection. Now a
+  connection has one, 1,024 are kept for peers that are away, and all together
+  hold no more paths than the path table.
+- **`transit` in the usual config file is read** (#48, #51). Only a TOML config
+  had it; `transit = no` elsewhere was ignored.
+- **A dead direct path is found on time however rare the keepalives** (#99). The
+  time was only looked at when one was due.
+- **A stranger's pings and crumbs no longer fill the memory.** A WebSocket client
+  that sent pings and read nothing had the answers pile up, and a read full of
+  the shortest HDLC frames took twenty times its size.
+- **Another user of a Windows machine cannot take the shared instance's place** by
+  holding its first port at another address. The daemon says that the port is
+  taken instead of moving to the second one, where clients look later.
 - A TCP interface no longer waits for a write, which let two ends that both
   sent hard wait for each other.
 - An egress pump whose runtime ended is replaced.

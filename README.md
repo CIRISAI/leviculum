@@ -142,6 +142,9 @@ Tests against Python Reticulum need `git submodule update --init reference/Retic
 - Bugs in the fork belong in
   [its issues](https://github.com/CIRISAI/leviculum/issues). What upstream has
   too, we report there.
+- `git config core.hooksPath .githooks/ciris` switches on the push guard in a
+  clone: nothing goes to upstream's own repository, no Claude files go anywhere,
+  and no AI credit goes to Codeberg, where contributions to upstream start.
 - A test counts once it has been seen to fail without the change it is for. That
   rule and the rest are in [CONTRIBUTING.md](CONTRIBUTING.md).
 - A security flaw does not belong in a public issue: see

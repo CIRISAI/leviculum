@@ -50,6 +50,8 @@ jobs:
       # A matrix key that is not there reads as empty, without a word.
       - name: Every matrix key a workflow reads is defined
         run: python3 scripts/check-workflow-matrix.py
+      - name: The push guard refuses what it should
+        run: bash scripts/ciris-check-push-hook.sh
       # lnomad include_str!s reference/Reticulum at compile time, so a
       # --workspace clippy needs the submodule present.
       - name: init reference/Reticulum submodule
