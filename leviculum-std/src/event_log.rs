@@ -537,6 +537,14 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "ANN_PACED",
         required_keys: &["dst", "iface", "release_ms"],
     },
+    // +ciris (leviculum#47): a frame that names a destination registered as
+    // never announced was dropped on its way out: the host dialled or asked for
+    // its own private address, or a relay without a path was about to ask for
+    // it. A `type=Announce` here is a source that does not know the mark.
+    EventSchema {
+        name: "NEVER_ANNOUNCE_WITHHELD",
+        required_keys: &["dst", "type", "len"],
+    },
     // A pending announce rebroadcast cancelled because a copy of the SAME
     // announce (packet hash `ph`, the entry's) was heard further on (order
     // 1617): `reason` is `passed_on` (hops + 1, the local-rebroadcast limit
@@ -1510,6 +1518,16 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     EventSchema {
         name: "CORE_PROCESSOR_PANICKED",
         required_keys: &["hook"],
+    },
+    // +ciris (leviculum#79): the host's rule on link requests, called under
+    // the core lock as well, ran long or panicked.
+    EventSchema {
+        name: "LINK_ADMISSION_OVER_BUDGET",
+        required_keys: &["link", "elapsed_us", "budget_us"],
+    },
+    EventSchema {
+        name: "LINK_ADMISSION_PANICKED",
+        required_keys: &["link"],
     },
     // The self-deadlock tripwire (`sync_ext.rs`, Codeberg #198).
     // LOCK_DEPTH_OVERFLOW says the tripwire went inactive on a thread;

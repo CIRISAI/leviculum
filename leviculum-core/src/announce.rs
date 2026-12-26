@@ -305,6 +305,10 @@ pub enum AnnounceError {
     /// Explicit-hash destinations are reachable only via direct link
     /// (the link path carries an opaque hash), never via the announce stream.
     ExplicitHashCannotAnnounce,
+    /// +ciris (leviculum#47): the destination is registered as never announced
+    /// ([`Destination::never_announced`](crate::Destination::never_announced)).
+    /// Nothing was sent and nothing was cached.
+    NeverAnnounced,
 }
 
 impl core::fmt::Display for AnnounceError {
@@ -337,6 +341,9 @@ impl core::fmt::Display for AnnounceError {
             }
             AnnounceError::ExplicitHashCannotAnnounce => {
                 write!(f, "Explicit-hash destinations cannot be announced")
+            }
+            AnnounceError::NeverAnnounced => {
+                write!(f, "This destination is registered as never announced")
             }
         }
     }

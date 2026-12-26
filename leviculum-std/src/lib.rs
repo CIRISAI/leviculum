@@ -156,3 +156,9 @@ pub use egress::{
     EgressClass, EgressClassCounters, EgressClassDepth, EgressDepth, EgressFloor, EgressStats,
     MediaKind,
 };
+/// The rule `ReticulumNode::set_link_admission` takes (+ciris, leviculum#79).
+/// Last for the same reason.
+pub use leviculum_core::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest};
+/// Where `ReticulumNode::connect_toward` sends its link request (+ciris,
+/// leviculum#72). Last for the same reason.
+pub use leviculum_core::node::NextHop;

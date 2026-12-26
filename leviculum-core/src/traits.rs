@@ -744,6 +744,16 @@ pub trait Storage {
     /// Cache raw announce bytes for a destination
     fn set_announce_cache(&mut self, dest_hash: [u8; TRUNCATED_HASHBYTES], raw: Vec<u8>);
 
+    /// Forget the cached announce of one destination (+ciris, leviculum#47).
+    ///
+    /// The default leaves an empty entry, which no reader can unpack; an
+    /// implementation that can take the entry out should.
+    fn remove_announce_cache(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) {
+        if self.get_announce_cache(dest_hash).is_some() {
+            self.set_announce_cache(*dest_hash, Vec::new());
+        }
+    }
+
     /// Return every destination hash that has a cached announce (Codeberg #84).
     fn announce_cache_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
 

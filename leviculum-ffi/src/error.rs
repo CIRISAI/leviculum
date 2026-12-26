@@ -119,8 +119,13 @@ pub(crate) fn map_error(e: &leviculum_std::Error) -> c_int {
         Error::Announce(_) | Error::Send(_) => LEV_ERR_SEND,
         // A direct-link upgrade (leviculum#70) is an operation on a link; the
         // detail string says which precondition failed. So is a link through
-        // a relay the destination was not heard through (leviculum#91).
-        Error::Link(_) | Error::DirectLink(_) | Error::NoRouteViaRelay => LEV_ERR_LINK,
+        // a relay the destination was not heard through (leviculum#91), or
+        // toward a neighbour there is no way to (leviculum#72).
+        Error::Link(_)
+        | Error::DirectLink(_)
+        | Error::NoRouteViaRelay
+        | Error::NoRouteToHop
+        | Error::HopNotDirect { .. } => LEV_ERR_LINK,
         Error::Resource(_) => LEV_ERR_RESOURCE,
         Error::Request(_) => LEV_ERR_REQUEST,
     }

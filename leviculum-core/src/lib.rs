@@ -202,3 +202,10 @@ pub mod direct_link;
 /// Frame classes for an egress scheduler (+ciris). Declared after
 /// `direct_link` for the same reason.
 pub mod egress;
+
+/// +ciris (leviculum#91, #72), last for the same reason.
+pub(crate) mod link_route;
+
+/// The host's say on each link request (+ciris, leviculum#79), last for the
+/// same reason.
+pub mod link_admission;

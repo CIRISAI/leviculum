@@ -540,9 +540,9 @@ pub struct Link {
     /// shared instance client from the daemon's `first_hop_timeout` answer.
     /// Zero for fast interfaces (TCP, etc).
     first_hop_timeout_extra_ms: u64,
-    /// +ciris (leviculum#91): the relay this link was opened through, when
-    /// the host chose one (`NodeCore::connect_via`).
-    via: Option<crate::relay_routes::LinkVia>,
+    /// +ciris (leviculum#91, #72): the way the host chose for this link, if it
+    /// did (`NodeCore::connect_via`, `NodeCore::connect_toward`).
+    route: Option<crate::link_route::LinkRoute>,
     /// +ciris (leviculum#94): how old the peer's timed frames are on arrival.
     timed_age: channel::timed::AgeEstimator,
     /// +ciris (leviculum#102): the unordered datagram path's sequence and counters.
@@ -680,7 +680,7 @@ impl Link {
             phase: LinkPhase::Established,
             channel: None,
             first_hop_timeout_extra_ms: 0,
-            via: None,
+            route: None,
             timed_age: channel::timed::AgeEstimator::default(),
             datagrams: datagram::DatagramState::default(),
             frame_turnaround_ms: 0,
@@ -819,7 +819,7 @@ impl Link {
             phase: LinkPhase::Established,
             channel: None,
             first_hop_timeout_extra_ms: 0,
-            via: None,
+            route: None,
             timed_age: channel::timed::AgeEstimator::default(),
             datagrams: datagram::DatagramState::default(),
             frame_turnaround_ms: 0,
@@ -1256,9 +1256,11 @@ impl Link {
     /// the formula's base when it is set; the jitter is added on top either
     /// way. The override is the node's test-only
     /// [`TransportConfig::link_establishment_timeout_ms`](crate::transport::TransportConfig::link_establishment_timeout_ms),
-    /// which production never sets.
+    /// which production never sets. +ciris (leviculum#91, #72): a budget the
+    /// host set for this link comes before either.
     pub fn establishment_timeout_ms_with(&self, base_override_ms: Option<NonZeroU32>) -> u64 {
-        if let Some(ms) = base_override_ms {
+        let budget_ms = self.route.and_then(|route| route.establish_timeout_ms());
+        if let Some(ms) = budget_ms.or(base_override_ms) {
             let base = u64::from(ms.get());
             return base + base * self.establishment_jitter_permille as u64 / 1000;
         }
@@ -1308,11 +1310,21 @@ impl Link {
     /// exactly the per-hop default (the daemon knows no bitrate) adds nothing.
     /// +ciris (leviculum#91): the relay this link was opened through.
     pub fn via(&self) -> Option<&crate::relay_routes::LinkVia> {
-        self.via.as_ref()
+        self.route.as_ref().and_then(|route| route.relay())
     }
 
-    pub(crate) fn set_via(&mut self, via: Option<crate::relay_routes::LinkVia>) {
-        self.via = via;
+    /// +ciris (leviculum#72): where this link was confined to when it was
+    /// dialled, if it was.
+    pub(crate) fn toward(&self) -> Option<&crate::link_route::Toward> {
+        self.route.as_ref().and_then(|route| route.toward())
+    }
+
+    pub(crate) fn route(&self) -> Option<&crate::link_route::LinkRoute> {
+        self.route.as_ref()
+    }
+
+    pub(crate) fn set_route(&mut self, route: Option<crate::link_route::LinkRoute>) {
+        self.route = route;
     }
 
     /// +ciris (leviculum#94): the age estimator for the peer's timed frames.

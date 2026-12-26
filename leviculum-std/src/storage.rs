@@ -1137,6 +1137,9 @@ impl leviculum_core::traits::Storage for Storage {
     fn set_announce_cache(&mut self, dest_hash: [u8; TRUNCATED_HASHBYTES], raw: Vec<u8>) {
         self.inner.set_announce_cache(dest_hash, raw)
     }
+    fn remove_announce_cache(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) {
+        self.inner.remove_announce_cache(dest_hash)
+    }
     fn announce_cache_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.inner.announce_cache_keys()
     }

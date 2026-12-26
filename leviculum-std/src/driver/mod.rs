@@ -154,13 +154,20 @@ const RETRY_QUEUE_DEPTH_WARN: usize = 128;
 pub(crate) struct RetryFrame {
     pub(crate) data: Vec<u8>,
     pub(crate) ph: Option<leviculum_core::traits::FrameTag>,
+    /// +ciris (leviculum#72): the one peer the refused attempt was for
+    /// ([`leviculum_core::transport::SendRetry::peer`]).
+    pub(crate) peer: Option<[u8; 16]>,
 }
 
 #[cfg(test)]
 impl RetryFrame {
     /// A frame the core tagged with nothing (the journey target off).
     fn untagged(data: Vec<u8>) -> Self {
-        Self { data, ph: None }
+        Self {
+            data,
+            ph: None,
+            peer: None,
+        }
     }
 }
 
@@ -3558,6 +3565,10 @@ impl ReticulumNode {
     /// for async read/write operations. The returned handle is usable
     /// immediately, but the link is not yet established, watch for
     /// `NodeEvent::LinkEstablished` on the event channel before sending data.
+    ///
+    /// Without a path the request goes out on every interface. For a destination
+    /// that must not be shown to everybody attached, use
+    /// [`connect_toward`](Self::connect_toward) (+ciris, leviculum#72).
     ///
     /// Returns `Err` only if the event loop is down (the request could not
     /// be dispatched). Link-level failures arrive as `NodeEvent::LinkClosed`.
@@ -8284,6 +8295,7 @@ pub(crate) fn queue_send_retries(
             RetryFrame {
                 data: retry.data,
                 ph: retry.ph,
+                peer: retry.peer,
             },
             retry_queue_warned,
             retry_queue_max_depth,
@@ -8416,7 +8428,7 @@ pub(crate) fn drain_retry_queues(
                 // which is always high priority. Tagged again as the first
                 // attempt was, so the retried frame is named by its `ph`.
                 handle.tag_next_frame(frame.ph);
-                match handle.try_send_prioritized(&frame.data, true) {
+                match handle.try_send_to_peer(&frame.data, frame.peer.as_ref(), true) {
                     Ok(()) => {
                         queue.pop_front();
                     }
@@ -8821,8 +8833,10 @@ impl ReticulumNode {
 }
 
 mod bulk; // +ciris
+mod connect_toward; // +ciris leviculum#72, own file so no cited line moves
 mod egress; // +ciris egress scheduler API, own file so no cited line moves
 mod lifecycle;
+mod link_admission; // +ciris leviculum#79, own file so no cited line moves
 mod relay_route; // +ciris leviculum#91, own file so no cited line moves
 mod wire_id; // CIRISVerify#309, kept in its own file so no cited line moves // leviculum#90: what a run owns, restartable through &self
 pub(crate) use lifecycle::TrafficCounter as TrafficCounterHandle;

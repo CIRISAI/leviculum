@@ -499,7 +499,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// # Returns
     /// A tuple of `(LinkId, was_routed, TickOutput)`:
     /// - `was_routed`: `true` if the link request was sent via a known path,
-    ///   `false` if it was broadcast (no path existed).
+    ///   `false` if it was broadcast (no path existed). For a destination that
+    ///   must not be shown to everybody attached, use
+    ///   [`connect_toward`](Self::connect_toward) (+ciris, leviculum#72).
     ///
     /// # Errors
     /// [`LinkError::TableFull`] when the configured link cap
@@ -587,7 +589,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// leviculum#104): one broadcast, plus a copy at its own MTU on each
     /// direct interface a DirectLink upgrade attached
     /// (`Transport::send_link_request_on_all_interfaces`).
-    fn send_link_request_broadcast(&mut self, packet: &[u8]) {
+    pub(super) fn send_link_request_broadcast(&mut self, packet: &[u8]) {
         let direct: Vec<(usize, u32)> = self
             .direct_link_interfaces()
             .into_iter()
@@ -597,30 +599,31 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .send_link_request_on_all_interfaces(packet, &direct);
     }
 
-    /// The HW_MTU a link request to `dest_hash` signals: the interface `via`
+    /// The HW_MTU a link request to `dest_hash` signals: the interface `route`
     /// names, else the learned path's next-hop interface. A request with no
     /// path also goes out at its own MTU on each direct interface (+ciris,
     /// leviculum#104, [`Self::send_link_request_broadcast`]).
     fn link_request_hw_mtu(
         &self,
         dest_hash: &[u8; crate::constants::TRUNCATED_HASHBYTES],
-        via: Option<&crate::relay_routes::LinkVia>,
+        route: Option<&crate::link_route::LinkRoute>,
     ) -> Option<u32> {
-        match via {
-            Some(v) => self.transport.interface_hw_mtu(v.interface_index),
+        match route {
+            Some(r) => self.transport.interface_hw_mtu(r.interface_index()),
             None => self.transport.next_hop_interface_hw_mtu(dest_hash),
         }
     }
 
-    /// [`Self::connect_with_first_hop_timeout`], through `via` when it is
-    /// set (+ciris, leviculum#91): the request names `via.relay` as its next
-    /// hop and goes out on `via.interface_index` only, on every attempt.
+    /// [`Self::connect_with_first_hop_timeout`], by `route` when it is set
+    /// (+ciris): through a relay (leviculum#91), which the request names as
+    /// its next hop, or toward a neighbour (leviculum#72). Either way it goes
+    /// out on the route's interface only, on every attempt.
     pub(super) fn connect_routed(
         &mut self,
         dest_hash: DestinationHash,
         dest_signing_key: &[u8; 32],
         first_hop_timeout_ms: Option<u64>,
-        via: Option<crate::relay_routes::LinkVia>,
+        route: Option<crate::link_route::LinkRoute>,
     ) -> Result<(LinkId, bool, crate::transport::TickOutput), LinkError> {
         if let Some(max) = self.transport_config().max_links {
             if self.links.len() >= max {
@@ -629,22 +632,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
         // Check if we have path info for this destination
-        let (next_hop, hops) = if let Some(v) = &via {
-            (Some(v.relay), v.hops.max(1))
-        } else if let Some(path) = self.transport.path(dest_hash.as_bytes()) {
-            if path.needs_relay() {
-                (path.next_hop, path.hops)
-            } else {
-                (None, path.hops)
-            }
-        } else {
-            (None, 1)
-        };
+        let (next_hop, hops) = self.link_request_hop(route.as_ref(), dest_hash.as_bytes());
 
         let now_ms = self.transport.clock().now_ms();
 
         // Look up HW_MTU for next-hop interface (for link MTU negotiation)
-        let hw_mtu = self.link_request_hw_mtu(dest_hash.as_bytes(), via.as_ref());
+        let hw_mtu = self.link_request_hw_mtu(dest_hash.as_bytes(), route.as_ref());
 
         // Create new outgoing link
         let mut link = Link::new_outgoing(dest_hash, &mut self.rng);
@@ -661,17 +654,21 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // nodes whose interfaces we can't see), use a conservative estimate,
         // which is what a client whose daemon did not answer is left with.
         // (+ciris: through a chosen relay the learned path's interface is
-        // not the one used, so its figures do not apply.)
+        // not the one used, so its figures do not apply. Toward a neighbour,
+        // leviculum#72, the interface used is known, and so are its figures.)
+        let confined_to = route
+            .as_ref()
+            .and_then(|r| r.toward())
+            .map(|to| to.interface_index);
         if let Some(first_hop_ms) = first_hop_timeout_ms {
             link.set_first_hop_timeout_ms(first_hop_ms);
-        } else if let Some(bitrate) = via
-            .is_none()
-            .then(|| {
-                self.transport
-                    .next_hop_interface_bitrate(dest_hash.as_bytes())
-            })
-            .flatten()
-        {
+        } else if let Some(bitrate) = match (confined_to, &route) {
+            (Some(interface), _) => self.transport.interface_bitrate(interface),
+            (None, Some(_)) => None,
+            (None, None) => self
+                .transport
+                .next_hop_interface_bitrate(dest_hash.as_bytes()),
+        } {
             link.set_first_hop_timeout_from_bitrate(bitrate);
         } else if hops > 1 {
             crate::tracing::debug!(
@@ -686,22 +683,32 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // What the first hop's carrier charges one frame for the next. The
         // proof will name the interface it actually arrived on and the link
         // takes the slower of the two; this is the figure it has before then.
-        if let Some(turnaround) = self
-            .transport
-            .next_hop_interface_turnaround_ms(dest_hash.as_bytes())
-        {
+        if let Some(turnaround) = match confined_to {
+            Some(interface) => Some(self.transport.interface_frame_turnaround_ms(interface)),
+            None => self
+                .transport
+                .next_hop_interface_turnaround_ms(dest_hash.as_bytes()),
+        } {
             link.note_frame_turnaround_ms(turnaround);
         }
         // And what taking that carrier costs the frame that takes it, which
         // the same timeout needs once per window where it needs the figure
         // above once per part.
-        if let Some(acquisition) = self
-            .transport
-            .next_hop_interface_acquisition_ms(dest_hash.as_bytes())
-        {
+        if let Some(acquisition) = match confined_to {
+            Some(interface) => Some(self.transport.interface_acquisition_ms(interface)),
+            None => self
+                .transport
+                .next_hop_interface_acquisition_ms(dest_hash.as_bytes()),
+        } {
             link.note_acquisition_ms(acquisition);
         }
-        link.set_via(via);
+        link.set_route(route);
+        // +ciris (leviculum#72): on its interface from the start. Whatever goes
+        // by a link's interface then keeps to it, an answer that arrives on
+        // another one is refused, and the dial ends with the interface.
+        if let Some(interface) = confined_to {
+            link.set_attached_interface(interface);
+        }
         let link_id = *link.id();
         if let Err(e) = link.set_destination_keys(dest_signing_key) {
             crate::tracing::debug!(%e, "set_destination_keys failed");
@@ -717,7 +724,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // the chance of losing the request or proof compared to 1-hop.
         // +ciris (leviculum#91): a host-set budget is one attempt; failover
         // to another relay is the host's.
-        let retries = if via.is_some_and(|v| v.establish_timeout_ms.is_some()) {
+        let retries = if route.is_some_and(|r| r.establish_timeout_ms().is_some()) {
             0
         } else {
             core::cmp::max(LINK_REQUEST_MAX_RETRIES, hops)
@@ -738,23 +745,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.register_destination(*link_id.as_bytes());
 
         // Route through transport: path lookup first, broadcast if no path
-        let was_routed = if let Some(v) = &via {
+        if let Some(via) = route.as_ref().and_then(|r| r.relay()) {
             self.transport
                 .relay_routes_mut()
-                .pin(*dest_hash.as_bytes(), v.relay);
-            self.transport
-                .send_on_interface(v.interface_index, &packet)
-                .is_ok()
-        } else {
-            let routed = self
-                .transport
-                .send_to_destination(dest_hash.as_bytes(), &packet)
-                .is_ok();
-            if !routed {
-                self.send_link_request_broadcast(&packet);
-            }
-            routed
-        };
+                .pin(*dest_hash.as_bytes(), via.relay);
+        }
+        let was_routed = self.send_link_request(route.as_ref(), dest_hash.as_bytes(), &packet);
 
         // Establishment packet-level instrumentation (initiator TX). Pairs with
         // LINK_REQUEST_RX / LINK_PROOF_TX / LINK_PROOF_RX so a hardware run can
@@ -896,7 +892,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // if this link never established.
         if let Some(link) = self.links.get(link_id) {
             let established = link.established_at_ms().is_some();
-            self.note_link_removing(established);
+            let confined = link.toward().is_some();
+            self.note_link_removing(established, confined);
         }
         // Fail any in-flight resource transfers before dropping the link, so
         // the app waiting on the transfer is notified instead of hanging
@@ -1549,6 +1546,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
 
+        // +ciris (leviculum#79): the last question before the keys are made.
+        if !self.admits_link_request(packet, &link_id, interface_index) {
+            return;
+        }
+
         // Extract request data from packet payload
         let request_data = packet.data.as_slice();
 
@@ -1685,6 +1687,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 return;
             }
             self.handle_resource_proof(link_id, proof_data, now_ms);
+            return;
+        }
+
+        // +ciris (leviculum#72): a link that was confined to one interface
+        // comes up on that one or not at all.
+        if self
+            .links
+            .get(&link_id)
+            .is_some_and(|l| l.toward().is_some())
+            && self.refuse_off_link_interface(&link_id, packet, raw_hash, interface_index)
+        {
             return;
         }
 
@@ -4625,12 +4638,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 let Some(started_at) = link.pending_since_ms() else {
                     return false;
                 };
-                // +ciris (leviculum#91): a host-set budget wins.
-                let budget = link
-                    .via()
-                    .and_then(|v| v.establish_timeout_ms)
-                    .or(timeout_override);
-                now_ms.saturating_sub(started_at) > link.establishment_timeout_ms_with(budget)
+                now_ms.saturating_sub(started_at)
+                    > link.establishment_timeout_ms_with(timeout_override)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -4664,19 +4673,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     let now_ms = self.transport.clock().now_ms();
                     if let Some(mut link) = self.links.remove(&link_id) {
                         let dest_hash_bytes = *destination_hash.as_bytes();
-                        let via = link.via().copied();
-                        let (next_hop, hops) = if let Some(v) = &via {
-                            (Some(v.relay), v.hops.max(1))
-                        } else if let Some(path) = self.transport.path(&dest_hash_bytes) {
-                            if path.needs_relay() {
-                                (path.next_hop, path.hops)
-                            } else {
-                                (None, path.hops)
-                            }
-                        } else {
-                            (None, 1)
-                        };
-                        let hw_mtu = self.link_request_hw_mtu(&dest_hash_bytes, via.as_ref());
+                        let route = link.route().copied();
+                        let (next_hop, hops) =
+                            self.link_request_hop(route.as_ref(), &dest_hash_bytes);
+                        let hw_mtu = self.link_request_hw_mtu(&dest_hash_bytes, route.as_ref());
                         link.regenerate_ephemeral_keys(&mut self.rng);
                         // Codeberg #129: fresh timeout jitter per retry so
                         // concurrent initiators keep de-syncing instead of
@@ -4735,22 +4735,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         let origin = self.link_origin_ids.remove(&link_id).unwrap_or(link_id);
                         self.link_origin_ids.insert(new_link_id, origin);
 
-                        // Route the retried request (+ciris: through the
-                        // same relay when one was chosen).
-                        let was_routed = if let Some(v) = &via {
-                            self.transport
-                                .send_on_interface(v.interface_index, &packet)
-                                .is_ok()
-                        } else {
-                            let routed = self
-                                .transport
-                                .send_to_destination(&dest_hash_bytes, &packet)
-                                .is_ok();
-                            if !routed {
-                                self.send_link_request_broadcast(&packet);
-                            }
-                            routed
-                        };
+                        // Route the retried request (+ciris: the way the
+                        // first one went, if the host chose it).
+                        let was_routed =
+                            self.send_link_request(route.as_ref(), &dest_hash_bytes, &packet);
 
                         // Same target as LINK_REQUEST_TX, because a hardware
                         // run enables `leviculum_core::link` and nothing
@@ -5472,7 +5460,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         is_initiator: bool,
         destination_hash: DestinationHash,
     ) {
-        self.note_link_closed(reason);
+        let confined = self.note_link_closed(reason);
         // Translate a re-keyed wire id back to the caller-visible
         // original and consume the mapping — the close is the last
         // event for this link (Codeberg #66). Registries may hold
@@ -5491,9 +5479,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.remove_pending_requests_for_link(wire_id, link_id);
 
         // Path recovery for locally-initiated links that never activated
-        // (Python Transport.py:521-544)
+        // (Python Transport.py:521-544). +ciris (leviculum#72): not for a dial
+        // that was confined to one hop. The request would name its destination
+        // on every interface, and the path was not what failed.
         if reason == LinkCloseReason::Timeout
             && is_initiator
+            && !confined
             && !self.transport.config().enable_transport
         {
             let dest_hash = destination_hash.into_bytes();

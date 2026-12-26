@@ -18,6 +18,7 @@ use crate::constants::TRUNCATED_HASHBYTES;
 use crate::destination::DestinationHash;
 use crate::hex_fmt::HexShort;
 use crate::link::{LinkError, LinkId};
+use crate::link_route::LinkRoute;
 use crate::relay_routes::{LinkVia, RelayRoute};
 use crate::traits::{Clock, Storage};
 
@@ -134,20 +135,22 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             "link via a chosen relay"
         );
         let (link_id, _routed, out) = self
-            .connect_routed(dest, dest_signing_key, None, Some(via))
+            .connect_routed(dest, dest_signing_key, None, Some(LinkRoute::Relay(via)))
             .map_err(ConnectViaError::Link)?;
         Ok((link_id, out))
     }
 
     /// The relay a link goes through, when known (leviculum#91). Exact for
-    /// a link opened with [`connect_via`](Self::connect_via). For any other
+    /// a link opened with [`connect_via`](Self::connect_via), and for one
+    /// opened with [`connect_toward`](Self::connect_toward). For any other
     /// link, the one relay heard on the link's interface, if exactly one
     /// was: the last relay strips its transport id from what it forwards,
     /// so a responder cannot read it off the wire.
     pub fn link_via_relay(&self, link_id: &LinkId) -> Option<[u8; TRUNCATED_HASHBYTES]> {
         let link = self.links.get(&self.resolve_link_id(link_id))?;
-        if let Some(via) = link.via() {
-            return Some(via.relay);
+        if let Some(route) = link.route() {
+            // A link toward a neighbour (leviculum#72) goes through none.
+            return route.relay().map(|via| via.relay);
         }
         let iface = link.attached_interface()?;
         match self.transport.relay_routes().relays_on_interface(iface)[..] {

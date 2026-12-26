@@ -251,6 +251,8 @@ pub(crate) struct InterfaceCounters {
     /// +ciris: said by the owning task whenever it has taken packets off its
     /// outgoing channel ([`crate::egress::Port::room`]).
     room: Notify,
+    /// The address at the other end, where there is one (+ciris, leviculum#79).
+    pub remote: remote_addr::RemoteAddr,
 }
 
 /// The process's count of carrier changes, see [`carrier_changes`].
@@ -298,6 +300,7 @@ impl InterfaceCounters {
             reconnectable: AtomicBool::new(false),
             reconnect_kick: Notify::new(),
             room: Notify::new(),
+            remote: Default::default(),
         }
     }
 
@@ -1760,3 +1763,4 @@ mod tests {
 pub(crate) mod websocket;
 #[cfg(feature = "websocket")]
 pub use websocket::{WsFraming, SUBPROTOCOL_HDLC, SUBPROTOCOL_RAW};
+pub(crate) mod remote_addr; // +ciris leviculum#79, last so no cited line moves
