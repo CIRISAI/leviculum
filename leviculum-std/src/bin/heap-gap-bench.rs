@@ -154,7 +154,7 @@ use leviculum_core::node::NodeCoreBuilder;
 use leviculum_core::packet::{
     HeaderType, Packet, PacketContext, PacketData, PacketFlags, PacketType, TransportType,
 };
-use leviculum_core::traits::Storage as _;
+use leviculum_core::traits::{InterfaceKind, Storage as _};
 use leviculum_core::{Destination, DestinationType, Direction, InterfaceId};
 use leviculum_std::driver::{StdClock, StdNodeCore, StdStorage};
 use leviculum_std::heap_accounting::{
@@ -328,6 +328,8 @@ fn main() {
         // because the bench delivers in seconds what a mesh delivers in
         // hours: the run would measure the limiter, not the tables.
         node.set_interface_ingress_control(iface, false);
+        // Only a connection carries a tunnel.
+        node.set_interface_kind(iface, InterfaceKind::Tcp);
     }
     let transport_id = *node.identity().hash();
 

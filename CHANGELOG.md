@@ -35,6 +35,10 @@ git tag, not the version string. -->
   that looked at all of them: 5,000 for each packet at 5,000 searches. Many are
   now looked through a few times a second, so a repeat comes up to a second
   later than it would.
+- **A tunnel is only taken from a connection to one peer**: TCP, WebSocket and
+  I2P, as the reference does since 1.6.1. It gives a peer that comes back over a
+  new connection its paths again. On a medium that many send on, such as LoRa or
+  a local network, the paths are not one peer's.
 
 ## [0.35.0+ciris.8] — CIRIS fork
 

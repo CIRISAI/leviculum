@@ -7004,7 +7004,19 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// derived from the peer public key and interface hash carried in the
     /// packet, so it is stable across the peer's socket reconnects. Returns
     /// silently on any malformed or unauthenticated packet, matching Python.
+    ///
+    /// +ciris (leviculum#48): a medium many can send on has no peer that could
+    /// come back. There a tunnel would only serve to name it again on a
+    /// connection of one's own and have the paths of everybody else on the
+    /// medium move there.
     fn handle_tunnel_synthesize(&mut self, packet: &Packet, interface_index: usize) {
+        if !Tunnels::can_run_over(self.interface_kind(interface_index)) {
+            crate::tracing::trace!(
+                iface = %self.iface_name(interface_index),
+                "Dropped tunnel synthesize on an interface that carries no tunnel"
+            );
+            return;
+        }
         let payload = match SynthesizePayload::parse(packet.data.as_slice()) {
             Some(p) => p,
             None => {
@@ -40029,6 +40041,16 @@ mod tunnel_restore_tests {
         )
     }
 
+    fn connection(
+        t: &mut Transport<MockClock, MemoryStorage>,
+        name: &'static str,
+        hash: u8,
+    ) -> usize {
+        let index = t.register_interface(Box::new(MockInterface::new(name, hash)));
+        t.set_interface_kind(index, InterfaceKind::Tcp);
+        index
+    }
+
     // Wrap a raw synthesize payload in a PLAIN broadcast packet addressed to the
     // well-known tunnel-synthesize control destination, as a Python peer sends it.
     fn synthesize_packet_raw(payload: &[u8]) -> Vec<u8> {
@@ -40131,7 +40153,7 @@ mod tunnel_restore_tests {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
         let mut t = enabled_transport();
-        let if_a = t.register_interface(Box::new(MockInterface::new("tcp[peer]", 1)));
+        let if_a = connection(&mut t, "tcp[peer]", 1);
 
         let if_hash = [0x33u8; SYNTH_IFHASH_LEN];
         let rand_hash = [0x7Eu8; SYNTH_RANDHASH_LEN];
@@ -40207,8 +40229,8 @@ mod tunnel_restore_tests {
         // Two interface slots: the original tunneled connection and the fresh
         // one the reconnect lands on (a TCP server spawns a new interface per
         // socket, so the reconnect gets a new index).
-        let if_a = t.register_interface(Box::new(MockInterface::new("tcp[peer]", 1)));
-        let if_b = t.register_interface(Box::new(MockInterface::new("tcp[peer']", 2)));
+        let if_a = connection(&mut t, "tcp[peer]", 1);
+        let if_b = connection(&mut t, "tcp[peer']", 2);
         t.set_interface_name(if_a, "tcp[peer]".into());
         t.set_interface_name(if_b, "tcp[peer']".into());
 
@@ -40310,7 +40332,7 @@ mod tunnel_restore_tests {
     #[test]
     fn one_connection_does_not_fill_the_tunnel_table() {
         let mut t = enabled_transport();
-        let flood = t.register_interface(Box::new(MockInterface::new("tcp[flood]", 1)));
+        let flood = connection(&mut t, "tcp[flood]", 1);
         let peer = Identity::generate(&mut OsRng);
         for n in 0..200u8 {
             let payload = build_synthesize_payload(&peer, &[n; 32], &[n; 16]).unwrap();
@@ -40322,6 +40344,77 @@ mod tunnel_restore_tests {
         assert_eq!(t.tunnel_path_count(&last), Some(0));
     }
 
+    /// +ciris (leviculum#48). `carrier` can only be heard by its peer; the
+    /// other medium by everybody.
+    fn a_neighbours_path_after(again: u8, carrier: InterfaceKind) -> (usize, usize) {
+        let mut t = enabled_transport();
+        let radio = t.register_interface(Box::new(MockInterface::new("radio", 1)));
+        t.set_interface_kind(radio, InterfaceKind::Rnode);
+        let own = connection(&mut t, "tcp[stranger]", 2);
+        t.set_interface_kind(own, carrier);
+        let stranger = Identity::generate(&mut OsRng);
+        let tunnel = |random: u8| {
+            let random = [random; SYNTH_RANDHASH_LEN];
+            synthesize_packet_raw(&build_synthesize_payload(&stranger, &[9; 32], &random).unwrap())
+        };
+        // The stranger names a tunnel on the shared medium.
+        t.process_incoming(radio, &tunnel(1)).unwrap();
+        // Somebody else there announces a destination.
+        let (announce, dest) = announce_raw(1, [0x11; TRUNCATED_HASHBYTES]);
+        t.process_incoming(radio, &announce).unwrap();
+        assert_eq!(t.get_path_clone(&dest).unwrap().interface_index, radio);
+        // The stranger names it again on a connection of their own.
+        let _ = t.process_incoming(own, &tunnel(again));
+        (t.get_path_clone(&dest).unwrap().interface_index, radio)
+    }
+
+    #[test]
+    fn a_tunnel_named_again_moves_no_path_of_a_neighbour() {
+        for carrier in [InterfaceKind::Tcp, InterfaceKind::WebSocket] {
+            for again in [1, 2] {
+                let (now, before) = a_neighbours_path_after(again, carrier);
+                assert_eq!(now, before, "the path went over to the stranger");
+            }
+        }
+    }
+
+    /// Every connection that comes back as another interface carries one.
+    #[test]
+    fn a_connection_to_one_peer_carries_a_tunnel() {
+        use InterfaceKind::{Auto, Ble, Channel, Kiss, Local, Pipe, Rnode, Serial, Udp};
+        let carries = |kind| {
+            let mut t = enabled_transport();
+            let index = connection(&mut t, "tcp[peer]", 1);
+            t.set_interface_kind(index, kind);
+            let peer = Identity::generate(&mut OsRng);
+            let payload = build_synthesize_payload(&peer, &[9; 32], &[7; 16]).unwrap();
+            t.process_incoming(index, &synthesize_packet_raw(&payload))
+                .unwrap();
+            t.tunnel_count() == 1
+        };
+        for kind in [
+            InterfaceKind::Tcp,
+            InterfaceKind::WebSocket,
+            InterfaceKind::I2p,
+        ] {
+            assert!(carries(kind), "{kind:?}");
+        }
+        for kind in [
+            Auto,
+            Ble,
+            Channel,
+            Kiss,
+            Local,
+            Pipe,
+            Rnode,
+            Serial,
+            Udp,
+            InterfaceKind::Unknown,
+        ] {
+            assert!(!carries(kind), "{kind:?}");
+        }
+    }
+
     /// Codeberg #399: the miauhaus census said 158 MB while the process held
     /// 1080 MB, and the tunnel table — path snapshots with cloned blob
     /// windows, one set per reconnectable peer — was not a line in the dump
@@ -40330,7 +40423,7 @@ mod tunnel_restore_tests {
     #[test]
     fn diagnostic_dump_counts_tunnel_path_snapshots() {
         let mut t = enabled_transport();
-        let if_a = t.register_interface(Box::new(MockInterface::new("tcp[a]", 1)));
+        let if_a = connection(&mut t, "tcp[a]", 1);
         t.set_interface_name(if_a, "tcp[a]".into());
 
         let (dump_before, total_before) = t.diagnostic_dump();
@@ -40362,7 +40455,7 @@ mod tunnel_restore_tests {
     #[test]
     fn restore_skips_destination_with_more_recent_live_path() {
         let mut t = enabled_transport();
-        let if_a = t.register_interface(Box::new(MockInterface::new("tcp[a]", 1)));
+        let if_a = connection(&mut t, "tcp[a]", 1);
         t.set_interface_name(if_a, "tcp[a]".into());
 
         let peer = Identity::generate(&mut OsRng);
@@ -40430,13 +40523,13 @@ mod tunnel_restore_tests {
         // A's tunnel-capable interface toward B. The interface hash is stable
         // across reconnects (the driver derives it from the interface's stable
         // name); we mirror that with a fixed value here.
-        let a_if = a.register_interface(Box::new(MockInterface::new("tcp[a->b]", 1)));
+        let a_if = connection(&mut a, "tcp[a->b]", 1);
         a.set_interface_name(a_if, "tcp[a->b]".into());
         let if_hash = crate::crypto::full_hash(b"tcp_client_0");
         a.register_tunnel_interface(a_if, if_hash);
 
         // B's receiving interface (a server accepts A's socket).
-        let b_if = b.register_interface(Box::new(MockInterface::new("tcp[from-a]", 2)));
+        let b_if = connection(&mut b, "tcp[from-a]", 2);
         b.set_interface_name(b_if, "tcp[from-a]".into());
 
         // 1) A connects and initiates the synthesize handshake.
@@ -40483,7 +40576,7 @@ mod tunnel_restore_tests {
         // 5) A reconnects on a NEW interface index (a fresh socket) and
         //    re-initiates the synthesize with a fresh nonce. The interface hash
         //    is unchanged, so the tunnel id is stable, but the packet differs.
-        let a_if2 = a.register_interface(Box::new(MockInterface::new("tcp[a->b']", 3)));
+        let a_if2 = connection(&mut a, "tcp[a->b']", 3);
         a.set_interface_name(a_if2, "tcp[a->b']".into());
         a.register_tunnel_interface(a_if2, if_hash);
         let mut r2 = [0u8; SYNTH_RANDHASH_LEN];
@@ -40498,7 +40591,7 @@ mod tunnel_restore_tests {
 
         // 6) B receives the reconnect synthesize on a fresh interface and
         //    restores the path with no announce.
-        let b_if2 = b.register_interface(Box::new(MockInterface::new("tcp[from-a']", 4)));
+        let b_if2 = connection(&mut b, "tcp[from-a']", 4);
         b.set_interface_name(b_if2, "tcp[from-a']".into());
         b.process_incoming(b_if2, &synth2).unwrap();
         assert!(
@@ -40535,7 +40628,7 @@ mod tunnel_restore_tests {
             // A synthesizes (SENT), B establishes (ESTABLISHED), B voids (VOIDED).
             let mut a = enabled_transport();
             let mut b = enabled_transport();
-            let a_if = a.register_interface(Box::new(MockInterface::new("tcp[a->b]", 1)));
+            let a_if = connection(&mut a, "tcp[a->b]", 1);
             a.set_interface_name(a_if, "tcp[a->b]".into());
             a.register_tunnel_interface(a_if, crate::crypto::full_hash(b"tcp_client_0"));
             let mut r = [0u8; SYNTH_RANDHASH_LEN];
@@ -40545,7 +40638,7 @@ mod tunnel_restore_tests {
                 .expect("tunnel-capable interface initiates synthesize");
             let synth = take_send_packet(&mut a, a_if);
 
-            let b_if = b.register_interface(Box::new(MockInterface::new("tcp[from-a]", 2)));
+            let b_if = connection(&mut b, "tcp[from-a]", 2);
             b.set_interface_name(b_if, "tcp[from-a]".into());
             b.process_incoming(b_if, &synth).unwrap();
             b.void_tunnel_for_interface(b_if);

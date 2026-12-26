@@ -16074,6 +16074,34 @@ mod tests {
             );
         }
     }
+
+    /// The core takes a tunnel only on a connection to one peer, and only the
+    /// driver can tell it that an accepted connection is one.
+    #[tokio::test]
+    async fn an_accepted_connection_carries_a_tunnel() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let node = |name| ReticulumNodeBuilder::new().storage_path(storage.path().join(name));
+        let any_port = "127.0.0.1:0".parse().expect("address");
+        let server = node("server").enable_transport(true);
+        let mut server = server
+            .add_tcp_server(any_port)
+            .build()
+            .await
+            .expect("build");
+        server.start().await.expect("start");
+        let client = node("client").add_tcp_client(server.tcp_listen_addrs()[0]);
+        let mut client = client.build().await.expect("build");
+        client.start().await.expect("start");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while server.inner.lock_recover().tunnel_count() == 0 {
+            let now = tokio::time::Instant::now();
+            assert!(now < deadline, "the server has no tunnel to its client");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        client.stop().await.expect("stop");
+        server.stop().await.expect("stop");
+    }
 }
 
 /// Item 4 of the 2026-09-21 hygiene batch: the per-interface retry

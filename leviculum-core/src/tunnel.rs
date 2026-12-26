@@ -16,6 +16,7 @@
 use crate::bounded_map::BoundedMap;
 use crate::constants::{RANDOM_HASHBYTES, TRUNCATED_HASHBYTES};
 use crate::iface_map::IfaceMap;
+use crate::traits::InterfaceKind;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -132,6 +133,14 @@ impl Tunnels {
             paths: 0,
             paths_max,
         }
+    }
+
+    /// Whether an interface of `kind` is one connection to one peer, which can
+    /// come back as another interface. Only that can carry a tunnel (the
+    /// reference's `tunnels_allowed`, RNS 1.6.1, and our WebSocket).
+    pub(crate) fn can_run_over(kind: InterfaceKind) -> bool {
+        use InterfaceKind::{I2p, Tcp, WebSocket};
+        matches!(kind, Tcp | WebSocket | I2p)
     }
 
     pub(crate) fn len(&self) -> usize {
