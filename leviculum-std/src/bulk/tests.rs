@@ -2,24 +2,36 @@
 
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Config, Session};
 use leviculum_core::crypto::TokenCipher;
-use leviculum_core::node::{BulkLane, BulkRoute};
+use leviculum_core::node::{BulkLane, BulkRoute, NodeCoreBuilder};
 use leviculum_core::LinkId;
 
-use super::hub::Share;
+use super::hub::{Hub, Share};
 use super::lane::{Happened, Lane};
 use super::stream::{BulkReader, BulkWriter};
 use super::task::Served;
 use super::{BulkError, BulkOptions};
+use crate::clock::SystemClock;
+use crate::egress::EgressScheduler;
+use crate::storage::Storage;
 
 const MDU: usize = 1400;
 
-fn lane(first: bool, config: Config) -> Arc<Lane> {
+/// The hub of a node that has no links, and what the node keeps on disk.
+pub(super) fn hub() -> (tempfile::TempDir, Arc<Hub>) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(&dir).unwrap();
+    let core = NodeCoreBuilder::new().build(rand_core::OsRng, SystemClock::new(), storage);
+    let hub = Hub::new(Arc::new(Mutex::new(core)), EgressScheduler::new());
+    (dir, hub)
+}
+
+pub(super) fn lane(first: bool, config: Config) -> Arc<Lane> {
     let link = BulkLane {
         link_id: LinkId::new([1; 16]),
         wire_id: LinkId::new([1; 16]),
@@ -73,7 +85,8 @@ fn talk(ends: [&Arc<Lane>; 2]) -> Vec<BulkReader> {
     came
 }
 
-/// Ask once. The test asks again by itself, so nobody is woken.
+/// Ask once, as somebody who has not asked before. The test asks again by
+/// itself, so there is nobody to wake.
 fn poll<T>(future: impl Future<Output = T>) -> Poll<T> {
     std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
@@ -167,7 +180,7 @@ fn a_name_gets_past_a_stream_that_lies_unread() {
 #[test]
 fn a_stream_that_cannot_open_in_time_is_late() {
     let lane = lane(true, Config::default());
-    let time = Duration::from_millis(50);
+    let time = Duration::from_secs(2);
     let started = lane.now_us();
     // Nobody hands anything over.
     assert!(open(&lane, b"", BulkOptions::new()).is_pending());

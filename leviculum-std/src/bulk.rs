@@ -96,12 +96,20 @@ impl BulkOptions {
 
     /// 0 goes first, 3 last. Nothing of a stream is sent while the link has
     /// something of a more important one, and streams of one priority take
-    /// turns.
+    /// turns. 0 is for what is small, such as sound: others do not make room
+    /// for it before it needs some.
     ///
     /// Streams on the node's other links count too, and what reaches the peer
     /// from elsewhere: a less important one keeps out of the way of a more
     /// important one wherever the two may meet, and takes what that leaves.
     /// The datagrams of a call count as priority 0 (audio) and 1.
+    ///
+    /// It does so by sending less, which takes a round trip or two. Where the
+    /// node knows what its uplink takes
+    /// ([`ReticulumNode::set_egress_rate`], a little under it) the more
+    /// important packet simply goes first, whichever link it is for.
+    ///
+    /// [`ReticulumNode::set_egress_rate`]: crate::ReticulumNode::set_egress_rate
     pub fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
@@ -113,6 +121,10 @@ impl BulkOptions {
     /// For streams that are worth nothing half done, such as one for each
     /// picture of a camera: when the path is too slow for all of them, taking
     /// turns would make all of them late.
+    ///
+    /// With an egress rate set the older one goes first across links as well,
+    /// whatever its group: the pictures of one moment for many peers leave one
+    /// after the other, each of them whole.
     pub fn group(mut self, group: u64) -> Self {
         self.group = Some(group);
         self

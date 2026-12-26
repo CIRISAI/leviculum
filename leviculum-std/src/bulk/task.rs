@@ -21,7 +21,7 @@ use super::lane::{Happened, Inbound, Lane};
 use super::stream::BulkReader;
 use super::BulkError;
 use crate::driver::{dispatch_committed, ActionTx};
-use crate::egress::{EgressClass, Offered, Port};
+use crate::egress::{Desk, Left, Offered, Port, StreamPacket};
 use crate::sync_ext::MutexRecover;
 
 /// A token begins with its IV.
@@ -44,25 +44,9 @@ const GONE_WAIT: Duration = Duration::from_millis(50);
 /// Run `lane`'s session until its link closes.
 pub(super) async fn run(hub: Arc<Hub>, lane: Arc<Lane>, actions: ActionTx) {
     let _served = Served(Arc::clone(&lane));
-    let mut worker = Worker {
-        route: lane.first_route,
-        route_at: None,
-        port: None,
-        arrived: VecDeque::new(),
-        plain: Vec::new(),
-        lens: Vec::with_capacity(BATCH),
-        leaving: VecDeque::with_capacity(BATCH),
-        answers: VecDeque::new(),
-        heard: Vec::new(),
-        reported: Vec::new(),
-        sent: false,
-        reported_at: Instant::now(),
-        hub,
-        lane,
-        actions,
-    };
+    let mut worker = Worker::new(hub, lane, actions);
     loop {
-        worker.find_route();
+        worker.find_port();
         let next = worker.turn();
         worker.report().await;
         let blocked = worker.send().await;
@@ -92,13 +76,11 @@ enum Next {
 }
 
 /// What keeps packets from leaving.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Blocked {
     No,
     /// The interface has no room.
     Full,
-    /// The queue for the node's uplink has none.
-    Queued,
     /// There is no interface.
     Gone,
 }
@@ -110,14 +92,18 @@ struct Worker {
     route: BulkRoute,
     route_at: Option<Instant>,
     port: Option<Port>,
+    /// What the queue for the node's uplink says, and what it said that the
+    /// session was not told of yet.
+    desk: Arc<Desk>,
+    left: Vec<Left>,
     arrived: VecDeque<Inbound>,
     /// Room for a batch of packets, each built in place.
     plain: Vec<u8>,
     lens: Vec<Packet>,
     /// Sealed packets that wait for the interface, and ones that only
     /// acknowledge, which go ahead.
-    leaving: VecDeque<Arc<[u8]>>,
-    answers: VecDeque<Arc<[u8]>>,
+    leaving: VecDeque<StreamPacket>,
+    answers: VecDeque<StreamPacket>,
     /// Interfaces the peer was heard on that the node was not told of yet,
     /// the ones it was in the last [`REPORT_EVERY`], and whether anything
     /// was sent since.
@@ -128,6 +114,38 @@ struct Worker {
 }
 
 impl Worker {
+    fn new(hub: Arc<Hub>, lane: Arc<Lane>, actions: ActionTx) -> Self {
+        Worker {
+            route: lane.first_route,
+            route_at: None,
+            port: None,
+            desk: Desk::new(Arc::clone(&lane.wake)),
+            left: Vec::new(),
+            arrived: VecDeque::new(),
+            plain: Vec::new(),
+            lens: Vec::with_capacity(BATCH),
+            leaving: VecDeque::with_capacity(BATCH),
+            answers: VecDeque::new(),
+            heard: Vec::new(),
+            reported: Vec::new(),
+            sent: false,
+            reported_at: Instant::now(),
+            hub,
+            lane,
+            actions,
+        }
+    }
+
+    /// Find the interface that the link's packets go to. `None` if there is
+    /// none, or if the node puts an access code on them.
+    fn find_port(&mut self) {
+        self.find_route();
+        if self.port.is_none() {
+            let interface = self.route.interface.filter(|_| !self.route.masked);
+            self.port = interface.and_then(|id| self.hub.egress.port(id));
+        }
+    }
+
     /// Ask the node where the link's packets go. Never waits for the node: it
     /// may be busy, and the old answer is good for a while.
     fn find_route(&mut self) {
@@ -147,6 +165,9 @@ impl Worker {
             return;
         };
         let old = std::mem::replace(&mut self.route, route);
+        if old.masked != route.masked {
+            self.port = None;
+        }
         if (old.interface, old.mdu) != (route.interface, route.mdu) {
             self.port = None;
             let now = self.lane.now_us();
@@ -168,6 +189,11 @@ impl Worker {
             packet.opened = opened.map_or(0, |plain| plain.len());
         }
 
+        // After the inbox, so that the session hears that a packet left
+        // before it sees the answer.
+        let egress = &self.hub.egress;
+        let room = egress.look(self.port.as_ref(), &self.desk, &mut self.left);
+
         let accepts = self.hub.accepts();
         let mut happened = Happened::default();
         let mdu = self.route.mdu;
@@ -175,6 +201,12 @@ impl Worker {
         let next = {
             let mut state = self.lane.state();
             let now = self.lane.now_us();
+            for left in self.left.drain(..) {
+                let yielded = left.yielded.as_micros() as u64;
+                let at = self.lane.us(left.at);
+                state.session.left(left.number, at, yielded);
+            }
+            state.session.set_room_at_home(room);
             for packet in self.arrived.drain(..batch) {
                 if packet.opened == 0 {
                     continue;
@@ -236,12 +268,13 @@ impl Worker {
             let stream = BulkReader::new(Arc::clone(&self.lane), arrival);
             self.hub.deliver(stream);
         }
-        self.seal(stride);
+        self.seal(stride, room.is_some());
         next
     }
 
-    /// Seal the batch in `plain` and queue it.
-    fn seal(&mut self, stride: usize) {
+    /// Seal the batch in `plain` and queue it. `tells`: the session waits to
+    /// hear when it left.
+    fn seal(&mut self, stride: usize, tells: bool) {
         if self.lens.is_empty() {
             return;
         }
@@ -263,7 +296,12 @@ impl Worker {
         debug_assert_eq!(tokens.len(), self.lens.len());
         self.lane.cipher.seal(&mut tokens);
         for (room, packet) in self.plain.chunks_exact(stride).zip(self.lens.drain(..)) {
-            let sealed = Arc::from(&room[..BULK_HEADER_LEN + token_len(packet.len)]);
+            let sealed = StreamPacket {
+                data: Arc::from(&room[..BULK_HEADER_LEN + token_len(packet.len)]),
+                number: (tells && !packet.quiet).then_some(packet.number),
+                priority: packet.priority,
+                since: packet.since_us.map(|us| self.lane.at(us)),
+            };
             match packet.quiet {
                 true => self.answers.push_back(sealed),
                 false => self.leaving.push_back(sealed),
@@ -271,31 +309,24 @@ impl Worker {
         }
     }
 
-    /// Hand over what is sealed. Acknowledgements an interface refuses are
-    /// dropped, for the next one says the same and more.
+    /// Hand over what is sealed.
     async fn send(&mut self) -> Blocked {
         if self.leaving.is_empty() && self.answers.is_empty() {
             return Blocked::No;
         }
-        let Some(interface) = self.route.interface.filter(|_| !self.route.masked) else {
+        if self.route.masked || self.route.interface.is_none() {
             return self.send_through_the_node().await;
-        };
-        let egress = &self.hub.egress;
-        if self.port.is_none() {
-            self.port = egress.port(interface);
         }
         let Some(port) = &self.port else {
             return self.lose();
         };
-        let answered = egress.offer(port, EgressClass::Proof, &mut self.answers);
-        self.answers.clear();
-        if answered == Offered::Gone {
+        let egress = &self.hub.egress;
+        if egress.answer(port, &mut self.answers) == Offered::Gone {
             return self.lose();
         }
-        match egress.offer(port, EgressClass::Bulk, &mut self.leaving) {
+        match egress.offer(port, &self.desk, &mut self.leaving) {
             Offered::All => Blocked::No,
             Offered::Some => Blocked::Full,
-            Offered::Later => Blocked::Queued,
             Offered::Gone => self.lose(),
         }
     }
@@ -305,18 +336,22 @@ impl Worker {
     fn lose(&mut self) -> Blocked {
         self.port = None;
         self.route_at = None;
-        self.leaving.clear();
-        self.answers.clear();
+        self.take_sealed();
         Blocked::Gone
+    }
+
+    /// Take what is sealed past the queue. The session does not wait for any
+    /// of it to leave.
+    fn take_sealed(&mut self) -> Vec<Vec<u8>> {
+        self.desk.pass(&self.leaving);
+        let sealed = self.answers.drain(..).chain(self.leaving.drain(..));
+        sealed.map(|packet| packet.data.to_vec()).collect()
     }
 
     /// For an interface with an access code, which the node puts on. Waits
     /// for the event loop, so the session does not run ahead of it.
     async fn send_through_the_node(&mut self) -> Blocked {
-        let packets: Vec<Vec<u8>> = (self.answers.drain(..))
-            .chain(self.leaving.drain(..))
-            .map(|packet| packet.to_vec())
-            .collect();
+        let packets = self.take_sealed();
         let sent = dispatch_committed(&self.actions, || {
             let mut core = self.hub.core.lock_recover();
             Ok(((), core.send_bulk_packets(&self.lane.wire_id, &packets)))
@@ -360,7 +395,7 @@ impl Worker {
         // While nothing can leave, the session's own times do not matter.
         let mut until = match blocked {
             Blocked::No => at.map(|us| Instant::from_std(self.lane.at(us))),
-            Blocked::Full | Blocked::Queued => Some(Instant::now() + ROOM_WAIT),
+            Blocked::Full => Some(Instant::now() + ROOM_WAIT),
             Blocked::Gone => Some(Instant::now() + GONE_WAIT),
         };
         if self.is_news() {
@@ -407,5 +442,44 @@ impl Drop for Served {
             self.0.close(why, true);
         }
         self.0.end_if_closed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use leviculum_core::bulk::Config;
+    use tokio::sync::mpsc;
+
+    use super::super::tests::{hub, lane};
+    use super::*;
+
+    /// A session whose packets wait in the node's queue hears of each when it
+    /// leaves. It has to hear as well of one that never gets there, or it would
+    /// wait for good.
+    #[tokio::test]
+    async fn what_goes_past_the_queue_is_told() {
+        let (_storage, hub) = hub();
+        let (tx, mut node) = mpsc::channel(1);
+        let lane = lane(true, Config::default());
+        let mut worker = Worker::new(hub, lane, ActionTx::detached(tx));
+        for (number, lost) in [(7, true), (8, false)] {
+            worker.leaving.push_back(StreamPacket {
+                data: Arc::from([0; 40]),
+                number: Some(number),
+                priority: 2,
+                since: None,
+            });
+            let blocked = match lost {
+                true => worker.lose(),
+                false => worker.send_through_the_node().await,
+            };
+            assert_eq!(blocked == Blocked::Gone, lost);
+            assert_eq!(node.try_recv().is_ok(), !lost);
+            assert!(worker.leaving.is_empty());
+            let mut left = Vec::new();
+            worker.hub.egress.look(None, &worker.desk, &mut left);
+            let told: Vec<_> = left.iter().map(|left| left.number).collect();
+            assert_eq!(told, [number]);
+        }
     }
 }

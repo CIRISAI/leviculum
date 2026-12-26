@@ -480,12 +480,10 @@ impl Share {
 
 #[cfg(test)]
 mod tests {
-    use leviculum_core::node::NodeCoreBuilder;
     use leviculum_core::packet::PacketContext;
 
     use super::*;
     use crate::egress::EgressClass;
-    use crate::storage::Storage;
 
     /// A datagram of some link, as it is on the wire.
     fn datagram() -> Vec<u8> {
@@ -500,11 +498,7 @@ mod tests {
     /// received, though no session knows of them.
     #[test]
     fn a_call_of_datagrams_is_company() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::new(&dir).unwrap();
-        let clock = crate::clock::SystemClock::new();
-        let core = NodeCoreBuilder::new().build(rand_core::OsRng, clock, storage);
-        let hub = Hub::new(Arc::new(Mutex::new(core)), EgressScheduler::new());
+        let (_storage, hub) = super::super::tests::hub();
         let alone = Traffic::default();
         assert_eq!(hub.meet(1, alone), alone);
 

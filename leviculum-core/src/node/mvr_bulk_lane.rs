@@ -313,7 +313,7 @@ fn two_hosts_run_a_session_over_a_link() {
         )
     });
     let sent: Vec<u8> = (0..300_000u32).map(|n| ((n * 31) >> 3) as u8).collect();
-    let id = sessions[0].open(1).unwrap();
+    let id = sessions[0].open(1, 0).unwrap();
     let mut left = &sent[..];
     let mut got = Vec::new();
     let mut buf = std::vec![0; route.mdu];

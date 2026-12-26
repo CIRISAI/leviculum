@@ -103,6 +103,7 @@ proptest! {
         streams in 0u64..40,
         socket in 20_000usize..4_000_000,
         clocks in ((0u64..1 << 40, 0.999f64..1.001), (0u64..1 << 40, 0.999f64..1.001)),
+        ranked in any::<bool>(),
         seed in any::<u64>(),
     ) {
         let config = Config {
@@ -113,6 +114,7 @@ proptest! {
         };
         let ways = [ways.0, ways.1];
         let mut w = World::new(ways, 1, config, seed);
+        w.ranked = ranked;
         for (h, (ahead, rate)) in w.hosts.iter_mut().zip([clocks.0, clocks.1]) {
             h.socket = socket;
             h.ahead_us = ahead;
@@ -232,7 +234,7 @@ proptest! {
         let config = Config { first_window: window, window, streams: 0, ..Config::default() };
         let mut s = Session::new(true, config, PACKET, 1);
         for bytes in [10usize, 4000, 200_000] {
-            let id = s.open(1).unwrap();
+            let id = s.open(1, 0).unwrap();
             s.write(id, vec![1; bytes]);
             s.finish(id);
         }
@@ -929,6 +931,105 @@ fn a_file_makes_room_for_a_call_with_many_viewers() {
     }
 }
 
+/// A call begins while a file on another link is still finding out what the
+/// path carries. It halves what it has found so far, as it would later.
+#[test]
+fn a_file_that_has_just_begun_makes_room_too() {
+    for (mbit, rtt_ms) in [(100.0, 20.0), (1000.0, 10.0)] {
+        let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+        let mut w = World::new(both(way), 2, Config::default(), 3);
+        w.node = vec![0, 1, 0, 2];
+        w.wake(0, 0);
+        w.send(2, SEC, FILE, 3);
+        let from = SEC + 3 * (rtt_ms * 1e3) as u64;
+        let bytes = (way.rate * 0.5 / 30.0) as u64;
+        let sent = pictures(&mut w, 0, from, from + 2 * SEC, bytes);
+        w.run_until_us(from + 3 * SEC);
+        let took = waits(&w, 0, &sent);
+        assert!(took.1 < 110.0, "{mbit} Mbit/s, {rtt_ms} ms: {took:?} ms");
+    }
+}
+
+/// The first node sends sound, on some other link of its own.
+fn speak(w: &mut World) {
+    let mut sends = Flows::default();
+    sends.add(0, false);
+    let gets = Flows::default();
+    w.meet(0, Traffic { sends, gets });
+}
+
+/// Somebody begins to speak. Sound wants a short queue and no share of the
+/// path, so the pictures beside it need not make room for it.
+#[test]
+fn who_speaks_takes_nothing_from_the_pictures() {
+    let way = Way::new(100.0, 20.0, 500.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    let bytes = (way.rate * 0.7 / 30.0) as u64;
+    let sent = pictures(&mut w, 0, 0, 5 * SEC, bytes);
+    w.run_until_us(3 * SEC);
+    speak(&mut w);
+    w.run_until_us(6 * SEC);
+    // One takes 23 ms to send and 20 on its way.
+    let took = waits(&w, 0, &sent[60..]);
+    assert!(took.1 < 50.0, "{took:?} ms");
+}
+
+/// A file that begins beside a call on another link sends a few packets, and
+/// more only when it has heard of them. The 32 that it sends when it is alone
+/// would hold up a picture for a fifth of a second.
+#[test]
+fn a_file_that_begins_beside_a_call_sends_little_at_first() {
+    let way = Way::new(20.0, 2.5, 500.0);
+    let mut w = World::new(both(way), 2, Config::default(), 3);
+    w.node = vec![0, 1, 0, 2];
+    cut_packets(&mut w, 16_000);
+    let bytes = (way.rate * 0.6 / 30.0) as u64;
+    let sent = pictures(&mut w, 0, 0, 4 * SEC, bytes);
+    w.send(2, 2 * SEC + 10_000, FILE, 3);
+    w.run_until_us(5 * SEC);
+    let took = waits(&w, 0, &sent[60..]);
+    assert!(took.1 < 120.0, "{took:?} ms");
+}
+
+/// What a file beside a call tries in vain when it looks for more is no more
+/// than what it may leave in the queue.
+#[test]
+fn a_file_beside_a_call_tries_little_more() {
+    for (rtt_ms, alone) in [(40.0, 28.0), (100.0, 58.0)] {
+        let way = Way::new(20.0, rtt_ms / 2.0, 500.0);
+        let mut w = World::new(both(way), 2, Config::default(), 3);
+        w.node = vec![0, 1, 0, 2];
+        w.send(2, 0, FILE, 3);
+        pictures(&mut w, 0, 3 * SEC, 4 * SEC, 20_000);
+        let sent = pictures(&mut w, 0, 4 * SEC, 13 * SEC, 20_000);
+        w.run_until_us(14 * SEC);
+        let took = waits(&w, 0, &sent);
+        assert!(took.0 < alone + 14.0, "{rtt_ms} ms: {took:?} ms");
+    }
+}
+
+/// Once a call is over, the file does not feel its way up from what the call
+/// had left. Of the path it knows nothing any more, and starts over. So it
+/// does if only the camera was switched off, though it takes longer then: the
+/// queue it may keep beside sound is short.
+#[test]
+fn a_file_starts_over_after_a_call() {
+    for (speaks, least) in [(false, 0.75), (true, 0.5)] {
+        let way = Way::new(100.0, 50.0, 500.0);
+        let mut w = World::new(both(way), 2, Config::default(), 3);
+        w.node = vec![0, 1, 0, 2];
+        w.send(2, 0, FILE, 3);
+        pictures(&mut w, 0, SEC, 6 * SEC, (way.rate * 0.5 / 30.0) as u64);
+        for second in (0..13).filter(|_| speaks) {
+            w.run_until_us(second * SEC);
+            speak(&mut w);
+        }
+        // It is sure after four seconds.
+        let share = left_for_a_file(&mut w, 11 * SEC + SEC / 2, 13 * SEC, 0.0);
+        assert!(share > least, "{share} of the path, speaks: {speaks}");
+    }
+}
+
 /// Have every session send packets of `packet` bytes.
 fn cut_packets(w: &mut World, packet: usize) {
     for (n, host) in w.hosts.iter_mut().enumerate() {
@@ -948,24 +1049,112 @@ fn left_for_a_file(w: &mut World, from: u64, to: u64, call: f64) -> f64 {
 }
 
 /// A call takes all there is for a while, and then less. The file, which had
-/// nothing but a packet now and then, is back soon.
+/// nothing but a packet now and then, is back soon: at an uplink where first
+/// come is first served, and at one that sends what is important first.
 #[test]
 fn a_file_is_back_soon_when_a_call_takes_less() {
     for (mbit, rtt_ms) in [(20.0, 1.0), (20.0, 20.0), (100.0, 20.0), (100.0, 60.0)] {
-        for packet in [PACKET, 16_000] {
+        for (packet, ranked) in [(PACKET, false), (PACKET, true), (16_000, true)] {
             let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
             let mut w = World::new(both(way), 2, Config::default(), 3);
             w.node = vec![0, 1, 0, 2];
-            w.quiet_first = true;
+            w.ranked = ranked;
             cut_packets(&mut w, packet);
             w.send(2, 0, FILE, 3);
             pictures(&mut w, 0, 2 * SEC, 5 * SEC, (way.rate * 1.1 / 30.0) as u64);
             pictures(&mut w, 0, 5 * SEC, 12 * SEC, (way.rate * 0.4 / 30.0) as u64);
             let share = left_for_a_file(&mut w, 7 * SEC, 9 * SEC, 0.4);
-            let name = std::format!("{mbit} Mbit/s, {rtt_ms} ms, packets of {packet}");
+            let name = std::format!("{mbit} Mbit/s, {rtt_ms} ms, packets of {packet}, {ranked}");
             assert!(share > 0.7, "{name}: {share} of what is left");
         }
     }
+}
+
+/// Where a node knows what its uplink takes and sends the most important
+/// first, pictures take no longer than alone, and a file for somebody else
+/// still gets all they leave, however little that is.
+#[test]
+fn an_uplink_by_priority_keeps_pictures_on_time() {
+    for (mbit, rtt_ms) in [(20.0, 1.0), (20.0, 60.0), (100.0, 20.0), (1000.0, 10.0)] {
+        for packet in [PACKET, 16_000] {
+            for load in [0.2, 0.7] {
+                let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+                let mut w = World::new(both(way), 2, Config::default(), 3);
+                w.node = vec![0, 1, 0, 2];
+                w.ranked = true;
+                cut_packets(&mut w, packet);
+                w.send(2, 0, FILE, 3);
+                let bytes = (way.rate * load / 30.0) as u64;
+                pictures(&mut w, 0, SEC, 3 * SEC, bytes);
+                let sent = pictures(&mut w, 0, 3 * SEC, 6 * SEC, bytes);
+                let share = left_for_a_file(&mut w, 3 * SEC, 6 * SEC, load);
+                w.run_until_us(7 * SEC);
+                let name = std::format!("{mbit} Mbit/s, {rtt_ms} ms, packets of {packet}, {load}");
+                assert!(share > 0.93, "{name}: {share} of what is left");
+                let alone = (load / 30.0 * 1e3) + rtt_ms / 2.0;
+                let one = packet as f64 / way.rate * 1e3;
+                let took = waits(&w, 0, &sent);
+                assert!(
+                    took.1 < alone + one + 2.0,
+                    "{name}: {took:?} ms for {alone}"
+                );
+            }
+        }
+    }
+}
+
+/// On a slow path a large packet takes longer than a small one, which is no
+/// queue; and small ones alone show when a queue is gone.
+#[test]
+fn the_size_of_a_packet_is_no_queue() {
+    let mut w = World::new(both(Way::new(20.0, 10.0, 500.0)), 1, Config::default(), 3);
+    cut_packets(&mut w, 16_000);
+    for n in 0..200 {
+        w.send(0, n * 20_000, if n % 2 == 0 { 100 } else { 15_800 }, 1);
+    }
+    w.run_until_us(4 * SEC);
+    let queue = w.hosts[0].session.stats().queue_us;
+    assert!(queue < 1_000, "{queue} us where nothing waits");
+    w.send(0, 4 * SEC, 10_000_000, 1);
+    w.run_until_us(7 * SEC);
+    let queue = w.hosts[0].session.stats().queue_us;
+    assert!(queue > 5_000, "{queue} us where a file waits");
+    assert!(w.run(12 * SEC, |w| w.hosts[0].all_delivered()));
+    let end = w.now_us();
+    for n in 0..100 {
+        w.send(0, end + n * 20_000, 100, 1);
+    }
+    w.run_until_us(end + 2 * SEC);
+    let queue = w.hosts[0].session.stats().queue_us;
+    assert!(queue < 1_000, "{queue} us after the file");
+}
+
+/// Of the pictures of one moment for many viewers each goes whole, so that
+/// all but the last arrive sooner than if they took turns.
+#[test]
+fn pictures_for_many_go_one_after_the_other() {
+    let way = Way::new(100.0, 10.0, 500.0);
+    let bytes = (way.rate * 0.8 / 8.0 / 30.0) as u64;
+    let mut middle = vec![];
+    for group in [None, Some(1)] {
+        let mut w = World::new(both(way), 8, Config::default(), 3);
+        w.node = (0..16).map(|h| if h % 2 == 0 { 0 } else { h }).collect();
+        w.ranked = true;
+        let sent: Vec<_> = (0..8)
+            .map(|v| pictures(&mut w, 2 * v, SEC, 3 * SEC, bytes))
+            .collect();
+        for host in &mut w.hosts {
+            for job in &mut host.jobs {
+                job.group = group;
+            }
+        }
+        w.run_until_us(4 * SEC);
+        let took: Vec<f64> = (0..8).map(|v| waits(&w, 2 * v, &sent[v]).0).collect();
+        // All of a moment take 27 ms and half a round trip.
+        assert!(took.iter().all(|ms| *ms < 39.0), "{group:?}: {took:?} ms");
+        middle.push(took.iter().sum::<f64>() / 8.0);
+    }
+    assert!(middle[1] < middle[0] - 8.0, "{middle:?} ms");
 }
 
 /// What only acknowledges goes ahead of the data that waits at the node's
@@ -974,7 +1163,7 @@ fn a_file_is_back_soon_when_a_call_takes_less() {
 fn what_its_own_answers_overtake_is_not_lost() {
     for packet in [PACKET, 16_000] {
         let mut w = World::new(both(Way::new(20.0, 5.0, 500.0)), 1, Config::default(), 3);
-        w.quiet_first = true;
+        w.ranked = true;
         cut_packets(&mut w, packet);
         w.send(0, 0, 5_000_000, 2);
         w.send(1, 0, 5_000_000, 2);
@@ -1109,7 +1298,7 @@ fn making_room_for_nobody_costs_little() {
 fn an_older_peer_is_told_only_what_it_knows() {
     for version in [1, 2] {
         let mut s = Session::new(true, Config::default(), PACKET, 1);
-        let id = s.open(1).unwrap();
+        let id = s.open(1, 0).unwrap();
         s.write(id, vec![5; 100_000]);
         let hello = |w: &mut Writer<'_>| {
             w.control(&Frame::Hello {
@@ -1255,7 +1444,7 @@ fn a_late_stream_is_given_up() {
 #[test]
 fn a_deadline_wakes_the_host() {
     let mut a = Session::new(true, Config::default(), PACKET, 1);
-    let id = a.open(0).unwrap();
+    let id = a.open(0, 0).unwrap();
     a.set_deadline(id, Some(40_000));
     let mut buf = [0u8; PACKET];
     while a.poll(0, &mut buf).is_some() {}
@@ -1282,6 +1471,294 @@ fn a_deadline_goes_with_its_stream() {
     assert!(w.quiet(), "{:?}", w.hosts[0].session.next_timeout());
 }
 
+// A host in which packets wait their turn.
+
+/// A session with `bytes` to send in one stream, and a host that has `room`.
+fn at_home(room: usize, bytes: usize) -> Session {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let id = a.open(1, 0).unwrap();
+    a.write(id, vec![5; bytes]);
+    a.set_room_at_home(Some(room));
+    a
+}
+
+/// All that goes in the 100 ms from `now` on, which is less than it waits for
+/// an answer: the numbers of the packets and their bytes.
+fn poll_all(a: &mut Session, now: u64) -> (Vec<u64>, usize) {
+    let mut buf = [0u8; PACKET];
+    let mut numbers = vec![];
+    let mut bytes = 0;
+    for step in 0..1000 {
+        while let Some(packet) = a.poll(now + step * 100, &mut buf) {
+            numbers.push(packet.number);
+            bytes += packet.len;
+        }
+    }
+    (numbers, bytes)
+}
+
+fn acknowledge(a: &mut Session, number: u64, upto: u64, now: u64) {
+    let p = packet(1, number, |w| assert!(w.ack(0, [(0, upto)].into_iter())));
+    assert_eq!(a.handle(p, now), Taken::Fresh);
+}
+
+/// Without room nothing goes, and there is nothing to wake up for until the
+/// host has some.
+#[test]
+fn a_host_without_room_is_left_alone() {
+    let mut a = at_home(0, 60_000);
+    // The peer has to hear of this end once.
+    let (first, _) = poll_all(&mut a, 0);
+    assert_eq!(first.len(), 1);
+    a.left(first[0], 0, 0);
+    acknowledge(&mut a, 0, 0, 100_000);
+    for now in [200_000, 400_000, 90 * SEC] {
+        a.on_timeout(now);
+        assert!(!a.is_due(now));
+        assert_eq!(poll_all(&mut a, now), (vec![], 0));
+        assert_eq!(a.next_timeout(), None);
+    }
+    a.set_room_at_home(Some(1));
+    assert!(a.is_due(91 * SEC));
+    assert_eq!(poll_all(&mut a, 91 * SEC).0.len(), 1);
+    assert_eq!(a.next_timeout(), None, "it is still there");
+}
+
+/// Nor does a packet that an acknowledgement fills take any of the room. It
+/// goes ahead of the others, and nobody says when it left.
+#[test]
+fn an_acknowledgement_takes_no_room_at_home() {
+    const SMALL: usize = 60;
+    let mut a = Session::new(true, Config::default(), SMALL, 1);
+    let id = a.open(1, 0).unwrap();
+    a.write(id, vec![5; 10_000]);
+    // Every other packet is missing: more to say than fits.
+    for number in 0..60 {
+        let p = packet(1, 2 * number, |w| assert!(w.control(&Frame::Ping)));
+        assert_eq!(a.handle(p, 0), Taken::Fresh);
+    }
+    a.set_room_at_home(Some(1));
+    let mut buf = [0u8; SMALL];
+    assert!(a.poll(0, &mut buf).unwrap().quiet);
+    let next = a.poll(0, &mut buf).expect("the room is still there");
+    assert!(!next.quiet && next.len > SMALL / 2);
+}
+
+/// The wait for its turn is no part of a packet's journey: neither its answer
+/// is late nor the path long.
+#[test]
+fn a_packet_that_waits_at_home_is_not_on_its_way() {
+    let mut a = at_home(5_000, 60_000);
+    let (numbers, _) = poll_all(&mut a, 0);
+    assert_eq!(a.stats().in_flight, 0);
+    assert_eq!(a.next_timeout(), None);
+    let mut now = 0;
+    for number in &numbers {
+        now += SEC;
+        a.left(*number, now, 0);
+    }
+    assert!(a.stats().in_flight > 4_000);
+    assert!(a.next_timeout().unwrap() > now);
+    a.set_room_at_home(Some(0));
+    acknowledge(&mut a, 0, *numbers.last().unwrap(), now + 5_000);
+    let stats = a.stats();
+    assert_eq!((stats.rtt_us, stats.in_flight), (5_000, 0), "{stats:?}");
+    assert!(stats.queue_us > SEC, "but told as a queue: {stats:?}");
+}
+
+/// Nor is a path that others had meanwhile a slow one. But a rate needs some
+/// time to be measured over, and what is left may be none.
+#[test]
+fn a_rate_is_not_measured_over_no_time() {
+    let mut a = at_home(1 << 20, 1 << 20);
+    let (numbers, bytes) = poll_all(&mut a, 0);
+    // Others have all of it but the last tenth of a millisecond.
+    let mut now = 100_000;
+    a.left(numbers[0], now, now);
+    for number in &numbers[1..] {
+        now += 1_000;
+        a.left(*number, now, 1_000);
+    }
+    acknowledge(&mut a, 0, *numbers.last().unwrap(), now + 100);
+    let rate = a.stats().rate;
+    assert!(rate > 0 && rate <= 500 * bytes as u64, "{rate} for {bytes}");
+}
+
+/// A session whose packets wait at home while others go is not one that had
+/// nothing to send. What it writes meanwhile does not begin the measurement
+/// anew: from the time since then the time of all those others would be taken
+/// off, and the path would seem several times as fast.
+#[test]
+fn who_waits_for_others_is_not_idle() {
+    let mut a = at_home(PACKET, 1 << 20);
+    let mut buf = [0; PACKET];
+    let first = a.poll(0, &mut buf).unwrap();
+    a.set_room_at_home(Some(PACKET));
+    let second = a.poll(40_000, &mut buf).unwrap();
+    a.left(first.number, 50_000, 50_000);
+    a.left(second.number, 50_100, 0);
+    acknowledge(&mut a, 0, second.number, 60_000);
+    // Both in the ten milliseconds that they were on their way.
+    let rate = a.stats().rate;
+    let real = (first.len + second.len) as u64 * 100;
+    assert!(
+        rate > real * 9 / 10 && rate < real * 11 / 10,
+        "{rate} for {real}"
+    );
+}
+
+/// A peer may keep an answer for a while, to say more at once. The path is no
+/// slower for it.
+#[test]
+fn an_answer_kept_back_makes_no_path_slower() {
+    let rates = [0, 4_000].map(|kept| {
+        let mut a = at_home(1 << 20, 1 << 20);
+        a.set_room_at_home(None);
+        let first = a.poll(0, &mut [0; PACKET]).unwrap();
+        acknowledge(&mut a, 0, first.number, 10_000);
+        let alone = a.stats().rate;
+        let (numbers, _) = poll_all(&mut a, 10_000);
+        let others = (numbers[0], *numbers.last().unwrap());
+        let p = packet(1, 1, |w| assert!(w.ack(kept, [others].into_iter())));
+        assert_eq!(a.handle(p, 120_000 + kept), Taken::Fresh);
+        assert!(a.stats().rate > alone);
+        a.stats().rate
+    });
+    assert_eq!(rates[0], rates[1]);
+}
+
+/// What has not left is not lost, whatever the peer says has arrived. Once it
+/// has, it can be.
+#[test]
+fn what_waits_at_home_is_not_lost() {
+    let mut a = at_home(1 << 20, 60_000);
+    let (numbers, _) = poll_all(&mut a, 0);
+    let last = *numbers.last().unwrap();
+    assert!(last > 20);
+    let answer = |a: &mut Session, number, newest, now| {
+        let ranges = [newest, (0, 4)].into_iter();
+        let p = packet(1, number, |w| assert!(w.ack(0, ranges)));
+        assert_eq!(a.handle(p, now), Taken::Fresh);
+        a.stats().lost_bytes
+    };
+    numbers[..5].iter().for_each(|n| a.left(*n, 100_000, 0));
+    assert_eq!(answer(&mut a, 0, (15, 15), 110_000), 0);
+    numbers[5..].iter().for_each(|n| a.left(*n, 120_000, 0));
+    let lost = answer(&mut a, 1, (15, last), 130_000);
+    assert!(lost > 9 * PACKET as u64, "{lost} bytes in 10 packets");
+}
+
+/// What the peer is to know waits at home like all else. However much news
+/// there is, only so much is written ahead.
+#[test]
+fn news_does_not_pile_up_at_home() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let begins = packet(1, 0, |w| {
+        assert!(w.control(&Frame::Hello {
+            version: wire::VERSION,
+            max_data: 1 << 20,
+            max_stream_data: 1 << 20,
+            max_streams: 8,
+        }));
+        assert!(w.control(&Frame::Traffic { sends: 2, gets: 0 }));
+        w.stream(1, 0, 1, false, |out| out.fill(0));
+    });
+    assert_eq!(a.handle(begins, 0), Taken::Fresh);
+    let mut buf = [0u8; PACKET];
+    let mut written = 0;
+    for n in 0..20_000 {
+        // What this node gets on other links changes all the time.
+        let mut others = Traffic::default();
+        others.gets.add(n % 2, false);
+        a.set_company(others);
+        a.set_room_at_home(Some(0));
+        while let Some(packet) = a.poll(n as u64 * 100, &mut buf) {
+            written += packet.len as u64;
+        }
+    }
+    let most = a.stats().window + 20_000;
+    assert!((10_000..most).contains(&written), "{written} of {most}");
+}
+
+/// A host with much room, and a path with less: what waits at home is as good
+/// as sent, and more than the path takes would only wait there.
+#[test]
+fn a_host_with_much_room_does_not_widen_the_path() {
+    let mut a = at_home(1 << 20, 1 << 20);
+    let window = a.stats().window as usize;
+    let (numbers, bytes) = poll_all(&mut a, 0);
+    assert!(bytes <= window, "{bytes} into a window of {window}");
+    assert!(bytes + 2 * PACKET > window, "{bytes} of {window}");
+    // Nor when it is asked again before they have left.
+    a.set_room_at_home(Some(1 << 20));
+    assert_eq!(poll_all(&mut a, 100_000).1, 0);
+    for number in numbers {
+        a.left(number, 200_000, 0);
+    }
+    assert_eq!(poll_all(&mut a, 200_000).1, 0);
+}
+
+/// Whoever acknowledges what he cannot have, or before the host has said that
+/// it left, confuses nobody.
+#[test]
+fn an_answer_may_come_before_the_host_says_that_it_left() {
+    for moved in [false, true] {
+        let mut a = at_home(10_000, 60_000);
+        let (numbers, _) = poll_all(&mut a, 0);
+        let p = packet(1, 0, |w| assert!(w.ack(0, [(3, 3)].into_iter())));
+        assert_eq!(a.handle(p, 105_000), Taken::Fresh);
+        assert_eq!(a.stats().rtt_us, 0, "who knows when it left");
+        if moved {
+            a.path_changed(PACKET, 106_000);
+        }
+        for number in &numbers {
+            a.left(*number, 110_000, 0);
+            a.left(*number, 110_000, 0);
+        }
+        a.left(1000, 110_000, 0);
+        acknowledge(&mut a, 1, *numbers.last().unwrap(), 115_000);
+        assert_eq!(a.stats().in_flight, 0);
+        assert!(!a.has_unanswered());
+        a.set_room_at_home(Some(10_000));
+        assert!(!poll_all(&mut a, SEC).0.is_empty());
+    }
+}
+
+/// What belongs to no stream goes with the most important thing this end
+/// does. What the peer claims has no part in it.
+#[test]
+fn a_packet_says_how_urgent_it_is() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let mut buf = [0u8; PACKET];
+    let claim = packet(1, 0, |w| {
+        assert!(w.control(&Frame::Hello {
+            version: wire::VERSION,
+            max_data: 1 << 20,
+            max_stream_data: 1 << 20,
+            max_streams: 8,
+        }));
+        assert!(w.control(&Frame::Traffic { sends: 1, gets: 0 }));
+    });
+    a.handle(claim, 0);
+    let mut urgency = |a: &mut Session, now| {
+        let packet = a.poll(now, &mut buf).unwrap();
+        assert!(!packet.quiet);
+        (packet.priority, packet.since_us)
+    };
+    assert_eq!(urgency(&mut a, 0), (2, None), "a word of its own");
+    let file = a.open(3, 10_000).unwrap();
+    a.write(file, vec![5; 60_000]);
+    assert_eq!(urgency(&mut a, 20_000), (3, None));
+    let picture = a.open(1, 30_000).unwrap();
+    a.write(picture, vec![5; 100]);
+    assert_eq!(urgency(&mut a, 40_000), (1, None));
+    let live = a.open(1, 50_000).unwrap();
+    a.set_group(live, Some(7));
+    a.write(live, vec![5; 100]);
+    assert_eq!(urgency(&mut a, 60_000), (1, Some(50_000)));
+    assert_eq!(urgency(&mut a, 70_000), (3, None));
+}
+
 // The rules.
 
 fn packet(role: u8, number: u64, write: impl FnOnce(&mut Writer<'_>)) -> Vec<u8> {
@@ -1299,7 +1776,7 @@ fn packet(role: u8, number: u64, write: impl FnOnce(&mut Writer<'_>)) -> Vec<u8>
 fn its_own_packets_and_repeated_ones_are_told_apart() {
     let mut a = Session::new(true, Config::default(), PACKET, 1);
     let mut b = Session::new(false, Config::default(), PACKET, 2);
-    let id = a.open(0).unwrap();
+    let id = a.open(0, 0).unwrap();
     a.write(id, vec![5; 100]);
     let mut buf = [0u8; PACKET];
     let len = a.poll(0, &mut buf).unwrap().len;
@@ -1334,7 +1811,7 @@ fn a_reset_that_comes_too_late_takes_nothing_away() {
     let mut buf = [0u8; PACKET];
     let mut now = 0;
     for finished in [true, false] {
-        let id = a.open(0).unwrap();
+        let id = a.open(0, 0).unwrap();
         a.write(id, vec![5; 100]);
         if finished {
             a.finish(id);
@@ -1471,7 +1948,7 @@ fn a_peer_that_breaks_the_rules_is_told_so() {
         }
         assert_eq!(b.failure(), Some(Failure::Broken(why)));
         assert_eq!(b.next_timeout(), None);
-        assert_eq!(b.open(0), None);
+        assert_eq!(b.open(0, 0), None);
         // The peer hears of it, once, and again when it goes on regardless.
         let mut a = Session::new(true, config, PACKET, 1);
         let mut buf = [0u8; PACKET];
@@ -1541,7 +2018,10 @@ fn a_peer_that_acknowledges_nothing_costs_no_memory() {
             if b.next_timeout().is_some_and(|at| at <= now) {
                 b.on_timeout(now);
             }
-            while let Some(Packet { len, quiet: only }) = b.poll(now, &mut buf) {
+            while let Some(Packet {
+                len, quiet: only, ..
+            }) = b.poll(now, &mut buf)
+            {
                 let (_, number, _) = Reader::new(&buf[..len]).unwrap();
                 if only {
                     quiet.push(number);
@@ -1577,7 +2057,7 @@ fn a_packet_full_of_hellos_is_cheap() {
             let mut a = Session::new(true, Config::default(), PACKET, 1);
             a.handle(hellos(2), 0);
             while a.may_open() {
-                a.open(1);
+                a.open(1, 0);
             }
             let packet = hellos(count);
             let start = std::time::Instant::now();
@@ -1595,7 +2075,7 @@ fn a_packet_full_of_hellos_is_cheap() {
 fn packets_are_numbered_and_fit() {
     let mut a = Session::new(false, Config::default(), 431, 1);
     for priority in 0..6 {
-        let id = a.open(priority).unwrap();
+        let id = a.open(priority, 0).unwrap();
         assert_eq!(id & 1, 1);
         a.write(id, vec![priority; 5000]);
         a.finish(id);
@@ -1647,7 +2127,7 @@ fn read_one_at_a_time(relieves: bool) -> (usize, usize) {
             }
         }
         while ids.len() < 8 && a.answered() {
-            let Some(id) = a.open(2) else { break };
+            let Some(id) = a.open(2, 0) else { break };
             a.write(id, vec![ids.len() as u8; 3 * window as usize]);
             a.finish(id);
             ids.push(id);

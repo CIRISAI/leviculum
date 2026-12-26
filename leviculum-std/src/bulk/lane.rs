@@ -1,7 +1,7 @@
 //! One link's bulk session as its task and the application share it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,7 @@ pub(super) struct Lane {
     answer_us: u64,
     inbox: Mutex<Inbox>,
     /// There is something for the task to do.
-    pub(super) wake: Notify,
+    pub(super) wake: Arc<Notify>,
     state: Mutex<State>,
 }
 
@@ -150,7 +150,7 @@ impl Lane {
             born: Instant::now(),
             answer_us: answer.as_micros() as u64,
             inbox: Mutex::default(),
-            wake: Notify::new(),
+            wake: Arc::default(),
             state: Mutex::new(State {
                 session,
                 share,
@@ -176,7 +176,7 @@ impl Lane {
     }
 
     /// What the session's clock says at `at`.
-    fn us(&self, at: Instant) -> u64 {
+    pub(super) fn us(&self, at: Instant) -> u64 {
         at.saturating_duration_since(self.born).as_micros() as u64
     }
 
@@ -264,7 +264,7 @@ impl Lane {
             return Poll::Ready(Err(BulkError::Late));
         }
         if state.session.answered() {
-            if let Some(id) = state.session.open(options.priority) {
+            if let Some(id) = state.session.open(options.priority, now) {
                 state.session.set_group(id, options.group);
                 state.session.set_deadline(id, by);
                 state.writers.insert(id, Writing::default());

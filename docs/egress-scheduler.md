@@ -9,6 +9,8 @@ no rate set it never queues.
 
 Code: `leviculum-core/src/egress.rs` (the class read from the header),
 `leviculum-std/src/egress.rs` (the queue, the pacer, the pump),
+`leviculum-std/src/egress/lanes.rs` (the streams in the queue),
+`leviculum-std/src/egress/ports.rs` (how their packets get there),
 `leviculum-std/src/driver/egress.rs` (the node API), and
 `LinkHandle::send_unordered_as` in `leviculum-std/src/driver/stream/datagram.rs`.
 
@@ -75,10 +77,49 @@ nor audio from video, so the owner says so, without any wire change:
 
 An untagged datagram on an unmarked link is Video.
 
+## Streams
+
+[Bulk streams](src/concepts/bulk-streams.md) have a priority of their own,
+from 0 to 3. In the queue each stands beside the class that has its use, and
+sound before all of them:
+
+| Priority | Goes with |
+|---|---|
+| 0 | nothing: after Audio, before Video |
+| 1 | Video |
+| 2, the usual one | Bulk |
+| 3 | nothing: after everything else |
+
+What stands side by side goes oldest first. Of streams in a `group` the one
+opened first goes first, whichever peer it is for: the pictures of one moment
+for twelve viewers leave one after the other, each of them whole, and not a
+twelfth of each at a time.
+
+The packets of one link keep their order, for the session takes one that a
+later one overtook for lost. So a packet that is urgent takes along those of
+its session that wait before it. They are few: a session has no more in the
+queue than what leaves in 2.5 ms, and one packet in any case. The rest waits
+with the session, where what is written next can still overtake it.
+
+What waits here has not been sent as far as the session is concerned. It is
+told when each packet left, and for how long others went before it, and takes
+neither for a path that is slow. A file to one peer therefore gives way at once
+when a picture for another comes, and takes the whole uplink between two
+pictures.
+
+This works where the queue is. **Set the rate a little under what the uplink
+carries.** With a higher one, or with none, packets wait in the kernel or in
+the router, which know nothing of priorities; then a file makes room only by
+sending less.
+
+On an interface with an access code the node masks the packets. They take
+their turn as Bulk, whatever the stream's priority is.
+
 ## The floor
 
 Strict priority would let a full load of media starve Announce and Bulk.
-The two together are guaranteed a share: every byte sent from a higher class
+The two together, and with them the streams of priority 2 and 3, are
+guaranteed a share: every byte sent from a higher class
 earns them `share / (100 - share)` bytes of credit (default share 10 %, so
 they get a tenth of what is sent), and credit also accrues with time at an
 absolute minimum (default 4 kbit/s, capped at the rate). When their head
@@ -95,7 +136,7 @@ its balance is not negative; a frame larger than the balance goes and the
 debt is paid before the next. The rate counts the frames as handed to the
 interfaces: IFAC included, HDLC/IP/UDP/TCP overhead not, so set it a little
 under the uplink. A frame that has to wait is sent by a pump task, one per
-node, alive only while something is queued.
+node, on the node's own runtime, alive only while something is queued.
 
 ## Head-drop by age
 
@@ -114,6 +155,7 @@ packet. `egress_stats() -> EgressStats`: per class the packets and bytes
 sent, dropped (by age, or because their interface went away) and refused,
 plus how many frames went straight through and how many waited. Both are
 copies taken under the scheduler's lock in one pass, with no allocation.
+Packets of streams count as Bulk in both, whatever their priority.
 
 ## Idle means no change
 
@@ -137,7 +179,8 @@ under a rate stays at the head of its queue, the interface is skipped for
 bounded per interface and class (256 KiB for Control, Proof and LinkSetup,
 128 KiB per media class, 64 KiB for Announce, 256 KiB for Bulk); past it a
 frame is refused with `BufferFull`, so a peer that stops draining is refused
-and its breaker opens as before, rather than growing the heap.
+and its breaker opens as before, rather than growing the heap. Streams have no
+bound of their own here: each session is told how much it may queue, and waits.
 
 What the scheduler can and cannot see, per kind:
 

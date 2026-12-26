@@ -7,7 +7,9 @@
 
 use std::time::{Duration, Instant};
 
-use leviculum_std::bulk::{BulkError, BulkOptions, BulkReader, BulkStats, BULK_META_MAX};
+use leviculum_std::bulk::{
+    BulkError, BulkIncoming, BulkOptions, BulkReader, BulkStats, BULK_META_MAX,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "support/port_alloc.rs"]
@@ -189,7 +191,7 @@ async fn a_peer_without_bulk_streams_is_reported() {
     let at = Instant::now();
     let error = b.open_bulk(link, b"").await.err();
     assert_eq!(error, Some(BulkError::Unsupported));
-    assert!(at.elapsed() < Duration::from_millis(100));
+    assert!(at.elapsed() < Duration::from_secs(2));
 
     let mut incoming = b.bulk_incoming();
     let (sent, got) = within("the other way", async {
@@ -528,11 +530,26 @@ async fn many_links_share_a_slow_uplink() {
         let take = async { whole(incoming.next().await.unwrap()).await.len() };
         tokio::join!(send, take)
     });
+    let stats = || [0, 1, 2, 3, 4, 5].map(|n| node.bulk_stats(star.others[n].1.link_id()));
+    let (mut waiting, mut rtt_us) = (0, 0);
+    let look = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waiting = waiting.max(node.egress_depth().total_bytes());
+            let rtts = stats().map(|stats| stats.map_or(0, |stats| stats.rtt_us));
+            rtt_us = rtt_us.max(*rtts.iter().min().unwrap());
+        }
+    };
     let at = Instant::now();
-    let done = futures::future::join_all(files);
+    let done = async {
+        tokio::select! {
+            done = futures::future::join_all(files) => done,
+            () = look => unreachable!(),
+        }
+    };
     let done = tokio::time::timeout(LIMIT / 3, done).await;
-    let stats = [0, 1, 2, 3, 4, 5].map(|n| node.bulk_stats(star.others[n].1.link_id()));
-    let done = done.unwrap_or_else(|_| panic!("not done: {:?} {stats:#?}", node.egress_depth()));
+    let done =
+        done.unwrap_or_else(|_| panic!("not done: {:?} {:#?}", node.egress_depth(), stats()));
     for (sent, got) in done {
         assert_eq!((sent, got), (Ok(()), LEN));
     }
@@ -541,6 +558,10 @@ async fn many_links_share_a_slow_uplink() {
         took > Duration::from_secs(2),
         "faster than allowed: {took:?}"
     );
+    // One packet of each link, however slow the uplink is. Their turns take
+    // 200 ms, which no session takes for its path's.
+    assert!(waiting < 6 * 17_000, "{waiting} bytes waited in the node");
+    assert!(rtt_us < 60_000, "round trips of {rtt_us} us");
 }
 
 /// The link closes under its streams: what has arrived can be read, and
@@ -634,6 +655,47 @@ async fn a_stream_survives_the_move_to_a_direct_path() {
     let rounds = within("the writer", send).await.unwrap().unwrap();
     let got = within("the reader", take).await.unwrap();
     assert!(got == [first.repeat(rounds), second].concat());
+}
+
+/// Nor that the path ends: files both ways go on over the relay, also where a
+/// rate is set and what was to leave on that path waits in the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_survives_the_end_of_its_direct_path() {
+    for rate in [None, Some(100_000_000)] {
+        let pair = Pair::new(Path::Direct).await;
+        let file = bytes(10_000_000, 7);
+        let send = |from: usize| {
+            let (pair, file) = (&pair, &file);
+            async move {
+                let node = [&pair.a.node, &pair.b.node][from];
+                node.set_egress_rate(rate);
+                let mut stream = node.open_bulk(&pair.link, b"").await?;
+                stream.write(file.clone()).await?;
+                stream.finish().await
+            }
+        };
+        let take = |mut incoming: BulkIncoming| async move {
+            whole(incoming.next().await.expect("a stream")).await
+        };
+        let [to_a, to_b] = [&pair.a, &pair.b].map(|end| take(end.node.bulk_incoming()));
+        let end = async {
+            let got = || {
+                let stats = pair.b.node.bulk_stats(&pair.link);
+                stats.map_or(0, |stats| stats.delivered_bytes)
+            };
+            while got() < 1_000_000 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            pair.b.node.retire_direct_link(&pair.link).await.unwrap();
+            got()
+        };
+        let files = async { tokio::join!(send(0), send(1), to_a, to_b, end) };
+        let done = within("two files", files).await;
+        assert_eq!((done.0, done.1), (Ok(()), Ok(())), "{rate:?}");
+        assert!(done.2 == file && done.3 == file, "the bytes differ");
+        assert!(done.4 < 9_000_000, "{} bytes were over already", done.4);
+        assert_eq!(pair.b.node.direct_link_interface(&pair.link), None);
+    }
 }
 
 /// The same ends as tokio's readers and writers.

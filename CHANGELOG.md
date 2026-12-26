@@ -14,14 +14,23 @@ git tag, not the version string. -->
 
 ### Added
 
-- **Bulk streams**: reliable, ordered byte streams over a link, thousands side
-  by side, with priorities and a measured rate. One stream carries 3.5 Gbit/s
-  over a direct path, 5.3 over TCP and 3.0 through a relay (loopback, four
-  cores), where a resource carries 0.3 to 0.5. `ReticulumNode::open_bulk`,
-  `open_bulk_with_priority`, `bulk_incoming`, `bulk_stats`, `set_bulk_memory`;
+- **Bulk streams**: reliable, ordered byte streams over a link, up to a thousand
+  side by side, at a rate that is measured. One stream carries 3.4 Gbit/s over a
+  direct path, 5.3 over TCP or a WebSocket and 3.0 through a relay (loopback,
+  four cores), where a resource carries 0.3 to 0.5. `ReticulumNode::open_bulk`,
+  `open_bulk_with`, `bulk_incoming`, `bulk_stats`, `set_bulk_memory`;
   `BulkWriter`, `BulkReader`. Both ends need this version. See *Bulk streams*
   in the book, and *Edge: pictures and files on streams* for how a call uses
   them.
+- **Who goes first, across links.** `BulkOptions` gives a stream a `priority`
+  (0 to 3, `BulkWriter::set_priority` changes it), which holds beside everything
+  the node sends to others and what others send to its peer. Of the streams of a
+  `group` the oldest goes first. `within` gives up a stream that is late, and
+  both ends are told. Where `set_egress_rate` says what the uplink takes, the
+  node's own queue sends the most important packet first, whichever peer it is
+  for: beside a file for somebody else, the pictures of a call with twelve
+  viewers on 100 Mbit/s take 12 ms in the middle and 25 at most, against 25 and
+  70 without that order.
 - **Bounded tables for hosts** (#124): `leviculum_core::bounded_map` offers
   `BoundedMap` with rules, `ExpiringMap`, `LruMap` and `RateWindow`. The node's
   own tables hold each key once: a path table entry takes 154 bytes instead of

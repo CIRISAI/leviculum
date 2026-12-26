@@ -52,8 +52,6 @@ const PROBE_LEAST: f64 = 0.05;
 /// full.
 const YIELD: f64 = 0.5;
 const YIELD_A_LITTLE: f64 = 0.7;
-/// And at the least a packet in a round trip, or in this long.
-const CUT_TRIP_MIN_US: f64 = 100_000.0;
 /// With so little left of its rate it starts over when there is room again.
 const CUT_FAR: f64 = 0.125;
 /// How long a round-trip minimum is believed before it is measured anew.
@@ -114,6 +112,9 @@ pub(super) struct Room {
     pub(super) here: usize,
     /// The same against another session's, whose share it can only leave free.
     pub(super) elsewhere: usize,
+    /// And that has a share worth leaving. Priority 0 is for sound and the
+    /// like: it wants a short queue and little else.
+    pub(super) large: bool,
     /// And that one is short.
     pub(super) urgent: bool,
     /// This session is short, and something less important will make room.
@@ -128,6 +129,8 @@ pub(super) struct Trip {
     /// There alone, from this end's clock to the peer's; how much those differ
     /// is part of it. `None` from a peer that does not tell.
     pub(super) there_us: Option<i64>,
+    /// Whether the packet was a full one.
+    pub(super) full: bool,
 }
 
 /// What one ACK said.
@@ -209,6 +212,9 @@ pub(super) struct Control {
     least_at: u64,
     /// The peer tells when a packet arrived.
     timed: bool,
+    /// Only full packets are compared. On a slow path a packet takes the
+    /// longer the larger it is, and that is no queue.
+    full: bool,
     /// The queue on the way there, and all else of a round trip, as the last
     /// few answers show them.
     queued_us: f64,
@@ -256,6 +262,7 @@ impl Control {
             least_us: None,
             least_at: 0,
             timed: false,
+            full: false,
             queued_us: 0.0,
             rest_us: 0.0,
             round: Round::default(),
@@ -296,14 +303,13 @@ impl Control {
     pub(super) fn make_room(&mut self, room: Room, under_way: u64, now_us: u64) {
         let before = core::mem::replace(&mut self.room, room);
         self.queue_us = self.queue_for(room.here.max(room.elsewhere));
-        if room.elsewhere == 0 && before.elsewhere > 0 && self.min_rtt_us.is_some() {
+        if !room.large && before.large && self.min_rtt_us.is_some() {
             // The path is ours again, and what it carries is not known.
             self.enter(Mode::Startup, now_us);
-        } else if room.elsewhere > 0 && before.elsewhere == 0 && self.mode != Mode::Startup {
+        } else if room.large && !before.large {
             // Half of the path is free a round trip from now, before the
             // other has found out how much there is. What it leaves is soon
-            // found again. In startup there is no rate to halve yet, and it
-            // ends as soon as anything queues.
+            // found again.
             if let Some(rate) = self.rate() {
                 self.cut(rate * YIELD, under_way);
                 self.enter(Mode::Drain, now_us);
@@ -322,14 +328,9 @@ impl Control {
     }
 
     /// Take the path for one that carries `rate`, whatever was measured, or is
-    /// before all that is under way is out of flight. Never for less than a
-    /// packet now and then: from nothing there is no way back.
+    /// before all that is under way is out of flight.
     fn cut(&mut self, rate: f64, under_way: u64) {
-        let before = self.rate().unwrap_or(0.0);
-        let trip = (self.rest_us + self.queued_us).max(CUT_TRIP_MIN_US);
-        let least = self.packet as f64 * 1e6 / trip;
-        let rate = rate.max(least.min(before));
-        self.cut_from = self.cut_from.max(before);
+        self.cut_from = self.cut_from.max(self.rate().unwrap_or(0.0));
         self.rates = [rate; 2];
         self.rate_cap = f64::INFINITY;
         self.best = rate;
@@ -520,8 +521,18 @@ impl Control {
             self.startup_pace = STARTUP_GAIN * self.startup_window * 1e6 / rtt as f64;
         }
         self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |min| min.min(rtt)));
-        if self.timed != trip.there_us.is_some() {
-            self.timed = !self.timed;
+        if self.full && !trip.full {
+            // It took less than a full one would, so it can only show that
+            // the queue is shorter than it was.
+            let queued = self
+                .least_us
+                .map_or(0, |least| there.saturating_sub(least).max(0));
+            self.queued_us += (queued as f64 - self.queued_us).min(0.0) / 8.0;
+            return;
+        }
+        if self.full != trip.full || self.timed != trip.there_us.is_some() {
+            self.full = trip.full;
+            self.timed = trip.there_us.is_some();
             self.least_us = None;
             self.round.there_us = None;
         }

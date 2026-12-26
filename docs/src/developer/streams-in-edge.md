@@ -14,12 +14,12 @@ what the path takes.
 A [bulk stream](../concepts/bulk-streams.md) does this below Edge. With one
 stream for each picture and layer:
 
-- a picture arrives whole, or its reader is told that it was given up. A lost
-  packet is repaired in about a round trip, and only its own picture waits;
-- a picture waits for no other, and for no file;
-- when the path is full, the priority decides what goes first;
-- the path is measured: its rate, its round trip, its loss. What waits in it
-  stays near 25 ms.
+- a picture arrives whole, or both ends are told that it was late. A lost packet
+  is repaired in about a round trip, and only its own picture waits;
+- a picture waits for no other, and for no file, whichever viewer that is for;
+- when the path is full, the rank decides what goes first, and of pictures the
+  oldest;
+- the path is measured: its rate, its round trip, its loss, its queue.
 
 Between two nodes on one machine, a picture of 160 kB, 60 times a second,
 arrives in 2 ms, through a relay in 3. With a file at full speed on the same
@@ -58,8 +58,23 @@ pub enum StreamError {
     /// The far end gave the stream up, with its code.
     #[error("link_stream_given_up")]
     GivenUp(u32),
+    /// It had not arrived in the time it was given.
+    #[error("link_stream_late")]
+    Late,
     #[error("link_stream_failed")]
     Failed,
+}
+
+/// How a stream goes among others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    /// 0 goes first, 3 last: on its link, and beside what the node's other
+    /// links carry.
+    pub rank: u8,
+    /// Of the streams in one group the one opened first goes first.
+    pub group: Option<u64>,
+    /// Given up if the far node does not have all of it by then.
+    pub within: Option<Duration>,
 }
 
 #[async_trait::async_trait]
@@ -68,6 +83,8 @@ pub trait StreamOut: Send {
     async fn write(&mut self, bytes: Vec<u8>) -> Result<(), StreamError>;
     /// Nothing more comes. Returns once the far node has all of it.
     async fn finish(&mut self) -> Result<(), StreamError>;
+    /// Another rank, for what of it has not left yet.
+    fn set_rank(&self, rank: u8);
     /// Give it up, finished or not. Dropping it unfinished does the same.
     fn give_up(self: Box<Self>, code: u32);
 }
@@ -83,8 +100,7 @@ pub trait StreamIn: Send {
 
 // In `LinkLayer`:
 
-/// `rank`: 0 ahead of the link's other streams, 3 behind them.
-async fn open_stream(&self, _link: LinkHandle, _meta: &[u8], _rank: u8)
+async fn open_stream(&self, _link: LinkHandle, _meta: &[u8], _options: StreamOptions)
     -> Result<Box<dyn StreamOut>, StreamError> {
     Err(StreamError::Unsupported)
 }
@@ -95,36 +111,16 @@ fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
 }
 ```
 
-Over leviculum they are a few lines each (`src/mesh/rns/streams.rs`):
+Over leviculum they are a few lines each (`src/mesh/rns/streams.rs`).
+`open_stream` is `node.open_bulk_with(&id, meta, options)` with the same three
+things in `BulkOptions`, `write` and `set_rank` are `BulkWriter::write` and
+`set_priority`, `give_up` is `reset`, `next` is `BulkReader::chunk`. `finish` is
+tokio's `shutdown()`: it does the same as `BulkWriter::finish` and leaves the
+writer here.
 
-```rust
-struct Out(BulkWriter);
-
-#[async_trait::async_trait]
-impl StreamOut for Out {
-    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), StreamError> {
-        self.0.write(bytes).await.map_err(why)
-    }
-
-    // `BulkWriter::finish` takes the writer; `shutdown` is the same and leaves
-    // it here, to be given up if the wait takes too long.
-    async fn finish(&mut self) -> Result<(), StreamError> {
-        self.0.shutdown().await.map_err(|e| match e.get_ref() {
-            Some(e) => e.downcast_ref().copied().map_or(StreamError::Failed, why),
-            None => StreamError::Failed,
-        })
-    }
-
-    fn give_up(self: Box<Self>, code: u32) {
-        self.0.reset(code);
-    }
-}
-```
-
-`open_stream` is `node.open_bulk_with_priority(&id, meta, rank)`. Reading is
-`BulkReader::chunk()`. One task, started in `RnsLink::new`, takes every stream
-from `node.bulk_incoming()`, finds its link's handle in the table and passes it
-on. It has to run from the start: a node that takes no streams refuses them.
+One task, started in `RnsLink::new`, takes every stream from
+`node.bulk_incoming()`, finds its link's handle in the table and passes it on. It
+has to run from the start: a node that takes no streams refuses them.
 
 ## 3. Send a picture
 
@@ -134,36 +130,29 @@ units as `HopLink` seals them, each with its hop counter and its length before
 it. `divide`, the copies kept to send again and the asks fall away.
 
 ```rust
-/// One picture of one layer to one child, by `by` or not at all.
+/// The pictures of the call, so that of those that wait the oldest goes first.
+const PICTURES: u64 = 1;
+
+/// One picture of one layer to one child, in time or not at all.
 async fn send_picture(
     layer: &dyn LinkLayer,
     to: LinkHandle,
     meta: &[u8],
     rank: u8,
     units: Vec<Vec<u8>>,
-    by: Instant,
+    within: Duration,
 ) -> Result<(), StreamError> {
-    let late = StreamError::GivenUp(LATE);
-    let open = timeout_at(by, layer.open_stream(to, meta, rank));
-    let mut stream = open.await.map_err(|_| late)??;
-    let whole = timeout_at(by, async {
-        for unit in units {
-            stream.write(unit).await?;
-        }
-        stream.finish().await
-    });
-    match whole.await {
-        Ok(done) => done,
-        Err(_) => {
-            stream.give_up(LATE);
-            Err(late)
-        }
+    let options = StreamOptions { rank, group: Some(PICTURES), within: Some(within) };
+    let mut stream = layer.open_stream(to, meta, options).await?;
+    for unit in units {
+        stream.write(unit).await?;
     }
+    stream.finish().await
 }
 ```
 
-- **Give up by name.** Cancelling the wait alone is not enough: a stream whose
-  end was handed over goes on to it. `give_up` takes back what was not sent.
+- **`Late` comes to both ends**, and what had not been sent is not. No timeout is
+  needed around the calls.
 - **After a lost picture** the ones that build on it are of no use. Leave them
   out down to the next one that stands alone, and tell the encoder, as
   `PictureMissing` does today. An upper layer can go without anybody noticing.
@@ -186,9 +175,12 @@ up.
 | 2 | upper layers |
 | 3 | files, history, everything that can wait |
 
-Rank 0 goes before rank 1 whenever both wait, down to nothing for rank 3.
-Streams of one rank take turns. The rank is fixed when a stream opens, so a new
-speaker counts from the next picture on.
+Sound goes before all of them. Rank 0 goes before rank 1 whenever both wait, down
+to nothing for rank 3. That holds between the links of a node as well: a file to one child gives way to the
+picture for another, and so does what two senders send to one viewer. Streams of
+one rank take turns, those of one group the oldest first. When somebody else
+begins to speak, `set_rank` moves what is still waiting, and the next pictures are
+opened with their new rank.
 
 A relay knows from each child's `LayerPolicy` what it wants to see; who the
 child looks at belongs in there too, and gives the rank.
@@ -196,24 +188,47 @@ child looks at belongs in there too, and gives the rank.
 Files belong on streams as well, at rank 3. As resources they share the node's
 one thread and its queues with the sound, and are ten times as slow.
 
-## 5. The rate
+## 5. Say what the uplink takes
 
-Streams do not go through the pacer, and need not: each link's session paces
-itself. Do not charge them against `R`. With a rate set (`set_egress`) they
-take what control, sound and datagram video leave of it, and `egress_age_ms`
-does not count them.
+Without that, packets wait in the router, which knows nothing of ranks, and a file
+makes room for a picture by sending less: that takes a round trip or two. With it
+they wait in the node, and the picture simply goes first. Real nodes, pictures at
+60 % of the uplink to twelve viewers, each moment's 20 ms long, and a file for one
+more:
+
+| uplink | a picture in the middle | the longest | the file has of the rest |
+|---|---|---|---|
+| 20 Mbit/s | 13 ms | 27 ms | 92 % |
+| 100 Mbit/s | 12 ms | 25 ms | 98 % |
+| 500 Mbit/s | 13 ms | 25 ms | 99 % |
+
+`set_egress` does it, and Edge has it (`PacerTask` in `src/mesh/pace.rs`). But:
+
+- **The rate now holds for everything**, streams and files too. The pacer sets
+  twice its budget, and only while it has one. For streams set what the uplink
+  takes, less five in a hundred: a server is told that number, elsewhere the
+  budget is the best there is.
+- **Do not charge streams against `R`**, and leave them out of the pacer. Each
+  link's session measures its path and paces itself.
+- `egress_age_ms` does not count streams. They wait with their session, not in the
+  queue: `bulk_stats(&link)` has `queue_us` for that.
+- Set too high, nothing breaks. It is then as without a rate.
+
+## 6. Choose the quality
 
 `bulk_stats(&link)` tells the encoder what the path does. `rate` is the highest
 rate at which bytes were delivered of late: what the path takes while it is
 full, and less than that while the call leaves room. So raise the encoder in
 steps while pictures arrive in time, and lower it to under `rate` when one was
-given up or `finish` takes longer from picture to picture.
+late or `finish` takes longer from picture to picture. For a node with many
+viewers the sum of the rates it sends at has to stay under what the uplink takes:
+what is above that costs the pictures of the last rank first.
 
 Once the pictures have left the datagrams, sound can be tagged:
 `try_send_unordered_as(…, MediaKind::Audio)`. It then goes ahead of everything
-but control.
+but control, and files keep the queue short beside it.
 
-## 6. Agree on it
+## 7. Agree on it
 
 A peer without streams ignores them, and `open_stream` says `Unsupported` only
 after some seconds. So say it before: `Carries` lets more follow its two
@@ -224,21 +239,20 @@ said so, and as today to the others. A tree can hold both.
 
 | | until then |
 |---|---|
-| **Rank between links.** A rank counts within a link. On one uplink, the pictures to one child and a file to another share evenly. | Hold files back while a call runs, or set a rate. |
-| **Older pictures first.** Two pictures of one rank take turns, and on a full path both are late. | Two or three in flight for each layer. |
-| **A deadline the engine keeps**, so that no timeout is needed around the calls. | `send_picture` above. |
-| **The viewer's say.** The receiving end can't tell its senders how to share its downlink. | The parent decides, by the child's policy. |
-| **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 20 ms, at worst 1.5 s. | Calls and files on separate links do not help here; a rate does. |
+| **The viewer's say.** The receiving end can't tell its senders how to share its downlink: they make room for what is more important, and share evenly what is not. | The parent decides, by the child's policy. |
+| **Who gets how much.** Ranks say who goes first, not that the camera of somebody nobody looks at should be smaller. | Edge chooses the layers, from `rate` and `queue_us`. |
+| **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 20 ms. | A rate at the sender, below what the relay passes on. |
+| **Repair without asking.** A lost packet costs a round trip. | Nothing to do up to 50 ms; beyond that a longer `within`. |
 
-They come to the same branch as additions; nothing above changes. In this
-order: deadline and older first, rank between links, the viewer's say, relays.
+They come as additions; nothing above changes.
 
 ## Check it
 
 - Time each picture from its capture until `next()` returns `None`, at the
   viewer, and count those given up. Mean values hide what people see: look at
   the longest of a minute.
-- Once with a file on the same link, once with one on another link.
+- Once with a file on the same link, once with one on another link, and that with
+  a rate and without.
 - `lost_bytes` over `sent_bytes` in `bulk_stats` says whether the path or the
   sender is at fault.
 - For comparison, without Edge:

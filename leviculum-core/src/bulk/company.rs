@@ -43,6 +43,12 @@ impl Flows {
         (first < PRIORITIES).then_some(first)
     }
 
+    /// The most important of those that take a share of the path: all but the
+    /// first, which is for what is small.
+    pub(super) fn first_large(self) -> Option<usize> {
+        Flows(self.0 & !1).first()
+    }
+
     pub(super) fn last(self) -> Option<usize> {
         (self.0 & Self::ALL)
             .checked_ilog2()
