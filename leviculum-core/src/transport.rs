@@ -7010,7 +7010,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// connection of one's own and have the paths of everybody else on the
     /// medium move there.
     fn handle_tunnel_synthesize(&mut self, packet: &Packet, interface_index: usize) {
-        if !Tunnels::can_run_over(self.interface_kind(interface_index)) {
+        if !self.tunnels.can_run_over(interface_index) {
             crate::tracing::trace!(
                 iface = %self.iface_name(interface_index),
                 "Dropped tunnel synthesize on an interface that carries no tunnel"
@@ -10935,6 +10935,14 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         } else {
             self.interface_kinds.insert(id, kind);
         }
+    }
+
+    /// +ciris (leviculum#48): declare whether an interface is one connection to
+    /// one peer, which can come back as another interface. Only that can carry a
+    /// tunnel. The medium decides (called by the driver at registration); one
+    /// that nobody declared carries none.
+    pub fn set_interface_carries_tunnel(&mut self, id: usize, carries: bool) {
+        self.tunnels.allow_over(id, carries);
     }
 
     /// Remove interface kind (called during handle_interface_down cleanup).
@@ -40047,7 +40055,7 @@ mod tunnel_restore_tests {
         hash: u8,
     ) -> usize {
         let index = t.register_interface(Box::new(MockInterface::new(name, hash)));
-        t.set_interface_kind(index, InterfaceKind::Tcp);
+        t.set_interface_carries_tunnel(index, true);
         index
     }
 
@@ -40344,14 +40352,12 @@ mod tunnel_restore_tests {
         assert_eq!(t.tunnel_path_count(&last), Some(0));
     }
 
-    /// +ciris (leviculum#48). `carrier` can only be heard by its peer; the
-    /// other medium by everybody.
-    fn a_neighbours_path_after(again: u8, carrier: InterfaceKind) -> (usize, usize) {
+    /// +ciris (leviculum#48). The radio is heard by everybody around, the
+    /// connection by its peer.
+    fn a_neighbours_path_after(again: u8) -> (usize, usize) {
         let mut t = enabled_transport();
         let radio = t.register_interface(Box::new(MockInterface::new("radio", 1)));
-        t.set_interface_kind(radio, InterfaceKind::Rnode);
         let own = connection(&mut t, "tcp[stranger]", 2);
-        t.set_interface_kind(own, carrier);
         let stranger = Identity::generate(&mut OsRng);
         let tunnel = |random: u8| {
             let random = [random; SYNTH_RANDHASH_LEN];
@@ -40370,48 +40376,9 @@ mod tunnel_restore_tests {
 
     #[test]
     fn a_tunnel_named_again_moves_no_path_of_a_neighbour() {
-        for carrier in [InterfaceKind::Tcp, InterfaceKind::WebSocket] {
-            for again in [1, 2] {
-                let (now, before) = a_neighbours_path_after(again, carrier);
-                assert_eq!(now, before, "the path went over to the stranger");
-            }
-        }
-    }
-
-    /// Every connection that comes back as another interface carries one.
-    #[test]
-    fn a_connection_to_one_peer_carries_a_tunnel() {
-        use InterfaceKind::{Auto, Ble, Channel, Kiss, Local, Pipe, Rnode, Serial, Udp};
-        let carries = |kind| {
-            let mut t = enabled_transport();
-            let index = connection(&mut t, "tcp[peer]", 1);
-            t.set_interface_kind(index, kind);
-            let peer = Identity::generate(&mut OsRng);
-            let payload = build_synthesize_payload(&peer, &[9; 32], &[7; 16]).unwrap();
-            t.process_incoming(index, &synthesize_packet_raw(&payload))
-                .unwrap();
-            t.tunnel_count() == 1
-        };
-        for kind in [
-            InterfaceKind::Tcp,
-            InterfaceKind::WebSocket,
-            InterfaceKind::I2p,
-        ] {
-            assert!(carries(kind), "{kind:?}");
-        }
-        for kind in [
-            Auto,
-            Ble,
-            Channel,
-            Kiss,
-            Local,
-            Pipe,
-            Rnode,
-            Serial,
-            Udp,
-            InterfaceKind::Unknown,
-        ] {
-            assert!(!carries(kind), "{kind:?}");
+        for again in [1, 2] {
+            let (now, before) = a_neighbours_path_after(again);
+            assert_eq!(now, before, "the path went over to the stranger");
         }
     }
 

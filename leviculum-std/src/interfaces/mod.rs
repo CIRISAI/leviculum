@@ -906,6 +906,17 @@ pub(crate) struct InterfaceInfo {
     pub transit: bool,
 }
 
+impl InterfaceInfo {
+    /// +ciris (leviculum#48): whether this is one connection to one peer, which
+    /// can come back as another interface. Only that can carry a tunnel (the
+    /// reference's `tunnels_allowed`, RNS 1.6.1, and our WebSocket). The driver
+    /// hands it to `Transport::set_interface_carries_tunnel` at registration.
+    pub(crate) fn carries_tunnel(&self) -> bool {
+        use InterfaceKind::{I2p, Tcp, WebSocket};
+        matches!(self.kind, Tcp | WebSocket | I2p)
+    }
+}
+
 /// +ciris (leviculum#81): the longest frame taken from the peer of an interface
 /// with this MTU. An access code (IFAC, a whole signature at the most) comes on
 /// top of the packet the MTU counts. The reference allows for it too

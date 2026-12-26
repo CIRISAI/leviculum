@@ -3424,6 +3424,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.set_interface_kind(id, kind);
     }
 
+    /// +ciris (leviculum#48): declare whether an interface is one connection to
+    /// one peer. Only that can carry a tunnel, which gives a peer that comes back
+    /// over a new connection its paths again. The driver calls this at
+    /// registration; an interface nobody declared carries none.
+    pub fn set_interface_carries_tunnel(&mut self, id: usize, carries: bool) {
+        self.transport.set_interface_carries_tunnel(id, carries);
+    }
+
     /// Transport medium for an interface (`Unknown` when unset).
     pub fn interface_kind(&self, id: usize) -> crate::traits::InterfaceKind {
         self.transport.interface_kind(id)

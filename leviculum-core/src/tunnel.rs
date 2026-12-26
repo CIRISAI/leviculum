@@ -15,8 +15,7 @@
 
 use crate::bounded_map::BoundedMap;
 use crate::constants::{RANDOM_HASHBYTES, TRUNCATED_HASHBYTES};
-use crate::iface_map::IfaceMap;
-use crate::traits::InterfaceKind;
+use crate::iface_map::{IfaceMap, IfaceSet};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -120,6 +119,8 @@ pub(crate) struct Tunnels {
     /// Interface index to the tunnel it carries (Python `interface.tunnel_id`,
     /// Transport.py:2346).
     carried: IfaceMap<[u8; TUNNEL_ID_LEN]>,
+    /// Interfaces that can carry one, see [`Self::allow_over`].
+    allowed: IfaceSet,
     /// Paths in all of them, and how many there may be.
     paths: usize,
     paths_max: usize,
@@ -130,17 +131,25 @@ impl Tunnels {
         Tunnels {
             entries: BTreeMap::new(),
             carried: IfaceMap::new(),
+            allowed: IfaceSet::new(),
             paths: 0,
             paths_max,
         }
     }
 
-    /// Whether an interface of `kind` is one connection to one peer, which can
-    /// come back as another interface. Only that can carry a tunnel (the
-    /// reference's `tunnels_allowed`, RNS 1.6.1, and our WebSocket).
-    pub(crate) fn can_run_over(kind: InterfaceKind) -> bool {
-        use InterfaceKind::{I2p, Tcp, WebSocket};
-        matches!(kind, Tcp | WebSocket | I2p)
+    /// Say whether an interface is one connection to one peer, which can come
+    /// back as another interface. Only that can carry a tunnel (the reference's
+    /// `tunnels_allowed`, RNS 1.6.1).
+    pub(crate) fn allow_over(&mut self, interface_index: usize, allowed: bool) {
+        if allowed {
+            self.allowed.insert(interface_index);
+        } else {
+            self.allowed.remove(&interface_index);
+        }
+    }
+
+    pub(crate) fn can_run_over(&self, interface_index: usize) -> bool {
+        self.allowed.contains(&interface_index)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -172,6 +181,7 @@ impl Tunnels {
         });
         crate::heap_census::btree_map_bytes(&self.entries)
             + self.carried.heap_bytes()
+            + self.allowed.heap_bytes()
             + paths.sum::<usize>()
     }
 
@@ -206,6 +216,7 @@ impl Tunnels {
     /// The connection is gone. Returns the tunnel it carried, unless that has
     /// come back on another one already.
     pub(crate) fn detach(&mut self, interface_index: usize) -> Option<[u8; TUNNEL_ID_LEN]> {
+        self.allowed.remove(&interface_index);
         let id = self.carried.remove(&interface_index)?;
         if !self.is_on(&id, interface_index) {
             return None;

@@ -2407,6 +2407,9 @@ impl ReticulumNode {
                     // declares it, the core applies `[reticulum]
                     // path_choice` over it when the operator set one.
                     core.set_interface_path_choice(handle.info.id.0, handle.info.path_choice);
+                    // +ciris (leviculum#48): so does whether it carries a tunnel.
+                    let carries_tunnel = handle.info.carries_tunnel();
+                    core.set_interface_carries_tunnel(handle.info.id.0, carries_tunnel);
                     if let Some(ingress_on) = handle.info.ingress_control {
                         core.set_interface_ingress_control(handle.info.id.0, ingress_on);
                         if !ingress_on {
@@ -7043,6 +7046,7 @@ async fn run_event_loop(
                     // vport, a hot-plugged RNode, a BLE peer) prices its
                     // direct link like a configured one.
                     core.set_interface_path_choice(iface_idx, declared_path_choice);
+                    core.set_interface_carries_tunnel(iface_idx, handle.info.carries_tunnel());
                     // Codeberg #404: a runtime-attached radio is capped like a
                     // configured one. `None` for every medium that declares no
                     // announce-cap bitrate, which is every dynamically spawned
@@ -16084,22 +16088,27 @@ mod tests {
     async fn an_accepted_connection_carries_a_tunnel() {
         let storage = tempfile::tempdir().expect("tempdir");
         let node = |name| ReticulumNodeBuilder::new().storage_path(storage.path().join(name));
-        let any_port = "127.0.0.1:0".parse().expect("address");
         let server = node("server").enable_transport(true);
-        let mut server = server
-            .add_tcp_server(any_port)
-            .build()
-            .await
-            .expect("build");
+        let server = server.add_tcp_server("127.0.0.1:0".parse().expect("address"));
+        #[cfg(feature = "websocket")]
+        let (server, websocket) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let at = listener.local_addr().expect("address");
+            (server.add_websocket_server_listener(listener), at)
+        };
+        let mut server = server.build().await.expect("build");
         server.start().await.expect("start");
         let client = node("client").add_tcp_client(server.tcp_listen_addrs()[0]);
+        #[cfg(feature = "websocket")]
+        let client = client.add_websocket_interface(format!("ws://{websocket}"));
         let mut client = client.build().await.expect("build");
         client.start().await.expect("start");
 
+        let connections = 1 + usize::from(cfg!(feature = "websocket"));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while server.inner.lock_recover().tunnel_count() == 0 {
+        while server.inner.lock_recover().tunnel_count() < connections {
             let now = tokio::time::Instant::now();
-            assert!(now < deadline, "the server has no tunnel to its client");
+            assert!(now < deadline, "the server lacks a tunnel to its client");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         client.stop().await.expect("stop");

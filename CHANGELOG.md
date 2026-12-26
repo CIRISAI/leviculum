@@ -38,7 +38,8 @@ git tag, not the version string. -->
 - **A tunnel is only taken from a connection to one peer**: TCP, WebSocket and
   I2P, as the reference does since 1.6.1. It gives a peer that comes back over a
   new connection its paths again. On a medium that many send on, such as LoRa or
-  a local network, the paths are not one peer's.
+  a local network, the paths are not one peer's. A host that drives the core
+  itself declares its connections with `set_interface_carries_tunnel`.
 - **Two ends that send much at once do not wait for each other for good.** The
   socket of a shared instance, a pipe, a byte channel and an I2P tunnel read
   nothing while a write of theirs waited, and it waited until the other end
