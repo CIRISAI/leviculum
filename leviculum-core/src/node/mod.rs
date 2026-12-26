@@ -4332,10 +4332,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Transition: in a link whose channel message is out of tries, the
     /// #113 hold (`Channel::poll_with_inbound`) applies while some
     /// authenticated evidence is newer than the message's first send and the
-    /// stale bound since that send has not passed; this call is one more
-    /// source of that evidence. It can never extend a link past its stale
-    /// bound, never revive a closed or unknown link (it returns `false`),
-    /// and a host that never calls it gets exactly the behaviour without it.
+    /// stale bound since that send has not passed (or a measured round trip
+    /// longer than that explains the wait); this call is one more source of
+    /// that evidence. It never keeps a link that its own stale check closes,
+    /// never revives a closed or unknown link (it returns `false`), and a
+    /// host that never calls it gets exactly the behaviour without it.
     ///
     /// The host's contract: call it ONLY on cryptographic evidence that the
     /// party at the far end of THIS link is alive now, such as a frame
@@ -15509,3 +15510,10 @@ pub use connect_toward::{ConnectTowardError, NextHop};
 mod link_admission;
 #[cfg(test)]
 mod mvr_link_admission;
+// Channel frames of an earlier lap (+ciris, leviculum#118).
+#[cfg(test)]
+mod mvr_channel_lap;
+// A call through an uplink that queues for longer than the stale bound
+// (+ciris, leviculum#113).
+#[cfg(test)]
+mod mvr_deep_queue;

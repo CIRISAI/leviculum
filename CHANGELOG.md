@@ -102,9 +102,20 @@ git tag, not the version string. -->
   a port a router opened, and otherwise fails at once; IPv6 is preferred where
   both ends have it (#121). The addresses of every interface are offered to the
   peer, VPN and second networks included.
+- **A link behind a long uplink queue stays up** (#113). A link whose uplink
+  queued for longer than its stale time was closed with `ChannelExhausted`
+  while its messages still arrived. A dead link is noticed as before, somewhat
+  later behind such a queue.
+- **A Channel frame recorded or delayed for 65,536 messages is not delivered as
+  a new one** (#118), between two peers with this version. Other peers see no
+  difference.
+- **A link that moves to another path** (#119) no longer resends what the old
+  path is still delivering, no longer wakes the node every millisecond for
+  nothing, and gives a message a try on the new path before it gives up.
 - A TCP interface no longer waits for a write, which let two ends that both
   sent hard wait for each other.
 - An egress pump whose runtime ended is replaced.
+
 ## [0.35.0+ciris.7] — CIRIS fork
 
 ### Fixed
