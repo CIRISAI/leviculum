@@ -38519,6 +38519,69 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     pub fn relay_routes_mut(&mut self) -> &mut crate::relay_routes::RelayRoutes {
         &mut self.relay_routes
     }
+
+    /// +ciris (leviculum#136): interface `id` is a direct path that ends: no
+    /// route goes there any more. Returns each destination that had one, with
+    /// what [`Self::leave_route`] left it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn leave_routes_over(
+        &mut self,
+        id: usize,
+    ) -> Vec<(
+        [u8; TRUNCATED_HASHBYTES],
+        Option<crate::relay_routes::RelayRoute>,
+    )> {
+        self.relay_routes.interface_down(id);
+        let mut routes = self.storage.path_entries();
+        routes.retain(|(_, path)| path.interface_index == id);
+        let routes = routes.into_iter();
+        routes
+            .map(|(dest, _)| (dest, self.leave_route(&dest, id)))
+            .collect()
+    }
+
+    /// +ciris (leviculum#136): the route to `dest`, if it goes over `id`, goes
+    /// through the relay the destination was heard through last: a direct path
+    /// had taken that route's place in the table. `None` if there is no such
+    /// relay, and then the route is gone. The replay memory stays, so an
+    /// announce from before is not taken for a new one.
+    pub(crate) fn leave_route(
+        &mut self,
+        dest: &[u8; TRUNCATED_HASHBYTES],
+        id: usize,
+    ) -> Option<crate::relay_routes::RelayRoute> {
+        self.storage
+            .get_path(dest)
+            .filter(|path| path.interface_index == id)?;
+        let path = self.storage.remove_path(dest)?;
+        let now = self.clock.now_ms();
+        let relayed = self.relay_routes.routes(dest, now);
+        let route = relayed.into_iter().find(|route| {
+            route.interface_index != id
+                && route.expires_ms > now
+                && self.interface_usable(route.interface_index)
+        })?;
+        crate::tracing::debug!(
+            dest = %HexShort(dest),
+            relay = %HexShort(&route.relay),
+            iface = %self.iface_name(route.interface_index),
+            hops = route.hops,
+            "a direct path ends: the route goes through the relay again"
+        );
+        self.storage.set_path(
+            *dest,
+            PathEntry {
+                hops: route.hops,
+                expires_ms: route.expires_ms,
+                interface_index: route.interface_index,
+                next_hop: Some(route.relay),
+                via_peer: None,
+                ..path
+            },
+        );
+        self.mark_path_unknown_state(dest);
+        Some(route)
+    }
 }
 
 /// `packet`, a link request, with its signalled MTU replaced by `mtu` and

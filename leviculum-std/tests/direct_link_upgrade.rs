@@ -344,6 +344,91 @@ async fn a_link_over_the_path_outlives_the_link_that_was_punched() {
     }
 }
 
+/// Another link from B to the destination `hash` at A, not up yet.
+async fn dial_again(
+    b: &TestNode,
+    hash: &leviculum_core::DestinationHash,
+) -> (leviculum_std::driver::LinkHandle, leviculum_core::LinkId) {
+    let known = b.node.get_identity(hash).expect("announced");
+    let signing_key: [u8; 32] = known.public_key_bytes()[32..64].try_into().unwrap();
+    let next = b.node.connect(hash, &signing_key).await.expect("connect");
+    let id = *next.link_id();
+    (next, id)
+}
+
+/// leviculum#136: the link that was punched is closed, as the one too many,
+/// while the next one has been dialled over its path and the answer is on the
+/// way. The next one has the path. It had come up there, at both ends, and
+/// carried nothing: one end had seen no other link and closed the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_still_dialled_outlives_the_link_that_was_punched() {
+    if has_global_ipv6() {
+        eprintln!("skipped: a global IPv6 host candidate would bypass the path");
+        return;
+    }
+    // Closed at the end that dials, and at the other.
+    tokio::join!(
+        the_next_link_has_the_path(true),
+        the_next_link_has_the_path(false),
+    );
+}
+
+async fn the_next_link_has_the_path(by_b: bool) {
+    let tcp_port = next_port();
+    let _t = transport_node(tcp_port, next_port()).await;
+    let path = Path::new();
+    path.delay_ms.store(100, Ordering::Relaxed);
+    let mut settings = accepter();
+    settings.facilitator = Some(format!("127.0.0.1:{}", path.facilitator("a").await));
+    let for_b = path.facilitator("b").await;
+    let (_, mut a, mut b, link_id, _handle, hash) =
+        linked_through_relay(settings, Some((tcp_port, for_b))).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+
+    let (next, next_id) = dial_again(&b, &hash).await;
+    let end = if by_b { &b } else { &a };
+    end.node.close_link(&link_id).await.expect("close");
+    let up = b.node.await_link_established(&next_id);
+    let up = tokio::time::timeout(Duration::from_secs(2), up).await;
+    up.expect("in time").expect("the next link");
+    // Longer than a path that no link has.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for node in [&a.node, &b.node] {
+        assert!(
+            node.direct_link_interface(&next_id).is_some(),
+            "closed by b: {by_b}"
+        );
+    }
+    next.send(b"still here").await.expect("send");
+    let heard = next_event(&mut a.rx, Duration::from_secs(5), received(b"still here"));
+    assert!(heard.await.is_some(), "closed by b: {by_b}");
+}
+
+/// leviculum#136: the route over a direct path had taken the place of the
+/// relay's, and went with the path: another link got nowhere until somebody
+/// asked for the route again. The relay's is back at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_is_dialled_through_its_relay_once_the_path_is_gone() {
+    let (_t, mut a, mut b, link_id, _handle, hash) = linked_through_relay(accepter(), None).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+    b.node.close_link(&link_id).await.expect("close");
+    assert_eq!(b.node.hops_to(&hash), Some(2), "through the relay");
+    // And still when the path is gone.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(b.node.hops_to(&hash), Some(2), "through the relay");
+    let (next, next_id) = dial_again(&b, &hash).await;
+    let up = b.node.await_link_established(&next_id);
+    let up = tokio::time::timeout(Duration::from_secs(5), up).await;
+    up.expect("in time").expect("the next link");
+    next.send(b"relayed again").await.expect("send");
+    let heard = next_event(
+        &mut a.rx,
+        Duration::from_secs(5),
+        received(b"relayed again"),
+    );
+    assert!(heard.await.is_some());
+}
+
 /// CIRISEdge#1214: a direct path that is given up ends the links that were
 /// dialled over it, at both ends and at once: they have no other way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

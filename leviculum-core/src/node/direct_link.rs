@@ -16,7 +16,8 @@
 //!    then report its index through [`NodeCore::direct_link_punched`]; on
 //!    failure report `None`.
 //! 4. `Release`: drop whatever the driver holds for the session.
-//!    `CloseInterface`: tear the direct interface down (its link is gone).
+//!    `CloseInterface`: tear the direct interface down (no link has it), and
+//!    report it down like any interface.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -25,6 +26,7 @@ use core::net::SocketAddr;
 use rand_core::CryptoRngCore;
 
 use crate::constants::TRUNCATED_HASHBYTES;
+use crate::destination::DestinationHash;
 use crate::direct_link::session::Phase;
 use crate::direct_link::wire::{
     self, REJECT_BUSY, REJECT_COOLING_DOWN, REJECT_GLARE, REJECT_HOLDING, REJECT_NOT_YET,
@@ -110,6 +112,13 @@ const RELAY_REFRESH_MS: u64 = 120_000;
 /// it gives the move up, closes the punched interface and brings a peer that
 /// already moved back to the relay. The transfer itself carries on.
 pub const DEFERRED_MOVE_TIMEOUT_MS: u64 = 120_000;
+
+/// +ciris (leviculum#136): how long a direct path is kept when the link that
+/// had it is closed and no other is up on it. One may be coming up there: its
+/// request or the answer was on its way at that moment, and the two ends do
+/// not see the same. Two trips over a slow path fit in here. Nothing new is
+/// dialled over the path meanwhile, so nothing is on its way at the end.
+pub(super) const HELD_PATH_MS: u64 = 2_000;
 
 /// How long an [`DirectLinkPolicy::AskHost`] request waits for the host's
 /// answer before it is refused (+ciris, leviculum#82). Shorter than the
@@ -479,6 +488,28 @@ struct Attachment {
     relay_used_ms: u64,
 }
 
+/// +ciris (leviculum#136): a direct path that no link has.
+#[derive(Debug, Clone, Copy)]
+enum Unowned {
+    /// Kept until then ([`HELD_PATH_MS`]) for a link that comes up on it.
+    /// `left` is how the link that is closed had it.
+    Held { left: Attachment, until_ms: u64 },
+    /// Given up. The driver was asked to close the interface and has not
+    /// reported it down, so packets still arrive over it.
+    Closing,
+}
+
+/// +ciris (leviculum#136): the direct path an unanswered dial of this node
+/// depends on, kept with its retry state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialledOver {
+    /// The one on this interface: the request went there.
+    Path(usize),
+    /// One that has been given up. The request goes out again as soon as there
+    /// is a route.
+    GivenUp,
+}
+
 /// A punched link waiting on the relay for a transfer to finish before it
 /// moves.
 #[derive(Debug, Clone, Copy)]
@@ -519,6 +550,8 @@ pub(crate) struct DirectLinks {
     not_yet_lifts: BTreeMap<LinkId, (u64, u8)>,
     /// Established direct interfaces, by interface index.
     attached: BTreeMap<usize, Attachment>,
+    /// +ciris (leviculum#136): the direct interfaces no link has, by index.
+    unowned: BTreeMap<usize, Unowned>,
     /// Signals the channel could not take yet (window full or pacing), per
     /// link, in order. Flushed on every tick.
     outbox: BTreeMap<LinkId, VecDeque<Signal>>,
@@ -577,9 +610,21 @@ pub(crate) struct DirectLinks {
     /// packet past the grace as the peer's return, as before.
     #[cfg(test)]
     pub(super) legacy_return: bool,
+    /// +ciris (leviculum#136), tests only: a direct path goes with the link
+    /// that had it, unless another one is attached to it, as before.
+    #[cfg(test)]
+    pub(super) legacy_close: bool,
     /// +ciris: what each link's last punch on this side sent, until the
     /// event that ends the attempt carries it.
     punch_counts: BTreeMap<LinkId, crate::direct_link::PunchCounts>,
+}
+
+/// The tag of a path request for `destination` made at `now_ms`.
+fn path_tag(destination: &DestinationHash, now_ms: u64) -> [u8; TRUNCATED_HASHBYTES] {
+    let mut tag = [0u8; TRUNCATED_HASHBYTES];
+    tag[..8].copy_from_slice(&now_ms.to_be_bytes());
+    tag[8..].copy_from_slice(&destination.as_bytes()[..8]);
+    tag
 }
 
 impl DirectLinks {
@@ -1336,21 +1381,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 } else if let Some(index) = interface_index {
                     // The session was no longer punching, so nothing can use
                     // the interface.
-                    self.direct_links
-                        .jobs
-                        .push_back(DirectLinkJob::CloseInterface {
-                            interface_index: index,
-                        });
+                    self.give_up_direct_path(index, true);
                 }
                 self.apply_direct_link_steps(link_id, steps, now_ms);
             }
             None => {
                 if let Some(index) = interface_index {
-                    self.direct_links
-                        .jobs
-                        .push_back(DirectLinkJob::CloseInterface {
-                            interface_index: index,
-                        });
+                    self.give_up_direct_path(index, true);
                 }
                 self.direct_links
                     .jobs
@@ -1424,13 +1461,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             ?failure,
             "direct link: held move given up, link stays on its current path"
         );
-        if interface_still_up {
-            self.direct_links
-                .jobs
-                .push_back(DirectLinkJob::CloseInterface {
-                    interface_index: held.index,
-                });
-        }
+        self.give_up_direct_path(held.index, interface_still_up);
         if held.commit {
             if let Some(link) = self.links.get_mut(&link_id) {
                 self.direct_links.lower_for_move(link_id, link, held.mtu);
@@ -1465,12 +1496,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             mtu,
             ..
         } = moved;
+        // +ciris (leviculum#136): the link may have a direct path already, as
+        // the one that kept it when the link punched for it was closed. It
+        // leaves that one, which is no fallback then.
+        let had = self.direct_links.interface_of_link(&link_id);
+        let left = had.and_then(|had| Some((had, self.direct_links.attached.remove(&had)?)));
         let Some(link) = self.links.get_mut(&link_id) else {
-            self.direct_links
-                .jobs
-                .push_back(DirectLinkJob::CloseInterface {
-                    interface_index: index,
-                });
+            self.give_up_direct_path(index, true);
             return;
         };
         // The fallback is the interface the link used until now, if it still
@@ -1479,6 +1511,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // #78); handle_interface_down does not repoint links.
         let previous = link
             .attached_interface()
+            .filter(|prev| Some(*prev) != had)
             .filter(|prev| self.transport.interface_name(*prev).is_some());
         link.set_attached_interface(index);
         // A link that came up over TCP may have negotiated far more than a
@@ -1513,6 +1546,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 relay_used_ms: now_ms,
             },
         );
+        if let Some((had, left)) = left {
+            self.direct_path_left(had, left);
+        }
         // A path that came up starts the retry schedule over, for when it
         // is lost.
         if let Some(retry) = self.direct_links.retries.get_mut(&link_id) {
@@ -1550,9 +1586,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // whose address is for the interface the host named and not for this
         // one.
         if is_initiator && !confined {
-            let mut tag = [0u8; TRUNCATED_HASHBYTES];
-            tag[..8].copy_from_slice(&now_ms.to_be_bytes());
-            tag[8..].copy_from_slice(&destination.as_bytes()[..8]);
+            let tag = path_tag(&destination, now_ms);
             if let Err(e) = self
                 .transport
                 .request_path(destination.as_bytes(), Some(index), &tag)
@@ -2017,7 +2051,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 return;
             };
             let session_id = *session.id();
+            let committing = session.phase() == Phase::Committing;
             match step {
+                // +ciris (leviculum#136): this end gives up after its COMPLETE.
+                // A peer that moved on that is alone on the path until it hears.
+                Step::Send(signal @ Signal::Reject { .. }) if committing => {
+                    self.log_direct_link_signal(&link_id, &signal, true);
+                    self.send_direct_link_at_once(&link_id, signal, now_ms);
+                }
                 Step::Send(signal) => {
                     self.log_direct_link_signal(&link_id, &signal, true);
                     if !self.send_direct_link_signal(&link_id, &signal, now_ms) {
@@ -2200,11 +2241,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // interface goes (leviculum#89).
         if failure.is_some() {
             if let Some((_, index, _)) = self.direct_links.committing.remove(&link_id) {
-                self.direct_links
-                    .jobs
-                    .push_back(DirectLinkJob::CloseInterface {
-                        interface_index: index,
-                    });
+                self.give_up_direct_path(index, true);
             }
         }
         // After success the driver's socket now belongs to the interface,
@@ -2301,17 +2338,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// +ciris (leviculum#131): tell the peer this end is not, or no longer, on
-    /// the direct path `session` made. The peer comes back on this word alone,
-    /// so it waits for no window and no pacing, and what waited on them before
-    /// it goes ahead of it: the window may be full of what was sent into the
-    /// dead path, and stays full until the peer answers.
+    /// the direct path `session` made.
     fn send_direct_link_nudge(&mut self, link_id: &LinkId, session: SessionId, now_ms: u64) {
-        let mut queue = self.direct_links.outbox.remove(link_id).unwrap_or_default();
-        queue.push_back(Signal::Complete {
+        let word = Signal::Complete {
             session,
             mtu: None,
             takes_path_mtu: false,
-        });
+        };
+        self.send_direct_link_at_once(link_id, word, now_ms);
+    }
+
+    /// +ciris (leviculum#131): send `word`, on which alone the peer comes back
+    /// from the direct path. It waits for no window and no pacing, and what
+    /// waited on them before it goes ahead of it: the window may be full of
+    /// what was sent into the dead path, and stays full until the peer answers.
+    fn send_direct_link_at_once(&mut self, link_id: &LinkId, word: Signal, now_ms: u64) {
+        let mut queue = self.direct_links.outbox.remove(link_id).unwrap_or_default();
+        queue.push_back(word);
         for signal in &queue {
             self.try_send_direct_link_signal(link_id, signal, true, now_ms);
         }
@@ -2503,6 +2546,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         for (link_id, steps) in due {
             self.apply_direct_link_steps(link_id, steps, now_ms);
         }
+        self.end_held_direct_paths(now_ms);
     }
 
     /// The earliest session deadline.
@@ -2523,6 +2567,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .deferred
             .values()
             .map(|h| h.since_ms.saturating_add(DEFERRED_MOVE_TIMEOUT_MS));
+        let paths = self.direct_links.unowned.values().filter_map(|u| match u {
+            Unowned::Held { until_ms, .. } => Some(*until_ms),
+            Unowned::Closing => None,
+        });
         self.direct_links
             .sessions
             .values()
@@ -2531,6 +2579,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .chain(unsaid)
             .chain(retries)
             .chain(moves)
+            .chain(paths)
             .min()
     }
 
@@ -2566,6 +2615,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             + hc::btree_map_bytes(&d.last_proposal_ms)
             + hc::btree_map_bytes(&d.not_yet_lifts)
             + hc::btree_map_bytes(&d.attached)
+            + hc::btree_map_bytes(&d.unowned)
             + hc::btree_map_bytes(&d.deferred)
             + hc::btree_map_bytes(&d.mtu_before_move)
             + hc::btree_map_bytes(&d.path_mtus)
@@ -2594,17 +2644,19 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.attached.get(&index)?.previous
     }
 
-    /// The link is being removed: end its session and retire its interface.
+    /// +ciris (leviculum#136): the way `link_id` has beside the one it is on:
+    /// from its direct path the relay it came from, and before it has moved the
+    /// path it was punched toward.
+    pub(super) fn direct_link_other_way(&self, link_id: &LinkId) -> Option<usize> {
+        let relay = self.direct_link_fallback(link_id);
+        relay.or_else(|| self.direct_links.moves_to(link_id))
+    }
+
+    /// The link is being removed: end its session and leave its interface.
     pub(super) fn direct_link_link_removed(&mut self, link_id: &LinkId) {
-        let waiting = self.direct_links.deferred.remove(link_id).map(|h| h.index);
+        let waiting = self.direct_links.deferred.remove(link_id);
+        let waiting = waiting.map(|h| (h.session, h.index, h.proposed));
         let committing = self.direct_links.committing.remove(link_id);
-        for index in waiting.into_iter().chain(committing.map(|c| c.1)) {
-            self.direct_links
-                .jobs
-                .push_back(DirectLinkJob::CloseInterface {
-                    interface_index: index,
-                });
-        }
         if let Some(session) = self.direct_links.sessions.remove(link_id) {
             self.direct_links.jobs.push_back(DirectLinkJob::Release {
                 session: *session.id(),
@@ -2622,49 +2674,274 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.outbox.remove(link_id);
         self.direct_links.pending.remove(link_id);
         self.direct_links.showing.remove(link_id);
-        if let Some(index) = self.direct_links.interface_of_link(link_id) {
-            let left = self.direct_links.attached.remove(&index);
-            // +ciris (CIRISEdge#1214): another link to the peer may run over
-            // this path, one that was dialled after the punch. It has the path
-            // from now on. Closed with the link that had been punched, it took
-            // the other with it, and neither end was told: where both had
-            // dialled at once and the punched link was the one too many, the
-            // link that was kept was dead.
-            // Not a dial that still waits for its answer (leviculum#72): it takes
-            // a new id with every repeat, and the path would lose track of it.
-            let dialling = |id: &LinkId| {
-                self.links
-                    .get(id)
-                    .is_some_and(|l| matches!(l.phase(), LinkPhase::PendingOutgoing { .. }))
+        // A path it was punched toward and had not moved to is left as one it
+        // had: another link may have been dialled over that one too.
+        let now_ms = self.transport.clock().now_ms();
+        for (session, index, proposed) in waiting.into_iter().chain(committing) {
+            let left = Attachment {
+                link_id: *link_id,
+                session,
+                previous: None,
+                attached_at_ms: now_ms,
+                proposed,
+                peer_moved: true,
+                relay_used_ms: now_ms,
             };
-            let heir = self
-                .links_on(index)
-                .into_iter()
-                .find(|id| id != link_id && !dialling(id));
-            match (left, heir) {
-                (Some(attachment), Some(heir)) => {
-                    crate::tracing::info!(
-                        link = %HexShort(heir.as_bytes()),
-                        interface = index,
-                        "direct link: the link that was punched is closed; another keeps the path"
-                    );
-                    self.direct_links.attached.insert(
-                        index,
-                        Attachment {
-                            link_id: heir,
-                            previous: None,
-                            ..attachment
-                        },
-                    );
+            self.direct_path_left(index, left);
+        }
+        if let Some(index) = self.direct_links.interface_of_link(link_id) {
+            if let Some(left) = self.direct_links.attached.remove(&index) {
+                self.direct_path_left(index, left);
+            }
+        }
+    }
+
+    /// The link that had the direct path `index` leaves it: it is being removed,
+    /// or has a path of its own now.
+    ///
+    /// +ciris (CIRISEdge#1214): another link to the peer may run over it, one
+    /// that was dialled after the punch. It has the path from now on. Closed
+    /// with the link that had been punched, the path took the other with it,
+    /// and neither end was told: where both had dialled at once and the punched
+    /// link was the one too many, the link that was kept was dead.
+    ///
+    /// +ciris (leviculum#136): if none is up there the path is held for a while,
+    /// because one may be about to be. The end that dialled it knows that and
+    /// the other may not, or the other way round. Closed by one end and kept by
+    /// the other, the path left them with a link that carried nothing. Whatever
+    /// comes up has the path ([`Self::direct_link_came_up`]), and if nothing
+    /// does both ends give it up ([`Self::end_held_direct_paths`]). No route
+    /// goes over it meanwhile, so a new dial is not tied to it.
+    fn direct_path_left(&mut self, index: usize, left: Attachment) {
+        #[cfg(test)]
+        if self.direct_links.legacy_close {
+            let dialling =
+                |l: &crate::link::Link| matches!(l.phase(), LinkPhase::PendingOutgoing { .. });
+            let mut on = self.links_on(index).into_iter();
+            let heir = on.find(|id| *id != left.link_id && !dialling(&self.links[id]));
+            match heir {
+                Some(heir) => self.pass_direct_path_on(index, left, heir),
+                None => self.give_up_direct_path(index, true),
+            }
+            return;
+        }
+        match self.link_up_on(index, &left.link_id) {
+            Some(heir) => self.pass_direct_path_on(index, left, heir),
+            None => {
+                let until_ms = self.transport.clock().now_ms().saturating_add(HELD_PATH_MS);
+                let held = Unowned::Held { left, until_ms };
+                self.direct_links.unowned.insert(index, held);
+                self.leave_direct_routes(index);
+            }
+        }
+    }
+
+    /// A link that is up on interface `index`, other than `but`. Not one that is
+    /// still being dialled (leviculum#72): it takes a new id with every repeat,
+    /// and the path would lose track of it. Nor one this end has only answered:
+    /// the peer may have given it up.
+    fn link_up_on(&self, index: usize, but: &LinkId) -> Option<LinkId> {
+        let up = |id: &LinkId| {
+            let link = self.links.get(id);
+            link.is_some_and(|l| matches!(l.phase(), LinkPhase::Established))
+        };
+        let mut on = self.links_on(index).into_iter();
+        on.find(|id| id != but && up(id))
+    }
+
+    /// `heir` has the direct path `index` from now on.
+    fn pass_direct_path_on(&mut self, index: usize, left: Attachment, heir: LinkId) {
+        crate::tracing::info!(
+            link = %HexShort(heir.as_bytes()),
+            interface = index,
+            "direct link: the link that was punched is closed; another keeps the path"
+        );
+        self.direct_links.attached.insert(
+            index,
+            Attachment {
+                link_id: heir,
+                previous: None,
+                ..left
+            },
+        );
+    }
+
+    /// +ciris (leviculum#136): `link_id` came up. If its path is held for a
+    /// link that does, it has the path from now on, and the route over it is
+    /// asked for again, as after the punch.
+    pub(super) fn direct_link_came_up(&mut self, link_id: LinkId) {
+        let Some(link) = self.links.get(&link_id) else {
+            return;
+        };
+        // A link that was confined to its hop does not show its destination.
+        let asks = link.is_initiator() && link.toward().is_none();
+        let destination = *link.destination_hash();
+        let Some(index) = link.attached_interface() else {
+            return;
+        };
+        let Some(Unowned::Held { left, .. }) = self.direct_links.unowned.get(&index).copied()
+        else {
+            return;
+        };
+        self.direct_links.unowned.remove(&index);
+        self.pass_direct_path_on(index, left, link_id);
+        if asks {
+            let tag = path_tag(&destination, self.transport.clock().now_ms());
+            if let Err(e) =
+                self.transport
+                    .request_path_unthrottled(destination.as_bytes(), Some(index), &tag)
+            {
+                crate::tracing::debug!(%e, "direct link: path request failed (best-effort)");
+            }
+        }
+    }
+
+    /// +ciris (leviculum#136): the held paths whose time is over are given up.
+    /// Not yet one with a link this end has answered: if the peer has it up,
+    /// what it says next brings it up here. If not, the link ends by its own
+    /// timeout, or the interface by its silence.
+    fn end_held_direct_paths(&mut self, now_ms: u64) {
+        let unowned = self.direct_links.unowned.iter();
+        let over: Vec<usize> = unowned
+            .filter(|(_, u)| matches!(u, Unowned::Held { until_ms, .. } if *until_ms <= now_ms))
+            .map(|(index, _)| *index)
+            .collect();
+        for index in over {
+            let answered = self.links_on(index).iter().any(|id| {
+                let link = self.links.get(id);
+                link.is_some_and(|l| matches!(l.phase(), LinkPhase::PendingIncoming { .. }))
+            });
+            match self.direct_links.unowned.get_mut(&index) {
+                Some(Unowned::Held { until_ms, .. }) if answered => {
+                    *until_ms = now_ms.saturating_add(HELD_PATH_MS);
                 }
-                _ => self
-                    .direct_links
+                _ => self.give_up_direct_path(index, true),
+            }
+        }
+    }
+
+    /// +ciris (leviculum#136): the direct path `index` ends here, and nothing
+    /// stays on it: no route, no link, no dial. `open`: its interface is still
+    /// up. The driver closes it, and until then the links that go are told, and
+    /// what comes for a new one is not taken ([`DirectLinks::is_closing`]).
+    fn give_up_direct_path(&mut self, index: usize, open: bool) {
+        #[cfg(test)]
+        if self.direct_links.legacy_close {
+            if open {
+                self.direct_links
                     .jobs
                     .push_back(DirectLinkJob::CloseInterface {
                         interface_index: index,
-                    }),
+                    });
+            }
+            return;
+        }
+        if open {
+            self.direct_links.unowned.insert(index, Unowned::Closing);
+            self.direct_links
+                .jobs
+                .push_back(DirectLinkJob::CloseInterface {
+                    interface_index: index,
+                });
+        }
+        for attachment in self.direct_links.attached.values_mut() {
+            if attachment.previous == Some(index) {
+                attachment.previous = None;
             }
         }
+        self.leave_direct_routes(index);
+        self.close_links_dialled_over(index, open);
+        self.dials_leave(index);
+    }
+
+    /// +ciris (leviculum#136): what was routed over the direct path `index`
+    /// goes through a relay again, where one is known.
+    pub(super) fn leave_direct_routes(&mut self, index: usize) {
+        #[cfg(test)]
+        if self.direct_links.legacy_close {
+            return;
+        }
+        for (dest, route) in self.transport.leave_routes_over(index) {
+            let destination_hash = DestinationHash::new(dest);
+            self.events.push(match route {
+                Some(route) => NodeEvent::PathFound {
+                    destination_hash,
+                    hops: route.hops,
+                    interface_index: route.interface_index,
+                },
+                None => NodeEvent::PathLost { destination_hash },
+            });
+        }
+    }
+
+    /// +ciris (leviculum#136): the unanswered dials that went over the direct
+    /// path `index` go another way, with the next tick
+    /// ([`Self::direct_link_dials_again`]). It costs them no try. Where no other
+    /// way is known they wait for one, and it is asked for.
+    fn dials_leave(&mut self, index: usize) {
+        let mut left = Vec::new();
+        for (link_id, retry) in self.link_retry_state.iter_mut() {
+            if retry.over == Some(DialledOver::Path(index)) {
+                retry.over = Some(DialledOver::GivenUp);
+                retry.remaining = retry.remaining.saturating_add(1);
+                left.push(*link_id);
+            }
+        }
+        let now_ms = self.transport.clock().now_ms();
+        for link_id in left {
+            let Some(link) = self.links.get(&link_id) else {
+                continue;
+            };
+            let destination = *link.destination_hash();
+            if self.transport.has_path(destination.as_bytes()) {
+                continue;
+            }
+            let tag = path_tag(&destination, now_ms);
+            if let Err(e) =
+                self.transport
+                    .request_path_unthrottled(destination.as_bytes(), None, &tag)
+            {
+                crate::tracing::debug!(%e, "direct link: path request failed (best-effort)");
+            }
+        }
+    }
+
+    /// +ciris (leviculum#136): whether the unanswered dial `link` is to go out
+    /// again now: its direct path is given up, and there is another way.
+    pub(super) fn direct_link_dials_again(&self, link: &crate::link::Link) -> bool {
+        let retry = self.link_retry_state.get(link.id());
+        retry.is_some_and(|r| r.over == Some(DialledOver::GivenUp) && r.remaining > 0)
+            && self.transport.has_path(link.destination_hash().as_bytes())
+    }
+
+    /// +ciris (leviculum#136): the request of `link_id` went where the path
+    /// table sends what is for `dest`.
+    pub(super) fn direct_link_dialled(
+        &mut self,
+        link_id: &LinkId,
+        dest: &[u8; TRUNCATED_HASHBYTES],
+    ) {
+        let over = self.transport.path(dest).map(|path| path.interface_index);
+        let over = over.filter(|index| self.direct_links.has_interface(*index));
+        if let Some(retry) = self.link_retry_state.get_mut(link_id) {
+            retry.over = over.map(DialledOver::Path);
+        }
+    }
+
+    /// +ciris (leviculum#136): a route to `dest` was learned over `index`. If
+    /// that is a direct path no link has, the route is not kept; returned is the
+    /// one there is then, by its hops and its interface.
+    pub(super) fn direct_link_route(
+        &mut self,
+        dest: &[u8; TRUNCATED_HASHBYTES],
+        hops: u8,
+        index: usize,
+    ) -> Option<(u8, usize)> {
+        if !self.direct_links.unowned.contains_key(&index) {
+            return Some((hops, index));
+        }
+        let route = self.transport.leave_route(dest, index)?;
+        Some((route.hops, route.interface_index))
     }
 
     /// The own links attached to interface `index`, lowest id first.
@@ -2716,6 +2993,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// before. With no fallback left the link has no route at all, so it is
     /// closed (as `Stale`) rather than pinned to a dead interface.
     pub(super) fn direct_link_interface_down(&mut self, index: usize) {
+        let known = self.direct_links.knows(index);
+        self.direct_links.unowned.remove(&index);
         // A link waiting on the peer's verdict (leviculum#89) loses the path
         // it would have moved to: its session ends, and the link stays.
         let committing = self
@@ -2731,7 +3010,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // as a commit wait that runs out does.
             let now_ms = self.transport.clock().now_ms();
             let reason = wire::REJECT_PUNCH_FAILED;
-            self.send_direct_link_signal(&link_id, &Signal::Reject { session, reason }, now_ms);
+            self.send_direct_link_at_once(&link_id, Signal::Reject { session, reason }, now_ms);
             self.end_direct_link_session(link_id, Some(Failure::InterfaceLost));
         }
         // A punched link still waiting to move never got its direct path.
@@ -2751,10 +3030,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 attachment.previous = None;
             }
         }
-        let Some(attachment) = self.direct_links.attached.remove(&index) else {
-            return;
-        };
-        self.release_direct_attachment(index, attachment, "direct interface lost", false);
+        match self.direct_links.attached.remove(&index) {
+            Some(attachment) => {
+                self.release_direct_attachment(index, attachment, "direct interface lost", false);
+            }
+            // +ciris (leviculum#136): no link had it, and none stays on it.
+            None if known => self.give_up_direct_path(index, false),
+            None => {}
+        }
     }
 
     /// Return a link from its direct interface to its fallback, or close it
@@ -2774,6 +3057,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         retire: bool,
     ) {
         if !self.links.contains_key(&attachment.link_id) {
+            self.give_up_direct_path(index, retire);
             return;
         }
         self.record_direct_link_outcome(
@@ -2807,13 +3091,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             Some(previous) => {
                 link.set_attached_interface(previous);
                 let nudge = link.build_keepalive_packet().ok();
-                if retire {
-                    self.direct_links
-                        .jobs
-                        .push_back(DirectLinkJob::CloseInterface {
-                            interface_index: index,
-                        });
-                }
                 // Tell the peer, whichever way this end found out: a peer
                 // still on its working direction otherwise stays there while
                 // this end waits on the relay (Codex review on #74). The
@@ -2828,20 +3105,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 self.send_direct_link_nudge(&attachment.link_id, attachment.session, now_ms);
                 // +ciris: the side that proposed tries for a path again.
                 self.schedule_direct_link_retry(attachment.link_id, now_ms);
-                self.close_links_dialled_over(index, retire);
+                self.give_up_direct_path(index, retire);
             }
             None => {
-                // The link goes, so its direct interface must too: the
-                // attachment is already gone, so `remove_link` cannot find it
-                // (Codex review on #74).
-                self.direct_links
-                    .jobs
-                    .push_back(DirectLinkJob::CloseInterface {
-                        interface_index: index,
-                    });
                 let is_initiator = link.is_initiator();
                 let destination = *link.destination_hash();
+                // +ciris (leviculum#136): the peer is told while the path is
+                // open. It would stay there until it noticed the silence.
+                let notice = link.build_close_packet(&mut self.rng).ok();
                 link.close();
+                if let Some(notice) = notice.filter(|_| retire) {
+                    self.route_link_packet(&attachment.link_id, &notice);
+                }
                 self.remove_link(&attachment.link_id);
                 self.emit_link_closed(
                     attachment.link_id,
@@ -2849,7 +3124,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     is_initiator,
                     destination,
                 );
-                self.close_links_dialled_over(index, retire);
+                // The link goes, so its direct interface must too: the
+                // attachment is already gone, so `remove_link` cannot find it
+                // (Codex review on #74).
+                self.give_up_direct_path(index, retire);
             }
         }
     }
@@ -2879,8 +3157,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 return true;
             }
         }
-        d.deferred.get(link_id).map(|h| h.index) == Some(iface)
-            || d.committing.get(link_id).map(|c| c.1) == Some(iface)
+        d.moves_to(link_id) == Some(iface)
     }
 
     /// The direct interfaces a DirectLink upgrade has attached a link to
@@ -3216,6 +3493,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let mut gone: Vec<usize> = self.direct_links.attached.keys().copied().collect();
         gone.extend(self.direct_links.deferred.values().map(|h| h.index));
         gone.extend(self.direct_links.committing.values().map(|d| d.1));
+        gone.extend(self.direct_links.unowned.keys().copied());
         for index in gone {
             let out = self.handle_interface_down(crate::transport::InterfaceId(index));
             self.events.extend(out.events);
@@ -3239,11 +3517,33 @@ impl DirectLinks {
     }
 
     /// +ciris (leviculum#79): whether interface `index` is a direct path: one a
-    /// link is on, or has been punched toward and is about to move to.
+    /// link is on, or has been punched toward and is about to move to, or that
+    /// is held for one (leviculum#136).
     pub(super) fn has_interface(&self, index: usize) -> bool {
+        self.knows(index) && !self.is_closing(index)
+    }
+
+    /// The direct interface `link_id` has been punched toward and has not moved
+    /// to yet.
+    fn moves_to(&self, link_id: &LinkId) -> Option<usize> {
+        let held = self.deferred.get(link_id).map(|held| held.index);
+        held.or_else(|| self.committing.get(link_id).map(|(_, to, _)| *to))
+    }
+
+    /// +ciris (leviculum#136): whether interface `index` is a direct path, or
+    /// was one until just now.
+    pub(super) fn knows(&self, index: usize) -> bool {
         self.attached.contains_key(&index)
+            || self.unowned.contains_key(&index)
             || self.deferred.values().any(|held| held.index == index)
             || self.committing.values().any(|(_, to, _)| *to == index)
+    }
+
+    /// +ciris (leviculum#136): whether the direct path `index` is given up and
+    /// packets still arrive over it. A link that came up there now would be on
+    /// a path that is gone in a moment.
+    pub(super) fn is_closing(&self, index: usize) -> bool {
+        matches!(self.unowned.get(&index), Some(Unowned::Closing))
     }
 }
 

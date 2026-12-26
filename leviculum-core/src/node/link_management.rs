@@ -41,6 +41,8 @@ pub(super) struct LinkRetryState {
     /// (Codeberg #327: a field log that showed one request and a death, with
     /// no way to tell that two more requests had gone out unlogged).
     pub attempt: u8,
+    /// +ciris (leviculum#136): the direct path the request depends on, if any.
+    pub over: Option<super::direct_link::DialledOver>,
 }
 
 /// The state of split request and response bodies (Codeberg #666), boxed
@@ -745,6 +747,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             LinkRetryState {
                 remaining: retries,
                 attempt: 1,
+                over: None,
             },
         );
 
@@ -761,7 +764,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .relay_routes_mut()
                 .pin(*dest_hash.as_bytes(), via.relay);
         }
-        let was_routed = self.send_link_request(route.as_ref(), dest_hash.as_bytes(), &packet);
+        let was_routed =
+            self.send_link_request(&link_id, route.as_ref(), dest_hash.as_bytes(), &packet);
 
         // Establishment packet-level instrumentation (initiator TX). Pairs with
         // LINK_REQUEST_RX / LINK_PROOF_TX / LINK_PROOF_RX so a hardware run can
@@ -1057,10 +1061,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // with that path, over UDP, and nothing says whether the notice
                 // got through. A peer that missed it kept the link for ten
                 // seconds and more. A copy goes over the relay the link came
-                // from; the peer takes it on either way, once.
-                if let Some(relay) = self.direct_link_fallback(link_id) {
-                    if let Err(e) = self.transport.send_on_interface(relay, &close_packet) {
-                        crate::tracing::debug!(%e, "close notice not sent over the relay");
+                // from, or (leviculum#136) over the path it was about to move
+                // to; the peer takes it on either way, once.
+                if let Some(other) = self.direct_link_other_way(link_id) {
+                    if let Err(e) = self.transport.send_on_interface(other, &close_packet) {
+                        crate::tracing::debug!(%e, "close notice not sent the other way");
                     }
                 }
             } else {
@@ -1503,6 +1508,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         }
 
+        // +ciris (leviculum#136): this end has given the direct path up, and a
+        // link on it would be gone in a moment.
+        if self.direct_links.is_closing(interface_index) {
+            crate::tracing::debug!(
+                iface = %self.transport.iface_name(interface_index),
+                "Link request ignored, its direct path is given up"
+            );
+            return;
+        }
+
         // Link IDs omit MTU signalling, unlike the full packet hash.
         let link_id = Link::calculate_link_id_from_packet(packet);
 
@@ -1698,6 +1713,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 return;
             }
             self.handle_resource_proof(link_id, proof_data, now_ms);
+            return;
+        }
+
+        // +ciris (leviculum#136): nor does a link come up on a direct path this
+        // end has given up. Its dial goes another way.
+        if self.direct_links.is_closing(interface_index) {
             return;
         }
 
@@ -1900,6 +1921,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 });
             }
         }
+        self.direct_link_came_up(link_id); // +ciris (leviculum#136)
     }
 
     /// Handle a data proof packet (PROVE_ALL response)
@@ -2319,6 +2341,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             is_initiator: false,
             destination_hash: *link.destination_hash(),
         });
+        self.direct_link_came_up(link_id); // +ciris (leviculum#136)
     }
 
     /// Keepalive packet, record activity and echo if requested
@@ -4669,6 +4692,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 };
                 now_ms.saturating_sub(started_at)
                     > link.establishment_timeout_ms_with(timeout_override)
+                    || self.direct_link_dials_again(link) // +ciris (leviculum#136)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -4706,6 +4730,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         let (next_hop, hops) =
                             self.link_request_hop(route.as_ref(), &dest_hash_bytes);
                         let hw_mtu = self.link_request_hw_mtu(&dest_hash_bytes, route.as_ref());
+                        // +ciris (leviculum#136): the other way may be longer.
+                        if self.direct_link_dials_again(&link) {
+                            link.set_hops(hops);
+                        }
                         link.regenerate_ephemeral_keys(&mut self.rng);
                         // Codeberg #129: fresh timeout jitter per retry so
                         // concurrent initiators keep de-syncing instead of
@@ -4766,8 +4794,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
                         // Route the retried request (+ciris: the way the
                         // first one went, if the host chose it).
-                        let was_routed =
-                            self.send_link_request(route.as_ref(), &dest_hash_bytes, &packet);
+                        let was_routed = self.send_link_request(
+                            &new_link_id,
+                            route.as_ref(),
+                            &dest_hash_bytes,
+                            &packet,
+                        );
 
                         // Same target as LINK_REQUEST_TX, because a hardware
                         // run enables `leviculum_core::link` and nothing
@@ -5397,6 +5429,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 update(
                     started_at.saturating_add(link.establishment_timeout_ms_with(timeout_override)),
                 );
+                // +ciris (leviculum#136)
+                if self.direct_link_dials_again(link) {
+                    update(now_ms);
+                }
             }
         }
 

@@ -15,6 +15,7 @@ use core::net::SocketAddr;
 
 use rand_core::OsRng;
 
+use super::direct_link::HELD_PATH_MS;
 use crate::destination::{Destination, DestinationType, Direction};
 use crate::direct_link::wire::{self, REJECT_POLICY};
 use crate::direct_link::{Failure, ProbeProtocol};
@@ -28,9 +29,12 @@ use crate::node::{
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::transport::{Action, InterfaceId, TickOutput};
 
-pub(super) type Node = NodeCore<OsRng, MockClock, crate::traits::NoStorage>;
+pub(super) type Node<S = crate::traits::NoStorage> = NodeCore<OsRng, MockClock, S>;
 
-pub(super) fn add_iface(node: &mut Node, name: &'static str) -> usize {
+pub(super) fn add_iface<S: crate::traits::Storage>(
+    node: &mut Node<S>,
+    name: &'static str,
+) -> usize {
     let idx = node
         .transport
         .register_interface(std::boxed::Box::new(MockInterface::new(name, 0)));
@@ -1065,6 +1069,10 @@ fn closing_the_link_retires_its_direct_interface() {
     let _ = pair.a.take_direct_link_jobs();
 
     let _ = pair.a.close_link(&pair.link);
+    // +ciris (leviculum#136): held for a link that may be coming up there.
+    assert_eq!(pair.a.take_direct_link_jobs(), []);
+    pair.a.transport.clock().advance(HELD_PATH_MS);
+    let _ = pair.a.handle_timeout();
     assert_eq!(
         pair.a.take_direct_link_jobs(),
         [DirectLinkJob::CloseInterface {
@@ -1923,6 +1931,22 @@ fn a_fallback_that_died_before_the_move_is_no_fallback() {
         .events
         .iter()
         .any(|e| matches!(e, NodeEvent::LinkClosed { .. })));
+}
+
+/// +ciris (leviculum#136): a link that waits for the peer's verdict is closed
+/// over the path it was punched toward as well. Where the notice over the relay
+/// is lost, a peer that has moved already still hears of it.
+#[test]
+fn a_link_closed_before_it_has_moved_is_closed_over_both_ways() {
+    let mut pair = Pair::new();
+    let (session, _) = to_punch(&mut pair);
+    let a_direct = add_direct_iface(&mut pair.a, "A_direct");
+    let _ = pair.a.direct_link_punched(&session, Some(a_direct));
+    assert_eq!(pair.a.direct_link_interface(&pair.link), None);
+    let notices = sent(&pair.a.close_link(&pair.link));
+    let over: Vec<_> = notices.iter().map(|(iface, _)| *iface).collect();
+    assert_eq!(over, [Some(pair.a_mesh), Some(a_direct)]);
+    assert_eq!(notices[0].1, notices[1].1);
 }
 
 #[test]
@@ -3457,6 +3481,29 @@ fn a_held_link_whose_peer_fell_back_never_moves() {
     assert_eq!(pair.b.direct_link_interface(&pair.link), None);
 }
 
+/// +ciris (leviculum#136): a transfer holds A's move back, the next link is up
+/// on the path already, and A closes the link that was punched. The next one has
+/// the path then, at both ends. A took the path away from under it: the punched
+/// link was not on the path yet, and nobody looked who was.
+#[test]
+fn a_held_link_that_is_closed_leaves_its_path_to_the_next() {
+    let mut pair = Pair::new();
+    let (paths, _) = held_for_good(&mut pair);
+    let on_the_path = NextHop::Interface(InterfaceId(paths.a_direct));
+    let (next, out) = pair
+        .a
+        .connect_toward(pair.dest, &pair.signing_key, on_the_path, None)
+        .unwrap();
+    paths.carry(&mut pair, sent(&out), Vec::new());
+    let out = pair.a.close_link(&pair.link);
+    paths.carry(&mut pair, sent(&out), Vec::new());
+    paths.run(&mut pair, HELD_PATH_MS + 1_000);
+    for (node, index) in [(&mut pair.a, paths.a_direct), (&mut pair.b, paths.b_direct)] {
+        assert_eq!(node.direct_link_interface(&next), Some(index));
+        assert!(!closes(&node.take_direct_link_jobs(), index));
+    }
+}
+
 /// A link waiting on a transfer is no link to start another upgrade on.
 #[test]
 fn a_held_move_keeps_the_link_busy() {
@@ -3593,7 +3640,11 @@ pub(super) fn add_direct_iface(node: &mut Node, name: &'static str) -> usize {
 
 /// [`add_direct_iface`] on a path the probe found carrying `mtu`; `None`
 /// when no probe step was acked, so the interface signals no MTU.
-pub(super) fn add_direct_iface_at(node: &mut Node, name: &'static str, mtu: Option<u32>) -> usize {
+pub(super) fn add_direct_iface_at<S: crate::traits::Storage>(
+    node: &mut Node<S>,
+    name: &'static str,
+    mtu: Option<u32>,
+) -> usize {
     let idx = add_iface(node, name);
     if let Some(mtu) = mtu {
         node.set_interface_hw_mtu(idx, mtu);
@@ -3997,7 +4048,8 @@ fn a_dial_over_a_direct_path_ends_with_the_path() {
 /// +ciris (leviculum#72): the link that was punched is closed while such a dial
 /// waits. The path does not pass to the dial, as it would to a link that is up:
 /// the dial takes a new id with its next request, and nothing would close the
-/// interface after it.
+/// interface after it. It is held for a while (leviculum#136), and the dial ends
+/// with it.
 #[test]
 fn a_waiting_dial_does_not_inherit_a_direct_path() {
     let mut pair = Pair::new();
@@ -4010,6 +4062,13 @@ fn a_waiting_dial_does_not_inherit_a_direct_path() {
         .unwrap();
     let _ = pair.a.close_link(&pair.link);
     assert_eq!(pair.a.direct_link_interface(&dial), None);
+    pair.a.transport.clock().advance(HELD_PATH_MS);
+    let out = pair.a.handle_timeout();
+    assert!(out.events.iter().any(|e| matches!(
+        e,
+        NodeEvent::LinkClosed { link_id, reason: LinkCloseReason::InterfaceRemoved, .. }
+            if *link_id == dial
+    )));
     assert!(pair
         .a
         .take_direct_link_jobs()
