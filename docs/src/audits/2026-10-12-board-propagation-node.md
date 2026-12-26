@@ -27,7 +27,7 @@ The budget frame every price below moves in, from the boot plan
 (`budget_total`, `leviculum-nrf/heap-budget/src/lib.rs:454`): heap
 96 KiB (`HEAP_SIZE`, `leviculum-nrf/heap-budget/src/lib.rs:49`), node
 box 31 704 B (`NODE_BOX_BYTES`,
-`leviculum-nrf/heap-budget/src/lib.rs:899`, 31 744 B and slack 16 B since 867 and again since 1380;
+`leviculum-nrf/heap-budget/src/lib.rs:906`, 31 744 B and slack 16 B since 867 and again since 1380, 31 760 B and slack 0 B since order 2002, 31 752 B and slack 8 B since order 2022;
 31 712 B and slack 48 B since #852, 31 736 B and slack 24 B since 860),
 role budget 21 120 B
 (`ROLE_BUDGET_BYTES`, `leviculum-nrf/heap-budget/src/lib.rs:344` =
@@ -58,7 +58,7 @@ board against the clock seed (`refresh_after_calendar_jump`,
 reference counterpart because the reference always has a calendar);
 the inbound `/offer` gate in the reference's order — sequential
 validation, concurrent syncs, per-peer throttle, static-only
-(`InboundGate::admit`, `leviculum-lxmf/src/peering.rs:1635`, against
+(`InboundGate::admit`, `leviculum-lxmf/src/peering.rs:1639`, against
 `reference/LXMF/LXMF/LXMRouter.py:2274-2295`); the 180 s
 invalid-stamp throttle (`PN_STAMP_THROTTLE_SECS`,
 `leviculum-lxmf/src/peering.rs:91`, applied at
@@ -133,7 +133,7 @@ more candidates pressing on the 16-slot table (D1).
 Test: an mvr driving `handle_announce` at hops 5-6 asserting
 `Added`, board config — one assertion beside lnpnd's
 `a_sync_from_a_client_or_from_beyond_the_depth_peers_nobody`
-(`lnpnd/src/engine.rs:3536`).
+(`lnpnd/src/engine.rs:3708`).
 **Fixed in d2a9dcfb**: the board builds its table from
 `board_peering_config` (`leviculum-nrf/pn-store`), whose
 `BOARD_AUTOPEER_MAXDEPTH` is 6 with lxmd's generated config as its
@@ -274,7 +274,7 @@ Price to adopt: 0 B — the link is still up when
 `on_inbound_resource` runs on the board's synchronous event path, so
 its hop count is a read, not a new field.
 Test: the lnpnd rule's test shape
-(`lnpnd/src/engine.rs:3685-3692`) replayed through the board engine.
+(`lnpnd/src/engine.rs:3857-3864`) replayed through the board engine.
 **Fixed in 00ac770b**: the board reads the link's hop count at the
 resource advertisement, while the link certainly exists, into one slot
 (`AdvertisedHops`, `leviculum-nrf/sync-batch`; one because D14 admits
@@ -408,7 +408,7 @@ flexibility 3 (`PROPAGATION_COST`,
 `reference/LXMF/LXMF/LXMRouter.py:54`), so it takes only value ≥ 13;
 the offering side drops lower-valued ids permanently —
 `build_offer` steps the cursor past them
-(`leviculum-lxmf/src/peering.rs:1772-1775`, the reference's own
+(`leviculum-lxmf/src/peering.rs:1776-1779`, the reference's own
 never-retry at `reference/LXMF/LXMF/LXMPeer.py:340`). When a
 demanding peer later joins, `set_compute_stamp_value(true)` (from
 `on_pn_announce` as audited; the calls are gone with the fix) prices
@@ -417,7 +417,7 @@ records keep tag 0 forever. The host closed both halves this week —
 it always computes (8f470aa7, leviculum#442 D6,
 `leviculum-lxmf/src/propagation_node.rs:490-497`) and re-prices an
 old store once at start (645e3580, `reprice_stored_values`,
-`lnpnd/src/validation.rs:114`, run at `lnpnd/src/main.rs:681-692`).
+`lnpnd/src/validation.rs:114`, run at `lnpnd/src/main.rs:679-690`).
 What a stock peer sees: a fresh board's whole early store never
 syncs out of it. The messages are served to their *recipients* on
 `/get` unharmed (the serve does not filter by value); what is lost
@@ -548,10 +548,10 @@ planned against the live link's MDU
 (`offer_budget_for_mdu`, `leviculum-lxmf/src/peering.rs:182`, ten
 ids on a LoRa link); the cursor replacing the reference's per-peer
 sets, with its documented offer-order deviation
-(`build_offer`, `leviculum-lxmf/src/peering.rs:1846`); offer
+(`build_offer`, `leviculum-lxmf/src/peering.rs:1850`); offer
 responses, unpeer-on-`NO_ACCESS`, throttle backoff and key re-mining
 all through the shared `offer_reply`
-(`leviculum-lxmf/src/peering.rs:1946`, against
+(`leviculum-lxmf/src/peering.rs:1950`, against
 `reference/LXMF/LXMF/LXMPeer.py:400-452`); and the inbound drain
 through the same accept path as uploads, one message per settle
 pass, batch outliving its link exactly as the reference's sender
@@ -621,7 +621,7 @@ without payload after `PROPAGATION_LINK_MAX_INACTIVITY_SECS` = 180 s
 `reference/LXMF/LXMF/LXMRouter.py:968-974`). The board has no such
 pass; its inbound links fall to the core's generic stale rule,
 keepalive 360 s × 2 + 5 s grace
-(`leviculum-core/src/constants.rs:272-278`).
+(`leviculum-core/src/constants.rs:278-284`).
 What a phone sees: nothing directly. What the *next* phone sees: the
 board holds exactly four links
 (`max_endpoint_links`, `leviculum-nrf/heap-budget/src/lib.rs:440`),
@@ -636,7 +636,7 @@ links reading `no_data_for_ms`, the lnpnd loop transplanted; a few
 hundred bytes of flash.
 Test: lnpnd's
 `an_idle_inbound_link_is_torn_down_after_the_reference_bound`
-(`lnpnd/src/engine.rs:4173`) through the board engine.
+(`lnpnd/src/engine.rs:4345`) through the board engine.
 **Fixed in 5c82832d**: one rule for both stacks, `link_idle_past_bound`
 (`leviculum-lxmf`), used by lnpnd's `close_idle_links` and by the
 board's sweep in `settle` (`tick_idle_links`, at most 15 s late on a
@@ -703,7 +703,7 @@ conformance cells already run, pointed at a board.
 
 **D18 — no client allow/ignore lists on the board.** lnpnd carries
 the reference's `auth_required`/`allowed` and `ignored` lists
-(`lnpnd/src/main.rs:718-733`); on the board every identified client
+(`lnpnd/src/main.rs:716-731`); on the board every identified client
 may `/get` its mailbox and anyone may upload.
 What an operator sees: a board mailbox cannot be restricted to a
 user set. Class: semantic. Price: 16 B flash per hash plus a lookup
@@ -856,7 +856,7 @@ of that at once does not answer the question.
    joined it; the authoritative derivation is the compile assert
    (`leviculum-nrf/heap-budget/src/lib.rs:376-383`, N ≤ 19) and the
    concept page says so
-   (`docs/src/concepts/propagation-node-on-a-board.md:965`). The
+   (`docs/src/concepts/propagation-node-on-a-board.md:967`). The
    cap 16 itself is right; the stated arithmetic beside it is the
    stale draft.
 

@@ -206,9 +206,57 @@ impl RefusalCause {
     }
 }
 
-/// The heap side of [`Transport`]'s loop refusals; see its field.
+/// The heap side of [`Transport`]'s three tables that are empty almost
+/// always, sharing one box (see its field `rare_tables`): `.0` the loop
+/// refusals, `.1` the re-offers still owed to new peers (LV-1006), `.2`
+/// the lost paths whose `PathLost` is still owed, the next one last
+/// (LV-1006, [`Transport::owe_path_lost`]).
 #[derive(Debug, Default)]
-struct LoopRefusals(Vec<LoopRefusal>);
+struct RareTables(
+    Vec<LoopRefusal>,
+    Vec<PendingReoffer>,
+    Vec<[u8; TRUNCATED_HASHBYTES]>,
+);
+
+impl RareTables {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty() && self.2.is_empty()
+    }
+}
+
+/// How many stored announces one entry call re-offers to new peers at most
+/// (LV-1006), so one call's event and action lists stay short: the board's
+/// per-call bound `CALL_TRANSIENT_BYTES` (`leviculum-heap-budget`) is
+/// asserted by `tests/board_call_transient.rs`.
+pub const REOFFER_CHUNK: usize = 4;
+
+/// How many `PathLost` reports one entry call emits at most for the paths
+/// a lost peer took with it (LV-1006); the rest are owed and go out on the
+/// following [`Transport::poll`]s (`Transport::owe_path_lost`). Eight
+/// keeps the call's event list at eight slots, where the 32 a full board
+/// table lost at once grew it to 32 slots plus the 16-slot list it grew
+/// from.
+pub const PATH_LOST_CHUNK: usize = 8;
+
+/// How many events one call's transport event list may hold before owed
+/// work waits for the next call (audit 2423): owed re-offers and owed
+/// `PathLost` reports share it, and what the call queued before them
+/// (relay rebroadcasts, expired paths, receipt timeouts) counts against it.
+/// Each debt is driven with the room left below eight, counted in re-offers
+/// or reports, and neither pays once the list holds eight. What the call
+/// queues later is not counted (in [`Transport::poll`], an announce that
+/// `process_held_announces` releases), so the whole list is not bounded.
+/// The rest goes on the next call, which [`Transport::next_deadline`] asks for at once.
+pub const OWED_CALL_EVENTS: usize = 8;
+
+/// One peer's re-offer still owed (LV-1006).
+#[derive(Debug)]
+struct PendingReoffer {
+    interface_index: usize,
+    peer: [u8; TRUNCATED_HASHBYTES],
+    /// Destinations still to offer, the next one last.
+    dests: Vec<[u8; TRUNCATED_HASHBYTES]>,
+}
 
 /// Size of one held-announce entry (the map value, without its raw announce),
 /// evaluated on the target the crate is built for. The boards' heap budget
@@ -1758,7 +1806,7 @@ pub struct AnnounceCacheExport {
     pub hash: [u8; TRUNCATED_HASHBYTES],
     /// Length in bytes of the cached raw announce.
     pub packet_length: usize,
-    /// Whether the entry is pinned against cache cleaning (`use_state < 0`).
+    /// Whether the entry is pinned against cache cleaning (the `-1` sentinel).
     pub retained: bool,
     /// Last recency touch (ms since clock epoch); `None` when never touched or
     /// while retained, matching `known_dest_last_used`.
@@ -2973,8 +3021,8 @@ const fn announce_tx_occasion(hops: u8, capped: bool) -> AnnounceTxOccasion {
 pub enum TransportEvent {
     /// A new announce was received and validated
     AnnounceReceived {
-        /// Parsed announce data
-        announce: ReceivedAnnounce,
+        /// Parsed announce data, boxed so it does not size every slot
+        announce: Box<ReceivedAnnounce>,
         /// Interface it arrived on
         interface_index: usize,
     },
@@ -3199,9 +3247,9 @@ pub enum TransportEvent {
         /// "whose drop is it" (858 §Q5).
         ///
         /// Cost: this field and `header_type` add 18 bytes to this variant, and none to the event: on
-        /// `thumbv7em-none-eabihf` `TransportEvent` and `NodeEvent` stay 216
-        /// bytes each (232 on x86_64), set by larger variants, measured
-        /// before and after with a `size_of` probe. The queue entry, which
+        /// `thumbv7em-none-eabihf` both enums keep the sizes pinned as
+        /// `TRANSPORT_EVENT_BYTES` and `NODE_EVENT_BYTES` in
+        /// `leviculum-nrf/heap-budget/src/lib.rs`, set by larger variants. The queue entry, which
         /// on a shared medium carries more of these than of anything else,
         /// did not grow.
         transport_id: Option<[u8; TRUNCATED_HASHBYTES]>,
@@ -3316,6 +3364,21 @@ pub struct Transport<C: Clock, S: Storage> {
 
     /// Timestamp of last path table snapshot log (for diagnostic tracing)
     last_path_snapshot_ms: u64,
+    /// The drop-counter signature (`packets_dropped` plus the three
+    /// outside-`total` counters) the last emitted `PKT_DROP_SUMMARY`
+    /// carried. The summary fires on the 10 s cadence only while something
+    /// moved: an idle node wrote a 700-byte all-zero line every 10 s,
+    /// about 6 MB a day of zeros (order 2002). `u32::MAX` until the first
+    /// cadence, so a fresh node states its baseline once (the sentinel can
+    /// collide with a real signature only after 2^32 counted packets, and
+    /// then costs one repeated line, not a lost one).
+    ///
+    /// u32, the u64 sum truncated: the counters only grow, so two
+    /// cadences' sums differ unless more than 2^32 events landed between
+    /// them — over 400 million a second — and a `u64` (16 bytes as the
+    /// niche-less `Option<u64>` this began as) is heap the boards' census
+    /// (`leviculum-nrf/heap-budget`) can put toward a link instead.
+    last_drop_summary_signature: u32,
     last_path_entries_dump_ms: u64,
 
     /// Learned emission timebase for platforms without a wall clock
@@ -3365,7 +3428,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// [`Self::set_interface_name`] — every registration path names the
     /// interface before it reports it up. Boxed and allocated with the
     /// first teardown, dropped when the last tombstone clears, for the
-    /// reason [`Self::loop_refusals`] is: the boards never tear an
+    /// reason [`Self::rare_tables`] is: the boards never tear an
     /// interface down, and a set inline would cost every node box 24 B
     /// for a table that is empty there always. The box is exactly that
     /// 24-B-to-8-B trade, not an extra indirection worth removing.
@@ -3427,8 +3490,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// re-origination is bounded to ONE request per destination per
     /// PATH_REQUEST_MIN_INTERVAL_MS and must never reach interfaces
     /// without live peers, which the all-interfaces retry broadcast
-    /// would violate. Pruned against the discovery table on each retry
-    /// cycle and removed with the entry when the response fires.
+    /// would violate. Pruned against the discovery table on every tick, due
+    /// or not, and removed with the entry when the response fires.
     peer_link_reoriginations: BTreeSet<[u8; TRUNCATED_HASHBYTES]>,
 
     /// The peer link a pending discovery's request arrived on, beside
@@ -3437,9 +3500,9 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Kept here rather than in the `Storage` entry because it is a
     /// property of the live discovery, not of anything persisted: the
     /// retry broadcast has to exclude the same LINK the first pass
-    /// excluded, or the six retries at 5 s repeat the first pass's
-    /// mistake. Bounded by the discovery table, pruned against it on
-    /// every retry cycle and removed with the entry when the response
+    /// excluded, or its up to five retries (each 5 s after the window's last
+    /// send, LV-1200) repeat that mistake. Bounded by the discovery table,
+    /// pruned on every tick and removed with the entry when the response
     /// fires — exactly like `peer_link_reoriginations`. Absent for every
     /// request that arrived without a named link, which is every
     /// broadcast medium.
@@ -3477,12 +3540,19 @@ pub struct Transport<C: Clock, S: Storage> {
     /// identities at the two layers).
     ingress_peer: Option<[u8; TRUNCATED_HASHBYTES]>,
 
-    /// Routes a returning relay proved circular, refused until their
-    /// destination emits anew (leviculum#852, [`LoopRefusal`]). At most
-    /// [`MAX_LOOP_REFUSALS`] entries. Boxed and allocated with the first
-    /// proven loop: a `Vec` inline would cost every board 12 B of the node
-    /// box (`NODE_BOX_BYTES`) for a table that is empty almost always.
-    loop_refusals: Option<Box<LoopRefusals>>,
+    /// Three lists in one box ([`RareTables`]): the routes a returning
+    /// relay proved circular, refused until their destination emits anew
+    /// (leviculum#852, [`LoopRefusal`]), at most [`MAX_LOOP_REFUSALS`]
+    /// entries; the re-offers still owed to new peers (LV-1006,
+    /// [`Self::reoffer_stored_announces_to_peer`]), oldest first, one per
+    /// (interface, peer); and the lost paths whose `PathLost` report is
+    /// still owed (LV-1006, [`Self::owe_path_lost`]). Boxed, allocated with
+    /// the first entry of any of the three and freed only when all three
+    /// are empty: a `Vec` inline would cost every board 12 B of the node
+    /// box (`NODE_BOX_BYTES`) for a list that is empty almost always, and
+    /// the three share one box because each further pointer cost the board
+    /// 8 B of it.
+    rare_tables: Option<Box<RareTables>>,
 
     /// Per-interface Reticulum propagation mode (Python `Interface.mode`).
     /// Keyed by interface index. Only non-`Full` interfaces are stored; a
@@ -3543,7 +3613,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// The state of the loss-aware path choice (Codeberg #230): which
     /// interfaces declared it and the evidence it prices with. `None` while
     /// no interface prices loss, which is every board today. Boxed and
-    /// allocated on first use, for the reason [`Self::loop_refusals`] is:
+    /// allocated on first use, for the reason [`Self::rare_tables`] is:
     /// the board's node box had 8 B of slack, and the evidence map inline
     /// cost every board 12 B of it for a table that is empty there. The box
     /// is that 12-B-to-4-B trade, which is what made room for the
@@ -3622,8 +3692,9 @@ pub struct Transport<C: Clock, S: Storage> {
     /// `Transport.pending_local_path_requests`, Transport.py:2926-2936).
     /// Keyed by destination hash; value = (requesting interface, expiry ms).
     /// Consumed in `handle_announce` when the client's PATH_RESPONSE
-    /// arrives (Transport.py:1910-1930). Removal paths: consumption,
-    /// requesting-interface departure (handle_interface_down, mirroring
+    /// arrives (Transport.py:1910-1930). Removal paths: consumption, the
+    /// cached targeted answer to that interface going out (LV-1251, rule in
+    /// the #171 comment), requesting-interface departure (handle_interface_down, mirroring
     /// Transport.py:645-655), and the `PENDING_LOCAL_PR_EXPIRY_MS` time
     /// bound in `poll` (deliberate bounded-map deviation, see the constant).
     pending_local_path_requests: BTreeMap<[u8; TRUNCATED_HASHBYTES], (usize, u64)>,
@@ -3722,10 +3793,16 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Pending I/O actions for the driver (sans-I/O buffer)
     pending_actions: Vec<Action>,
 
-    /// Timestamp of the last discovery path request retry cycle.
-    /// Used to throttle retries to one cycle per DISCOVERY_RETRY_INTERVAL_MS.
-    /// Reset to 0 on construction; not a persistent field.
-    last_discovery_retry_ms: u64,
+    /// The last send of each discovery window that has sent a retry, keyed
+    /// by destination, with the window's expiry beside it (LV-1200): a
+    /// window retries one `DISCOVERY_RETRY_INTERVAL_MS` after its last
+    /// send, and the opening counts as the first send, so a window that
+    /// has not retried yet has no record. A record whose expiry is not the
+    /// store's is from an earlier window of the same destination and is
+    /// ignored. A withheld retry and a peer-link re-origination's tick count
+    /// as a send. Pruned with the windows in `retry_pending_discoveries`;
+    /// not a persistent field.
+    discovery_last_sent: BTreeMap<[u8; TRUNCATED_HASHBYTES], (u64, u64)>,
 
     /// Interfaces for test use only (not used in production sans-I/O path)
     #[cfg(test)]
@@ -3755,6 +3832,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             events: Vec::new(),
             stats: TransportStats::default(),
             last_path_snapshot_ms: 0,
+            last_drop_summary_signature: u32::MAX,
             last_path_entries_dump_ms: 0,
             emission_floor: None,
             time_source: TimeSource::BuildFloor,
@@ -3774,7 +3852,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             discovery_request_peers: BTreeMap::new(),
             discovery_extra_requesters: BTreeSet::new(),
             ingress_peer: None,
-            loop_refusals: None,
+            rare_tables: None,
             interface_modes: IfaceMap::new(),
             interface_transit: IfaceMap::new(),
             interface_kinds: IfaceMap::new(),
@@ -3809,7 +3887,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             tunnel_interface_hashes: IfaceMap::new(),
             own_tunnel_ids: IfaceMap::new(),
             pending_actions: Vec::new(),
-            last_discovery_retry_ms: 0,
+            discovery_last_sent: BTreeMap::new(),
             #[cfg(test)]
             interfaces: Vec::new(),
         }
@@ -4174,9 +4252,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// the path existed and was removed.
     pub fn expire_path(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
         if self.storage.remove_path(dest_hash).is_some() {
-            self.events.push(TransportEvent::PathLost {
-                destination_hash: *dest_hash,
-            });
+            // The one report of this loss, an owed one goes with it
+            // (LV-1006, `report_path_lost`).
+            self.report_path_lost(*dest_hash);
             true
         } else {
             false
@@ -5437,6 +5515,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.check_announce_rebroadcasts(now);
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
+        self.drive_owed_work();
         self.clean_link_table(now);
         self.clean_path_states();
         self.expire_pending_local_path_requests(now);
@@ -5512,53 +5591,70 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // high-volume overheard path is visible here as a count, while
             // genuine error reasons also emit per-packet PKT_DROP. A non-zero
             // error count (or growing total) is the loss signal.
-            crate::tracing::debug!(
-                event = "PKT_DROP_SUMMARY",
-                overheard_transport_id = self.stats.drops_overheard_transport_id,
-                invalid_announce = self.stats.drops_invalid_announce,
-                plain_group_multihop = self.stats.drops_plain_group_multihop,
-                no_path = self.stats.drops_no_path,
-                ifac = self.stats.drops_ifac,
-                duplicate = self.stats.drops_duplicate,
-                announce_over_max_hops = self.stats.drops_announce_over_max_hops,
-                announce_replay = self.stats.drops_announce_replay,
-                announce_rate_limited = self.stats.drops_announce_rate_limited,
-                ingress_burst_announce = self.stats.drops_ingress_burst_announce,
-                lrproof_invalid = self.stats.drops_lrproof_invalid,
-                lrproof_no_link = self.stats.drops_lrproof_no_link,
-                link_data_no_link = self.stats.drops_link_data_no_link,
-                link_repeat_echo = self.stats.drops_link_repeat_echo,
-                forward_max_hops = self.stats.drops_forward_max_hops,
-                blackholed_announce = self.stats.drops_blackholed_announce,
-                single_decrypt_fail = self.stats.drops_single_decrypt_fail,
-                group_decrypt_fail = self.stats.drops_group_decrypt_fail,
-                unknown_context = self.stats.drops_unknown_context,
-                no_such_interface = self.stats.drops_no_such_interface,
-                next_hop_is_requestor = self.stats.drops_next_hop_is_requestor,
-                link_iface_mismatch = self.stats.drops_link_iface_mismatch,
-                link_not_active = self.stats.drops_link_not_active,
-                link_decrypt_fail = self.stats.drops_link_decrypt_fail,
-                rtt_invalid = self.stats.drops_rtt_invalid,
-                request_no_handler = self.stats.drops_request_no_handler,
-                channel_decrypt_fail = self.stats.drops_channel_decrypt_fail,
-                resource_full = self.stats.drops_resource_full,
-                resource_compressed = self.stats.drops_resource_compressed,
-                datagram_shed = self.stats.drops_datagram_shed,
-                total = self.stats.packets_dropped,
-                // Outside `total` on purpose: a redirect is a delivery, not
-                // a drop (#374); it rides this line because the operators
-                // grepping the anomaly grep here.
-                lr_local_client_redirect = self.stats.lr_local_client_redirect,
-                // Outside `total` for the same reason (#433): a request
-                // batched onto a pending discovery is airtime saved, not a
-                // packet lost. It rides this line because the operator
-                // watching a path-request storm greps here.
-                path_request_pending_suppressed = self.stats.path_request_pending_suppressed,
-                // Outside `total` likewise (#433): a withheld retry of a
-                // Full-mode discovery window is airtime saved, not a packet
-                // lost, and it rides this line for the same operator.
-                path_request_retry_withheld = self.stats.path_request_retry_withheld,
-            );
+            //
+            // Only while something moved (order 2002): every per-reason
+            // counter sums into `packets_dropped`, and the three
+            // outside-`total` counters join the signature on their own, so
+            // an unchanged signature is an unchanged line. The first cadence
+            // states the baseline, zeros included; `PATH_TABLE` above keeps
+            // the 10 s liveness either way.
+            let drop_signature = self
+                .stats
+                .packets_dropped
+                .wrapping_add(u64::from(self.stats.lr_local_client_redirect))
+                .wrapping_add(self.stats.path_request_pending_suppressed)
+                .wrapping_add(u64::from(self.stats.path_request_retry_withheld));
+            let drop_signature = drop_signature as u32;
+            if self.last_drop_summary_signature != drop_signature {
+                self.last_drop_summary_signature = drop_signature;
+                crate::tracing::debug!(
+                    event = "PKT_DROP_SUMMARY",
+                    overheard_transport_id = self.stats.drops_overheard_transport_id,
+                    invalid_announce = self.stats.drops_invalid_announce,
+                    plain_group_multihop = self.stats.drops_plain_group_multihop,
+                    no_path = self.stats.drops_no_path,
+                    ifac = self.stats.drops_ifac,
+                    duplicate = self.stats.drops_duplicate,
+                    announce_over_max_hops = self.stats.drops_announce_over_max_hops,
+                    announce_replay = self.stats.drops_announce_replay,
+                    announce_rate_limited = self.stats.drops_announce_rate_limited,
+                    ingress_burst_announce = self.stats.drops_ingress_burst_announce,
+                    lrproof_invalid = self.stats.drops_lrproof_invalid,
+                    lrproof_no_link = self.stats.drops_lrproof_no_link,
+                    link_data_no_link = self.stats.drops_link_data_no_link,
+                    link_repeat_echo = self.stats.drops_link_repeat_echo,
+                    forward_max_hops = self.stats.drops_forward_max_hops,
+                    blackholed_announce = self.stats.drops_blackholed_announce,
+                    single_decrypt_fail = self.stats.drops_single_decrypt_fail,
+                    group_decrypt_fail = self.stats.drops_group_decrypt_fail,
+                    unknown_context = self.stats.drops_unknown_context,
+                    no_such_interface = self.stats.drops_no_such_interface,
+                    next_hop_is_requestor = self.stats.drops_next_hop_is_requestor,
+                    link_iface_mismatch = self.stats.drops_link_iface_mismatch,
+                    link_not_active = self.stats.drops_link_not_active,
+                    link_decrypt_fail = self.stats.drops_link_decrypt_fail,
+                    rtt_invalid = self.stats.drops_rtt_invalid,
+                    request_no_handler = self.stats.drops_request_no_handler,
+                    channel_decrypt_fail = self.stats.drops_channel_decrypt_fail,
+                    resource_full = self.stats.drops_resource_full,
+                    resource_compressed = self.stats.drops_resource_compressed,
+                    datagram_shed = self.stats.drops_datagram_shed,
+                    total = self.stats.packets_dropped,
+                    // Outside `total` on purpose: a redirect is a delivery, not
+                    // a drop (#374); it rides this line because the operators
+                    // grepping the anomaly grep here.
+                    lr_local_client_redirect = self.stats.lr_local_client_redirect,
+                    // Outside `total` for the same reason (#433): a request
+                    // batched onto a pending discovery is airtime saved, not a
+                    // packet lost. It rides this line because the operator
+                    // watching a path-request storm greps here.
+                    path_request_pending_suppressed = self.stats.path_request_pending_suppressed,
+                    // Outside `total` likewise (#433): a withheld retry of a
+                    // Full-mode discovery window is airtime saved, not a packet
+                    // lost, and it rides this line for the same operator.
+                    path_request_retry_withheld = self.stats.path_request_retry_withheld,
+                );
+            }
         }
     }
 
@@ -5568,6 +5664,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Returns an iterator over all events that occurred since the last drain.
     pub fn drain_events(&mut self) -> alloc::vec::Drain<'_, TransportEvent> {
         self.events.drain(..)
+    }
+
+    /// Take the pending events with their list (LV-1006): unlike
+    /// [`Self::drain_events`], the capacity leaves with them, so a burst
+    /// does not stay pinned in the transport after the caller dropped it.
+    pub fn take_events(&mut self) -> Vec<TransportEvent> {
+        core::mem::take(&mut self.events)
     }
 
     // Actions (Sans-I/O)
@@ -5636,10 +5739,20 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         if let Some(deadline) = self.fresh_announce_deadline() {
             update(deadline);
         }
+        // A re-offer still owed to a new peer goes on at the next call
+        // (LV-1006): its chunks are spread over calls, not over time.
+        // So does a `PathLost` still owed for a lost peer's path (LV-1006).
+        if self
+            .rare_tables
+            .as_ref()
+            .is_some_and(|r| !r.1.is_empty() || !r.2.is_empty())
+        {
+            update(now);
+        }
 
         // Discovery path request retry deadline
-        if !self.storage.discovery_path_request_dest_hashes().is_empty() {
-            update(self.last_discovery_retry_ms + DISCOVERY_RETRY_INTERVAL_MS);
+        if let Some(deadline) = self.next_discovery_retry_deadline() {
+            update(deadline);
         }
 
         // Packet cache rotation and reverse table cleanup are background.        // use a fixed interval rather than scanning every entry
@@ -5856,8 +5969,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + hc::btree_set_bytes(&self.peer_link_reoriginations)
             + hc::btree_map_bytes(&self.discovery_request_peers)
             + hc::btree_set_bytes(&self.discovery_extra_requesters)
-            + self.loop_refusals.as_ref().map_or(0, |r| {
-                core::mem::size_of::<LoopRefusals>() + hc::vec_bytes(&r.0)
+            + hc::btree_map_bytes(&self.discovery_last_sent)
+            + self.rare_tables.as_ref().map_or(0, |r| {
+                core::mem::size_of::<RareTables>()
+                    + hc::vec_bytes(&r.0)
+                    + hc::vec_bytes(&r.1)
+                    + r.1.iter().map(|p| hc::vec_bytes(&p.dests)).sum::<usize>()
+                    + hc::vec_bytes(&r.2)
             })
             + self.interface_modes.heap_bytes()
             + self.interface_kinds.heap_bytes()
@@ -6526,7 +6644,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.storage.remove_path(&dest_hash);
         if let Some(random_blob) = newest_blob {
             let now = self.clock.now_ms();
-            let refusals = &mut self.loop_refusals.get_or_insert_with(Box::default).0;
+            let refusals = &mut self.rare_tables.get_or_insert_with(Box::default).0;
             refusals.retain(|r| r.dest_hash != dest_hash && r.expires_ms > now);
             if refusals.len() >= MAX_LOOP_REFUSALS {
                 refusals.remove(0);
@@ -6561,7 +6679,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         transport_id: Option<&[u8; TRUNCATED_HASHBYTES]>,
         random_blob: &[u8; crate::constants::RANDOM_HASHBYTES],
     ) -> Option<RefusalCause> {
-        let refusals = self.loop_refusals.as_mut()?;
+        let refusals = self.rare_tables.as_mut()?;
         let now = self.clock.now_ms();
         refusals.0.retain(|r| {
             r.expires_ms > now && (&r.dest_hash != dest_hash || &r.random_blob == random_blob)
@@ -6575,8 +6693,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     && transport_id == Some(&r.next_hop)
             })
             .map(|r| r.cause);
-        if refusals.0.is_empty() {
-            self.loop_refusals = None;
+        if refusals.is_empty() {
+            self.rare_tables = None;
         }
         refused
     }
@@ -6607,7 +6725,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let path_hops = path.hops;
         let iface = path.interface_index;
         let now = self.clock.now_ms();
-        let refusals = &mut self.loop_refusals.get_or_insert_with(Box::default).0;
+        let refusals = &mut self.rare_tables.get_or_insert_with(Box::default).0;
         refusals.retain(|r| {
             r.expires_ms > now && !(&r.dest_hash == dest_hash && r.next_hop == next_hop)
         });
@@ -6675,7 +6793,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// recall source is the cached announce for the destination
     /// (`get_announce_cache`, keyed by destination hash, holding the raw announce
     /// whose payload starts with the 64-byte public key), the same source the
-    /// link-request path uses at transport.rs:4708. A destination with no cached
+    /// link-request path uses at transport.rs:4720. A destination with no cached
     /// announce cannot be associated with an identity, so it is left untouched,
     /// exactly as Python keeps a path whose `Identity.recall` returns `None`.
     ///
@@ -7467,6 +7585,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             return Ok(());
         }
 
+        // Validated, not held, not ours: the key and the ratchet are kept
+        // whatever the arms below do to the path (`validated_announce.rs`).
+        self.keep_validated_key_and_ratchet(&announce, dest_hash, now);
+
         crate::tracing::debug!(
             "received announce dest=<{}> iface={} hops={} path_response={}",
             HexShort(&dest_hash),
@@ -7482,8 +7604,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             path_response = is_path_response,
         );
 
-        // Gate on the already-incremented hops (transport.rs:1840 ran in the
-        // inbound path before handle_announce, and local-client/shared-instance
+        // Gate on the already-incremented hops (`Transport::incoming_hop_count`
+        // ran in the inbound path before handle_announce, and local-client/shared-instance
         // accounting has already been applied there). Announces whose hop count
         // exceeds max_hops are neither stored in the path table nor scheduled
         // for rebroadcast: dropping here, before the announce-table insertion,
@@ -7968,15 +8090,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             self.storage.set_local_client_known_dest(dest_hash, now);
         }
 
-        // Refresh known ratchet unconditionally for valid announces.
-        // Same reasoning as local_client timestamp: even when the path table isn't
-        // updated, a ratchet that keeps arriving in valid announces should refresh
-        // its expiry timer (Python Identity._remember_ratchet).
-        if let Some(ratchet_pub) = announce.ratchet() {
-            self.storage
-                .remember_known_ratchet(dest_hash, *ratchet_pub, now);
-        }
-
         // If rate-limited and the path table wouldn't improve, drop early.
         // But if the path WOULD improve (e.g. fewer hops via shorter route),
         // allow the update, only suppress the rebroadcast.
@@ -8222,9 +8335,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             // Immediate one-shot forward of the client's
                             // fresh PATH_RESPONSE (Transport.py:1917,
                             // `retransmit_timeout = now`). Displaces the
-                            // cached-answer entry case 2b scheduled for the
-                            // same destination, so the requester gets the
-                            // fresh data instead of the cache.
+                            // cached entry case 2b scheduled. When it may is
+                            // stated once, in the #171 comment in
+                            // `handle_path_request`.
                             Some(now)
                         } else if should_rebroadcast && from_local {
                             // "If the announce is from a local client, it is
@@ -8354,7 +8467,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             });
 
             self.events.push(TransportEvent::AnnounceReceived {
-                announce,
+                announce: Box::new(announce),
                 interface_index,
             });
         } else {
@@ -10348,16 +10461,25 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         on_interface: Option<usize>,
         tag: &[u8; TRUNCATED_HASHBYTES],
     ) -> Result<(), TransportError> {
-        let now = self.clock.now_ms();
         self.distrust_offline_path(dest_hash);
 
         // Rate limiting
-        if let Some(last_request) = self.storage.get_path_request_time(dest_hash) {
-            if now.saturating_sub(last_request) < PATH_REQUEST_MIN_INTERVAL_MS {
-                return Ok(());
-            }
+        if !self.path_request_due(dest_hash) {
+            return Ok(());
         }
         self.send_path_request(dest_hash, on_interface, None, tag)
+    }
+
+    /// Whether [`Self::request_path`] would transmit now, or hold the
+    /// request under the per-destination minimum interval
+    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]).
+    fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
+        match self.storage.get_path_request_time(dest_hash) {
+            Some(last_request) => {
+                self.clock.now_ms().saturating_sub(last_request) >= PATH_REQUEST_MIN_INTERVAL_MS
+            }
+            None => true,
+        }
     }
 
     /// [`request_path`](Self::request_path) without the per-destination
@@ -11426,7 +11548,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Reticulum.py:1607-1625). The answer stands for
     /// [`SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS`]; expired answers are
     /// dropped here, so the map holds only destinations sent to within the
-    /// last minute.
+    /// last minute. The answer is stored bounded by
+    /// [`crate::constants::clamp_first_hop_timeout_ms`].
     pub fn record_shared_instance_first_hop_timeout(
         &mut self,
         dest_hash: [u8; TRUNCATED_HASHBYTES],
@@ -11438,7 +11561,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.shared_instance_first_hop_answers.insert(
             dest_hash,
             (
-                first_hop_timeout_ms,
+                // The answer is untrusted: the one rule bounds it, as for a link.
+                crate::constants::clamp_first_hop_timeout_ms(first_hop_timeout_ms),
                 now.saturating_add(SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS),
             ),
         );
@@ -11481,7 +11605,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // Python Packet.py:433-434: get_first_hop_timeout(dest), asked of
         // the shared instance, + TIMEOUT_PER_HOP * hops_to(dest).
         if let Some(first_hop_ms) = self.shared_instance_first_hop_answer(dest_hash) {
-            return first_hop_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (hops as u64);
+            return first_hop_ms
+                .saturating_add(ESTABLISHMENT_TIMEOUT_PER_HOP_MS.saturating_mul(hops as u64));
         }
 
         // first_hop_timeout: MTU * 8 * 1000 / bitrate + per_hop_timeout
@@ -13148,13 +13273,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // skips the grace entirely when the next hop toward the
                 // destination is on a local-client interface
                 // (Transport.py:2978-2981). We keep the full grace there,
-                // because that is exactly the case where the destination's own
-                // host is about to answer for itself: #171 forwards the request
-                // to that client and its fresh PATH_RESPONSE displaces this
-                // cached entry inside the window, so the requester learns the
-                // current emission timestamp instead of the cached one. Pinned
-                // with the full argument in
-                // `node/mvr_pending_local_path_requests.rs`
+                // because that is the case where the destination's own host
+                // may answer for itself: #171 forwards the request to that
+                // client. When that client's answer replaces this cached one
+                // is stated once, in the #171 comment below in this function.
+                // Pinned in `node/mvr_pending_local_path_requests.rs`
                 // (`client_hosted_destination_keeps_the_response_grace`).
                 let grace = if mode == InterfaceMode::Roaming {
                     PATH_REQUEST_GRACE_MS + crate::constants::PATH_REQUEST_RG_MS
@@ -13163,9 +13286,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 };
                 // Emit the STORED path-table count, matching Python
                 // Transport.py:2956 (`packet.hops = path_table[dst][IDX_PT_HOPS]`).
-                // The cached raw's hop byte is the PRE-increment wire value
-                // (`stored - 1`): the receipt increment (`transport.rs:3023`) only
-                // touches the in-memory packet, never the raw buffer stashed by
+                // The cached raw's hop byte is the PRE-increment wire value (`stored - 1`): the
+                // receipt increment (`leviculum-core/src/transport.rs#Transport::incoming_hop_count`)
+                // only touches the in-memory packet, never the raw buffer stashed by
                 // `set_announce_cache`. Using it here would put `stored - 1` on the
                 // wire and every peer that learns via this response would be one hop
                 // short, compounding on each re-learn (#38, D3). We reach this arm
@@ -13239,16 +13362,29 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // answered, so the pending entry recorded at :2926-2932
                 // never fires there and the requester keeps stale data for
                 // the path lifetime. The forward is byte-identical to the
-                // reference's non-transport local-client forward; the
-                // client's fresh PATH_RESPONSE then displaces the cached
-                // entry above inside the grace window (see
-                // `handle_announce`), and the cached entry remains the
-                // fallback when the client stays silent. Wire and semantic
-                // compatibility preserved; measurably better than
-                // cache-only, whose stale emission timestamp can lose the
-                // newer-emission comparison at the requester and fail a
-                // request that looks answered (deviation rule,
-                // docs/src/concepts/python-rns-compatibility.md).
+                // reference's non-transport local-client forward.
+                //
+                // When the client's fresh answer wins. The one authoritative statement;
+                // the #172 note above, the `pending_local_path_requests` field doc, the
+                // `retransmit_at_ms` note in `handle_announce_inner`, the LV-1251 note at
+                // the targeted send in `check_announce_rebroadcasts` and the test comments
+                // in `node/mvr_pending_local_path_requests.rs` point here.
+                // - The client's fresh PATH_RESPONSE replaces the cached
+                //   answer only while no cached answer toward this requesting
+                //   interface has been SENT. Sending it consumes the pending
+                //   entry (LV-1251), and a client answer after that is
+                //   dropped.
+                // - A cached answer suppressed by duty hold or dropped at max
+                //   hops is not sent: the pending entry stays, and a later
+                //   client answer is still forwarded.
+                // - A Python-RNS client answers at once (Transport.py:2940),
+                //   inside the grace. A leviculum client answers after
+                //   PATH_REQUEST_GRACE_MS (node/mod.rs, Block A), so its
+                //   answer is lost only on a requesting interface with the
+                //   base grace. On a roaming-mode interface (grace =
+                //   PATH_REQUEST_GRACE_MS + PATH_REQUEST_RG_MS) it lands
+                //   inside the grace and replaces the cached answer.
+                // LV-1319 is the open decision for the base-grace case.
                 let hosting_client = self
                     .storage
                     .get_path(&requested_hash)
@@ -13729,9 +13865,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     fn expire_paths(&mut self, now: u64) {
         let expired = self.storage.expire_paths(now);
         for hash in expired {
-            self.events.push(TransportEvent::PathLost {
-                destination_hash: hash,
-            });
+            // The one report of this loss, an owed one goes with it
+            // (LV-1006, `report_path_lost`).
+            self.report_path_lost(hash);
         }
     }
 
@@ -14009,6 +14145,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             // skip is our own next hop's for this destination
                             // (leviculum#854, split horizon).
                             self.push_announce(target_iface, &dest_hash, buf[..len].to_vec());
+                            // LV-1251: the cached answer toward the requesting
+                            // interface went out, so the pending entry for
+                            // this requester is consumed here. When the
+                            // client's answer wins instead is the #171
+                            // comment in `handle_path_request`.
+                            if self
+                                .pending_local_path_requests
+                                .get(&dest_hash)
+                                .is_some_and(|(iface, _)| *iface == target_iface)
+                            {
+                                self.pending_local_path_requests.remove(&dest_hash);
+                            }
                             // Python records sent_announce() at transmit time for
                             // every announce, including targeted path responses
                             // (Transport.py:1323), so they count toward
@@ -14471,7 +14619,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
     /// Re-offer the stored announces to one peer whose first link on a
     /// multi-peer interface just came up (#383, the #434 lever). Returns
-    /// how many announces were emitted or queued.
+    /// how many announces were emitted or queued in this call.
+    ///
+    /// Spread over calls (LV-1006): at most [`REOFFER_CHUNK`] per call, the
+    /// rest on the following [`Self::poll`]s in the same order, which
+    /// [`Self::next_deadline`] asks for at once; each destination is judged
+    /// at its turn. Each re-offer is the same packet as before.
     ///
     /// The seed-6 mechanism this closes: a relay's rebroadcast ladder is
     /// two emissions (`PATHFINDER_RETRIES = 1`), and once it retires, a
@@ -14533,11 +14686,70 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // shape, Transport.py:1883).
             return 0;
         }
-        let now = self.clock.now_ms();
-        let transport_id = *self.identity.hash();
-        let hop_ceiling = self.hop_ceiling();
+        // Path-table order, hashes only: the cloned table is gone before
+        // the first emission. A peer reported up again restarts its offer.
+        let mut dests: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+            .storage
+            .path_entries()
+            .into_iter()
+            .map(|(dest_hash, _)| dest_hash)
+            .filter(|dest_hash| self.storage.get_announce_cache(dest_hash).is_some())
+            .collect();
+        dests.reverse();
+        self.cancel_reoffers_to_peer(interface_index, peer);
+        if !dests.is_empty() {
+            let peer = *peer;
+            let reoffers = &mut self.rare_tables.get_or_insert_with(Box::default).1;
+            reoffers.push(PendingReoffer {
+                interface_index,
+                peer,
+                dests,
+            });
+        }
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        self.drive_pending_reoffers(room)
+    }
+
+    /// Pay owed work of one [`Self::poll`] under the shared limit
+    /// [`OWED_CALL_EVENTS`] (audit 2423): the events this call already
+    /// queued count against it, then the owed re-offers take at most half
+    /// of the room left while `PathLost` reports are owed too (rounded up,
+    /// so a room of one still moves a re-offer), and the reports take what
+    /// the re-offers left. Neither debt starves the other while the room
+    /// is two or more; what does not fit goes out on the next call.
+    fn drive_owed_work(&mut self) {
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        let losses_owed = self.rare_tables.as_ref().is_some_and(|r| !r.2.is_empty());
+        let reoffer_room = if losses_owed { room.div_ceil(2) } else { room };
+        self.drive_pending_reoffers(reoffer_room);
+        let room = OWED_CALL_EVENTS.saturating_sub(self.events.len());
+        self.drive_owed_path_lost(room);
+    }
+
+    /// Emit the next owed re-offers (LV-1006), at most [`REOFFER_CHUNK`]
+    /// and at most `room`; returns how many were emitted or queued. A
+    /// destination no longer qualified is skipped uncounted, so a call
+    /// fills its chunk or empties the list.
+    fn drive_pending_reoffers(&mut self, room: usize) -> usize {
         let mut sent = 0usize;
-        for (dest_hash, entry) in self.storage.path_entries() {
+        while sent < REOFFER_CHUNK.min(room) {
+            let Some(head) = self.rare_tables.as_mut().and_then(|r| r.1.first_mut()) else {
+                break;
+            };
+            let (interface_index, peer) = (head.interface_index, head.peer);
+            let peer = &peer;
+            let Some(dest_hash) = head.dests.pop() else {
+                break;
+            };
+            if head.dests.is_empty() {
+                self.retain_pending_reoffers(|r| !r.dests.is_empty());
+            }
+            let now = self.clock.now_ms();
+            let transport_id = *self.identity.hash();
+            let hop_ceiling = self.hop_ceiling();
+            let Some(entry) = self.storage.get_path(&dest_hash) else {
+                continue;
+            };
             if entry.expires_ms <= now || entry.hops == 0 {
                 continue;
             }
@@ -14639,6 +14851,110 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             sent += 1;
         }
         sent
+    }
+
+    /// Keep the owed re-offers `keep` accepts, freeing the shared box only
+    /// when all three of its lists are empty (the loop refusals, the owed
+    /// re-offers and the owed `PathLost` reports). Returns how many
+    /// announces the dropped ones still owed.
+    fn retain_pending_reoffers(&mut self, keep: impl Fn(&PendingReoffer) -> bool) -> usize {
+        let Some(tables) = self.rare_tables.as_mut() else {
+            return 0;
+        };
+        let mut dropped = 0;
+        tables.1.retain(|r| {
+            let kept = keep(r);
+            if !kept {
+                dropped += r.dests.len();
+            }
+            kept
+        });
+        if tables.is_empty() {
+            self.rare_tables = None;
+        }
+        dropped
+    }
+
+    /// Owe the `PathLost` of `later`, paths already removed, to the
+    /// following [`Self::poll`]s (LV-1006): [`PATH_LOST_CHUNK`] a call, in
+    /// `later`'s order, after what was owed before, and
+    /// [`Self::next_deadline`] asks for those calls at once. `now` are the
+    /// paths the caller reports in its own call; an owed report of one of
+    /// them or of `later` is dropped, so each loss is reported once. Every
+    /// site that reports a loss directly calls it, with an empty `later`
+    /// when it owes nothing, so a destination learned again and lost again
+    /// before its owed report drains is reported once (2518).
+    pub fn owe_path_lost(
+        &mut self,
+        now: &[[u8; TRUNCATED_HASHBYTES]],
+        mut later: Vec<[u8; TRUNCATED_HASHBYTES]>,
+    ) {
+        if let Some(owed) = self.rare_tables.as_mut().map(|r| &mut r.2) {
+            if !owed.is_empty() {
+                owed.retain(|h| !now.contains(h) && !later.contains(h));
+            }
+        }
+        if !later.is_empty() {
+            later.reverse();
+            let owed = &mut self.rare_tables.get_or_insert_with(Box::default).2;
+            // What was owed before goes out first: it stays at the end.
+            later.append(owed);
+            *owed = later;
+        }
+        if self.rare_tables.as_ref().is_some_and(|r| r.is_empty()) {
+            self.rare_tables = None;
+        }
+    }
+
+    /// Emit the next owed `PathLost` reports (LV-1006), at most
+    /// [`PATH_LOST_CHUNK`] and at most `room`. A destination whose path
+    /// was learned again since its loss is skipped uncounted: the path
+    /// stands, so its loss is no news.
+    fn drive_owed_path_lost(&mut self, room: usize) {
+        let mut sent = 0usize;
+        while sent < PATH_LOST_CHUNK.min(room) {
+            let Some(destination_hash) = self.rare_tables.as_mut().and_then(|r| r.2.pop()) else {
+                break;
+            };
+            if self.storage.get_path(&destination_hash).is_some() {
+                continue;
+            }
+            self.events
+                .push(TransportEvent::PathLost { destination_hash });
+            sent += 1;
+        }
+        if self.rare_tables.as_ref().is_some_and(|r| r.is_empty()) {
+            self.rare_tables = None;
+        }
+    }
+
+    /// Report the loss of `destination_hash`, whose path is already
+    /// removed, in this call: this report is the one of this loss, so an
+    /// owed report of an earlier loss of the same destination, learned
+    /// again since, is dropped in the same step (LV-1006, 2518). Without
+    /// that, the owed report went out too once the path was gone again
+    /// (`drive_owed_path_lost` skips only while the path stands).
+    fn report_path_lost(&mut self, destination_hash: [u8; TRUNCATED_HASHBYTES]) {
+        self.owe_path_lost(&[destination_hash], Vec::new());
+        self.events
+            .push(TransportEvent::PathLost { destination_hash });
+    }
+
+    /// Drop the re-offer still owed to `peer` on `interface_index`, whose
+    /// link died (LV-1006, `NodeCore::handle_interface_peer_lost`). Returns
+    /// how many announces were left unsent.
+    pub fn cancel_reoffers_to_peer(
+        &mut self,
+        interface_index: usize,
+        peer: &[u8; TRUNCATED_HASHBYTES],
+    ) -> usize {
+        self.retain_pending_reoffers(|r| r.interface_index != interface_index || r.peer != *peer)
+    }
+
+    /// Drop every re-offer still owed on `interface_index`, which went down
+    /// (LV-1006, `NodeCore::handle_interface_teardown`).
+    pub fn cancel_reoffers_on_interface(&mut self, interface_index: usize) -> usize {
+        self.retain_pending_reoffers(|r| r.interface_index != interface_index)
     }
 
     fn clean_link_table(&mut self, now: u64) {
@@ -14818,19 +15134,23 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
     /// Re-send path requests for pending discovery entries.
     ///
-    /// Called from `NodeCore::handle_timeout()` on every tick. Throttled to
-    /// one cycle per `DISCOVERY_RETRY_INTERVAL_MS`. Each retry uses a fresh
-    /// random tag so receivers don't dedup it as a duplicate path request.
+    /// Called from `NodeCore::handle_timeout()` on every tick. A window
+    /// retries at a tick exactly when the tick lies before its expiry and
+    /// at least one `DISCOVERY_RETRY_INTERVAL_MS` after the window's last
+    /// send, its opening until the first retry (LV-1200). The opening is
+    /// read back from the window's expiry. A tick that comes late serves
+    /// the window once and the cadence restarts from that tick, so two
+    /// retries of one window are never closer than the interval (until
+    /// LV-1200 a late tick served a missed grid point and the next on-time
+    /// tick the next point, 100 ms apart). Each retry uses a fresh random
+    /// tag so receivers don't dedup it as a duplicate path request.
     ///
     /// With a 30s discovery timeout and 5s retry interval, each destination
-    /// gets up to 6 attempts (original + 5 retries). At 40% per-packet LoRa
-    /// loss, P(all 6 fail) = 0.4^6 = 0.4%.
+    /// gets up to 6 attempts (original + up to 5 retries, at 5, 10, 15, 20
+    /// and 25 s when every tick is on time; a late tick spaces the rest
+    /// from it). At 40% per-packet LoRa loss, P(all 6 fail) = 0.4^6 = 0.4%.
     pub fn retry_pending_discoveries<R: rand_core::CryptoRngCore>(&mut self, rng: &mut R) {
         let now = self.clock.now_ms();
-        if now < self.last_discovery_retry_ms + DISCOVERY_RETRY_INTERVAL_MS {
-            return;
-        }
-
         // Prune re-origination markers whose discovery entry is gone
         // (answered or expired), so the set stays bounded by the live
         // discovery table.
@@ -14844,13 +15164,36 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         peer_link_reoriginations.retain(|d| storage.get_discovery_path_request(d).is_some());
         discovery_request_peers.retain(|d, _| storage.get_discovery_path_request(d).is_some());
         discovery_extra_requesters.retain(|(d, _)| storage.get_discovery_path_request(d).is_some());
+        // A record of a window that is gone, or of an earlier window of the
+        // same destination (another expiry), no longer spaces anything.
+        self.discovery_last_sent.retain(|d, (expiry, _)| {
+            storage
+                .get_discovery_path_request(d)
+                .is_some_and(|(_, timeout_ms)| timeout_ms == *expiry)
+        });
 
-        let dest_hashes = self.storage.discovery_path_request_dest_hashes();
-        if dest_hashes.is_empty() {
-            return;
-        }
+        // The windows due at `now`: before their expiry and one interval
+        // after their last send (LV-1200).
+        let due: Vec<([u8; TRUNCATED_HASHBYTES], usize, u64)> = self
+            .storage
+            .discovery_path_request_dest_hashes()
+            .into_iter()
+            .filter_map(|d| {
+                let (iface, timeout_ms) = self.storage.get_discovery_path_request(&d)?;
+                let next = self
+                    .discovery_last_send_ms(&d, timeout_ms)
+                    .saturating_add(DISCOVERY_RETRY_INTERVAL_MS);
+                (now >= next && now < timeout_ms).then_some((d, iface, timeout_ms))
+            })
+            .collect();
 
-        for dest_hash in dest_hashes {
+        for (dest_hash, requesting_iface, timeout_ms) in due {
+            // Every due window counts this tick as its send for the
+            // cadence, the withheld and the silent ones too: otherwise their
+            // deadline would stay at or before now and wake the driver on
+            // every tick.
+            self.discovery_last_sent
+                .insert(dest_hash, (timeout_ms, now));
             // A peer-link re-origination fires ONCE (Codeberg #365): the
             // all-interfaces retry broadcast would reach media without
             // live peers and break the once-per-interval bound. Its
@@ -14858,17 +15201,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             if self.peer_link_reoriginations.contains(&dest_hash) {
                 continue;
             }
-            let (requesting_iface, timeout_ms) =
-                match self.storage.get_discovery_path_request(&dest_hash) {
-                    Some(entry) => entry,
-                    None => continue,
-                };
             // The link that asked, when one was named (Codeberg #422).
             let requesting_peer = self.discovery_request_peers.get(&dest_hash).copied();
-
-            if now >= timeout_ms {
-                continue; // expired, will be cleaned up by expire_discovery_path_requests
-            }
 
             // A window whose requesting interface does not discover paths
             // gets its single re-origination at open and NO retry cadence
@@ -14965,8 +15299,45 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 );
             }
         }
+    }
 
-        self.last_discovery_retry_ms = now;
+    /// The earliest instant a pending discovery window is due (LV-1200):
+    /// one interval after its last send, for the windows where that lies
+    /// before their expiry. After a tick it is after the tick, because the
+    /// tick served every window that was due.
+    fn next_discovery_retry_deadline(&self) -> Option<u64> {
+        self.storage
+            .discovery_path_request_dest_hashes()
+            .iter()
+            .filter_map(|d| {
+                let (_, timeout_ms) = self.storage.get_discovery_path_request(d)?;
+                let next = self
+                    .discovery_last_send_ms(d, timeout_ms)
+                    .saturating_add(DISCOVERY_RETRY_INTERVAL_MS);
+                (next < timeout_ms).then_some(next)
+            })
+            .min()
+    }
+
+    /// A discovery window's last send for the cadence: its last retry (or
+    /// withheld or silent tick) when the record is of this window, else its
+    /// opening (LV-1200).
+    fn discovery_last_send_ms(
+        &self,
+        dest_hash: &[u8; TRUNCATED_HASHBYTES],
+        timeout_ms: u64,
+    ) -> u64 {
+        match self.discovery_last_sent.get(dest_hash) {
+            Some(&(expiry, last)) if expiry == timeout_ms => last,
+            _ => Self::discovery_window_opened_ms(timeout_ms),
+        }
+    }
+
+    /// When a discovery window opened, read back from its expiry: every
+    /// window is written with `opened + DISCOVERY_TIMEOUT_MS`, and a
+    /// hand-on to a later requester keeps the expiry (#479).
+    fn discovery_window_opened_ms(timeout_ms: u64) -> u64 {
+        timeout_ms.saturating_sub(DISCOVERY_TIMEOUT_MS)
     }
 
     /// Remember an interface that asked for `dest_hash` while a discovery for
@@ -16307,6 +16678,56 @@ mod tests {
                 ..TransportConfig::default()
             };
             Transport::new(config, clock, MemoryStorage::with_defaults(), identity)
+        }
+
+        /// Order 2087: a copy from a next hop refused for this emission
+        /// (leviculum#852, order 1672) is dropped as a route, but it
+        /// validated, so it gives back the key like the reference
+        /// (`Identity.py:598`, reached from `Transport.py:1714`).
+        #[test]
+        fn a_copy_from_a_refused_next_hop_restores_the_key() {
+            let mut transport = make_transport_enabled();
+            let identity = Identity::generate(&mut OsRng);
+            let key = identity.public_key_bytes();
+            let (raw, dest_hash) = make_announce_raw_for_identity(identity, 1, PacketContext::None);
+            let mut packet = Packet::unpack(&raw).unwrap();
+            let next_hop = [0x66; TRUNCATED_HASHBYTES];
+            packet.flags.header_type = crate::packet::HeaderType::Type2;
+            packet.flags.transport_type = crate::packet::TransportType::Transport;
+            packet.transport_id = Some(next_hop);
+            let mut buf = [0u8; 500];
+            let len = packet.pack(&mut buf).unwrap();
+            let now = transport.clock.now_ms();
+            transport
+                .rare_tables
+                .get_or_insert_with(Box::default)
+                .0
+                .push(LoopRefusal {
+                    dest_hash,
+                    next_hop,
+                    random_blob: [0x42; crate::constants::RANDOM_HASHBYTES],
+                    expires_ms: now + 60_000,
+                    cause: RefusalCause::ProvenLoop,
+                });
+            let replays = transport.stats().drops_announce_replay();
+            transport.process_incoming(0, &buf[..len]).unwrap();
+            assert_eq!(
+                transport.stats().drops_announce_replay(),
+                replays + 1,
+                "precondition: the refused next hop's copy was dropped"
+            );
+            assert!(
+                !transport.storage.has_path(&dest_hash),
+                "refused as a route"
+            );
+            assert_eq!(
+                transport
+                    .storage
+                    .get_identity(&dest_hash)
+                    .map(|i| i.public_key_bytes()),
+                Some(key),
+                "a validated copy from a refused next hop did not give back its key"
+            );
         }
 
         /// A credible "real unix time" for the calendar tests, expressed
@@ -18202,6 +18623,51 @@ mod tests {
                 );
             }
 
+            /// Order 2002: the summary fires on its cadence only while a
+            /// counter moved. An idle daemon wrote a 700-byte all-zero line
+            /// every 10 s, about 6 MB a day of zeros; now the first cadence
+            /// states the baseline, a quiet cadence says nothing, and the
+            /// next movement speaks again.
+            #[test]
+            fn test_pkt_drop_summary_is_silent_while_nothing_moved() {
+                use crate::destination::DestinationType;
+                let mut transport = make_transport_enabled();
+                transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+
+                // First cadence: the baseline, zeros included.
+                transport.clock.advance(10_001);
+                let ((), logs) = capture_core_logs(|| transport.poll());
+                assert!(
+                    logs.contains("PKT_DROP_SUMMARY"),
+                    "the first cadence states the baseline; logs:\n{logs}"
+                );
+
+                // Quiet cadences: nothing moved, nothing said.
+                for _ in 0..3 {
+                    transport.clock.advance(10_001);
+                    let ((), logs) = capture_core_logs(|| transport.poll());
+                    assert!(
+                        !logs.contains("PKT_DROP_SUMMARY"),
+                        "an unchanged summary is an unwritten line; logs:\n{logs}"
+                    );
+                }
+
+                // A drop moves a counter: the next cadence speaks.
+                transport
+                    .process_incoming(
+                        0,
+                        &make_plain_group_packet(DestinationType::Group, PacketType::Data, 1),
+                    )
+                    .unwrap();
+                transport.drain_events();
+                transport.clock.advance(10_001);
+                let ((), logs) = capture_core_logs(|| transport.poll());
+                assert!(
+                    logs.contains("PKT_DROP_SUMMARY") && logs.contains("plain_group_multihop=1"),
+                    "a moved counter brings the summary back; logs:\n{logs}"
+                );
+            }
+
             // OBS-2: the periodic summary surfaces the per-reason counts at the
             // PATH_TABLE cadence.
             #[test]
@@ -19570,7 +20036,7 @@ mod tests {
             // stored timebase, must be rejected. Acceptance is observed via
             // the PathFound event, which fires only when the table updates.
             // (The rejected blob is still RECORDED for replay detection —
-            // `random_blobs` (transport.rs:8330,), a deliberate anti-replay
+            // `random_blobs` (leviculum-core/src/transport.rs#Transport::handle_announce_inner), a deliberate anti-replay
             // extension — so the blob count is not a rejection indicator.)
             transport
                 .clock
@@ -22334,51 +22800,183 @@ mod tests {
             }
         }
 
+        /// The announces among `actions` for `dest`, on any interface:
+        /// a dropped announce must leave none behind.
+        fn announce_actions_for(actions: &[Action], dest: &[u8; TRUNCATED_HASHBYTES]) -> usize {
+            actions
+                .iter()
+                .filter(|action| {
+                    let data = match action {
+                        Action::SendPacket { data, .. } | Action::Broadcast { data, .. } => data,
+                    };
+                    Packet::unpack(data).is_ok_and(|p| {
+                        p.flags.packet_type == PacketType::Announce && p.destination_hash == *dest
+                    })
+                })
+                .count()
+        }
+
+        /// The `ANN_TX_SUPPRESSED` line the drop logs for `dest`; the
+        /// reason is a tracing field only, no `TransportEvent` carries it.
+        #[cfg(feature = "tracing")]
+        fn suppressed_line<'a>(logs: &'a str, dest: &[u8; TRUNCATED_HASHBYTES]) -> &'a str {
+            let dst_hex = std::format!("{}", HexShort(dest));
+            logs.lines()
+                .find(|l| l.contains("ANN_TX_SUPPRESSED") && l.contains(&dst_hex))
+                .unwrap_or_else(|| panic!("no ANN_TX_SUPPRESSED for {dst_hex}; logs:\n{logs}"))
+        }
+
+        /// LV-1555: a relayed announce due for rebroadcast meets a capped
+        /// interface in holdoff whose queue is full. The product path
+        /// (`process_incoming` → `poll` → `broadcast_announce_with_caps`)
+        /// drops it there: the queue keeps its length and its
+        /// destinations, the drop logs `reason=queue_full`, and nothing
+        /// goes out for it. The queue is filled by the same path.
         #[test]
-        fn test_announce_queue_max_size() {
-            extern crate alloc;
-            // Exceed max_queued_announces → oldest dropped.
+        fn a_full_cap_queue_drops_a_relayed_announce() {
             let mut transport = make_transport_enabled();
-            let max_queued = transport.config.max_queued_announces;
-            let _idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
-
-            transport.register_interface_bitrate(0, 1000);
-
-            // Set holdoff far in the future so all announces get queued
-            let cap = transport.interface_announce_caps.get_mut(&0).unwrap();
-            cap.allowed_at_ms = transport.clock.now_ms() + 1_000_000;
-
-            // Fill queue to max
-            for i in 0..max_queued {
-                cap.queue.push_back(QueuedAnnounce {
-                    raw: alloc::vec![i as u8; 50],
-                    dst: [0u8; TRUNCATED_HASHBYTES],
-                    hops: 1,
-                    queued_at_ms: transport.clock.now_ms() + i as u64,
-                    emitted: 0,
-                    peer: None,
-                });
+            let idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+            transport.register_interface_bitrate(idx0, 1200);
+            transport.config.max_queued_announces = 3;
+            if let Some(cap) = transport.interface_announce_caps.get_mut(&idx0) {
+                cap.allowed_at_ms = TEST_TIME_MS + 10_000_000;
             }
-            assert_eq!(cap.queue.len(), max_queued);
+            let wait = transport.announce_jitter_max_ms() + 100;
 
-            // One more should not grow the queue (broadcast_announce_with_caps checks len)
-            // We test the queue boundary directly
-            let cap = transport.interface_announce_caps.get_mut(&0).unwrap();
-            if cap.queue.len() < max_queued {
-                cap.queue.push_back(QueuedAnnounce {
-                    raw: alloc::vec![0xFF; 50],
-                    dst: [0u8; TRUNCATED_HASHBYTES],
-                    hops: 1,
-                    queued_at_ms: transport.clock.now_ms(),
-                    emitted: 0,
-                    peer: None,
-                });
+            // Three relayed announces fill the queue through the product path.
+            // A second apart: under the ingress burst threshold, so none
+            // is held back as a burst.
+            let mut queued = Vec::new();
+            for _ in 0..3 {
+                let (raw, dest) = make_announce_raw(1, PacketContext::None);
+                transport.process_incoming(idx0, &raw).unwrap();
+                queued.push(dest);
+                transport.clock.advance(1_000);
             }
-            assert_eq!(
-                cap.queue.len(),
-                max_queued,
-                "queue should not grow beyond max"
+            transport.clock.advance(wait);
+            transport.poll();
+            transport.drain_actions();
+            transport.drain_events();
+            let held: Vec<[u8; TRUNCATED_HASHBYTES]> = transport.interface_announce_caps[&idx0]
+                .queue
+                .iter()
+                .map(|e| e.dst)
+                .collect();
+            assert_eq!(held.len(), 3, "premise: the queue is full");
+            for dest in &queued {
+                assert!(held.contains(dest), "premise: {} queued", HexShort(dest));
+            }
+
+            // The fourth is due for rebroadcast while the queue is full.
+            let (raw, dest) = make_announce_raw(1, PacketContext::None);
+            transport.process_incoming(idx0, &raw).unwrap();
+            transport.clock.advance(wait);
+            #[cfg(feature = "tracing")]
+            let ((), logs) = crate::test_log_capture::with_captured_logs(|| transport.poll());
+            #[cfg(not(feature = "tracing"))]
+            transport.poll();
+            let actions = transport.drain_actions();
+
+            let queue = &transport.interface_announce_caps[&idx0].queue;
+            assert_eq!(queue.len(), 3, "a full queue does not grow");
+            assert!(
+                queue.iter().all(|e| e.dst != dest),
+                "the dropped announce holds no slot"
             );
+            assert_eq!(
+                announce_actions_for(&actions, &dest),
+                0,
+                "nothing is sent for the dropped announce"
+            );
+            #[cfg(feature = "tracing")]
+            {
+                let line = suppressed_line(&logs, &dest);
+                assert!(line.contains("queue_full"), "drop reason: {line}");
+                assert!(line.contains("suppressed=true"), "drop marker: {line}");
+            }
+        }
+
+        /// LV-1555, the twin in `drive_pending_reoffers`: a peer comes up
+        /// on a capped interface in holdoff whose queue is full; the owed
+        /// re-offer of a stored announce is dropped there. The queue keeps
+        /// its length, the drop logs `reason=queue_full`, nothing goes
+        /// out for it, and the call counts it neither sent nor queued.
+        #[test]
+        fn a_full_cap_queue_drops_an_owed_reoffer() {
+            const PEER: [u8; TRUNCATED_HASHBYTES] = [0x22; TRUNCATED_HASHBYTES];
+            let mut transport = make_transport_enabled();
+            let idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+
+            // A stored announce with a live path, learned before the cap.
+            let (raw, dest) = make_announce_raw(1, PacketContext::None);
+            transport.process_incoming(idx0, &raw).unwrap();
+            // Its relay ladder runs out uncapped, so no rebroadcast of it
+            // is pending once the cap is on.
+            for _ in 0..12 {
+                transport.clock.advance(10_000);
+                transport.poll();
+            }
+            transport.drain_actions();
+            transport.drain_events();
+            assert!(
+                transport.storage.get_announce(&dest).is_none(),
+                "premise: the relay ladder has retired"
+            );
+            assert!(
+                transport.storage.get_announce_cache(&dest).is_some(),
+                "premise: the announce is cached"
+            );
+
+            // The cap in holdoff with a full queue of other destinations,
+            // filled through the relay path like the twin above.
+            transport.register_interface_bitrate(idx0, 1200);
+            transport.config.max_queued_announces = 2;
+            if let Some(cap) = transport.interface_announce_caps.get_mut(&idx0) {
+                cap.allowed_at_ms = TEST_TIME_MS + 10_000_000;
+            }
+            for _ in 0..2 {
+                let (raw, _) = make_announce_raw(1, PacketContext::None);
+                transport.process_incoming(idx0, &raw).unwrap();
+                transport.clock.advance(1_000);
+            }
+            transport
+                .clock
+                .advance(transport.announce_jitter_max_ms() + 100);
+            transport.poll();
+            transport.drain_actions();
+            transport.drain_events();
+            let queue = &transport.interface_announce_caps[&idx0].queue;
+            assert_eq!(queue.len(), 2, "premise: the queue is full");
+            assert!(
+                queue.iter().all(|e| e.dst != dest),
+                "premise: the re-offered destination holds no slot"
+            );
+
+            #[cfg(feature = "tracing")]
+            let (sent, logs) = crate::test_log_capture::with_captured_logs(|| {
+                transport.reoffer_stored_announces_to_peer(idx0, &PEER)
+            });
+            #[cfg(not(feature = "tracing"))]
+            let sent = transport.reoffer_stored_announces_to_peer(idx0, &PEER);
+            let actions = transport.drain_actions();
+
+            assert_eq!(sent, 0, "a dropped re-offer is neither sent nor queued");
+            let queue = &transport.interface_announce_caps[&idx0].queue;
+            assert_eq!(queue.len(), 2, "a full queue does not grow");
+            assert!(
+                queue.iter().all(|e| e.dst != dest),
+                "the dropped re-offer holds no slot"
+            );
+            assert_eq!(
+                announce_actions_for(&actions, &dest),
+                0,
+                "nothing is sent for the dropped re-offer"
+            );
+            #[cfg(feature = "tracing")]
+            {
+                let line = suppressed_line(&logs, &dest);
+                assert!(line.contains("queue_full"), "drop reason: {line}");
+            }
         }
 
         #[test]
@@ -25897,8 +26495,8 @@ mod tests {
         // (PATHFINDER_MAX_HOPS=128) must NOT be stored in the path table nor
         // scheduled for rebroadcast, mirroring Python RNS Transport.py:1750
         // (`local_and_hops_condition = packet.hops < PATHFINDER_M+1`, M=128).
-        // The inbound path increments hops once (transport.rs:1840) before
-        // handle_announce, so `packet.hops` inside the handler is already the
+        // The inbound path increments hops once (`Transport::incoming_hop_count`)
+        // before handle_announce, so `packet.hops` inside the handler is already the
         // post-increment value — same accounting as the RNS gate.
         #[test]
         fn test_announce_at_max_hops_boundary_stored_and_rebroadcast() {
@@ -30591,6 +31189,49 @@ mod tests {
                     .contains_key(&dest_hash),
                 "an expired answer must be pruned on the next write"
             );
+        }
+
+        /// Audit 2086: the receipt path stores the same attacker-sized
+        /// `first_hop_timeout` answer as the link. An absurd answer must give a
+        /// receipt a finite timeout within the link's ceiling, neither a panic,
+        /// nor a wrap below the sane figure, nor a timeout of millennia.
+        #[test]
+        fn audit2086_an_absurd_first_hop_answer_gives_a_receipt_a_finite_timeout() {
+            use crate::constants::{
+                ESTABLISHMENT_TIMEOUT_PER_HOP_MS, MAX_FIRST_HOP_EXTRA_MS, TRUNCATED_HASHBYTES,
+            };
+            #[allow(unused_imports)]
+            use crate::traits::Storage as _;
+            let mut transport = crate::test_utils::test_transport();
+            let dest_hash = [0xE7; TRUNCATED_HASHBYTES];
+            transport.storage.set_path(
+                dest_hash,
+                crate::storage_types::PathEntry {
+                    hops: 2,
+                    next_hop: Some([0x44; TRUNCATED_HASHBYTES]),
+                    interface_index: 0,
+                    expires_ms: u64::MAX,
+                    random_blobs: alloc::vec::Vec::new(),
+                    via_peer: None,
+                },
+            );
+            // Control: a sane answer is priced as before.
+            transport.record_shared_instance_first_hop_timeout(dest_hash, 8_276);
+            assert_eq!(transport.compute_receipt_timeout(&dest_hash), 20_276);
+
+            let ceiling = MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 3;
+            for absurd in [u64::MAX, 1_000_000_000_000_000_000u64] {
+                transport.record_shared_instance_first_hop_timeout(dest_hash, absurd);
+                let t = transport.compute_receipt_timeout(&dest_hash);
+                assert!(
+                    t >= 20_276,
+                    "answer {absurd}: receipt timeout {t} wrapped below the sane figure"
+                );
+                assert!(
+                    t <= ceiling,
+                    "answer {absurd}: receipt timeout {t} exceeds the first-hop ceiling {ceiling}"
+                );
+            }
         }
 
         #[test]
@@ -35570,11 +36211,11 @@ mod tests {
         extern crate alloc;
         use alloc::vec::Vec;
 
-        const TEST_TIME_MS: u64 = 1_000_000;
-        const IFACE_A: usize = 0;
+        pub(super) const TEST_TIME_MS: u64 = 1_000_000;
+        pub(super) const IFACE_A: usize = 0;
         const IFACE_B: usize = 1;
 
-        fn make_transport() -> Transport<MockClock, MemoryStorage> {
+        pub(super) fn make_transport() -> Transport<MockClock, MemoryStorage> {
             let clock = MockClock::new(TEST_TIME_MS);
             let identity = Identity::generate(&mut OsRng);
             let config = TransportConfig {
@@ -35759,6 +36400,1408 @@ mod tests {
                 raw2.len(),
                 "Retry packets should have the same structure"
             );
+        }
+
+        /// The destination a retried path request in `actions` asks for.
+        pub(super) fn retried_dests(actions: &[Action]) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Broadcast { data, .. } => Packet::unpack(data).ok(),
+                    _ => None,
+                })
+                .filter_map(|p| {
+                    let body = p.data.as_slice();
+                    let mut d = [0u8; TRUNCATED_HASHBYTES];
+                    d.copy_from_slice(body.get(..TRUNCATED_HASHBYTES)?);
+                    Some(d)
+                })
+                .collect()
+        }
+
+        /// #479 a: a window's first retry is due one cadence after THAT
+        /// window opened, not at the next tick of a global clock that went
+        /// stale while nothing was pending. Two windows opened 3 s apart
+        /// each retry first one cadence after their own opening, the later
+        /// retries keep the cadence, and a stream of new windows opened
+        /// every second does not push an older window's retry past its due
+        /// time by more than one tick.
+        #[test]
+        fn test_discovery_first_retry_is_one_cadence_after_its_own_opening() {
+            const TICK_MS: u64 = 100;
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let a = [0xA1; TRUNCATED_HASHBYTES];
+            let b = [0xB2; TRUNCATED_HASHBYTES];
+            let mut retries_a = Vec::new();
+            let mut retries_b = Vec::new();
+            let mut stream = 0u8;
+            let mut t = t0;
+            while t < t0 + 14_000 {
+                transport.clock.set(t);
+                if t == t0 {
+                    transport.storage.set_discovery_path_request(
+                        a,
+                        IFACE_A,
+                        t + DISCOVERY_TIMEOUT_MS,
+                    );
+                }
+                if t == t0 + 3_000 {
+                    transport.storage.set_discovery_path_request(
+                        b,
+                        IFACE_A,
+                        t + DISCOVERY_TIMEOUT_MS,
+                    );
+                }
+                // A new window every second, offset half a second from A.
+                if (t - t0) % 1_000 == 500 {
+                    stream += 1;
+                    transport.storage.set_discovery_path_request(
+                        [stream; TRUNCATED_HASHBYTES],
+                        IFACE_A,
+                        t + DISCOVERY_TIMEOUT_MS,
+                    );
+                }
+                transport.retry_pending_discoveries(&mut OsRng);
+                for d in retried_dests(&transport.drain_actions()) {
+                    if d == a {
+                        retries_a.push(t - t0);
+                    } else if d == b {
+                        retries_b.push(t - t0);
+                    }
+                }
+                t += TICK_MS;
+            }
+
+            let within_a_tick = |seen: &[u64], due: &[u64]| {
+                seen.len() == due.len()
+                    && seen
+                        .iter()
+                        .zip(due)
+                        .all(|(s, d)| *s >= *d && *s <= *d + TICK_MS)
+            };
+            assert!(
+                within_a_tick(&retries_a, &[5_000, 10_000]),
+                "window A (opened at 0) retries at 5 s and 10 s, got {retries_a:?}"
+            );
+            assert!(
+                within_a_tick(&retries_b, &[8_000, 13_000]),
+                "window B (opened at 3 s) retries at 8 s and 13 s, got {retries_b:?}"
+            );
+        }
+
+        /// #479 a: the wake-up deadline names a window's own retry point,
+        /// an owed point stays due until a tick serves it, and the next one
+        /// follows one cadence after the tick that served it (LV-1200), not
+        /// on the grid of the opening.
+        #[test]
+        fn test_discovery_retry_deadline_follows_the_window() {
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let dest_hash = [0xD4; TRUNCATED_HASHBYTES];
+            transport.storage.set_discovery_path_request(
+                dest_hash,
+                IFACE_A,
+                t0 + DISCOVERY_TIMEOUT_MS,
+            );
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + DISCOVERY_RETRY_INTERVAL_MS)
+            );
+
+            // Past the point, before a tick served it: still owed.
+            transport.clock.set(t0 + DISCOVERY_RETRY_INTERVAL_MS + 300);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + DISCOVERY_RETRY_INTERVAL_MS)
+            );
+
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS + 300)
+            );
+        }
+    }
+
+    /// LV-1200 order A: a table-driven oracle for the discovery retry
+    /// cadence.
+    ///
+    /// The rule (design record LV-1200, accepted 2026-12-05): a pending
+    /// discovery window sends a retry at a tick `t` exactly when `t` is
+    /// before its expiry and `t >= last + DISCOVERY_RETRY_INTERVAL_MS`,
+    /// where `last` is the window's opening until its first retry, and a
+    /// withheld retry (a window that does not discover paths, or a peer-link
+    /// re-origination) counts as a send for the cadence. Every row is read
+    /// for three properties: S, two sends of one window are at least one
+    /// cadence apart and every send lies before the window's expiry; L,
+    /// every due tick sends; D, after every tick the wake-up deadline lies
+    /// after now.
+    ///
+    /// Price accepted with the rule (row D3): a driver that wakes on the
+    /// deadline but 1 s late every time spaces its retries 6 s apart and
+    /// gets 4 retries in a window instead of 5.
+    ///
+    /// `model` computes each row's expectation from the rule alone (the
+    /// greedy `last = opening; for t in ticks { if due(t) { send; last = t } }`)
+    /// and every row asserts that its `expect` equals it, so the table cannot
+    /// drift from the rule. Every row then asserts that the transport sends
+    /// `expect` and keeps S, L and D. Until the fix of LV-1200 the R rows
+    /// and D2 pinned the defect (two sends closer than the cadence) and D3
+    /// the five retries the grid gave a late driver.
+    mod discovery_cadence_oracle {
+        use super::discovery_retry_tests::{make_transport, retried_dests, IFACE_A, TEST_TIME_MS};
+        use super::*;
+        use crate::constants::{DISCOVERY_RETRY_INTERVAL_MS as C, DISCOVERY_TIMEOUT_MS};
+        use crate::memory_storage::MemoryStorage;
+        use crate::test_utils::MockClock;
+        use rand_core::OsRng;
+        extern crate alloc;
+        use alloc::collections::{BTreeMap, BTreeSet};
+        use alloc::format;
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        type Dest = [u8; TRUNCATED_HASHBYTES];
+        const A: Dest = [0xA1; TRUNCATED_HASHBYTES];
+        const B: Dest = [0xB2; TRUNCATED_HASHBYTES];
+        /// A second discovering interface, the heir of a hand-on (R9).
+        const IFACE_C: usize = 2;
+        /// The interface `make_transport` names besides `IFACE_A`; it
+        /// carries the live peer link of a #365 re-origination.
+        const IFACE_PEER: usize = 1;
+        /// The most wake-ups a deadline-driven driver may take over one
+        /// window: its five retry points plus one.
+        const MAX_WAKES: usize = 6;
+        /// A guard against a driver that never sleeps (a deadline at now).
+        const RUNAWAY_WAKES: usize = 64;
+
+        /// One step of a row; times are ms after the first window opened.
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            /// A tick at this time.
+            At(u64),
+            /// Ticks from `from` to `to`, both included, `step` apart.
+            Every { from: u64, to: u64, step: u64 },
+            /// Ticks that follow the wake-up deadline, each `late_ms` after
+            /// it, until the next one would fall on or after the expiry of
+            /// the last open window.
+            Follow { late_ms: u64 },
+            /// A window opens (a request with no pending window), put into
+            /// the store directly.
+            Open { at: u64, dest: Dest, iface: usize },
+            /// A window opens through the transport's own request path: a
+            /// path request for `dest` arrives on the discovering `iface`
+            /// and `handle_path_request` opens the window itself.
+            Request { at: u64, dest: Dest, iface: usize },
+            /// A window opens as a peer-link re-origination (#365): `peer`
+            /// has a live peer, a path request for `dest` arrives on the
+            /// non-discovering `iface`, and `reoriginate_toward_peer_links`
+            /// opens the window itself. The row lists `dest` in
+            /// `peer_links`.
+            PeerRequest {
+                at: u64,
+                dest: Dest,
+                iface: usize,
+                peer: usize,
+            },
+            /// A further interface asks while the window is pending (#433).
+            Join { at: u64, dest: Dest, iface: usize },
+            /// An interface goes away (`remove_discovery_requesters_for_interface`).
+            Down { at: u64, iface: usize },
+            /// The window goes (answered).
+            Remove { at: u64, dest: Dest },
+        }
+
+        type Sends = &'static [(Dest, &'static [u64])];
+
+        struct Row {
+            name: &'static str,
+            /// Interface modes beyond `make_transport`'s Gateway on iface 0.
+            modes: &'static [(usize, InterfaceMode)],
+            /// Windows opened as a peer-link re-origination (#365).
+            peer_links: &'static [Dest],
+            steps: &'static [Step],
+            expect: Sends,
+        }
+
+        /// What happened, in order, with every tick resolved to its time.
+        #[derive(Clone, Debug)]
+        enum Event {
+            Tick { t: u64, sent: Vec<Dest> },
+            Open { t: u64, dest: Dest, iface: usize },
+            Join { dest: Dest, iface: usize },
+            Down { iface: usize },
+            Remove { dest: Dest },
+        }
+
+        struct Trace {
+            events: Vec<Event>,
+            withheld: u64,
+            max_wakes: usize,
+            /// D: each tick after which the deadline was not after now.
+            busy: Vec<String>,
+        }
+
+        struct Window {
+            iface: usize,
+            expiry: u64,
+            last: u64,
+        }
+
+        /// The bookkeeping of the windows (opening, batching, hand-on), as
+        /// the transport does it, shared by the rule and by S so both drop
+        /// and hand on windows alike. `last` is the opening or the last
+        /// retry point.
+        #[derive(Default)]
+        struct Book {
+            windows: BTreeMap<Dest, Window>,
+            extras: BTreeSet<(Dest, usize)>,
+        }
+
+        /// The rule's own state: the windows' bookkeeping, not the retry
+        /// decision.
+        struct Rule<'a> {
+            row: &'a Row,
+            book: Book,
+            withheld: u64,
+        }
+
+        impl<'a> Rule<'a> {
+            fn new(row: &'a Row) -> Self {
+                Self {
+                    row,
+                    book: Book::default(),
+                    withheld: 0,
+                }
+            }
+
+            fn mode(&self, iface: usize) -> InterfaceMode {
+                self.row
+                    .modes
+                    .iter()
+                    .find(|(i, _)| *i == iface)
+                    .map(|(_, m)| *m)
+                    .unwrap_or(if iface == IFACE_A {
+                        InterfaceMode::Gateway
+                    } else {
+                        InterfaceMode::Full
+                    })
+            }
+
+            /// Whether a due retry of `dest` goes on the air, rather than
+            /// being withheld.
+            fn on_air(&self, dest: &Dest) -> bool {
+                !self.row.peer_links.contains(dest)
+                    && self
+                        .book
+                        .windows
+                        .get(dest)
+                        .is_some_and(|w| self.mode(w.iface).discovers_paths())
+            }
+
+            /// The windows the rule says are due at `t`.
+            fn due(&self, t: u64) -> Vec<Dest> {
+                self.book
+                    .windows
+                    .iter()
+                    .filter(|(_, w)| t < w.expiry && t >= w.last.saturating_add(C))
+                    .map(|(d, _)| *d)
+                    .collect()
+            }
+
+            /// A tick at `t`: every due window advances its last send, and
+            /// the ones on the air are returned.
+            fn tick(&mut self, t: u64) -> Vec<Dest> {
+                let mut sent = Vec::new();
+                for d in self.due(t) {
+                    let on_air = self.on_air(&d);
+                    let full = !self.row.peer_links.contains(&d) && !on_air;
+                    if let Some(w) = self.book.windows.get_mut(&d) {
+                        w.last = t;
+                    }
+                    if on_air {
+                        sent.push(d);
+                    } else if full {
+                        self.withheld += 1;
+                    }
+                }
+                sent
+            }
+
+            /// The rule's wake-up deadline: the earliest `last + C` that
+            /// lies before its window's expiry.
+            fn deadline(&self) -> Option<u64> {
+                self.book
+                    .windows
+                    .values()
+                    .filter_map(|w| {
+                        let at = w.last.saturating_add(C);
+                        (at < w.expiry).then_some(at)
+                    })
+                    .min()
+            }
+
+            fn horizon(&self) -> Option<u64> {
+                self.book.windows.values().map(|w| w.expiry).max()
+            }
+
+            fn apply(&mut self, event: &Event) {
+                self.book.apply(event);
+            }
+        }
+
+        impl Book {
+            /// The bookkeeping of everything but a tick, as the transport
+            /// does it: a store that keeps the first request, a batched
+            /// requester that is not the owner, a hand-on to the lowest
+            /// batched interface, and a window dropped when its owner goes
+            /// down with no batched heir.
+            fn apply(&mut self, event: &Event) {
+                match *event {
+                    Event::Tick { .. } => {}
+                    Event::Open { t, dest, iface } => {
+                        self.windows.entry(dest).or_insert(Window {
+                            iface,
+                            expiry: t + DISCOVERY_TIMEOUT_MS,
+                            last: t,
+                        });
+                    }
+                    Event::Join { dest, iface } => {
+                        if self.windows.get(&dest).map(|w| w.iface) != Some(iface) {
+                            self.extras.insert((dest, iface));
+                        }
+                    }
+                    Event::Down { iface } => {
+                        self.extras.retain(|&(_, i)| i != iface);
+                        let owned: Vec<Dest> = self
+                            .windows
+                            .iter()
+                            .filter(|(_, w)| w.iface == iface)
+                            .map(|(d, _)| *d)
+                            .collect();
+                        for d in owned {
+                            let heir = self.extras.iter().find(|(e, _)| *e == d).copied();
+                            match heir {
+                                Some(entry @ (_, heir_iface)) => {
+                                    self.extras.remove(&entry);
+                                    if let Some(w) = self.windows.get_mut(&d) {
+                                        w.iface = heir_iface;
+                                    }
+                                }
+                                None => {
+                                    self.windows.remove(&d);
+                                    self.extras.retain(|(e, _)| *e != d);
+                                }
+                            }
+                        }
+                    }
+                    Event::Remove { dest } => {
+                        self.windows.remove(&dest);
+                        self.extras.retain(|(e, _)| *e != dest);
+                    }
+                }
+            }
+        }
+
+        fn event_of(step: Step) -> Option<Event> {
+            match step {
+                Step::Open { at, dest, iface }
+                | Step::Request { at, dest, iface }
+                | Step::PeerRequest {
+                    at, dest, iface, ..
+                } => Some(Event::Open { t: at, dest, iface }),
+                Step::Join { dest, iface, .. } => Some(Event::Join { dest, iface }),
+                Step::Down { iface, .. } => Some(Event::Down { iface }),
+                Step::Remove { dest, .. } => Some(Event::Remove { dest }),
+                Step::At(_) | Step::Every { .. } | Step::Follow { .. } => None,
+            }
+        }
+
+        fn every(from: u64, to: u64, step: u64) -> impl Iterator<Item = u64> {
+            (0..)
+                .map(move |i| from + i * step)
+                .take_while(move |t| *t <= to)
+        }
+
+        /// The rule's expectation for a row.
+        fn model(row: &Row) -> Trace {
+            let mut rule = Rule::new(row);
+            let mut events = Vec::new();
+            let mut max_wakes = 0;
+            for &step in row.steps {
+                match step {
+                    Step::At(t) => {
+                        let sent = rule.tick(t);
+                        events.push(Event::Tick { t, sent });
+                    }
+                    Step::Every { from, to, step } => {
+                        for t in every(from, to, step) {
+                            let sent = rule.tick(t);
+                            events.push(Event::Tick { t, sent });
+                        }
+                    }
+                    Step::Follow { late_ms } => {
+                        let mut wakes = 0;
+                        while let (Some(due), Some(horizon)) = (rule.deadline(), rule.horizon()) {
+                            let t = due + late_ms;
+                            if t >= horizon || wakes == RUNAWAY_WAKES {
+                                break;
+                            }
+                            wakes += 1;
+                            let sent = rule.tick(t);
+                            events.push(Event::Tick { t, sent });
+                        }
+                        max_wakes = max_wakes.max(wakes);
+                    }
+                    _ => {
+                        if let Some(event) = event_of(step) {
+                            rule.apply(&event);
+                            events.push(event);
+                        }
+                    }
+                }
+            }
+            Trace {
+                events,
+                withheld: rule.withheld,
+                max_wakes,
+                busy: Vec::new(),
+            }
+        }
+
+        /// A tick of the transport at `t`, with D read right after it.
+        fn tick(
+            transport: &mut Transport<MockClock, MemoryStorage>,
+            t: u64,
+            busy: &mut Vec<String>,
+        ) -> Event {
+            let now = TEST_TIME_MS + t;
+            transport.clock.set(now);
+            transport.retry_pending_discoveries(&mut OsRng);
+            let sent = retried_dests(&transport.drain_actions());
+            if let Some(due) = transport.next_discovery_retry_deadline() {
+                if due <= now {
+                    busy.push(format!(
+                        "after the tick at {t} the deadline is {}",
+                        due as i128 - TEST_TIME_MS as i128
+                    ));
+                }
+            }
+            Event::Tick { t, sent }
+        }
+
+        /// A path request for `dest` from a neighbour, with a tag no other
+        /// request of a row carries.
+        fn path_request(transport: &Transport<MockClock, MemoryStorage>, dest: Dest) -> Packet {
+            let mut data = Vec::from(dest);
+            data.extend_from_slice(&[0xEE; TRUNCATED_HASHBYTES]);
+            Packet {
+                flags: PacketFlags {
+                    ifac_flag: false,
+                    header_type: HeaderType::Type1,
+                    context_flag: false,
+                    transport_type: TransportType::Broadcast,
+                    dest_type: DestinationType::Plain,
+                    packet_type: PacketType::Data,
+                },
+                hops: 1,
+                transport_id: None,
+                destination_hash: *transport.path_request_hash(),
+                context: PacketContext::None,
+                data: PacketData::Owned(data),
+            }
+        }
+
+        /// The transport's output for a row.
+        fn run(row: &Row) -> Trace {
+            let mut transport = make_transport();
+            for &(iface, mode) in row.modes {
+                transport.set_interface_mode(iface, mode);
+            }
+            transport.drain_actions();
+            let mut events = Vec::new();
+            let mut busy = Vec::new();
+            let mut max_wakes = 0;
+            for &step in row.steps {
+                match step {
+                    Step::At(t) => events.push(tick(&mut transport, t, &mut busy)),
+                    Step::Every { from, to, step } => {
+                        for t in every(from, to, step) {
+                            events.push(tick(&mut transport, t, &mut busy));
+                        }
+                    }
+                    Step::Follow { late_ms } => {
+                        let mut wakes = 0;
+                        while let Some(due) = transport.next_discovery_retry_deadline() {
+                            let horizon = transport
+                                .storage
+                                .discovery_path_request_dest_hashes()
+                                .iter()
+                                .filter_map(|d| transport.storage.get_discovery_path_request(d))
+                                .map(|(_, expiry)| expiry)
+                                .max();
+                            let at = due + late_ms;
+                            if horizon.is_none_or(|h| at >= h)
+                                || wakes == RUNAWAY_WAKES
+                                || !busy.is_empty()
+                            {
+                                break;
+                            }
+                            wakes += 1;
+                            events.push(tick(&mut transport, at - TEST_TIME_MS, &mut busy));
+                        }
+                        max_wakes = max_wakes.max(wakes);
+                    }
+                    Step::Open { at, dest, iface } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.storage.set_discovery_path_request(
+                            dest,
+                            iface,
+                            TEST_TIME_MS + at + DISCOVERY_TIMEOUT_MS,
+                        );
+                        if row.peer_links.contains(&dest) {
+                            transport.peer_link_reoriginations.insert(dest);
+                        }
+                        events.push(Event::Open { t: at, dest, iface });
+                    }
+                    Step::Request { at, dest, iface }
+                    | Step::PeerRequest {
+                        at, dest, iface, ..
+                    } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        if let Step::PeerRequest { peer, .. } = step {
+                            transport.set_interface_peer_count(peer, 1);
+                        }
+                        transport
+                            .handle_path_request(path_request(&transport, dest), iface)
+                            .unwrap();
+                        // The request's own emission is the opening, not a
+                        // retry; a tick must not count it.
+                        transport.drain_actions();
+                        assert_eq!(
+                            transport.storage.get_discovery_path_request(&dest),
+                            Some((iface, TEST_TIME_MS + at + DISCOVERY_TIMEOUT_MS)),
+                            "{}: the request did not open the window",
+                            row.name
+                        );
+                        assert_eq!(
+                            transport.peer_link_reoriginations.contains(&dest),
+                            row.peer_links.contains(&dest),
+                            "{}: the window opened on the other path",
+                            row.name
+                        );
+                        events.push(Event::Open { t: at, dest, iface });
+                    }
+                    Step::Join { at, dest, iface } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.remember_extra_discovery_requester(&dest, iface);
+                        events.push(Event::Join { dest, iface });
+                    }
+                    Step::Down { at, iface } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.remove_discovery_requesters_for_interface(iface);
+                        events.push(Event::Down { iface });
+                    }
+                    Step::Remove { at, dest } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.forget_discovery_requesters(&dest);
+                        events.push(Event::Remove { dest });
+                    }
+                }
+            }
+            Trace {
+                events,
+                withheld: transport.stats().path_request_retry_withholds(),
+                max_wakes,
+                busy,
+            }
+        }
+
+        fn sends_of(trace: &Trace) -> BTreeMap<Dest, Vec<u64>> {
+            let mut sends: BTreeMap<Dest, Vec<u64>> = BTreeMap::new();
+            for event in &trace.events {
+                if let Event::Tick { t, sent } = event {
+                    for d in sent {
+                        sends.entry(*d).or_default().push(*t);
+                    }
+                }
+            }
+            sends
+        }
+
+        /// `A [5000, 10000]`, readable in a finding.
+        fn show(sends: &BTreeMap<Dest, Vec<u64>>) -> String {
+            let name = |d: &Dest| match *d {
+                A => "A",
+                B => "B",
+                _ => "?",
+            };
+            sends
+                .iter()
+                .map(|(d, times)| format!("{} {times:?}", name(d)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        fn table(sends: Sends) -> BTreeMap<Dest, Vec<u64>> {
+            sends
+                .iter()
+                .filter(|(_, times)| !times.is_empty())
+                .map(|(d, times)| (*d, times.to_vec()))
+                .collect()
+        }
+
+        /// S: every send of a window lies at least one cadence after its
+        /// opening or its previous send, and before its expiry; a window
+        /// removed, or dropped with its owner and no heir, sends nothing.
+        fn safety(trace: &Trace) -> Result<(), String> {
+            let mut book = Book::default();
+            for event in &trace.events {
+                let Event::Tick { t, sent } = event else {
+                    book.apply(event);
+                    continue;
+                };
+                for d in sent {
+                    let Some(w) = book.windows.get_mut(d) else {
+                        return Err(format!("a send at {t} for no open window"));
+                    };
+                    let gap = *t as i128 - w.last as i128;
+                    if gap < C as i128 {
+                        return Err(format!("sends at {} and {t} are {gap} ms apart", w.last));
+                    }
+                    if *t >= w.expiry {
+                        return Err(format!("a send at {t} at or after expiry {}", w.expiry));
+                    }
+                    w.last = *t;
+                }
+            }
+            Ok(())
+        }
+
+        /// L: every tick at which a window on the air is due sends it,
+        /// spaced from the sends the trace actually made.
+        fn liveness(row: &Row, trace: &Trace) -> Result<(), String> {
+            let mut rule = Rule::new(row);
+            for event in &trace.events {
+                let Event::Tick { t, sent } = event else {
+                    rule.apply(event);
+                    continue;
+                };
+                for d in rule.due(*t) {
+                    if rule.on_air(&d) && !sent.contains(&d) {
+                        return Err(format!("a due retry at {t} was not sent"));
+                    }
+                    if let Some(w) = rule.book.windows.get_mut(&d) {
+                        w.last = *t;
+                    }
+                }
+                for d in sent {
+                    if let Some(w) = rule.book.windows.get_mut(d) {
+                        w.last = *t;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// How many windows a row opens; the wake bound is per window.
+        fn windows(row: &Row) -> usize {
+            row.steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        Step::Open { .. } | Step::Request { .. } | Step::PeerRequest { .. }
+                    )
+                })
+                .count()
+        }
+
+        /// Every finding of one row, empty when the row holds.
+        fn check(row: &Row) -> Vec<String> {
+            let mut findings = Vec::new();
+            let mut fail = |what: String| findings.push(format!("{}: {what}", row.name));
+            let expected = table(row.expect);
+            let modelled = model(row);
+            if sends_of(&modelled) != expected {
+                fail(format!(
+                    "the table drifted from the rule: expect {}, model {}",
+                    show(&expected),
+                    show(&sends_of(&modelled))
+                ));
+            }
+            let got = run(row);
+            let sends = sends_of(&got);
+            if !got.busy.is_empty() {
+                fail(format!("D broken: {:?}", got.busy));
+            }
+            let wake_limit = MAX_WAKES * windows(row);
+            if got.max_wakes > wake_limit {
+                fail(format!(
+                    "{} wakes for {} windows, at most {wake_limit}",
+                    got.max_wakes,
+                    windows(row)
+                ));
+            }
+            if sends != expected {
+                fail(format!(
+                    "sends {}, the rule expects {}",
+                    show(&sends),
+                    show(&expected)
+                ));
+            }
+            if let Err(e) = safety(&got) {
+                fail(format!("S broken: {e}"));
+            }
+            if let Err(e) = liveness(row, &got) {
+                fail(format!("L broken: {e}"));
+            }
+            if got.withheld != modelled.withheld {
+                fail(format!(
+                    "{} retries withheld, the rule withholds {}",
+                    got.withheld, modelled.withheld
+                ));
+            }
+            findings
+        }
+
+        fn check_all(rows: &[Row]) {
+            let findings: Vec<String> = rows.iter().flat_map(check).collect();
+            assert!(findings.is_empty(), "{findings:#?}");
+        }
+
+        const OPEN_A: Step = Step::Open {
+            at: 0,
+            dest: A,
+            iface: IFACE_A,
+        };
+        const FIVE_ON_GRID: &[u64] = &[5_000, 10_000, 15_000, 20_000, 25_000];
+        const NO_MODES: &[(usize, InterfaceMode)] = &[];
+
+        /// F1-F11: tick sequences the code already gets right; the traps
+        /// of the two reverted fix tries (F6, F7) among them.
+        const CONTROLS: &[Row] = &[
+            Row {
+                name: "F1 on time",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, FIVE_ON_GRID)],
+            },
+            Row {
+                name: "F2 every 100 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 100,
+                    },
+                ],
+                expect: &[(A, FIVE_ON_GRID)],
+            },
+            Row {
+                name: "F3 constant 1 s late",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 6_000,
+                        to: 26_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[6_000, 11_000, 16_000, 21_000, 26_000])],
+            },
+            Row {
+                name: "F4 constant 2.5 s late",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 7_500,
+                        to: 27_500,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[7_500, 12_500, 17_500, 22_500, 27_500])],
+            },
+            Row {
+                name: "F5 constant 4 s late",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 9_000,
+                        to: 29_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[9_000, 14_000, 19_000, 24_000, 29_000])],
+            },
+            Row {
+                name: "F6 8 s driver",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 24_000,
+                        step: 8_000,
+                    },
+                ],
+                expect: &[(A, &[8_000, 16_000, 24_000])],
+            },
+            Row {
+                name: "F7 7.6 s driver",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 22_800,
+                        step: 7_600,
+                    },
+                ],
+                expect: &[(A, &[7_600, 15_200, 22_800])],
+            },
+            Row {
+                name: "F8 jitter +-100 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_900),
+                    Step::At(5_100),
+                    Step::At(9_900),
+                    Step::At(10_100),
+                    Step::At(14_900),
+                    Step::At(15_100),
+                    Step::At(19_900),
+                    Step::At(20_100),
+                    Step::At(24_900),
+                    Step::At(25_100),
+                ],
+                expect: &[(A, &[5_100, 10_100, 15_100, 20_100, 25_100])],
+            },
+            Row {
+                name: "F9 doubled ticks",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(5_000),
+                    Step::At(5_000),
+                    Step::At(10_000),
+                    Step::At(10_000),
+                ],
+                expect: &[(A, &[5_000, 10_000])],
+            },
+            Row {
+                name: "F10 early by 1 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_999),
+                    Step::At(5_000),
+                    Step::At(9_999),
+                    Step::At(10_000),
+                ],
+                expect: &[(A, &[5_000, 10_000])],
+            },
+            Row {
+                name: "F11 last retry near expiry",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 9_900,
+                        to: 29_900,
+                        step: 5_000,
+                    },
+                    Step::At(30_000),
+                ],
+                expect: &[(A, &[9_900, 14_900, 19_900, 24_900, 29_900])],
+            },
+        ];
+
+        /// R1-R9: a missed retry point is served late; the next retry waits a
+        /// full cadence after it (until LV-1200 the next grid point was sent
+        /// on time, two sends closer than the cadence).
+        const DEFECT: &[Row] = &[
+            Row {
+                name: "R1 audit 2245",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(9_900),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[9_900, 15_000, 20_000, 25_000])],
+            },
+            Row {
+                name: "R2 audit 2309",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_900),
+                    Step::At(7_600),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[7_600, 15_000, 20_000, 25_000])],
+            },
+            Row {
+                name: "R3 exactly half a cadence",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_900),
+                    Step::At(7_500),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[7_500, 15_000, 20_000, 25_000])],
+            },
+            Row {
+                name: "R4 alternating 4 s late and on time",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(9_000),
+                    Step::At(10_000),
+                    Step::At(19_000),
+                    Step::At(20_000),
+                    Step::At(29_000),
+                ],
+                expect: &[(A, &[9_000, 19_000, 29_000])],
+            },
+            Row {
+                name: "R5 long stall",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(17_000),
+                    Step::At(20_000),
+                    Step::At(25_000),
+                ],
+                expect: &[(A, &[17_000, 25_000])],
+            },
+            Row {
+                name: "R6 point missed by 1 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_999),
+                    Step::At(9_999),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[9_999, 15_000, 20_000, 25_000])],
+            },
+            Row {
+                name: "R7 clock stepped back",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(5_000),
+                    Step::At(2_000),
+                    Step::At(7_000),
+                    Step::At(10_000),
+                ],
+                expect: &[(A, &[5_000, 10_000])],
+            },
+            Row {
+                name: "R8 two windows, B opened at 3 s",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Open {
+                        at: 3_000,
+                        dest: B,
+                        iface: IFACE_A,
+                    },
+                    Step::At(3_000),
+                    Step::At(9_900),
+                    Step::At(10_000),
+                    Step::At(13_000),
+                    Step::At(15_000),
+                ],
+                expect: &[(A, &[9_900, 15_000]), (B, &[9_900, 15_000])],
+            },
+            Row {
+                name: "R9 a hand-on keeps the spacing",
+                modes: &[(IFACE_C, InterfaceMode::Gateway)],
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Join {
+                        at: 0,
+                        dest: A,
+                        iface: IFACE_C,
+                    },
+                    Step::At(0),
+                    Step::At(9_900),
+                    Step::Down {
+                        at: 9_900,
+                        iface: IFACE_A,
+                    },
+                    Step::At(10_000),
+                    Step::At(15_000),
+                ],
+                expect: &[(A, &[9_900, 15_000])],
+            },
+        ];
+
+        /// D1-D7: drivers that wake on the deadline, the accepted price
+        /// (D3), the traps of a fix (D4, D5, D6), and two windows under one
+        /// deadline (D7: the deadline is a minimum over the windows).
+        const DEADLINE: &[Row] = &[
+            Row {
+                name: "D1 deadline, on time",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
+                expect: &[(A, FIVE_ON_GRID)],
+            },
+            Row {
+                name: "D2 one stall, then the deadline",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(9_900),
+                    Step::Follow { late_ms: 0 },
+                ],
+                expect: &[(A, &[9_900, 14_900, 19_900, 24_900, 29_900])],
+            },
+            Row {
+                name: "D3 deadline, every wake 1 s late (the price)",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 1_000 }],
+                expect: &[(A, &[6_000, 12_000, 18_000, 24_000])],
+            },
+            Row {
+                name: "D4 Full-mode window withholds and still sleeps",
+                modes: &[(IFACE_A, InterfaceMode::Full)],
+                peer_links: &[],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
+                expect: &[],
+            },
+            Row {
+                name: "D5 peer-link re-origination stays silent and still sleeps",
+                modes: NO_MODES,
+                peer_links: &[A],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
+                expect: &[],
+            },
+            Row {
+                name: "D6 reopened window",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(5_000),
+                    Step::Remove { at: 6_000, dest: A },
+                    Step::Open {
+                        at: 7_000,
+                        dest: A,
+                        iface: IFACE_A,
+                    },
+                    Step::Every {
+                        from: 7_000,
+                        to: 20_000,
+                        step: 100,
+                    },
+                ],
+                expect: &[(A, &[5_000, 12_000, 17_000])],
+            },
+            Row {
+                name: "D7 two windows under the deadline",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Open {
+                        at: 3_000,
+                        dest: B,
+                        iface: IFACE_A,
+                    },
+                    Step::Follow { late_ms: 0 },
+                ],
+                expect: &[
+                    (A, FIVE_ON_GRID),
+                    (B, &[8_000, 13_000, 18_000, 23_000, 28_000]),
+                ],
+            },
+        ];
+
+        /// F1 again, with the window opened by the transport's real request
+        /// paths instead of the store: `handle_path_request`'s discovery
+        /// arm (the `set_discovery_path_request` in its case 3) and the
+        /// peer-link re-origination (`reoriginate_toward_peer_links`).
+        /// Both assert S, L and D as F1 does; the peer-link window is never
+        /// retried on the air (D5), so it sends nothing and withholds
+        /// nothing.
+        const REAL_PATHS: &[Row] = &[
+            Row {
+                name: "F1 opened by a path request",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    Step::Request {
+                        at: 0,
+                        dest: A,
+                        iface: IFACE_A,
+                    },
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, FIVE_ON_GRID)],
+            },
+            Row {
+                name: "F1 opened by a peer-link re-origination",
+                modes: &[(IFACE_A, InterfaceMode::Full)],
+                peer_links: &[A],
+                steps: &[
+                    Step::PeerRequest {
+                        at: 0,
+                        dest: A,
+                        iface: IFACE_A,
+                        peer: IFACE_PEER,
+                    },
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[],
+            },
+        ];
+
+        #[test]
+        fn control_rows_follow_the_rule() {
+            check_all(CONTROLS);
+        }
+
+        #[test]
+        fn rows_opened_by_the_real_request_paths_follow_the_rule() {
+            check_all(REAL_PATHS);
+        }
+
+        #[test]
+        fn defect_rows_follow_the_rule() {
+            check_all(DEFECT);
+        }
+
+        #[test]
+        fn deadline_rows_follow_the_rule() {
+            check_all(DEADLINE);
+        }
+
+        /// Every row with what the transport sends, for a report
+        /// (`--nocapture`); the assertions live in the tests above.
+        #[test]
+        fn print_the_table() {
+            extern crate std;
+            for row in CONTROLS
+                .iter()
+                .chain(DEFECT)
+                .chain(DEADLINE)
+                .chain(REAL_PATHS)
+            {
+                let got = run(row);
+                std::println!(
+                    "ROW {:<62} sends {} | withheld {} | wakes {}",
+                    row.name,
+                    show(&sends_of(&got)),
+                    got.withheld,
+                    got.max_wakes
+                );
+            }
+        }
+
+        /// D6 read before the next tick: a window reopened after its
+        /// destination retried in an earlier window is due one cadence
+        /// after its own opening, not after the earlier window's last send,
+        /// even while that record is still stored (a tick prunes it).
+        #[test]
+        fn reopened_window_deadline_ignores_the_earlier_send() {
+            let mut transport = make_transport();
+            transport.storage.set_discovery_path_request(
+                A,
+                IFACE_A,
+                TEST_TIME_MS + DISCOVERY_TIMEOUT_MS,
+            );
+            transport.clock.set(TEST_TIME_MS + C);
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(retried_dests(&transport.drain_actions()), Vec::from([A]));
+            transport.clock.set(TEST_TIME_MS + 6_000);
+            transport.forget_discovery_requesters(&A);
+            transport.clock.set(TEST_TIME_MS + 7_000);
+            transport.storage.set_discovery_path_request(
+                A,
+                IFACE_A,
+                TEST_TIME_MS + 7_000 + DISCOVERY_TIMEOUT_MS,
+            );
+            assert!(transport.discovery_last_sent.contains_key(&A));
+            assert_eq!(
+                transport.next_discovery_retry_deadline(),
+                Some(TEST_TIME_MS + 7_000 + C)
+            );
+        }
+
+        /// `heap_bytes` counts the table of last sends: one retried window
+        /// adds exactly one record's share of a B-tree node, and nothing
+        /// else moves between the two readings.
+        #[test]
+        fn heap_bytes_counts_the_last_sends() {
+            let mut transport = make_transport();
+            transport.storage.set_discovery_path_request(
+                A,
+                IFACE_A,
+                TEST_TIME_MS + DISCOVERY_TIMEOUT_MS,
+            );
+            transport.clock.set(TEST_TIME_MS + C);
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(retried_dests(&transport.drain_actions()), Vec::from([A]));
+            assert_eq!(transport.discovery_last_sent.len(), 1);
+            let with = transport.heap_bytes();
+            transport.discovery_last_sent.clear();
+            let without = transport.heap_bytes();
+            let record = core::mem::size_of::<(Dest, (u64, u64))>();
+            assert_eq!(
+                with - without,
+                crate::heap_census::btree_bytes_model(1, record)
+            );
+            assert!(with - without > record);
+        }
+
+        /// D4 and the withheld count: a Full-mode window withholds one
+        /// retry per due point (five), never more, however the driver
+        /// wakes.
+        #[test]
+        fn full_mode_window_withholds_once_per_point() {
+            let row = &DEADLINE[3];
+            assert_eq!(model(row).withheld, 5, "{}", row.name);
+            assert_eq!(run(row).withheld, 5, "{}", row.name);
+        }
+
+        /// The oracle can fail: a row whose expectation is not the rule's
+        /// reports a finding.
+        #[test]
+        fn oracle_reports_a_wrong_row() {
+            let drifted = Row {
+                name: "expects R1's HEAD output",
+                expect: &[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])],
+                ..DEFECT[0]
+            };
+            let findings = check(&drifted);
+            assert!(
+                findings.iter().any(|f| f.contains("drifted")),
+                "{findings:?}"
+            );
+            // A window whose owner goes down with no batched heir is gone,
+            // as `Rule::apply` and the transport drop it: a later send for
+            // it is a send for no open window, however well spaced.
+            let open = Event::Open {
+                t: 0,
+                dest: A,
+                iface: IFACE_A,
+            };
+            let late_send = Event::Tick {
+                t: 5_000,
+                sent: Vec::from([A]),
+            };
+            let trace = |events: Vec<Event>| Trace {
+                events,
+                withheld: 0,
+                max_wakes: 0,
+                busy: Vec::new(),
+            };
+            let orphaned = trace(Vec::from([
+                open.clone(),
+                Event::Down { iface: IFACE_A },
+                late_send.clone(),
+            ]));
+            assert!(
+                safety(&orphaned).is_err_and(|e| e.contains("for no open window")),
+                "S missed a send after a no-heir Down: {:?}",
+                safety(&orphaned)
+            );
+            // The positive control: with a batched heir the window is
+            // handed on, not dropped, and the same send keeps S.
+            let handed_on = trace(Vec::from([
+                open,
+                Event::Join {
+                    dest: A,
+                    iface: IFACE_C,
+                },
+                Event::Down { iface: IFACE_A },
+                late_send,
+            ]));
+            assert_eq!(safety(&handed_on), Ok(()));
         }
     }
 
@@ -37068,6 +39111,332 @@ mod tests {
             ja, jb,
             "two random identities produced identical jitter for the same dest"
         );
+    }
+    /// The three lists that share the `RareTables` box (loop refusals, the
+    /// re-offers still owed to new peers and the `PathLost` reports still
+    /// owed, LV-1006): each writer frees the box only when all three are
+    /// empty, and the heap census counts the owed lists.
+    mod owed_reoffer_shared_box {
+        use super::*;
+        use crate::memory_storage::MemoryStorage;
+        use crate::test_utils::MockClock;
+
+        fn transport() -> Transport<MockClock, MemoryStorage> {
+            let clock = MockClock::new(crate::test_utils::TEST_TIME_MS);
+            let identity = Identity::generate(&mut rand_core::OsRng);
+            let config = TransportConfig {
+                enable_transport: true,
+                ..TransportConfig::default()
+            };
+            Transport::new(config, clock, MemoryStorage::with_defaults(), identity)
+        }
+
+        fn refusal(expires_ms: u64) -> LoopRefusal {
+            LoopRefusal {
+                dest_hash: [0x71; TRUNCATED_HASHBYTES],
+                next_hop: [0x72; TRUNCATED_HASHBYTES],
+                random_blob: [0x42; crate::constants::RANDOM_HASHBYTES],
+                expires_ms,
+                cause: RefusalCause::ProvenLoop,
+            }
+        }
+
+        fn owed(dests: Vec<[u8; TRUNCATED_HASHBYTES]>) -> PendingReoffer {
+            PendingReoffer {
+                interface_index: 0,
+                peer: [0x22; TRUNCATED_HASHBYTES],
+                dests,
+            }
+        }
+
+        /// A re-offer that empties must not free the loop refusals
+        /// (leviculum#852) standing beside it in the shared box.
+        #[test]
+        fn audit_a_finished_reoffer_keeps_the_loop_refusals() {
+            let mut transport = transport();
+            let now = transport.clock.now_ms();
+            {
+                let tables = transport.rare_tables.get_or_insert_with(Box::default);
+                tables.0.push(refusal(now + 60_000));
+                tables
+                    .1
+                    .push(owed(alloc::vec![[0x73; TRUNCATED_HASHBYTES]]));
+            }
+            let sent = transport.drive_pending_reoffers(REOFFER_CHUNK);
+            assert_eq!(sent, 0, "premise: the owed destination has no path");
+            assert!(
+                transport
+                    .rare_tables
+                    .as_ref()
+                    .is_some_and(|r| r.1.is_empty()),
+                "premise: the owed list emptied"
+            );
+            assert_eq!(
+                transport.rare_tables.as_ref().map_or(0, |r| r.0.len()),
+                1,
+                "a finished re-offer dropped the standing loop refusal"
+            );
+        }
+
+        /// The other direction: the last loop refusal expiring must not free
+        /// a re-offer still owed, and the core must still ask for a call.
+        #[test]
+        fn audit_an_expiring_loop_refusal_keeps_the_owed_reoffer() {
+            let mut transport = transport();
+            let now = transport.clock.now_ms();
+            {
+                let tables = transport.rare_tables.get_or_insert_with(Box::default);
+                tables.0.push(refusal(now.saturating_sub(1)));
+                tables.1.push(owed(alloc::vec![
+                    [0x73; TRUNCATED_HASHBYTES],
+                    [0x74; TRUNCATED_HASHBYTES]
+                ]));
+            }
+            let refused = transport.refused_next_hop(
+                &[0x71; TRUNCATED_HASHBYTES],
+                Some(&[0x72; TRUNCATED_HASHBYTES]),
+                &[0x42; crate::constants::RANDOM_HASHBYTES],
+            );
+            assert!(refused.is_none(), "premise: the refusal expired");
+            assert_eq!(
+                transport.rare_tables.as_ref().map_or(0, |r| r.1.len()),
+                1,
+                "the expiring refusal freed the owed re-offer"
+            );
+            assert!(
+                transport.next_deadline().is_some_and(|d| d <= now),
+                "the owed re-offer no longer asks for a call"
+            );
+        }
+
+        /// The census counts the shared box, the outer Vecs' capacities and
+        /// each owed `dests` Vec's capacity, and drops back to the figure
+        /// without the box once the re-offer completes and frees it.
+        #[test]
+        fn heap_bytes_counts_the_owed_reoffer() {
+            let mut transport = transport();
+            let without = transport.heap_bytes();
+            {
+                let tables = transport.rare_tables.get_or_insert_with(Box::default);
+                tables.0 = Vec::with_capacity(2);
+                tables.1 = Vec::with_capacity(3);
+                let mut dests = Vec::with_capacity(5);
+                dests.push([0x73; TRUNCATED_HASHBYTES]);
+                tables.1.push(owed(dests));
+                assert_eq!(
+                    (
+                        tables.0.capacity(),
+                        tables.1.capacity(),
+                        tables.1[0].dests.capacity()
+                    ),
+                    (2, 3, 5),
+                    "premise: the capacities are the requested ones"
+                );
+            }
+            let with = transport.heap_bytes();
+            let expected = core::mem::size_of::<RareTables>()
+                + 2 * core::mem::size_of::<LoopRefusal>()
+                + 3 * core::mem::size_of::<PendingReoffer>()
+                + 5 * TRUNCATED_HASHBYTES;
+            assert_eq!(
+                with - without,
+                expected,
+                "the census of an owed re-offer: box {} + refusals 2 x {} + owed 3 x {} + dests 5 x {}",
+                core::mem::size_of::<RareTables>(),
+                core::mem::size_of::<LoopRefusal>(),
+                core::mem::size_of::<PendingReoffer>(),
+                TRUNCATED_HASHBYTES,
+            );
+            assert_eq!(
+                transport.drive_pending_reoffers(REOFFER_CHUNK),
+                0,
+                "premise: no path"
+            );
+            assert!(
+                transport.rare_tables.is_none(),
+                "premise: the completed re-offer freed the box"
+            );
+            assert_eq!(
+                transport.heap_bytes(),
+                without,
+                "the census returns to its figure without the box"
+            );
+        }
+    }
+
+    /// The `PathLost` reports a lost peer's paths still owe (LV-1006,
+    /// `owe_path_lost`): a second loss before the first is drained queues
+    /// behind it, each destination is reported once, the census counts the
+    /// list, and the shared box is freed when it drains.
+    mod owed_path_lost {
+        use super::*;
+        use crate::memory_storage::MemoryStorage;
+        use crate::test_utils::MockClock;
+
+        fn transport() -> Transport<MockClock, MemoryStorage> {
+            let clock = MockClock::new(crate::test_utils::TEST_TIME_MS);
+            let identity = Identity::generate(&mut rand_core::OsRng);
+            let config = TransportConfig {
+                enable_transport: true,
+                ..TransportConfig::default()
+            };
+            Transport::new(config, clock, MemoryStorage::with_defaults(), identity)
+        }
+
+        fn h(n: u8) -> [u8; TRUNCATED_HASHBYTES] {
+            [n; TRUNCATED_HASHBYTES]
+        }
+
+        /// Drive until nothing is owed; the reports in emission order.
+        fn drain(transport: &mut Transport<MockClock, MemoryStorage>) -> Vec<Vec<u8>> {
+            let mut calls = Vec::new();
+            for _ in 0..16 {
+                transport.drive_owed_work();
+                let lost: Vec<u8> = transport
+                    .drain_events()
+                    .filter_map(|e| match e {
+                        TransportEvent::PathLost { destination_hash } => Some(destination_hash[0]),
+                        _ => None,
+                    })
+                    .collect();
+                if lost.is_empty() {
+                    return calls;
+                }
+                calls.push(lost);
+            }
+            panic!("the owed reports never drained");
+        }
+
+        #[test]
+        fn a_second_loss_queues_behind_the_first_and_reports_each_once() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1), h(2), h(3)]);
+            // The second loss reports 3 itself and owes 2 again and 4.
+            transport.owe_path_lost(&[h(3)], alloc::vec![h(2), h(4)]);
+            let calls = drain(&mut transport);
+            assert_eq!(
+                calls.concat(),
+                alloc::vec![1, 2, 4],
+                "each once, older first"
+            );
+            assert!(
+                transport.rare_tables.is_none(),
+                "the drained list freed the box"
+            );
+            let now = transport.clock.now_ms();
+            assert!(
+                !transport.next_deadline().is_some_and(|d| d <= now),
+                "nothing owed asks for a call"
+            );
+        }
+
+        #[test]
+        fn a_loss_that_reports_all_it_owed_frees_the_box() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1)]);
+            let now = transport.clock.now_ms();
+            assert!(
+                transport.next_deadline().is_some_and(|d| d <= now),
+                "an owed report asks for a call at once"
+            );
+            transport.owe_path_lost(&[h(1)], Vec::new());
+            assert!(
+                transport.rare_tables.is_none(),
+                "an emptied list freed the box"
+            );
+        }
+
+        #[test]
+        fn reports_go_out_a_chunk_per_call() {
+            let mut transport = transport();
+            let later: Vec<_> = (1..=PATH_LOST_CHUNK as u8 + 2).map(h).collect();
+            transport.owe_path_lost(&[], later);
+            let calls = drain(&mut transport);
+            let sizes: Vec<usize> = calls.iter().map(Vec::len).collect();
+            assert_eq!(sizes, alloc::vec![PATH_LOST_CHUNK, 2]);
+        }
+
+        /// A path for `n` that expires `expires_ms` from the clock's now.
+        fn path(transport: &mut Transport<MockClock, MemoryStorage>, n: u8, expires_ms: u64) {
+            let now = transport.clock.now_ms();
+            transport.insert_path(
+                h(n),
+                PathEntry {
+                    hops: 2,
+                    expires_ms: now + expires_ms,
+                    interface_index: 0,
+                    random_blobs: Vec::new(),
+                    next_hop: None,
+                    via_peer: None,
+                },
+            );
+        }
+
+        fn reports(transport: &mut Transport<MockClock, MemoryStorage>) -> Vec<u8> {
+            transport
+                .drain_events()
+                .filter_map(|e| match e {
+                    TransportEvent::PathLost { destination_hash } => Some(destination_hash[0]),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// 2518: a destination whose loss is owed is learned again and its
+        /// path is force-expired (`expire_path`) before the debt drains:
+        /// the direct report is the one report, the owed one is dropped.
+        #[test]
+        fn a_forced_expiry_of_a_relearned_owed_loss_reports_it_once() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1), h(2)]);
+            path(&mut transport, 1, 3_600_000);
+            assert!(transport.expire_path(&h(1)));
+            assert_eq!(reports(&mut transport), alloc::vec![1], "the direct report");
+            assert_eq!(
+                drain(&mut transport).concat(),
+                alloc::vec![2],
+                "the owed report of 1 is gone, 2 is still owed"
+            );
+        }
+
+        /// 2518: as above, the relearned path runs out (`expire_paths`)
+        /// before the debt drains: one report.
+        #[test]
+        fn a_path_expiry_of_a_relearned_owed_loss_reports_it_once() {
+            let mut transport = transport();
+            transport.owe_path_lost(&[], alloc::vec![h(1), h(2)]);
+            path(&mut transport, 1, 1_000);
+            let later = transport.clock.now_ms() + 2_000;
+            transport.expire_paths(later);
+            assert_eq!(reports(&mut transport), alloc::vec![1], "the direct report");
+            assert_eq!(
+                drain(&mut transport).concat(),
+                alloc::vec![2],
+                "the owed report of 1 is gone, 2 is still owed"
+            );
+        }
+
+        #[test]
+        fn heap_bytes_counts_the_owed_reports() {
+            let mut transport = transport();
+            let without = transport.heap_bytes();
+            let mut later = Vec::with_capacity(5);
+            later.extend([h(1), h(2), h(3)]);
+            transport.owe_path_lost(&[], later);
+            let cap = transport.rare_tables.as_ref().map_or(0, |r| r.2.capacity());
+            assert_eq!(
+                transport.heap_bytes() - without,
+                core::mem::size_of::<RareTables>() + cap * TRUNCATED_HASHBYTES,
+                "the census of the owed reports: box + list capacity"
+            );
+            // The drained reports leave the transport's event list with
+            // its capacity; the box itself is gone.
+            drop(drain(&mut transport));
+            assert!(
+                transport.rare_tables.is_none(),
+                "the drained list freed the box"
+            );
+        }
     }
 }
 
@@ -38420,6 +40789,8 @@ mod numbered; // +ciris
 mod fresh_announce_pacing;
 #[cfg(test)]
 pub(crate) use fresh_announce_pacing::FRESH_ANNOUNCE_SPACING_MS;
+
+mod validated_announce;
 
 // +ciris (leviculum#47): destinations that are never announced.
 mod never_announce;

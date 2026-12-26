@@ -127,6 +127,8 @@ mod mvr_interface_gone_dispatch;
 mod mvr_interface_gone_final_teardown;
 #[cfg(all(test, feature = "tracing"))]
 mod mvr_interface_up_after_teardown;
+#[cfg(test)]
+mod mvr_leaf_tables_fill_per_heard_destination;
 #[cfg(all(test, feature = "tracing"))]
 mod mvr_link_cap;
 #[cfg(all(test, feature = "tracing"))]
@@ -255,6 +257,8 @@ mod mvr_stale_link_retransmit;
 mod mvr_teardown_resource_fail;
 #[cfg(test)]
 mod mvr_unknown_context_relay;
+#[cfg(test)]
+mod mvr_validated_announce_key;
 pub mod request;
 mod send;
 
@@ -3703,6 +3707,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let targeted = self
             .transport
             .remove_targeted_announces_for_interface(iface_idx);
+        // And a re-offer still owed to a peer behind it (LV-1006).
+        self.transport.cancel_reoffers_on_interface(iface_idx);
 
         // Log before removing the name so the line still shows the
         // human-readable name. `idx` is the number a later
@@ -3720,6 +3726,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             targeted = targeted,
         );
 
+        // These reports are the ones of these losses: an owed report of an
+        // earlier loss of one of them goes with them (LV-1006).
+        self.transport.owe_path_lost(&lost_paths, Vec::new());
         for hash in &lost_paths {
             self.events.push(NodeEvent::PathLost {
                 destination_hash: crate::destination::DestinationHash::new(*hash),
@@ -3836,6 +3845,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             self.transport.iface_name(iface_idx),
             lost_paths.len()
         );
+        // As on an interface teardown: these reports are the ones of these
+        // losses, an owed report of an earlier loss goes with them (LV-1006).
+        self.transport.owe_path_lost(&lost_paths, Vec::new());
         for hash in &lost_paths {
             self.events.push(NodeEvent::PathLost {
                 destination_hash: crate::destination::DestinationHash::new(*hash),
@@ -3882,7 +3894,30 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         iface: crate::transport::InterfaceId,
         peer: [u8; TRUNCATED_HASHBYTES],
     ) -> crate::transport::TickOutput {
-        let lost_paths = self.transport.drop_paths_via_peer(iface.0, &peer);
+        let mut lost_paths = self.transport.drop_paths_via_peer(iface.0, &peer);
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        let lost_count = lost_paths.len();
+        // LV-1006: one call reports at most PATH_LOST_CHUNK losses, so its
+        // event list stays short; the rest are owed to the following
+        // handle_timeout calls, which next_deadline asks for at once.
+        let later = if lost_paths.len() > crate::transport::PATH_LOST_CHUNK {
+            lost_paths.split_off(crate::transport::PATH_LOST_CHUNK)
+        } else {
+            Vec::new()
+        };
+        self.transport.owe_path_lost(&lost_paths, later);
+        // A re-offer still owed to the lost peer (LV-1006) has no link left
+        // to go out on.
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        let unsent_reoffers = self.transport.cancel_reoffers_to_peer(iface.0, &peer);
+        if unsent_reoffers > 0 {
+            crate::tracing::debug!(
+                "Peer <{}> lost on {} with {} stored announces not yet re-offered",
+                HexShort(&peer),
+                self.transport.iface_name(iface.0),
+                unsent_reoffers
+            );
+        }
         // An announce held through the lost link would be released with it
         // as next hop, a route nothing can carry (#480).
         let dropped_holds = self.transport.drop_held_announces_via_peer(iface.0, &peer);
@@ -3900,7 +3935,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             "Peer <{}> lost on {}, removed {} paths",
             HexShort(&peer),
             self.transport.iface_name(iface.0),
-            lost_paths.len()
+            lost_count
         );
 
         for hash in &lost_paths {
@@ -4153,40 +4188,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let mut sent = 0usize;
         let emission_secs = self.transport.announce_emission_secs(now_ms);
 
-        // Collect destination hashes first to avoid borrow conflict. Only
-        // destinations that have announced before (announce cache present)
-        // are re-announced: announcing is the application's decision, and a
-        // synthetic first announce would shadow the app's real one when both
-        // land in the same emission second (the peer drops the later one as a
-        // not-newer path).
-        let local_hashes: Vec<crate::destination::DestinationHash> = self
-            .destinations
-            .keys()
-            .filter(|h| {
-                self.transport.has_destination(h.as_bytes())
-                    && self
-                        .transport
-                        .storage()
-                        .get_announce_cache(h.as_bytes())
-                        .is_some()
-            })
-            .copied()
-            .collect();
+        // Collect destination hashes first to avoid borrow conflict: the
+        // destinations this node would announce again on its own
+        // (`Self::reannounces_on_its_own`, the set the owner's path
+        // self-repair watches as well).
+        let local_hashes: Vec<crate::destination::DestinationHash> =
+            self.announced_destination_hashes();
 
         for dest_hash in &local_hashes {
-            // Installed announce-suppression policy: skip silently.
-            if let Some(policy) = self.announce_control.as_ref() {
-                if policy.should_suppress_announce(dest_hash) {
-                    continue;
-                }
-            }
             if let Some(dest) = self.destinations.get_mut(dest_hash) {
-                // Explicit-hash destinations never announce (direct-link only).
-                if dest.is_explicit_hash()
-                    || self.transport.is_never_announced(dest_hash.as_bytes())
-                {
-                    continue;
-                }
                 match dest.announce(None, &mut self.rng, now_ms, emission_secs) {
                     Ok(packet) => {
                         let mut buf = [0u8; crate::constants::MTU];
@@ -4233,9 +4243,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let client_hashes: Vec<[u8; crate::constants::TRUNCATED_HASHBYTES]> =
             self.transport.local_client_known_dest_hashes();
         for hash in &client_hashes {
-            // Skip if this dest was already announced as a daemon-owned destination
-            if local_hashes.iter().any(|h| h.as_bytes() == hash)
-                || self.transport.is_never_announced(hash)
+            // Skip a daemon-owned destination: the loop above announced it
+            // when it should be announced, and its policy keeps it silent
+            // when it should not.
+            if self
+                .destinations
+                .contains_key(&crate::destination::DestinationHash::new(*hash))
+                || self.transport.is_never_announced(hash) // +ciris (leviculum#47)
             {
                 continue;
             }
@@ -4266,8 +4280,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     ///
     /// Shared logic between `handle_packet` and `handle_timeout`.
     fn process_events_and_actions(&mut self) -> crate::transport::TickOutput {
-        // Drain transport events and dispatch
-        let transport_events: Vec<_> = self.transport.drain_events().collect();
+        // Take transport events and dispatch. Taken with their list, not
+        // drained into a copy: the copy doubled the call's event bytes, and
+        // the drained list kept its capacity after the call (LV-1006).
+        let transport_events = self.transport.take_events();
         for event in transport_events {
             self.handle_transport_event(event);
         }
@@ -4478,6 +4494,51 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Get the hop count to a destination
     pub fn hops_to(&self, dest_hash: &DestinationHash) -> Option<u8> {
         self.transport.hops_to(dest_hash.as_bytes())
+    }
+
+    /// The destinations this node would announce again on its own: registered,
+    /// not explicit-hash, with a cached announce (so the application announced
+    /// it before), and not suppressed by the installed [`AnnounceControl`] —
+    /// the four checks the interface-up re-announce
+    /// (`announce_local_destinations`) applies before it emits.
+    ///
+    /// This is the set whose paths the owner's self-repair watches on a
+    /// shared-instance client (reviewer decision 2026-11-16, the beat in
+    /// `leviculum-std/src/path_self_repair.rs`): announcing is the
+    /// application's decision, so a destination the application never
+    /// announced, or one its policy keeps off the announce stream, is never
+    /// repaired into the mesh either.
+    pub fn announced_destination_hashes(&self) -> Vec<DestinationHash> {
+        self.destinations
+            .keys()
+            .filter(|h| self.reannounces_on_its_own(h))
+            .copied()
+            .collect()
+    }
+
+    /// The one predicate behind [`Self::announced_destination_hashes`]
+    /// and so behind both its users, the interface-up re-announce
+    /// (`announce_local_destinations`) and the owner's self-repair beat:
+    /// registered, not explicit-hash (direct-link only, never announced),
+    /// with a cached announce (announcing is the application's decision,
+    /// and a synthetic first announce would shadow the app's real one in
+    /// the same emission second), and not suppressed by the installed
+    /// [`AnnounceControl`].
+    fn reannounces_on_its_own(&self, hash: &DestinationHash) -> bool {
+        self.destinations
+            .get(hash)
+            .is_some_and(|dest| !dest.is_explicit_hash())
+            && !self.transport.is_never_announced(hash.as_bytes()) // +ciris (leviculum#47)
+            && self.transport.has_destination(hash.as_bytes())
+            && self
+                .transport
+                .storage()
+                .get_announce_cache(hash.as_bytes())
+                .is_some()
+            && !self
+                .announce_control
+                .as_ref()
+                .is_some_and(|policy| policy.should_suppress_announce(hash))
     }
 
     /// The `app_data` of the last announce heard for `dest_hash`, whenever it
@@ -5701,6 +5762,82 @@ mod tests {
                 .get_announce_cache(hide.as_bytes())
                 .is_some(),
             "after clearing policy the destination announces"
+        );
+    }
+
+    /// Audit of 1939: the set the owner's path self-repair beat watches is
+    /// exactly the destinations the application announced and would still
+    /// announce. Of a registered announced destination, an explicit-hash one
+    /// (with a cache entry), a registered one never announced, and an
+    /// announced one an installed `AnnounceControl` suppresses, only the
+    /// first is returned.
+    #[test]
+    fn announced_destination_hashes_is_what_the_app_would_announce() {
+        struct SuppressOne(DestinationHash);
+        impl crate::announce::AnnounceControl for SuppressOne {
+            fn should_suppress_announce(&self, h: &DestinationHash) -> bool {
+                *h == self.0
+            }
+        }
+        let new_dest = |aspect: &str| {
+            Destination::new(
+                Some(Identity::generate(&mut OsRng)),
+                Direction::In,
+                DestinationType::Single,
+                "app",
+                &[aspect],
+            )
+            .unwrap()
+        };
+
+        let clock = MockClock::new(TEST_TIME_MS);
+        let mut node = NodeCoreBuilder::new().build(OsRng, clock, MemoryStorage::with_defaults());
+
+        let announced = new_dest("announced");
+        let announced_hash = *announced.hash();
+        node.register_destination(announced);
+        let _ = node.announce_destination(&announced_hash, None).unwrap();
+
+        let explicit = Destination::with_explicit_hash(
+            Some(Identity::generate(&mut OsRng)),
+            Direction::In,
+            DestinationType::Single,
+            "app",
+            &["explicit"],
+            [0x5a; 16],
+        )
+        .unwrap();
+        let explicit_hash = *explicit.hash();
+        node.register_destination(explicit);
+        // An explicit-hash destination never announces, so plant the cache
+        // entry by hand: the filter must exclude it on the flag alone.
+        node.transport
+            .storage_mut()
+            .set_announce_cache(explicit_hash.into_bytes(), alloc::vec![0u8; 32]);
+
+        let silent = new_dest("silent");
+        let silent_hash = *silent.hash();
+        node.register_destination(silent);
+
+        let hidden = new_dest("hidden");
+        let hidden_hash = *hidden.hash();
+        node.register_destination(hidden);
+        let _ = node.announce_destination(&hidden_hash, None).unwrap();
+        node.set_announce_control(Some(Box::new(SuppressOne(hidden_hash))));
+
+        // Positive controls: each excluded entry is excluded for its own
+        // reason, not for a missing registration or cache entry.
+        assert!(node.transport.has_destination(explicit_hash.as_bytes()));
+        assert!(node.transport.has_destination(silent_hash.as_bytes()));
+        assert!(node
+            .transport
+            .storage()
+            .get_announce_cache(hidden_hash.as_bytes())
+            .is_some());
+
+        assert_eq!(
+            node.announced_destination_hashes(),
+            alloc::vec![announced_hash]
         );
     }
 
@@ -7444,6 +7581,86 @@ mod tests {
         assert!(has_closed, "Expected LinkClosed with Normal reason");
 
         assert_eq!(pair.initiator.active_link_count(), 0);
+    }
+
+    /// Order 2081: the reference remembers the key of every SINGLE announce
+    /// that validates, a repeated one included (`Transport.py:1376-1379`
+    /// lets it past the packet filter, `:1714` validates it, and
+    /// `Identity.py:598` remembers it before `:1772` refuses the seen random
+    /// blob). A valid announce the replay filter refuses must give back an
+    /// identity the table evicted, and leave the path entry as it was.
+    #[test]
+    fn a_replayed_valid_announce_restores_an_evicted_identity() {
+        fn emission(name: &str) -> (Vec<Vec<u8>>, DestinationHash) {
+            let mut sender = NodeCoreBuilder::new().build(
+                OsRng,
+                MockClock::new(TEST_TIME_MS),
+                MemoryStorage::with_defaults(),
+            );
+            let dest = Destination::new(
+                Some(Identity::generate(&mut OsRng)),
+                Direction::In,
+                DestinationType::Single,
+                "testapp",
+                &[name],
+            )
+            .unwrap();
+            let hash = *dest.hash();
+            sender.register_destination(dest);
+            let packets = sender
+                .announce_destination(&hash, None)
+                .unwrap()
+                .actions
+                .into_iter()
+                .map(|action| match action {
+                    crate::transport::Action::SendPacket { data, .. }
+                    | crate::transport::Action::Broadcast { data, .. } => data,
+                })
+                .collect();
+            (packets, hash)
+        }
+
+        let (first, first_hash) = emission("first");
+        let (second, second_hash) = emission("second");
+        let mut node = NodeCoreBuilder::new().build(
+            OsRng,
+            MockClock::new(TEST_TIME_MS),
+            MemoryStorage::with_caps(crate::memory_storage::TableCaps {
+                identity_cap: 1,
+                ..crate::memory_storage::TableCaps::desktop()
+            }),
+        );
+        for packet in first.iter().chain(second.iter()) {
+            let _ = node.handle_packet(crate::transport::InterfaceId(0), packet);
+        }
+        let installed = node.get_path_clone(first_hash.as_bytes()).unwrap();
+        assert!(node
+            .storage()
+            .get_identity(second_hash.as_bytes())
+            .is_some());
+        assert!(
+            node.storage().get_identity(first_hash.as_bytes()).is_none(),
+            "precondition: the second announce evicted the first identity"
+        );
+
+        let replays_before = node.transport.stats().drops_announce_replay();
+        for packet in &first {
+            let _ = node.handle_packet(crate::transport::InterfaceId(0), packet);
+        }
+        assert_eq!(
+            node.transport.stats().drops_announce_replay(),
+            replays_before + first.len() as u64,
+            "precondition: the copy was refused as a replay"
+        );
+        assert!(
+            node.storage().get_identity(first_hash.as_bytes()).is_some(),
+            "a refused but valid announce did not restore the identity"
+        );
+        let after = node.get_path_clone(first_hash.as_bytes()).unwrap();
+        assert_eq!(after.hops, installed.hops);
+        assert_eq!(after.random_blobs, installed.random_blobs);
+        assert_eq!(after.expires_ms, installed.expires_ms);
+        assert_eq!(after.next_hop, installed.next_hop);
     }
 
     #[test]
@@ -15194,6 +15411,8 @@ impl<R: CryptoRngCore, S: Storage> NodeCore<R, crate::test_utils::MockClock, S> 
     }
 }
 
+#[cfg(test)]
+mod mvr_discovery_one_request_one_answer;
 /// Live links by role, overall and per destination: see
 /// [`NodeCore::link_census`] (CIRISEdge#819, leviculum#57). Defined last so
 /// the fork moves no line an upstream citation points at.

@@ -49,8 +49,14 @@ fn node() -> TestNode {
 }
 
 fn node_and_clock() -> (TestNode, Rc<Cell<u64>>) {
+    node_and_clock_with(NodeCoreBuilder::new())
+}
+
+/// [`node_and_clock`] on a builder the caller configured, for instance with
+/// a link cap.
+fn node_and_clock_with(builder: NodeCoreBuilder) -> (TestNode, Rc<Cell<u64>>) {
     let clock = Rc::new(Cell::new(1_000));
-    let node = NodeCoreBuilder::new().build(
+    let node = builder.build(
         OsRng,
         TestClock(Rc::clone(&clock)),
         MemoryStorage::with_defaults(),
@@ -158,6 +164,16 @@ struct MailboxServer {
     reference_node: bool,
     /// Message bodies served across all `/get` answers.
     served: usize,
+    /// `LinkIdentified` events the node has seen.
+    identifications: usize,
+    /// How many of the next List answers never reach the client: each one is
+    /// moved to [`Self::withheld`] instead of being sent.
+    lose_list_responses: usize,
+    /// The same for the answers to download requests.
+    lose_get_responses: usize,
+    /// Answers taken off the air by the two fields above, in order, so a test
+    /// can still deliver one late.
+    withheld: Vec<Vec<u8>>,
 }
 
 struct UploadSink {
@@ -326,6 +342,7 @@ impl MailboxServer {
             match event {
                 NodeEvent::LinkIdentified { identity_hash, .. } => {
                     self.identified = Some(identity_hash);
+                    self.identifications += 1;
                 }
                 NodeEvent::RequestReceived {
                     link_id,
@@ -339,8 +356,25 @@ impl MailboxServer {
                         self.identified.is_some(),
                         "client must identify before its first mailbox request"
                     );
+                    let request = MessageGetRequest::decode(&data).expect("valid /get");
+                    let lose = if request.wants.is_some() {
+                        core::mem::take(&mut self.lose_get_responses).checked_sub(1)
+                    } else if request.haves.is_none() {
+                        core::mem::take(&mut self.lose_list_responses).checked_sub(1)
+                    } else {
+                        None
+                    };
                     let response = self.respond(link_id, request_id, &data);
-                    actions.extend(response.actions);
+                    if let Some(remaining) = lose {
+                        if request.wants.is_some() {
+                            self.lose_get_responses = remaining;
+                        } else {
+                            self.lose_list_responses = remaining;
+                        }
+                        self.withheld.extend(take_packets(response.actions));
+                    } else {
+                        actions.extend(response.actions);
+                    }
                     events.extend(response.events);
                 }
                 _ => {}
@@ -500,80 +534,14 @@ fn configured_propagation_node_without_a_path_is_selected_and_requested() {
     );
 }
 
+/// Until order 2002 a missing cached announce made an orphan even with the
+/// identity present, which on a path-capped client became a request ring
+/// (now `order2034_an_idle_capped_client_sends_no_path_requests`). The
+/// metadata is whole without the cached announce — the
+/// [`KnownPropagationNode`] holds the decoded announce itself — so the node
+/// stays known and nothing is asked.
 #[test]
-fn orphaned_propagation_metadata_requests_once_then_is_recreated_by_announce() {
-    let client_identity = identity(5);
-    let client_identity_hash = *client_identity.hash();
-    let delivery =
-        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
-    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
-        .expect("propagation client");
-    let mut client_node = node();
-    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
-        .expect("register delivery");
-    let propagation = PropagationTransport::register(&mut client_node, propagation)
-        .expect("register propagation client");
-    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
-    router
-        .enable_propagation_client(propagation, PropagationClientConfig::default())
-        .expect("matching propagation identity");
-
-    let mut server_node = node();
-    let server_destination = Destination::new(
-        Some(identity(6)),
-        Direction::In,
-        DestinationType::Single,
-        APP_NAME,
-        &[PROPAGATION_ASPECT],
-    )
-    .expect("server propagation destination");
-    let server_hash = *server_destination.hash();
-    server_node.register_destination(server_destination);
-
-    assert!(router.restore_known_propagation_node(KnownPropagationNode {
-        destination: server_hash,
-        announce: PropagationNodeAnnounce::decode(&propagation_announce())
-            .expect("propagation metadata"),
-    }));
-    assert!(client_node
-        .storage()
-        .get_identity(server_hash.as_bytes())
-        .is_none());
-
-    let first = router
-        .tick(&mut client_node)
-        .expect("request orphan refresh");
-    assert!(
-        !first.core.actions.is_empty(),
-        "orphan emits a path request"
-    );
-    assert!(router.known_propagation_node(&server_hash).is_none());
-
-    let second = router
-        .tick(&mut client_node)
-        .expect("orphan is not requested again");
-    assert!(second.core.actions.is_empty(), "orphan request is one-shot");
-
-    let mut client = ClientHarness {
-        node: client_node,
-        router,
-        events: Vec::new(),
-    };
-    let announced = server_node
-        .announce_destination(&server_hash, Some(&propagation_announce()))
-        .expect("fresh propagation announce");
-    client.receive(take_packets(announced.actions));
-
-    assert!(client.router.known_propagation_node(&server_hash).is_some());
-    assert!(client
-        .node
-        .storage()
-        .get_identity(server_hash.as_bytes())
-        .is_some());
-}
-
-#[test]
-fn propagation_metadata_without_cached_announce_requests_once_even_with_identity() {
+fn propagation_metadata_without_cached_announce_stays_known_and_quiet() {
     let client_identity = identity(7);
     let client_identity_hash = *client_identity.hash();
     let delivery =
@@ -615,17 +583,16 @@ fn propagation_metadata_without_cached_announce_requests_once_even_with_identity
         .get_announce_cache(server_hash.as_bytes())
         .is_none());
 
-    let first = router.tick(&mut core).expect("request missing announce");
+    let first = router.tick(&mut core).expect("tick with whole metadata");
     assert!(
-        !first.core.actions.is_empty(),
-        "missing cached announce emits a path request"
+        first.core.actions.is_empty(),
+        "a known node whose identity is present asks the network for nothing"
     );
-    assert!(router.known_propagation_node(&server_hash).is_none());
+    assert!(router.known_propagation_node(&server_hash).is_some());
 
-    let second = router
-        .tick(&mut core)
-        .expect("removed metadata stays removed");
-    assert!(second.core.actions.is_empty(), "request remains one-shot");
+    let second = router.tick(&mut core).expect("still quiet");
+    assert!(second.core.actions.is_empty(), "and stays quiet");
+    assert!(router.known_propagation_node(&server_hash).is_some());
 }
 
 #[test]
@@ -1278,6 +1245,14 @@ fn mailbox_source() -> (Identity, DestinationHash) {
 /// A mailbox client on the fixture's delivery identity, on a node of its
 /// own. Called twice, it gives two devices sharing one identity.
 fn mailbox_client(config: PropagationClientConfig) -> (ClientHarness, Rc<Cell<u64>>) {
+    mailbox_client_on(config, NodeCoreBuilder::new())
+}
+
+/// [`mailbox_client`] on a node built from `builder`.
+fn mailbox_client_on(
+    config: PropagationClientConfig,
+    builder: NodeCoreBuilder,
+) -> (ClientHarness, Rc<Cell<u64>>) {
     let client_identity = identity(1);
     let client_identity_hash = *client_identity.hash();
     let client_delivery =
@@ -1285,7 +1260,7 @@ fn mailbox_client(config: PropagationClientConfig) -> (ClientHarness, Rc<Cell<u6
     let client_propagation =
         PropagationTransport::destination(identity_copy(&client_identity)).expect("client PN");
 
-    let (mut client_node, client_clock) = node_and_clock();
+    let (mut client_node, client_clock) = node_and_clock_with(builder);
     let lxmf = LxmfNode::register(&mut client_node, client_delivery, LxmfNodeConfig::default())
         .expect("register delivery");
     let propagation = PropagationTransport::register(&mut client_node, client_propagation)
@@ -1377,6 +1352,10 @@ fn mailbox_pair_with(config: PropagationClientConfig) -> MailboxPair {
         response_used_resource: false,
         reference_node: false,
         served: 0,
+        identifications: 0,
+        lose_list_responses: 0,
+        lose_get_responses: 0,
+        withheld: Vec::new(),
     };
     client
         .router
@@ -2479,5 +2458,3992 @@ fn a_dead_sync_link_ends_the_round_before_any_switch_to_a_second_node() {
         )),
         "the failure is reported: {:?}",
         client.events
+    );
+}
+
+/// Order 2002: the nodes a request storm runs over — every known
+/// propagation node is a real node answering path requests for itself,
+/// the way lnsd answers a shared-instance client from its cache.
+struct PnFleet {
+    nodes: Vec<(TestNode, Rc<Cell<u64>>)>,
+    by_hash: alloc::collections::BTreeMap<[u8; 16], usize>,
+    hashes: Vec<DestinationHash>,
+}
+
+fn pn_fleet(count: usize) -> PnFleet {
+    let mut nodes = Vec::new();
+    let mut by_hash = alloc::collections::BTreeMap::new();
+    let mut hashes = Vec::new();
+    for index in 0..count {
+        // Distinct deterministic identities beyond the u8 seed space of
+        // `identity`.
+        let mut private = [0u8; 64];
+        let seed = (index as u32)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(0x9e37);
+        for (offset, byte) in private.iter_mut().enumerate() {
+            *byte = (seed >> ((offset % 4) * 8)) as u8 ^ (offset as u8).wrapping_mul(31);
+        }
+        let pn_identity = Identity::from_private_key_bytes(&private).expect("fleet identity");
+        let (mut node, clock) = node_and_clock();
+        let mut destination = Destination::new(
+            Some(pn_identity),
+            Direction::In,
+            DestinationType::Single,
+            APP_NAME,
+            &[PROPAGATION_ASPECT],
+        )
+        .expect("fleet propagation destination");
+        destination.set_accepts_links(true);
+        let hash = *destination.hash();
+        node.register_destination(destination);
+        by_hash.insert(hash.into_bytes(), index);
+        hashes.push(hash);
+        nodes.push((node, clock));
+    }
+    PnFleet {
+        nodes,
+        by_hash,
+        hashes,
+    }
+}
+
+/// Order 2002: a mailbox client whose tables hold the given ceilings,
+/// otherwise the desktop profile (order 2034: the idle-quiet test caps the
+/// identity table too, so known nodes really lose their identities while
+/// the client is idle).
+fn capped_mailbox_client_with(
+    caps: leviculum_core::memory_storage::TableCaps,
+) -> (ClientHarness, Rc<Cell<u64>>) {
+    capped_mailbox_client_on(caps, NodeCoreBuilder::new())
+}
+
+/// [`capped_mailbox_client_with`] on a node built from `builder` (audit
+/// 2632: a small identity table and a link cap in one client).
+fn capped_mailbox_client_on(
+    caps: leviculum_core::memory_storage::TableCaps,
+    builder: NodeCoreBuilder,
+) -> (ClientHarness, Rc<Cell<u64>>) {
+    let client_identity = identity(1);
+    let client_identity_hash = *client_identity.hash();
+    let delivery =
+        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
+    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
+        .expect("propagation client");
+    let clock = Rc::new(Cell::new(1_000));
+    let mut client_node = builder.build(
+        OsRng,
+        TestClock(Rc::clone(&clock)),
+        MemoryStorage::with_caps(caps),
+    );
+    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
+        .expect("register delivery");
+    let propagation = PropagationTransport::register(&mut client_node, propagation)
+        .expect("register propagation client");
+    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
+    router
+        .enable_propagation_client(propagation, PropagationClientConfig::default())
+        .expect("matching propagation identity");
+    (
+        ClientHarness {
+            node: client_node,
+            router,
+            events: Vec::new(),
+        },
+        clock,
+    )
+}
+
+/// Order 2002, the measured miauhaus mechanism on the bench: an idle
+/// mailbox client knows `pn_count` propagation nodes but holds only
+/// `path_cap` path slots. Under the proactive orphan refresh (removed by
+/// order 2034) every announce answering a path request evicted another
+/// node's path or identity, and the refresh asked for the evicted node
+/// again — a ring that never ended. Returns the path requests the client
+/// put on the wire per one-second tick.
+fn idle_client_path_requests_with_caps(
+    pn_count: usize,
+    caps: leviculum_core::memory_storage::TableCaps,
+    rounds: usize,
+) -> Vec<usize> {
+    let mut fleet = pn_fleet(pn_count);
+    let (mut client, client_clock) = capped_mailbox_client_with(caps);
+    // The well-known plain destination every path request is addressed to
+    // (`Transport::compute_path_request_hash`).
+    let path_request_hash = leviculum_core::crypto::truncated_hash(
+        &Destination::compute_name_hash("rnstransport", &["path", "request"]),
+    );
+
+    // The client hears every node's announce once, as a shared-instance
+    // client does when its daemon relays the network's announces.
+    for index in 0..pn_count {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let known = fleet
+        .hashes
+        .iter()
+        .filter(|hash| client.router.known_propagation_node(hash).is_some())
+        .count();
+    assert_eq!(known, pn_count, "precondition: every node is known");
+
+    let mut per_tick = Vec::new();
+    for _ in 0..rounds {
+        client_clock.set(client_clock.get() + 1_000);
+        for (_, clock) in &fleet.nodes {
+            clock.set(clock.get() + 1_000);
+        }
+
+        // The idle client's event loop: core maintenance (which runs the
+        // announce-cache sweep) and the router tick.
+        let mut outbound = Vec::new();
+        let timeout = client.node.handle_timeout();
+        outbound.extend(client.absorb_core(timeout));
+        let ticked = client.router.tick(&mut client.node).expect("router tick");
+        outbound.extend(client.absorb_router(ticked));
+
+        let mut tick_requests = 0usize;
+        let mut to_client = Vec::new();
+        for packet in outbound {
+            let Ok(parsed) = leviculum_core::packet::Packet::unpack(&packet) else {
+                continue;
+            };
+            if parsed.destination_hash != path_request_hash {
+                continue;
+            }
+            tick_requests += 1;
+            let payload = parsed.data.as_slice();
+            if payload.len() < 16 {
+                continue;
+            }
+            let mut asked = [0u8; 16];
+            asked.copy_from_slice(&payload[..16]);
+            if let Some(&index) = fleet.by_hash.get(&asked) {
+                let out = fleet.nodes[index].0.handle_packet(InterfaceId(0), &packet);
+                to_client.extend(take_packets(out.actions));
+            }
+        }
+        // A node answers a path request for itself with a deferred
+        // announce, so every node's timers run.
+        for (node, _) in &mut fleet.nodes {
+            to_client.extend(take_packets(node.handle_timeout().actions));
+        }
+        let _ = client.receive(to_client);
+        per_tick.push(tick_requests);
+    }
+    per_tick
+}
+
+/// Order 2002: the miauhaus shape — more known propagation nodes than the
+/// local-client profile's 1,024 path slots. The absolute numbers for the
+/// report come from this run's failure message (before) and from the
+/// steady-state assertion (after).
+#[test]
+fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
+    use leviculum_core::memory_storage::TableCaps;
+    const PN_COUNT: usize = 2_000;
+    const ROUNDS: usize = 6;
+    let per_tick = idle_client_path_requests_with_caps(
+        PN_COUNT,
+        TableCaps {
+            path_cap: TableCaps::local_client().path_cap,
+            ..TableCaps::desktop()
+        },
+        ROUNDS,
+    );
+    let total: usize = per_tick.iter().sum();
+    let bound = PN_COUNT; // one automated request per destination inside 20 s
+    assert!(
+        total <= bound,
+        "an idle mailbox with {PN_COUNT} known nodes asked {total} times in \
+         {ROUNDS} s (allowed inside one 20 s cadence window: {bound}); per \
+         tick: {per_tick:?}"
+    );
+    assert_eq!(
+        per_tick.last().copied(),
+        Some(0),
+        "an idle mailbox goes quiet: every identity is known, so no tick \
+         asks for anything; per tick: {per_tick:?}"
+    );
+}
+
+/// The well-known plain destination every path request is addressed to
+/// (`Transport::compute_path_request_hash`).
+fn path_request_hash() -> [u8; 16] {
+    leviculum_core::crypto::truncated_hash(&Destination::compute_name_hash(
+        "rnstransport",
+        &["path", "request"],
+    ))
+}
+
+fn count_path_requests(packets: &[Vec<u8>], hash: &[u8; 16]) -> usize {
+    packets
+        .iter()
+        .filter(|packet| {
+            leviculum_core::packet::Packet::unpack(packet)
+                .is_ok_and(|parsed| &parsed.destination_hash == hash)
+        })
+        .count()
+}
+
+/// Order 2034 (the reviewer's design, round five of #232): the proactive
+/// orphan refresh is gone. A client whose path and identity tables hold
+/// fewer slots than the propagation nodes it knows (cap 8, 20 nodes) is
+/// COMPLETELY quiet while idle — zero path requests over the equivalent of
+/// an hour of ticks. A known node whose path, cached announce or identity
+/// was evicted stays known-but-unreachable and costs the network nothing;
+/// its next announce makes it reachable again, which is how every other
+/// destination is learned. Under the refresh design this setup was a ring:
+/// the announce answering an orphan's request evicted another node's
+/// identity, whose refresh request recovered an announce that evicted the
+/// next.
+#[test]
+fn order2034_an_idle_capped_client_sends_no_path_requests() {
+    use leviculum_core::memory_storage::TableCaps;
+    const PN_COUNT: usize = 20;
+    const CAP: usize = 8;
+    const ROUNDS: usize = 3_600;
+    let per_tick = idle_client_path_requests_with_caps(
+        PN_COUNT,
+        TableCaps {
+            path_cap: CAP,
+            identity_cap: CAP,
+            ..TableCaps::desktop()
+        },
+        ROUNDS,
+    );
+    let total: usize = per_tick.iter().sum();
+    let nonzero: Vec<(usize, usize)> = per_tick
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, count)| *count != 0)
+        .take(16)
+        .collect();
+    assert_eq!(
+        total, 0,
+        "an idle client asked the network {total} times in {ROUNDS} s for \
+         {PN_COUNT} known nodes at table cap {CAP}; first asking ticks: \
+         {nonzero:?}"
+    );
+}
+
+/// Order 2034: the one situation that sends a path request — the client is
+/// about to USE the selected node (the sync opens) and has no path. Exactly
+/// one request goes out, and the sync proceeds as soon as the path arrives.
+#[test]
+fn order2034_a_sync_to_a_pathless_selected_node_asks_once_then_proceeds() {
+    let MailboxPair {
+        mut client,
+        mut server,
+        client_clock,
+        server_clock,
+        ..
+    } = mailbox_pair();
+    let request_hash = path_request_hash();
+    // The node has announced before, so it can answer a path request for
+    // itself, but the client has never heard that announce.
+    let _ = server
+        .node
+        .announce_destination(
+            &server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    assert!(!client.node.has_path(&server.propagation_destination));
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(server.propagation_destination))
+        .expect("select propagation node");
+    let mut sent = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("request mailbox");
+    sent.extend(client.absorb_router(requested));
+    let mut requests = count_path_requests(&sent, &request_hash);
+    assert_eq!(requests, 1, "the sync opens with exactly one path request");
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // Deliver the request and run both event loops until the deferred
+    // announce answers it, counting every further path request on the air.
+    let mut to_server = core::mem::take(&mut sent);
+    let start = client_clock.get();
+    while !client.node.has_path(&server.propagation_destination) {
+        assert!(
+            client_clock.get() < start + PROPAGATION_PATH_TIMEOUT_MS,
+            "the path answer never arrived"
+        );
+        client_clock.set(client_clock.get() + 250);
+        server_clock.set(server_clock.get() + 250);
+        let ticked = client.router.tick(&mut client.node).expect("router tick");
+        let from_tick = client.absorb_router(ticked);
+        requests += count_path_requests(&from_tick, &request_hash);
+        to_server.extend(from_tick);
+        let mut to_client = server.receive(core::mem::take(&mut to_server));
+        to_client.extend(take_packets(server.node.handle_timeout().actions));
+        to_server.extend(client.receive(to_client));
+    }
+    assert_eq!(
+        requests, 1,
+        "one request was enough; the wait sent no second one"
+    );
+
+    // The path arrived: the next tick enters the link phase and the round
+    // runs to completion against the mailbox.
+    let ticked = client.router.tick(&mut client.node).expect("router tick");
+    to_server.extend(client.absorb_router(ticked));
+    pump(&mut client, &mut server, to_server, Vec::new());
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(server.list_requests, 1);
+}
+
+/// Order 2034: a known propagation node whose identity was evicted is never
+/// forgotten for that reason and never asked for while idle. Its next
+/// announce recreates the identity, and the node is used again: selected,
+/// linked, and synced to `Complete` (audit 2086).
+#[test]
+fn order2034_an_evicted_node_stays_known_and_returns_with_its_announce() {
+    let MailboxPair {
+        mut client,
+        mut server,
+        client_identity_hash,
+        client_clock,
+        ..
+    } = mailbox_pair();
+    let server_hash = server.propagation_destination;
+
+    // The known node with no stored identity: the state an eviction leaves.
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: server_hash,
+            announce: PropagationNodeAnnounce::decode(&propagation_announce())
+                .expect("propagation metadata"),
+        }));
+    assert!(client
+        .node
+        .storage()
+        .get_identity(server_hash.as_bytes())
+        .is_none());
+
+    // Idle ticks, including one past the 20 s request throttle: the node
+    // stays known and nothing is asked for it.
+    for step in [1_000u64, 20_001, 60_000] {
+        client_clock.set(client_clock.get() + step);
+        let ticked = client.router.tick(&mut client.node).expect("idle tick");
+        assert!(
+            ticked.core.actions.is_empty(),
+            "an idle client asks the network for nothing"
+        );
+        assert!(
+            client.router.known_propagation_node(&server_hash).is_some(),
+            "a node is never forgotten because something about it was evicted"
+        );
+    }
+
+    // Its next announce arrives: the identity is back and the node is used.
+    let announced = server
+        .node
+        .announce_destination(&server_hash, Some(&propagation_announce()))
+        .expect("fresh propagation announce");
+    pump(
+        &mut client,
+        &mut server,
+        Vec::new(),
+        take_packets(announced.actions),
+    );
+    assert!(client.router.known_propagation_node(&server_hash).is_some());
+    assert!(client
+        .node
+        .storage()
+        .get_identity(server_hash.as_bytes())
+        .is_some());
+    let selected = client
+        .router
+        .select_outbound_propagation_node(&mut client.node, Some(server_hash))
+        .expect("the returned node is selectable");
+    let to_server = client.absorb_router(selected);
+    pump(&mut client, &mut server, to_server, Vec::new());
+    assert_eq!(client.router.outbound_propagation_node(), Some(server_hash));
+
+    // A sync round with the returned node: a link, the list, the download,
+    // to `Complete`.
+    drain(&mut client, &mut server);
+    assert_eq!(server.identified, Some(client_identity_hash));
+    assert_eq!(server.list_requests, 1);
+    assert_eq!(server.download_requests, 1);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+}
+
+/// The table a signed announce from any fresh identity writes to must have
+/// a ceiling. `restore_known_node` and `remember_announce` share the map;
+/// the restore call is used here because 100,000 signed announces are slow.
+#[test]
+fn audit2034_the_known_node_table_has_a_bound() {
+    use leviculum_core::memory_storage::TableCaps;
+    const ENTRIES: u32 = 100_000;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..ENTRIES {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    let known = client.router.known_propagation_nodes().count();
+    assert!(
+        known < ENTRIES as usize,
+        "the known-node table grew to {known} entries without a bound"
+    );
+}
+
+/// Order 2042: the node the router has selected survives a flood of new
+/// nodes into the capped known table, so the selection made through the
+/// router reaches the transport's protection.
+#[test]
+fn the_selected_propagation_node_survives_a_flood_of_new_nodes() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    let selected = DestinationHash::new([0xee; 16]);
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: selected,
+            announce: announce.clone(),
+        }));
+    let output = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(selected))
+        .expect("select node");
+    let _ = client.absorb_router(output);
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    assert_eq!(
+        client.router.known_propagation_nodes().count(),
+        MAX_KNOWN_PROPAGATION_NODES
+    );
+    assert!(
+        client.router.known_propagation_node(&selected).is_some(),
+        "the selected node was evicted by the flood"
+    );
+}
+
+/// A real identity eviction leaves the node known with its path intact. A
+/// sync must ask for the node once and must not stay in LinkEstablishing.
+#[test]
+fn audit2034_a_sync_to_a_known_node_with_a_path_but_no_identity_asks_once() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    fn requests_for(packets: &[Vec<u8>], target: &[u8; 16]) -> usize {
+        let hash = path_request_hash();
+        packets
+            .iter()
+            .filter(|packet| {
+                leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                    parsed.destination_hash == hash
+                        && parsed.data.as_slice().get(..16) == Some(&target[..])
+                })
+            })
+            .count()
+    }
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let target = fleet.hashes[0];
+    assert!(client.router.known_propagation_node(&target).is_some());
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let sent = match client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+    {
+        Ok(output) => client.absorb_router(output),
+        Err(error) => panic!("the sync failed on an evicted identity: {error:?}"),
+    };
+    assert_eq!(requests_for(&sent, target.as_bytes()), 1);
+    assert_ne!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::LinkEstablishing),
+        "no link can be establishing without the node's identity"
+    );
+}
+
+/// The upload path into the same state: the tick must succeed and ask for
+/// the node instead of spending the message's attempts on a refused connect.
+#[test]
+fn audit2034_an_upload_to_a_known_node_with_a_path_but_no_identity_asks_once() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    fn requests_for(packets: &[Vec<u8>], target: &[u8; 16]) -> usize {
+        let hash = path_request_hash();
+        packets
+            .iter()
+            .filter(|packet| {
+                leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                    parsed.destination_hash == hash
+                        && parsed.data.as_slice().get(..16) == Some(&target[..])
+                })
+            })
+            .count()
+    }
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let target = fleet.hashes[0];
+    assert!(client.router.known_propagation_node(&target).is_some());
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let client_identity = identity(1);
+    let source = LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("source");
+    let source_hash = *source.hash();
+    let recipient_identity = identity(4);
+    let recipient =
+        LxmfNode::delivery_destination(identity_copy(&recipient_identity)).expect("recipient");
+    let recipient_hash = *recipient.hash();
+    client
+        .node
+        .remember_identity(recipient_hash, public_identity(&recipient_identity));
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let message = Message::create(
+        recipient_hash.into_bytes(),
+        source_hash.into_bytes(),
+        &client_identity,
+        NOW_UNIX,
+        Vec::new(),
+        b"upload after identity eviction".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Propagated,
+    )
+    .expect("signed LXMF message");
+    let message_id = message.message_id;
+    let queued = client.router.enqueue(&client.node, message).expect("queue");
+    let _ = client.absorb_router(queued);
+
+    let prepared = client.router.tick(&mut client.node).expect("prepare");
+    let mut sent = client.absorb_router(prepared);
+    if client.events.iter().any(|event| {
+        matches!(
+            event,
+            RouterEvent::PropagationStampPending(request) if request.message_id == message_id
+        )
+    }) {
+        let stamped = client
+            .router
+            .set_outbound_propagation_stamp(&message_id, [0x5a; 32], client.node.now_ms())
+            .expect("attach stamp");
+        sent.extend(client.absorb_router(stamped));
+        match client.router.tick(&mut client.node) {
+            Ok(output) => sent.extend(client.absorb_router(output)),
+            Err(error) => panic!("the tick failed on an evicted identity: {error:?}"),
+        }
+    }
+    assert_eq!(requests_for(&sent, target.as_bytes()), 1);
+}
+
+/// Order 2079: a known node whose identity was evicted while its path stayed
+/// is waited for like a node without a path, and when that wait ends without
+/// an identity the sync is over: it no longer holds the router on that node,
+/// and the next tick moves a node this router chose itself to a reachable one.
+#[test]
+fn a_wait_for_an_evicted_identity_ends_and_frees_the_switch() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    // Order 2081: the alternative with the lowest hash, which wins every tie
+    // on hops and costs, is heard second, so the flood evicts its identity
+    // as well as the target's (cap 2, drop-oldest).
+    let mut order: Vec<usize> = (1..4).collect();
+    order.sort_by_key(|index| fleet.hashes[*index]);
+    order.insert(0, 0);
+    for index in order {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let target = fleet.hashes[0];
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    // Chosen by the router, not named by a caller: only such a node may be
+    // swapped for a reachable one.
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // While the wait runs, the sync keeps its node.
+    let start = clock.get();
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS - 1);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick in the wait");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(client.router.outbound_propagation_node(), Some(target));
+    assert!(super::sync_is_active(
+        client.router.propagation_client_state().expect("client")
+    ));
+
+    // No answer arrives: the wait ends as it ends without a path.
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick at the deadline");
+    let _ = client.absorb_router(ticked);
+    let state = client.router.propagation_client_state().expect("client");
+    assert!(!super::sync_is_active(state), "still active in {state:?}");
+    let now = client.router.outbound_propagation_node();
+    assert!(
+        now.is_some_and(|destination| destination != target && client.node.has_path(&destination)),
+        "the router stayed on the node it could not reach: {now:?}"
+    );
+    // Order 2081: the switch lands on a node it can link to, not on another
+    // node whose identity the same flood evicted.
+    assert!(
+        now.is_some_and(|destination| client
+            .node
+            .storage()
+            .get_identity(destination.as_bytes())
+            .is_some()),
+        "the switch chose a node without an identity: {now:?}"
+    );
+}
+
+/// Audit 2042: the second writer of the selection (the failover in
+/// `tick_outbound`) must protect its node as the first one does. A stranger
+/// flooding the table after the switch must not evict the failover's node.
+#[test]
+fn audit2042_a_node_chosen_by_failover_survives_a_known_node_flood() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+
+    let mut harness = deferred_upload_harness(91, 92, 93);
+    let chosen = harness
+        .client
+        .router
+        .select_outbound_propagation_node(&mut harness.client.node, None)
+        .expect("the router chooses the only node it knows");
+    let _ = harness.client.absorb_router(chosen);
+    assert_eq!(
+        harness.client.router.outbound_propagation_node(),
+        Some(harness.server_hash)
+    );
+
+    let (mut second_sink, second_hash) = upload_sink(94);
+    let announced = second_sink
+        .node
+        .announce_destination(&second_hash, Some(&propagation_announce()))
+        .expect("announce the second propagation node");
+    let _ = harness.client.receive(take_packets(announced.actions));
+    assert!(harness
+        .client
+        .router
+        .known_propagation_node(&second_hash)
+        .is_some());
+
+    assert!(harness
+        .client
+        .node
+        .remove_path(harness.server_hash.as_bytes()));
+    let switching = harness
+        .client
+        .router
+        .tick(&mut harness.client.node)
+        .expect("switching tick");
+    let _ = harness.client.absorb_router(switching);
+    assert_eq!(
+        harness.client.router.outbound_propagation_node(),
+        Some(second_hash),
+        "precondition: the failover moved the selection"
+    );
+
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x5a;
+        let _ = harness
+            .client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            });
+    }
+    assert!(
+        harness.client.router.known_propagation_nodes().count() <= MAX_KNOWN_PROPAGATION_NODES,
+        "the ceiling holds"
+    );
+    assert!(
+        harness
+            .client
+            .router
+            .known_propagation_node(&second_hash)
+            .is_some(),
+        "the node chosen by failover was evicted by a stranger's flood"
+    );
+}
+
+/// Audit 2042: a transport handed back by `disable_propagation_client` and
+/// enabled again must not keep protecting a selection no runtime holds.
+#[test]
+fn audit2042_a_reenabled_client_does_not_protect_the_old_selection() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    let old = DestinationHash::new([0xee; 16]);
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: old,
+            announce: announce.clone(),
+        }));
+    let output = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(old))
+        .expect("select node");
+    let _ = client.absorb_router(output);
+
+    let (transport, closed) = client
+        .router
+        .disable_propagation_client(&mut client.node)
+        .expect("the transport comes back");
+    let _ = client.absorb_router(closed);
+    client
+        .router
+        .enable_propagation_client(transport, PropagationClientConfig::default())
+        .expect("matching identity");
+    assert_eq!(client.router.outbound_propagation_node(), None);
+
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    assert_eq!(
+        client.router.known_propagation_nodes().count(),
+        MAX_KNOWN_PROPAGATION_NODES
+    );
+    assert!(
+        client.router.known_propagation_node(&old).is_none(),
+        "a selection the new runtime does not hold still protected its node"
+    );
+}
+
+/// Audit 2079: the answer a transport node gives from its cache is the
+/// node's original emission. `ensure_link` keeps the path (order 2081), so
+/// the core refuses that copy as a replay of the installed route, and it
+/// still gives back the identity, as every validated announce does (order
+/// 2087), and the sync builds its link.
+/// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
+/// `propagation_announce` (this file).
+#[test]
+fn audit2079_the_cached_answer_restores_the_identity_and_the_sync_links() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut captured: Vec<Vec<u8>> = Vec::new();
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let packets = take_packets(announce.actions);
+        if index == 0 {
+            captured = packets.clone();
+        }
+        let _ = client.receive(packets);
+    }
+    let target = fleet.hashes[0];
+    assert!(!captured.is_empty(), "precondition: announce captured");
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // The cached answer: the same emission, byte for byte.
+    let _ = client.receive(captured);
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_some(),
+        "the cached answer did not restore the identity"
+    );
+    assert!(
+        client.node.has_path(&target),
+        "the cached answer did not restore the path"
+    );
+
+    let ticked = client.router.tick(&mut client.node).expect("tick");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::LinkEstablishing),
+        "the sync did not move on to its link after the identity came back"
+    );
+}
+
+/// Audit 2079, the negative case: while the client waits for a node whose
+/// identity is gone, an announce for that hash with a broken signature must
+/// not bind a key or move the path. Positive control: the genuine announce
+/// afterwards gives back the key. Order 2087: the path-kept state, where a
+/// valid copy is refused as a route but gives back its key, is the one this
+/// attacks; the pathless wait is its sibling below.
+/// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
+/// `propagation_announce` (this file).
+#[test]
+fn audit2079_a_forged_announce_in_the_wait_is_refused_and_the_genuine_one_taken() {
+    forged_announce_in_the_wait(false);
+}
+
+/// Order 2081's variant of the above: the path expired during the wait, so
+/// path and identity are both gone.
+#[test]
+fn audit2079_a_forged_announce_in_a_pathless_wait_is_refused_and_the_genuine_one_taken() {
+    forged_announce_in_the_wait(true);
+}
+
+fn forged_announce_in_the_wait(path_gone: bool) {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut captured: Vec<Vec<u8>> = Vec::new();
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let packets = take_packets(announce.actions);
+        if index == 0 {
+            captured = packets.clone();
+        }
+        let _ = client.receive(packets);
+    }
+    let target = fleet.hashes[0];
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    if path_gone {
+        client.node.remove_path(target.as_bytes());
+        assert!(
+            !client.node.has_path(&target),
+            "precondition: the wait runs without a path"
+        );
+    }
+    let path_before = client.node.get_path_clone(target.as_bytes());
+
+    // Forged: the last byte lies in the signed app data, so the signature
+    // no longer verifies.
+    let forged: Vec<Vec<u8>> = captured
+        .iter()
+        .map(|packet| {
+            let mut bytes = packet.clone();
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 0x01;
+            }
+            bytes
+        })
+        .collect();
+    for packet in &forged {
+        let core = client.node.handle_packet(InterfaceId(0), packet);
+        for event in core.events {
+            let _ = client
+                .router
+                .handle_event(&mut client.node, &event)
+                .expect("a forged announce is no error for the router");
+        }
+    }
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "a forged announce bound a key to the propagation node"
+    );
+    let path_after = client.node.get_path_clone(target.as_bytes());
+    assert_eq!(
+        path_after
+            .as_ref()
+            .map(|p| (p.hops, p.expires_ms, p.next_hop, p.random_blobs.clone())),
+        path_before
+            .as_ref()
+            .map(|p| (p.hops, p.expires_ms, p.next_hop, p.random_blobs.clone())),
+        "a forged announce moved the path"
+    );
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // Positive control: the genuine emission gives back the key.
+    let _ = client.receive(captured);
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_some(),
+        "the genuine announce was refused"
+    );
+}
+
+/// Audit 2079, the event-path sibling: one batch restores the node's path
+/// and identity and then evicts the identity again before the router sees
+/// the events. The router's `PathFound` handling must be no error, and the
+/// sync must still end at its deadline instead of sitting in
+/// LinkEstablishing.
+/// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
+/// `propagation_announce` (this file); `super::sync_is_active`.
+#[test]
+fn audit2079_a_batch_that_evicts_the_identity_again_is_no_error_and_no_wedge() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(6);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut packets_of: Vec<Vec<Vec<u8>>> = Vec::new();
+    for index in 0..6 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        packets_of.push(take_packets(announce.actions));
+    }
+    for packets in packets_of.iter().take(4) {
+        let _ = client.receive(packets.clone());
+    }
+    let target = fleet.hashes[0];
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let start = clock.get();
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+
+    // One batch: the cached answer for the target, then two new nodes
+    // whose identities push the target's out again (drop-oldest, cap 2).
+    let mut batch = Vec::new();
+    for packet in packets_of[0]
+        .iter()
+        .chain(packets_of[4].iter())
+        .chain(packets_of[5].iter())
+    {
+        batch.extend(client.node.handle_packet(InterfaceId(0), packet).events);
+    }
+    assert!(client.node.has_path(&target), "precondition: path back");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted again inside the batch"
+    );
+    let mut queue: VecDeque<NodeEvent> = batch.into();
+    while let Some(event) = queue.pop_front() {
+        match client.router.handle_event(&mut client.node, &event) {
+            Ok(output) => {
+                client.events.extend(output.events);
+                queue.extend(output.core.events);
+            }
+            Err(error) => panic!("a missing identity became a router error: {error:?}"),
+        }
+    }
+
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick at the deadline");
+    let _ = client.absorb_router(ticked);
+    let state = client.router.propagation_client_state().expect("client");
+    assert!(
+        !super::sync_is_active(state)
+            || client
+                .node
+                .storage()
+                .get_identity(target.as_bytes())
+                .is_some(),
+        "the sync is wedged in {state:?} without the node's identity"
+    );
+}
+
+/// Order 2081, the event-path sibling with the path kept by the sync: the
+/// path expires during the wait, and one batch brings it back while a flood
+/// evicts the identity again. A `PathFound` for the wanted node without its
+/// identity is no router error, starts no link, and leaves the wait with its
+/// deadline: the sync ends at `PROPAGATION_PATH_TIMEOUT_MS`.
+#[test]
+fn a_path_found_without_the_identity_keeps_the_wait_and_its_deadline() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(6);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut packets_of: Vec<Vec<Vec<u8>>> = Vec::new();
+    for index in 0..6 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        packets_of.push(take_packets(announce.actions));
+    }
+    for packets in packets_of.iter().take(4) {
+        let _ = client.receive(packets.clone());
+    }
+    let target = fleet.hashes[0];
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let start = clock.get();
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    client.node.remove_path(target.as_bytes());
+
+    let mut batch = Vec::new();
+    for packet in packets_of[0]
+        .iter()
+        .chain(packets_of[4].iter())
+        .chain(packets_of[5].iter())
+    {
+        batch.extend(client.node.handle_packet(InterfaceId(0), packet).events);
+    }
+    assert!(client.node.has_path(&target), "precondition: path back");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted again inside the batch"
+    );
+    assert!(
+        batch.iter().any(|event| matches!(
+            event,
+            NodeEvent::PathFound { destination_hash, .. } if *destination_hash == target
+        )),
+        "precondition: the batch reports the wanted node's path"
+    );
+    let mut queue: VecDeque<NodeEvent> = batch.into();
+    while let Some(event) = queue.pop_front() {
+        match client.router.handle_event(&mut client.node, &event) {
+            Ok(output) => {
+                client.events.extend(output.events);
+                queue.extend(output.core.events);
+            }
+            Err(error) => panic!("a missing identity became a router error: {error:?}"),
+        }
+    }
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "no link was started, so the sync must still wait"
+    );
+
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick at the deadline");
+    let _ = client.absorb_router(ticked);
+    let state = client.router.propagation_client_state().expect("client");
+    assert!(!super::sync_is_active(state), "still active in {state:?}");
+}
+
+/// Audit 2078 (second auditor): the failover in `tick_outbound` moves the
+/// selection away from a node whose path is gone. Like the caller-driven
+/// switch, it must drop the old node's link, or the link it once wanted
+/// keeps that node out of the known table's eviction for good. Helpers:
+/// `deferred_upload_harness`, `upload_sink`, `propagation_announce` (this
+/// file).
+#[test]
+fn audit2078_the_failover_drops_the_old_nodes_link_protection() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+
+    let mut harness = deferred_upload_harness(95, 96, 97);
+    let chosen = harness
+        .client
+        .router
+        .select_outbound_propagation_node(&mut harness.client.node, None)
+        .expect("the router chooses the only node it knows");
+    let _ = harness.client.absorb_router(chosen);
+    let old = harness.server_hash;
+    assert_eq!(harness.client.router.outbound_propagation_node(), Some(old));
+
+    let (mut second_sink, second_hash) = upload_sink(98);
+    let announced = second_sink
+        .node
+        .announce_destination(&second_hash, Some(&propagation_announce()))
+        .expect("announce the second propagation node");
+    let _ = harness.client.receive(take_packets(announced.actions));
+
+    // The runtime wants a link to its node; then the node's path goes.
+    assert!(harness.client.node.remove_path(old.as_bytes()));
+    let _ = harness
+        .client
+        .router
+        .propagation
+        .as_mut()
+        .expect("client enabled")
+        .transport
+        .ensure_link(&mut harness.client.node, old)
+        .expect("want a link");
+
+    let switching = harness
+        .client
+        .router
+        .tick(&mut harness.client.node)
+        .expect("switching tick");
+    let _ = harness.client.absorb_router(switching);
+    assert_eq!(
+        harness.client.router.outbound_propagation_node(),
+        Some(second_hash),
+        "precondition: the failover moved the selection"
+    );
+
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x78;
+        let _ = harness
+            .client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            });
+    }
+    assert!(
+        harness.client.router.known_propagation_nodes().count() <= MAX_KNOWN_PROPAGATION_NODES,
+        "the ceiling holds"
+    );
+    assert!(
+        harness
+            .client
+            .router
+            .known_propagation_node(&second_hash)
+            .is_some(),
+        "the failover's node stays protected"
+    );
+    assert!(
+        harness.client.router.known_propagation_node(&old).is_none(),
+        "a link the old selection wanted still protects a node nobody selects"
+    );
+}
+
+/// Path requests on the wire for `target` (the request's data opens with
+/// the hash it asks for).
+fn path_requests_for(packets: &[Vec<u8>], target: &DestinationHash) -> usize {
+    let hash = path_request_hash();
+    packets
+        .iter()
+        .filter(|packet| {
+            leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                parsed.destination_hash == hash
+                    && parsed.data.as_slice().get(..16) == Some(&target.as_bytes()[..])
+            })
+        })
+        .count()
+}
+
+/// Link requests on the wire for `target`.
+fn link_requests_to(packets: &[Vec<u8>], target: &DestinationHash) -> usize {
+    packets
+        .iter()
+        .filter(|packet| {
+            leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                parsed.flags.packet_type == leviculum_core::packet::PacketType::LinkRequest
+                    && parsed.destination_hash == target.into_bytes()
+            })
+        })
+        .count()
+}
+
+/// The fleet's announces heard by `client` in the given order.
+fn hear(client: &mut ClientHarness, fleet: &mut PnFleet, order: &[usize]) {
+    for &index in order {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+}
+
+fn key_known(client: &ClientHarness, destination: &DestinationHash) -> bool {
+    client
+        .node
+        .storage()
+        .get_identity(destination.as_bytes())
+        .is_some()
+}
+
+/// Order 2087, the preference for connectable nodes
+/// (`propagation_runtime.rs`, the `!linkable` ranking key of the switch in
+/// `tick_outbound`): a router-chosen node without a path is left for the
+/// alternative a link can be built to, even when the keyless alternative
+/// wins every other tie (equal hops and costs, the lower hash).
+#[test]
+fn a_switch_without_a_path_prefers_the_alternative_with_a_key() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    let mut alternatives = [1usize, 2];
+    alternatives.sort_by_key(|index| fleet.hashes[*index]);
+    let [keyless, keyed] = alternatives;
+    // Heard last, the keyed alternative holds the only identity slot.
+    hear(&mut client, &mut fleet, &[0, keyless, keyed]);
+    let (target, keyless, keyed) = (fleet.hashes[0], fleet.hashes[keyless], fleet.hashes[keyed]);
+    assert!(
+        keyless < keyed,
+        "precondition: the keyless one has the lower hash"
+    );
+    assert!(client.node.has_path(&keyless) && client.node.has_path(&keyed));
+    assert_eq!(client.node.hops_to(&keyless), client.node.hops_to(&keyed));
+    assert!(!key_known(&client, &keyless) && key_known(&client, &keyed));
+
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    assert!(client.node.remove_path(target.as_bytes()));
+    let ticked = client.router.tick(&mut client.node).expect("tick");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(
+        client.router.outbound_propagation_node(),
+        Some(keyed),
+        "the switch took a node no link can be built to"
+    );
+}
+
+/// Order 2087, the anti-flapping filter (the `linkable || !current_has_path`
+/// filter of the same switch): a router-chosen node that keeps its path but
+/// lost its key is not swapped for another keyless node, tick after tick.
+#[test]
+fn a_keyless_node_with_a_path_is_not_swapped_for_another_keyless_one() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(3);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    // The third node takes the only identity slot and loses its path, so it
+    // is no candidate.
+    hear(&mut client, &mut fleet, &[0, 1, 2]);
+    let (target, other, third) = (fleet.hashes[0], fleet.hashes[1], fleet.hashes[2]);
+    assert!(client.node.remove_path(third.as_bytes()));
+    assert!(client.node.has_path(&target) && client.node.has_path(&other));
+    assert!(!key_known(&client, &target) && !key_known(&client, &other));
+
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    for _ in 0..3 {
+        clock.set(clock.get() + 1_000);
+        let ticked = client.router.tick(&mut client.node).expect("tick");
+        let _ = client.absorb_router(ticked);
+        assert_eq!(
+            client.router.outbound_propagation_node(),
+            Some(target),
+            "a keyless node was swapped for another keyless one"
+        );
+    }
+}
+
+/// Order 2087, the switch trigger "no link can be built" (not "no path"): a
+/// router-chosen node that keeps its path but lost its key is left on the
+/// next idle tick for a node a link can be built to, and its pending
+/// propagated message moves with it, due now. Not asked for its key first:
+/// a node without a key takes no upload until an announce of it arrives,
+/// the linkable alternative takes one now. The reference never switches by
+/// itself (`LXMRouter.py:412`); this widens our deviation from "no path" to
+/// "no link".
+#[test]
+fn a_router_chosen_node_without_a_key_is_left_with_its_messages() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(2);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    hear(&mut client, &mut fleet, &[0, 1]);
+    let (target, keyed) = (fleet.hashes[0], fleet.hashes[1]);
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(!key_known(&client, &target) && key_known(&client, &keyed));
+
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let sender = identity(1);
+    let message = Message::create(
+        [0x42; 16],
+        LxmfNode::delivery_destination(identity_copy(&sender))
+            .expect("delivery")
+            .hash()
+            .into_bytes(),
+        &sender,
+        NOW_UNIX,
+        b"moved".to_vec(),
+        b"with its node".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Propagated,
+    )
+    .expect("signed LXMF message");
+    let message_id = message.message_id;
+    let queued = client
+        .router
+        .enqueue(&client.node, message)
+        .expect("queue propagated message");
+    let _ = client.absorb_router(queued);
+    if let Some(entry) = client.router.outbound.get_mut(&message_id) {
+        entry.next_attempt_ms = u64::MAX;
+    }
+
+    clock.set(clock.get() + 1_000);
+    let ticked = client.router.tick(&mut client.node).expect("tick");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(client.router.outbound_propagation_node(), Some(keyed));
+    let entry = client
+        .router
+        .outbound()
+        .get(&message_id)
+        .expect("the message moved with the switch");
+    assert_ne!(
+        entry.next_attempt_ms,
+        u64::MAX,
+        "the moved message is not due"
+    );
+}
+
+/// A client that wants a link to `fleet.hashes[0]` and asked for its key:
+/// path kept, identity evicted (cap 1), sync requested. Returns the client,
+/// its clock and the target.
+fn waiting_for_a_key(fleet: &mut PnFleet) -> (ClientHarness, Rc<Cell<u64>>, DestinationHash) {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    hear(&mut client, fleet, &[0, 1]);
+    let target = fleet.hashes[0];
+    assert!(client.node.has_path(&target) && !key_known(&client, &target));
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let sent = client.absorb_router(requested);
+    assert_eq!(
+        path_requests_for(&sent, &target),
+        1,
+        "precondition: asked once"
+    );
+    (client, clock, target)
+}
+
+fn path_found(client: &mut ClientHarness, target: DestinationHash) -> Vec<Vec<u8>> {
+    let output = client
+        .router
+        .handle_event(
+            &mut client.node,
+            &NodeEvent::PathFound {
+                destination_hash: target,
+                hops: 1,
+                interface_index: 0,
+            },
+        )
+        .expect("PathFound is no error");
+    client.absorb_router(output)
+}
+
+/// Order 2087, `connect_or_ask`: a `PathFound` for the wanted node that has
+/// a path and no key, outside the request interval, puts exactly one path
+/// request for it on the wire and starts no link.
+#[test]
+fn a_path_found_for_a_keyless_wanted_node_asks_once_and_links_nothing() {
+    let mut fleet = pn_fleet(2);
+    let (mut client, clock, target) = waiting_for_a_key(&mut fleet);
+    clock.set(clock.get() + leviculum_core::constants::PATH_REQUEST_MIN_INTERVAL_MS);
+    let sent = path_found(&mut client, target);
+    assert_eq!(path_requests_for(&sent, &target), 1);
+    assert_eq!(link_requests_to(&sent, &target), 0);
+}
+
+/// Order 2087, `connect_or_ask`: a `PathFound` for the wanted node whose
+/// path is gone again puts no request on the wire.
+#[test]
+fn a_path_found_for_a_wanted_node_without_a_path_asks_nothing() {
+    let mut fleet = pn_fleet(2);
+    let (mut client, clock, target) = waiting_for_a_key(&mut fleet);
+    assert!(client.node.remove_path(target.as_bytes()));
+    clock.set(clock.get() + leviculum_core::constants::PATH_REQUEST_MIN_INTERVAL_MS);
+    let sent = path_found(&mut client, target);
+    assert_eq!(path_requests_for(&sent, &target), 0);
+    assert_eq!(link_requests_to(&sent, &target), 0);
+}
+
+/// Only the `AnnounceReceived` events of a fresh announce of
+/// `fleet.hashes[index]`, handed to the router alone, so the
+/// `AnnounceReceived` arm of `PropagationTransport::handle_event` decides.
+fn announce_events_only(
+    client: &mut ClientHarness,
+    fleet: &mut PnFleet,
+    index: usize,
+) -> Vec<Vec<u8>> {
+    let (origin, origin_clock) = &mut fleet.nodes[index];
+    origin_clock.set(origin_clock.get() + 2_000);
+    let announce = origin
+        .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+        .expect("fleet announce");
+    let mut sent = Vec::new();
+    for packet in take_packets(announce.actions) {
+        let core = client.node.handle_packet(InterfaceId(0), &packet);
+        for event in core.events {
+            if matches!(event, NodeEvent::AnnounceReceived { .. }) {
+                let output = client
+                    .router
+                    .handle_event(&mut client.node, &event)
+                    .expect("announce event");
+                sent.extend(client.absorb_router(output));
+            }
+        }
+    }
+    sent
+}
+
+/// Order 2087, the `AnnounceReceived` guard: a propagation announce of a
+/// wanted node whose link is already pending starts no second link.
+#[test]
+fn an_announce_for_a_node_with_a_pending_link_starts_no_second_link() {
+    let mut fleet = pn_fleet(1);
+    let (mut client, _clock) =
+        capped_mailbox_client_with(leviculum_core::memory_storage::TableCaps::desktop());
+    hear(&mut client, &mut fleet, &[0]);
+    let target = fleet.hashes[0];
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let sent = client.absorb_router(requested);
+    assert_eq!(
+        link_requests_to(&sent, &target),
+        1,
+        "precondition: link pending"
+    );
+
+    let sent = announce_events_only(&mut client, &mut fleet, 0);
+    assert_eq!(
+        link_requests_to(&sent, &target),
+        0,
+        "a second link was started"
+    );
+}
+
+/// The twin: no link pending, the key arrives with the announce, and the
+/// `AnnounceReceived` arm starts the one link.
+#[test]
+fn an_announce_for_a_wanted_node_without_a_pending_link_starts_one() {
+    let mut fleet = pn_fleet(1);
+    let (mut client, _clock) =
+        capped_mailbox_client_with(leviculum_core::memory_storage::TableCaps::desktop());
+    let target = fleet.hashes[0];
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let sent = client.absorb_router(requested);
+    assert_eq!(
+        link_requests_to(&sent, &target),
+        0,
+        "precondition: nothing pending"
+    );
+
+    let sent = announce_events_only(&mut client, &mut fleet, 0);
+    assert_eq!(link_requests_to(&sent, &target), 1);
+}
+
+/// Audit 2088: disabling the client closes the links its runtime held. A
+/// List response that arrives after the disable belongs to a link no client
+/// owns any more: it is dropped, even when the same transport has been
+/// enabled again, and the old link protects its node no longer.
+/// Helpers: `mailbox_pair`, `pump`, `take_packets`, `propagation_announce`
+/// (this file).
+#[test]
+fn audit2088_disabling_the_client_closes_its_links_and_drops_late_responses() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+
+    let MailboxPair {
+        mut client,
+        mut server,
+        ..
+    } = mailbox_pair();
+    let target = server.propagation_destination;
+    let announce = server
+        .node
+        .announce_destination(&target, Some(&propagation_announce()))
+        .expect("announce propagation node");
+    pump(
+        &mut client,
+        &mut server,
+        Vec::new(),
+        take_packets(announce.actions),
+    );
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select propagation node");
+    let mut to_server = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("request mailbox");
+    to_server.extend(client.absorb_router(requested));
+
+    // Run the exchange until the server has answered the List request, and
+    // hold that answer back: it is in flight when the client is disabled.
+    let mut to_client = Vec::new();
+    for _ in 0..512 {
+        if !to_server.is_empty() {
+            to_client.extend(server.receive(core::mem::take(&mut to_server)));
+        }
+        if server.list_requests == 1 {
+            break;
+        }
+        assert!(!to_client.is_empty(), "exchange stalled before the List");
+        to_server.extend(client.receive(core::mem::take(&mut to_client)));
+    }
+    assert_eq!(server.list_requests, 1, "precondition: List answered");
+    assert!(!to_client.is_empty(), "precondition: the answer is held");
+    let link_id = client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| runtime.transport.active_link(&target))
+        .expect("precondition: the sync link is active");
+
+    let (transport, closed) = client
+        .router
+        .disable_propagation_client(&mut client.node)
+        .expect("the transport comes back");
+    // The close frame goes to the server, which forgets the link too.
+    let to_server = client.absorb_router(closed);
+    assert!(!to_server.is_empty(), "no close frame for the old link");
+    let _ = server.receive(to_server);
+    assert!(
+        client.node.link(&link_id).is_none(),
+        "the disabled client's link stayed open in core"
+    );
+    assert!(
+        !transport.owns_link(&link_id),
+        "the handed back transport still owns the old link"
+    );
+    client
+        .router
+        .enable_propagation_client(transport, PropagationClientConfig::default())
+        .expect("matching identity");
+
+    let events_before = client.events.len();
+    pump(&mut client, &mut server, Vec::new(), to_client);
+    assert_eq!(
+        server.download_requests, 0,
+        "the late List response was acted on"
+    );
+    assert!(
+        client.events[events_before..].is_empty(),
+        "the late List response produced router events: {:?}",
+        &client.events[events_before..]
+    );
+
+    // `is_protected` sees no selection and no link of the old runtime: a
+    // flood of strangers evicts the node the old link went to.
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x88;
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    assert!(
+        client.router.known_propagation_node(&target).is_none(),
+        "the old runtime's link still protected its node"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LV-1254: a lost List or Get answer restarts the round on the live link once.
+// ---------------------------------------------------------------------------
+
+/// The mailbox pair with the node answering as the reference does, announced
+/// and selected; the first round opens the link.
+fn lossy_mailbox_pair(lose_list: usize, lose_get: usize) -> MailboxPair {
+    let mut pair = mailbox_pair();
+    pair.server.reference_node = true;
+    pair.server.lose_list_responses = lose_list;
+    pair.server.lose_get_responses = lose_get;
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    pump(
+        &mut pair.client,
+        &mut pair.server,
+        Vec::new(),
+        take_packets(announce.actions),
+    );
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select propagation node");
+    let to_server = pair.client.absorb_router(selected);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    pair
+}
+
+fn sync_link(pair: &MailboxPair) -> Option<LinkId> {
+    pair.client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| {
+            runtime
+                .transport
+                .active_link(&pair.server.propagation_destination)
+        })
+        .filter(|link_id| {
+            pair.client
+                .node
+                .link(link_id)
+                .is_some_and(|link| link.is_active())
+        })
+}
+
+/// Step both clocks to one millisecond past the deadline of a request sent
+/// on the client's sync link now, delivering everything either side sends on
+/// the way (the link's keepalives keep it active; a withheld answer stays
+/// withheld). Returns what the client sends at the deadline, undelivered.
+fn expire_the_pending_request(pair: &mut MailboxPair) -> Vec<Vec<u8>> {
+    let link_id = sync_link(pair).expect("the sync link is still active");
+    let rtt = pair.client.node.link(&link_id).expect("sync link").rtt_ms();
+    let deadline = pair.client_clock.get() + leviculum_core::node::request_timeout_ms(rtt) + 1;
+    loop {
+        let step = (deadline - pair.client_clock.get()).min(500);
+        pair.client_clock.set(pair.client_clock.get() + step);
+        pair.server_clock.set(pair.server_clock.get() + step);
+        let timeout = pair.client.node.handle_timeout();
+        let mut to_server = pair.client.absorb_core(timeout);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("router tick");
+        to_server.extend(pair.client.absorb_router(ticked));
+        let timeout = pair.server.node.handle_timeout();
+        let to_client = pair.server.absorb_core(timeout);
+        if pair.client_clock.get() == deadline {
+            to_server.extend(pair.client.receive(to_client));
+            return to_server;
+        }
+        assert!(
+            sync_states(&pair.client).last() == Some(&PropagationClientState::RequestSent),
+            "the request is still outstanding before its deadline"
+        );
+        pump(&mut pair.client, &mut pair.server, to_server, to_client);
+    }
+}
+
+fn sync_states(client: &ClientHarness) -> Vec<PropagationClientState> {
+    client
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationSyncState(status) => Some(status.state),
+            _ => None,
+        })
+        .collect()
+}
+
+fn completions(client: &ClientHarness) -> Vec<PropagationSyncResult> {
+    client
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationSyncComplete(result) => Some(*result),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The message the node holds reached the client's store exactly once.
+fn assert_fresh_delivered_once(pair: &MailboxPair) {
+    assert!(pair.client.router.has_message(&pair.server.fresh));
+    assert_eq!(
+        received_ids(&pair.client)
+            .iter()
+            .filter(|id| **id == pair.message_id)
+            .count(),
+        1,
+        "the message is delivered once"
+    );
+}
+
+#[test]
+fn a_lost_list_answer_sends_the_list_again_and_the_round_completes() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !sync_states(&pair.client).contains(&PropagationClientState::TransferFailed),
+        "one lost answer does not fail the round: {:?}",
+        sync_states(&pair.client)
+    );
+    assert_eq!(pair.server.list_requests, 2, "the List is sent again");
+    assert_eq!(pair.server.identifications, 1, "and identify is not");
+    assert_eq!(pair.server.download_requests, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(completions(&pair.client).len(), 1);
+    assert_fresh_delivered_once(&pair);
+}
+
+#[test]
+fn a_lost_get_answer_sends_the_list_again_and_the_round_completes() {
+    let mut pair = lossy_mailbox_pair(0, 1);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    assert_eq!(pair.server.download_requests, 1);
+    assert!(pair.server.response_used_resource);
+    // The answer went as a Resource whose advertisement was lost. The node
+    // would advertise it again on its own timer; it gives it up instead, and
+    // its cancel is lost too, so the client hears nothing until its request
+    // times out.
+    let link_id = sync_link(&pair).expect("sync link");
+    let _lost = pair
+        .server
+        .node
+        .cancel_outgoing_resource(&link_id)
+        .expect("the node gives its response Resource up");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !sync_states(&pair.client).contains(&PropagationClientState::TransferFailed),
+        "one lost answer does not fail the round: {:?}",
+        sync_states(&pair.client)
+    );
+    assert_eq!(
+        pair.server.list_requests, 2,
+        "the round starts again at List"
+    );
+    assert_eq!(pair.server.identifications, 1, "without a second identify");
+    assert_eq!(pair.server.download_requests, 2);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(completions(&pair.client).len(), 1);
+    assert_fresh_delivered_once(&pair);
+}
+
+#[test]
+fn a_second_lost_answer_in_one_round_fails_it() {
+    let mut pair = lossy_mailbox_pair(2, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_ne!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed),
+        "the first loss is repeated, not failed"
+    );
+
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed)
+    );
+    assert_eq!(pair.server.list_requests, 2, "exactly one repeat");
+    assert_eq!(pair.server.identifications, 1);
+    assert_eq!(pair.server.download_requests, 0);
+    assert!(
+        sync_link(&pair).is_none(),
+        "the failed round's link is torn down"
+    );
+    assert!(completions(&pair.client).is_empty());
+}
+
+#[test]
+fn the_late_answer_to_the_first_list_is_ignored_after_the_repeat() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let late = core::mem::take(&mut pair.server.withheld);
+    assert!(!late.is_empty(), "the first List answer was withheld");
+
+    let repeat = expire_the_pending_request(&mut pair);
+    assert!(!repeat.is_empty(), "the repeat is on its way");
+    // The first answer arrives now, after the repeat left and before its
+    // answer: the pending request it answered was removed at the timeout.
+    let after_late = pair.client.receive(late);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent),
+        "the late answer leaves the round waiting for the repeat's answer"
+    );
+    // Only what the late answer made the client send reaches the node; the
+    // repeat is still held back. A late answer taken as the round's List
+    // answer would ask for the message here.
+    pump(&mut pair.client, &mut pair.server, after_late, Vec::new());
+    assert_eq!(
+        pair.server.download_requests, 0,
+        "the late answer started no download"
+    );
+    assert_eq!(pair.server.list_requests, 1, "the repeat is still held");
+    pump(&mut pair.client, &mut pair.server, repeat, Vec::new());
+
+    assert_eq!(pair.server.list_requests, 2);
+    assert_eq!(
+        pair.server.download_requests, 1,
+        "one download, from the repeat's answer"
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(completions(&pair.client).len(), 1);
+    assert_fresh_delivered_once(&pair);
+}
+
+/// Run the exchange packet by packet until the Get answer's Resource is
+/// flowing on the client's link, then let the node cancel it, as a node does
+/// that gives the transfer up. What was still in flight is lost. Returns the
+/// client's traffic after the failure, undelivered.
+fn fail_the_incoming_get_resource(pair: &mut MailboxPair, to_server: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let link_id = pump_until_incoming_resource(&mut pair.client, &mut pair.server, to_server);
+    let cancel = pair
+        .server
+        .node
+        .cancel_outgoing_resource(&link_id)
+        .expect("the node cancels its response Resource");
+    let to_client = pair.server.absorb_core(cancel);
+    let mut to_server = pair.client.receive(to_client);
+    assert_ne!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Receiving),
+        "the response Resource failed"
+    );
+    assert!(pair
+        .client
+        .node
+        .link(&link_id)
+        .is_none_or(|link| !link.has_incoming_resource()));
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("router tick");
+    to_server.extend(pair.client.absorb_router(ticked));
+    to_server
+}
+
+#[test]
+fn a_failed_get_resource_sends_the_list_again_once_and_a_second_failure_ends_the_round() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let to_server = pair.client.absorb_router(requested);
+
+    let to_server = fail_the_incoming_get_resource(&mut pair, to_server);
+    assert!(
+        !sync_states(&pair.client).contains(&PropagationClientState::TransferFailed),
+        "the first failed Resource does not fail the round: {:?}",
+        sync_states(&pair.client)
+    );
+    assert!(sync_link(&pair).is_some(), "the link stays up");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let to_server = fail_the_incoming_get_resource(&mut pair, to_server);
+    assert_eq!(pair.server.list_requests, 2, "the List went once again");
+    assert_eq!(pair.server.identifications, 1);
+    assert_eq!(pair.server.download_requests, 2);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed)
+    );
+    assert!(
+        sync_link(&pair).is_none(),
+        "the failed round's link is torn down"
+    );
+    let _ = to_server;
+    assert!(completions(&pair.client).is_empty());
+}
+
+/// The repeat is for a live link only. With nothing heard from the node for
+/// longer than the link's stale time (no keepalives are exchanged here), the
+/// link is stale when the request times out, and the round fails as before.
+#[test]
+fn a_lost_answer_on_a_stale_link_fails_the_round_without_a_repeat() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let link_id = sync_link(&pair).expect("sync link");
+    let (rtt, stale_ms) = {
+        let link = pair.client.node.link(&link_id).expect("sync link");
+        (link.rtt_ms(), link.stale_time_ms())
+    };
+    let timeout_ms = leviculum_core::node::request_timeout_ms(rtt);
+    assert!(
+        stale_ms < timeout_ms,
+        "the link must go stale before the request times out"
+    );
+    pair.client_clock
+        .set(pair.client_clock.get() + timeout_ms + 1);
+    let timeout = pair.client.node.handle_timeout();
+    let _ = pair.client.absorb_core(timeout);
+    assert!(pair
+        .client
+        .node
+        .link(&link_id)
+        .is_none_or(|link| !link.is_active()));
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed)
+    );
+    assert_eq!(pair.server.list_requests, 1, "no repeat on a stale link");
+    // A repeat attempted on the stale link fails to submit and, since that
+    // ends the round the same way, leaves the state above unchanged; only
+    // the spent repeat tells it from the stale-link branch.
+    assert!(
+        !pair
+            .client
+            .router
+            .propagation
+            .as_ref()
+            .expect("propagation runtime")
+            .client
+            .list_repeated,
+        "a stale link's timeout spends no repeat"
+    );
+}
+
+/// Audit attack (second auditor, 2410): a repeat whose List cannot be
+/// submitted must end the round as seen by the application and by the node,
+/// on the production path `LxmfRouter::handle_event`, not only through a
+/// direct call of `handle_transport_event`. Secure outcome: the app's last
+/// PropagationSyncState is TransferFailed and the node's side of the link is
+/// closed once the client's packets reach it.
+///
+/// The submit is made to fail with the test seam `forget_link_destination`,
+/// a state the product cannot reach (the transport learns and forgets a
+/// link's node only together with the link). The seam also keeps the
+/// transport from ever dropping the link on `LinkClosed`, so the transport's
+/// `active_link` is deliberately not asserted here.
+/// Helpers: lossy_mailbox_pair, drain, sync_link, sync_states, pump,
+/// take_packets (all in propagation_runtime_tests.rs).
+#[test]
+fn audit_a_repeat_that_cannot_be_submitted_reaches_the_app_through_the_router() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    let link_id = sync_link(&pair).expect("sync link");
+    pair.client
+        .router
+        .propagation
+        .as_mut()
+        .expect("propagation runtime")
+        .transport
+        .forget_link_destination(&link_id);
+
+    let rtt = pair.client.node.link(&link_id).expect("sync link").rtt_ms();
+    let deadline = pair.client_clock.get() + leviculum_core::node::request_timeout_ms(rtt) + 1;
+    let mut errors = 0usize;
+    let to_server_at_deadline;
+    loop {
+        let step = (deadline - pair.client_clock.get()).min(500);
+        pair.client_clock.set(pair.client_clock.get() + step);
+        pair.server_clock.set(pair.server_clock.get() + step);
+        let core = pair.client.node.handle_timeout();
+        let mut actions = core.actions;
+        let mut events: VecDeque<NodeEvent> = core.events.into();
+        while let Some(event) = events.pop_front() {
+            match pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+            {
+                Ok(out) => {
+                    pair.client.events.extend(out.events);
+                    actions.extend(out.core.actions);
+                    events.extend(out.core.events);
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        let mut to_server = take_packets(actions);
+        if pair.client_clock.get() == deadline {
+            to_server_at_deadline = to_server;
+            break;
+        }
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("router tick");
+        to_server.extend(pair.client.absorb_router(ticked));
+        let server_timeout = pair.server.node.handle_timeout();
+        let to_client = pair.server.absorb_core(server_timeout);
+        pump(&mut pair.client, &mut pair.server, to_server, to_client);
+    }
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed),
+        "the round ended"
+    );
+    assert_eq!(
+        sync_states(&pair.client).last(),
+        Some(&PropagationClientState::TransferFailed),
+        "the application is told that the round failed"
+    );
+    assert!(
+        completions(&pair.client).is_empty(),
+        "a failed round is never reported as a completed sync"
+    );
+    assert_eq!(
+        errors, 0,
+        "a handled submit failure is not reported to the caller as an error"
+    );
+    pump(
+        &mut pair.client,
+        &mut pair.server,
+        to_server_at_deadline,
+        Vec::new(),
+    );
+    assert!(
+        pair.server
+            .node
+            .link(&link_id)
+            .is_none_or(|link| !link.is_active()),
+        "the node is told that the link is closed"
+    );
+    assert_eq!(pair.server.list_requests, 1, "no List went out");
+}
+
+/// Second auditor, 2415: positive control for the link-close assertion of
+/// audit_a_repeat_that_cannot_be_submitted_reaches_the_app_through_the_router.
+/// Secure outcome: the node's link is still active right up to the client's
+/// close frame and inactive after it, so the closed link is the client's
+/// doing and not a stale timeout of the node.
+/// Helpers: lossy_mailbox_pair, drain, sync_link, sync_states, pump,
+/// take_packets (all in propagation_runtime_tests.rs).
+#[test]
+fn audit_the_node_link_is_active_until_the_client_close_frame_arrives() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    let link_id = sync_link(&pair).expect("sync link");
+    pair.client
+        .router
+        .propagation
+        .as_mut()
+        .expect("propagation runtime")
+        .transport
+        .forget_link_destination(&link_id);
+
+    let rtt = pair.client.node.link(&link_id).expect("sync link").rtt_ms();
+    let deadline = pair.client_clock.get() + leviculum_core::node::request_timeout_ms(rtt) + 1;
+    let to_server_at_deadline;
+    loop {
+        let step = (deadline - pair.client_clock.get()).min(500);
+        pair.client_clock.set(pair.client_clock.get() + step);
+        pair.server_clock.set(pair.server_clock.get() + step);
+        let core = pair.client.node.handle_timeout();
+        let mut actions = core.actions;
+        let mut events: VecDeque<NodeEvent> = core.events.into();
+        while let Some(event) = events.pop_front() {
+            if let Ok(out) = pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+            {
+                pair.client.events.extend(out.events);
+                actions.extend(out.core.actions);
+                events.extend(out.core.events);
+            }
+        }
+        let mut to_server = take_packets(actions);
+        if pair.client_clock.get() == deadline {
+            to_server_at_deadline = to_server;
+            break;
+        }
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("router tick");
+        to_server.extend(pair.client.absorb_router(ticked));
+        let server_timeout = pair.server.node.handle_timeout();
+        let to_client = pair.server.absorb_core(server_timeout);
+        pump(&mut pair.client, &mut pair.server, to_server, to_client);
+    }
+
+    assert_eq!(
+        sync_states(&pair.client).last(),
+        Some(&PropagationClientState::TransferFailed),
+        "the round failed on the router path"
+    );
+    assert!(
+        pair.server
+            .node
+            .link(&link_id)
+            .is_some_and(|link| link.is_active()),
+        "positive control: the node's link is still active before the close frame"
+    );
+    assert!(
+        !to_server_at_deadline.is_empty(),
+        "the client sends something (the close) at the deadline"
+    );
+    pump(
+        &mut pair.client,
+        &mut pair.server,
+        to_server_at_deadline,
+        Vec::new(),
+    );
+    assert!(
+        pair.server
+            .node
+            .link(&link_id)
+            .is_none_or(|link| !link.is_active()),
+        "the close frame closes the node's link"
+    );
+    assert_eq!(pair.server.list_requests, 1, "no second List");
+}
+
+/// Audit attack: a List timeout reported for a link that is not the round's
+/// active link must not spend the round's repeat nor send a List.
+#[test]
+fn audit_a_timeout_reported_for_a_foreign_link_sends_no_list_again() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    let live = sync_link(&pair).expect("sync link");
+    let foreign = LinkId::new([0x99; 16]);
+    assert_ne!(live, foreign);
+
+    let mut runtime = pair
+        .client
+        .router
+        .propagation
+        .take()
+        .expect("propagation runtime");
+    let mut output = RouterOutput::default();
+    runtime
+        .handle_transport_event(
+            &mut pair.client.router,
+            &mut pair.client.node,
+            PropagationTransportEvent::RequestTimedOut {
+                link_id: foreign,
+                kind: PropagationRequestKind::List,
+            },
+            NOW_UNIX,
+            &mut output,
+        )
+        .expect("handle a timeout on a foreign link");
+    let repeated = runtime.client.list_repeated;
+    pair.client.router.propagation = Some(runtime);
+    let to_server = pair.client.absorb_router(output);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(!repeated, "a foreign link's timeout spends no repeat");
+    assert_eq!(
+        pair.server.list_requests, 1,
+        "no List goes out for another link's timeout"
+    );
+    assert_eq!(pair.server.identifications, 1);
+}
+
+/// Audit attack: the two sources of RequestTimedOut (request timer and a
+/// failed response Resource) share ONE repeat per round. A node that first
+/// drops the List answer and then fails its Get Resource ends the round.
+#[test]
+fn audit_a_lost_list_and_then_a_failed_get_resource_end_the_round() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+
+    let to_server = expire_the_pending_request(&mut pair);
+    let _ = fail_the_incoming_get_resource(&mut pair, to_server);
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed),
+        "the second failure of the round ends it, whatever its source"
+    );
+    assert_eq!(pair.server.list_requests, 2, "exactly one repeat");
+    assert_eq!(pair.server.download_requests, 1);
+    assert_eq!(pair.server.identifications, 1);
+    assert!(
+        sync_link(&pair).is_none(),
+        "the failed round's link is torn down"
+    );
+    assert!(completions(&pair.client).is_empty());
+}
+
+/// Audit: the repeat budget belongs to the round. A second round after a
+/// completed one may repeat once again; it does not inherit the spent flag.
+#[test]
+fn audit_each_round_gets_its_own_single_repeat() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(pair.server.list_requests, 2);
+
+    pair.server.lose_list_responses = 1;
+    let events_before = pair.client.events.len();
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 3);
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    let second_round: Vec<PropagationClientState> = pair.client.events[events_before..]
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationSyncState(status) => Some(status.state),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !second_round.contains(&PropagationClientState::TransferFailed),
+        "the second round has its own repeat: {second_round:?}"
+    );
+    assert_eq!(pair.server.list_requests, 4, "one repeat in each round");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    let _ = sync_states(&pair.client);
+}
+
+/// Drive a full drain, but hold back the client core output that carries
+/// the answer to the download request. With `close_first`, the node closes
+/// the Link and the client core processes that LINKCLOSE before the router
+/// sees the held output: the Link is still listed in the propagation
+/// transport (its `LinkClosed` has not reached the router yet) but is no
+/// longer active in the node. Only public calls: `NodeCore::handle_packet`,
+/// `NodeCore::close_link` and `LxmfRouter::handle_event`.
+fn drain_with_get_answer_behind_a_link_close(close_first: bool) -> (MailboxPair, Vec<RouterError>) {
+    let mut pair = mailbox_pair();
+    pair.server.reference_node = true;
+    let client = &mut pair.client;
+    let server = &mut pair.server;
+
+    let announce = server
+        .node
+        .announce_destination(
+            &server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    pump(client, server, Vec::new(), take_packets(announce.actions));
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(server.propagation_destination))
+        .expect("select propagation node");
+    let to_server = client.absorb_router(selected);
+    pump(client, server, to_server, Vec::new());
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("request mailbox");
+    let mut to_server = client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+
+    let mut responses = 0;
+    let mut held: Option<TickOutput> = None;
+    'outer: for _ in 0..512 {
+        if !to_server.is_empty() {
+            to_client.extend(server.receive(core::mem::take(&mut to_server)));
+        }
+        let packets = core::mem::take(&mut to_client);
+        for (index, packet) in packets.iter().enumerate() {
+            let core = client.node.handle_packet(InterfaceId(0), packet);
+            let answers = core
+                .events
+                .iter()
+                .filter(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+                .count();
+            responses += answers;
+            // The first answer is the List, the second the download.
+            if answers > 0 && responses == 2 {
+                held = Some(core);
+                to_client.extend(packets[index + 1..].iter().cloned());
+                break 'outer;
+            }
+            to_server.extend(client.absorb_core(core));
+        }
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+    }
+    let held = held.expect("the download answer reached the client core");
+
+    let link_id = client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| {
+            runtime
+                .transport
+                .active_link(&server.propagation_destination)
+        })
+        .expect("sync link listed in the propagation transport");
+
+    let mut errors = Vec::new();
+    let mut later = TickOutput::default();
+    if close_first {
+        let close = server.node.close_link(&link_id);
+        for packet in take_packets(close.actions) {
+            later.merge(client.node.handle_packet(InterfaceId(0), &packet));
+        }
+        assert!(
+            !client
+                .node
+                .link(&link_id)
+                .is_some_and(|link| link.is_active()),
+            "the client node no longer holds the Link as active"
+        );
+        assert!(
+            client
+                .router
+                .propagation
+                .as_ref()
+                .and_then(|runtime| runtime
+                    .transport
+                    .active_link(&server.propagation_destination))
+                == Some(link_id),
+            "the propagation transport still lists the Link"
+        );
+    }
+
+    // Feed the held output, then what came after, event by event, the way a
+    // driver hands NodeCore events to the router; an Err is recorded, not
+    // unwrapped, as the daemon's processor logs it and carries on.
+    for core in [held, later] {
+        let mut events: VecDeque<NodeEvent> = core.events.into();
+        while let Some(event) = events.pop_front() {
+            match client.router.handle_event(&mut client.node, &event) {
+                Ok(follow_up) => {
+                    client.events.extend(follow_up.events);
+                    events.extend(follow_up.core.events);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+    (pair, errors)
+}
+
+/// LV-1412 row 5, positive control: without the close the download answer
+/// reaches the caller as `MessageReceived`.
+#[test]
+fn lv1412_row5_control_get_answer_on_a_live_link_is_received() {
+    let (pair, errors) = drain_with_get_answer_behind_a_link_close(false);
+    assert!(errors.is_empty(), "router errors: {errors:?}");
+    assert!(pair.client.router.has_message(&pair.server.fresh));
+    assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
+}
+
+/// LV-1412 row 5: the download answer is handled while the Link is still
+/// listed in the propagation transport but no longer active in the node.
+/// Nothing may be booked as delivered whose `MessageReceived` the caller
+/// does not get.
+#[test]
+fn lv1412_row5_get_answer_behind_a_link_close_is_still_received() {
+    let (pair, errors) = drain_with_get_answer_behind_a_link_close(true);
+    let booked = pair.client.router.has_message(&pair.server.fresh)
+        && pair
+            .client
+            .router
+            .delivered_ids
+            .contains_key(&pair.message_id);
+    let received = received_ids(&pair.client);
+    assert!(
+        !booked || received == vec![pair.message_id],
+        "booked as delivered: {booked}, MessageReceived for: {received:?}, \
+         router errors: {errors:?}"
+    );
+    assert_eq!(received, vec![pair.message_id], "router errors: {errors:?}");
+}
+
+/// Audit 2503: the core has produced the List answer, the app cancels the
+/// round, then the router handles the queued answer. Secure outcome: no
+/// panic, the state stays Idle, and no failure is reported for the cancelled
+/// round. Helpers: lossy_mailbox_pair, ClientHarness (this file).
+#[test]
+fn audit2503_a_cancelled_round_stays_idle_when_its_held_list_answer_arrives() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let mut to_server = pair.client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut held: Option<TickOutput> = None;
+    'outer: for _ in 0..512 {
+        to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        for packet in core::mem::take(&mut to_client) {
+            let output = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            if output
+                .events
+                .iter()
+                .any(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+            {
+                held = Some(output);
+                break 'outer;
+            }
+            to_server.extend(pair.client.absorb_core(output));
+        }
+    }
+    let held = held.expect("precondition: the List answer is held");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let cancelled = pair
+        .client
+        .router
+        .cancel_propagation_node_requests(&mut pair.client.node)
+        .expect("cancel");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle)
+    );
+
+    let mut after: Vec<RouterEvent> = Vec::new();
+    for output in [held, cancelled.core] {
+        let mut events: VecDeque<NodeEvent> = output.events.into();
+        while let Some(event) = events.pop_front() {
+            if let Ok(follow_up) = pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+            {
+                after.extend(follow_up.events);
+                events.extend(follow_up.core.events);
+            }
+        }
+    }
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "a cancelled round stays cancelled: {after:?}"
+    );
+    assert!(
+        !after.iter().any(
+            |event| matches!(event, RouterEvent::PropagationError { .. })
+                || matches!(
+                    event,
+                    RouterEvent::PropagationSyncState(status)
+                        if status.state == PropagationClientState::TransferFailed
+                )
+        ),
+        "no failure is reported for a cancelled round: {after:?}"
+    );
+}
+
+/// Audit 2503: a Get answer that fits one packet arrives in RequestSent. With
+/// the link closed at the node, the failed acknowledgement is reported as
+/// Acknowledge, the round ends once, and the download reaches the caller.
+/// Helpers: lossy_mailbox_pair, mailbox_source, sync_link, take_packets (this
+/// file).
+#[test]
+fn audit2503_a_single_packet_get_answer_fails_as_acknowledge() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let delivery = *LxmfNode::delivery_destination(identity(1))
+        .expect("delivery")
+        .hash();
+    let (source, source_hash) = mailbox_source();
+    let message = Message::create(
+        delivery.into_bytes(),
+        source_hash.into_bytes(),
+        &source,
+        NOW_UNIX,
+        b"s".to_vec(),
+        b"short".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Direct,
+    )
+    .expect("signed LXMF message");
+    let packed = message.pack();
+    let encrypted = pair
+        .server
+        .node
+        .encrypt_for_destination(&delivery, &packed[16..])
+        .expect("destination encryption");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(delivery.as_bytes());
+    bytes.extend_from_slice(&encrypted);
+    let old = pair.server.fresh;
+    pair.server.mailbox.remove(&old);
+    pair.server.fresh = full_hash(&bytes);
+    let fresh = pair.server.fresh;
+    pair.server.mailbox.insert(fresh);
+    pair.server.fresh_bytes = bytes;
+
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let mut to_server = pair.client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut answers = 0;
+    let mut held: Option<TickOutput> = None;
+    'outer: for _ in 0..512 {
+        to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        for packet in core::mem::take(&mut to_client) {
+            let output = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            answers += output
+                .events
+                .iter()
+                .filter(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+                .count();
+            if answers == 2 {
+                held = Some(output);
+                break 'outer;
+            }
+            to_server.extend(pair.client.absorb_core(output));
+        }
+    }
+    let held = held.expect("precondition: the Get answer is held");
+    assert!(
+        !pair.server.response_used_resource,
+        "precondition: the answer fits one packet"
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let link_id = sync_link(&pair).expect("sync link");
+    let close = pair.server.node.close_link(&link_id);
+    for packet in take_packets(close.actions) {
+        let _unfed = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+
+    let mut after: Vec<RouterEvent> = Vec::new();
+    let mut events: VecDeque<NodeEvent> = held.events.into();
+    while let Some(event) = events.pop_front() {
+        let follow_up = pair
+            .client
+            .router
+            .handle_event(&mut pair.client.node, &event)
+            .expect("the error is an event, not an Err");
+        after.extend(follow_up.events);
+        events.extend(follow_up.core.events);
+    }
+    let stages: Vec<PropagationStage> = after
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationError { stage, .. } => Some(*stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stages, vec![PropagationStage::Acknowledge], "{after:?}");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| matches!(
+                event,
+                RouterEvent::PropagationSyncState(status)
+                    if status.state == PropagationClientState::TransferFailed
+            ))
+            .count(),
+        1,
+        "{after:?}"
+    );
+    assert!(
+        after.iter().any(|event| matches!(
+            event,
+            RouterEvent::MessageReceived(received)
+                if received.message_id == message.message_id
+        )),
+        "the download reaches the caller: {after:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit 2503: an answer the core produced for a round the caller gave up
+// (cancelled, or moved to another node and back) is harmless: no panic, no
+// failure report, the state stays Idle, and nothing is booked as delivered
+// that the caller does not hear of.
+// ---------------------------------------------------------------------------
+
+/// Drive the round the caller has just requested until the client core hands
+/// out its `answer`-th `ResponseReceived` (1 = List, 2 = Get) and return that
+/// output unhandled, as a driver holds it between two calls.
+fn hold_nth_answer(pair: &mut MailboxPair, requested: RouterOutput, answer: usize) -> TickOutput {
+    let mut to_server = pair.client.absorb_router(requested);
+    let mut to_client: Vec<Vec<u8>> = Vec::new();
+    let mut answers = 0;
+    for _ in 0..512 {
+        to_client.extend(pair.server.receive(core::mem::take(&mut to_server)));
+        for packet in core::mem::take(&mut to_client) {
+            let output = pair.client.node.handle_packet(InterfaceId(0), &packet);
+            answers += output
+                .events
+                .iter()
+                .filter(|event| matches!(event, NodeEvent::ResponseReceived { .. }))
+                .count();
+            if answers >= answer {
+                return output;
+            }
+            to_server.extend(pair.client.absorb_core(output));
+        }
+    }
+    panic!("precondition: answer {answer} never reached the client core");
+}
+
+/// Feed every output in order to the router as a driver does, following each
+/// call's own core output, and return the router events. An `Err` fails the
+/// test: the given-up round is not an error either.
+fn feed_router(pair: &mut MailboxPair, outputs: Vec<TickOutput>) -> Vec<RouterEvent> {
+    let mut after: Vec<RouterEvent> = Vec::new();
+    for output in outputs {
+        let mut events: VecDeque<NodeEvent> = output.events.into();
+        while let Some(event) = events.pop_front() {
+            let follow_up = pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+                .expect("an answer of a given-up round is no error");
+            after.extend(follow_up.events);
+            events.extend(follow_up.core.events);
+        }
+    }
+    after
+}
+
+fn assert_given_up_round_stays_quiet(pair: &MailboxPair, after: &[RouterEvent]) {
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "a given-up round stays given up: {after:?}"
+    );
+    assert!(
+        !after.iter().any(
+            |event| matches!(event, RouterEvent::PropagationError { .. })
+                || matches!(
+                    event,
+                    RouterEvent::PropagationSyncState(status)
+                        if status.state == PropagationClientState::TransferFailed
+                )
+        ),
+        "no failure is reported for a given-up round: {after:?}"
+    );
+}
+
+/// Audit 2503: the core has produced the Get answer, the app cancels the
+/// round, then the router handles the queued answer. Besides the quiet end,
+/// a message is booked as delivered only together with its `MessageReceived`.
+#[test]
+fn audit2503_a_cancelled_round_stays_idle_when_its_held_get_answer_arrives() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 2);
+    assert!(
+        matches!(
+            pair.client.router.propagation_client_state(),
+            Some(PropagationClientState::RequestSent | PropagationClientState::Receiving)
+        ),
+        "precondition: the Get round is running"
+    );
+
+    let cancelled = pair
+        .client
+        .router
+        .cancel_propagation_node_requests(&mut pair.client.node)
+        .expect("cancel");
+    let after = feed_router(&mut pair, vec![held, cancelled.core]);
+    assert_given_up_round_stays_quiet(&pair, &after);
+    let booked = pair.client.router.has_message(&pair.server.fresh)
+        || pair
+            .client
+            .router
+            .delivered_ids
+            .contains_key(&pair.message_id);
+    let received = after.iter().any(|event| {
+        matches!(
+            event,
+            RouterEvent::MessageReceived(received) if received.message_id == pair.message_id
+        )
+    });
+    assert!(
+        !booked || received,
+        "booked as delivered without MessageReceived: {after:?}"
+    );
+}
+
+/// Audit 2503: the core has produced the List answer, the caller selects
+/// another node and then this one again before the old link's close is fed;
+/// the queued answer belongs to the round the first switch gave up.
+#[test]
+fn audit2503_a_switch_away_and_back_stays_idle_when_the_held_list_answer_arrives() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let other = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(DestinationHash::new([0x5b; 16])),
+        )
+        .expect("select node B");
+    let back = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select node A again");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle)
+    );
+    let after = feed_router(&mut pair, vec![held, other.core, back.core]);
+    assert_given_up_round_stays_quiet(&pair, &after);
+}
+
+#[path = "propagation_error_oracle.rs"]
+mod propagation_error_oracle;
+
+/// Audit 2541: the core has produced the List answer, the app asks for a new
+/// round over the running one, then the router handles the queued answer.
+/// Secure outcome: the old answer neither fails nor feeds the new round, and
+/// the new round delivers the message once. Helpers: lossy_mailbox_pair,
+/// hold_nth_answer, pump, received_ids (this file).
+#[test]
+fn audit2541_a_new_round_survives_the_held_list_answer_of_the_round_it_replaced() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let restarted = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("second mailbox request");
+    let mut to_server = pair.client.absorb_core(held);
+    to_server.extend(pair.client.absorb_router(restarted));
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !pair.client.events.iter().any(|event| matches!(
+            event,
+            RouterEvent::PropagationError { .. }
+        ) || matches!(
+            event,
+            RouterEvent::PropagationSyncState(status)
+                if matches!(
+                    status.state,
+                    PropagationClientState::TransferFailed | PropagationClientState::LinkFailed
+                )
+        )),
+        "the old answer failed the new round: {:?}",
+        pair.client.events
+    );
+    assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
+}
+
+/// Audit 2541: a List answer is held, the app selects node B, node A again and
+/// asks for a new round on A; only then are the held answer and the old
+/// link's LinkClosed handled. Secure outcome: neither fails the new round,
+/// and it delivers the message once. Helpers: lossy_mailbox_pair,
+/// hold_nth_answer, pump, received_ids (this file).
+#[test]
+fn audit2541_a_new_round_after_a_switch_away_and_back_survives_the_old_round() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let held = hold_nth_answer(&mut pair, requested, 1);
+
+    let other = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(DestinationHash::new([0x5b; 16])),
+        )
+        .expect("select node B");
+    let back = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select node A again");
+    let again = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("new round on node A");
+
+    let mut to_server = pair.client.absorb_core(held);
+    to_server.extend(pair.client.absorb_router(other));
+    to_server.extend(pair.client.absorb_router(back));
+    to_server.extend(pair.client.absorb_router(again));
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !pair.client.events.iter().any(|event| matches!(
+            event,
+            RouterEvent::PropagationError { .. }
+        ) || matches!(
+            event,
+            RouterEvent::PropagationSyncState(status)
+                if matches!(
+                    status.state,
+                    PropagationClientState::TransferFailed | PropagationClientState::LinkFailed
+                )
+        )),
+        "the old round failed the new one: {:?}",
+        pair.client.events
+    );
+    assert_eq!(received_ids(&pair.client), vec![pair.message_id]);
+}
+
+// ---------------------------------------------------------------------------
+// Audit 2615, finding 3: the `PathFound` block of `handle_event` moves the
+// client to `LinkEstablishing` only from `PathRequested`. A `PathFound` for
+// the outbound node at any other time (a round past its path wait, or no
+// round at all while the transport holds a link) leaves the state alone.
+// ---------------------------------------------------------------------------
+
+fn path_found_for(pair: &mut MailboxPair, node: DestinationHash) -> RouterOutput {
+    pair.client
+        .router
+        .handle_event(
+            &mut pair.client.node,
+            &NodeEvent::PathFound {
+                destination_hash: node,
+                hops: 1,
+                interface_index: 0,
+            },
+        )
+        .expect("PathFound is no error")
+}
+
+fn emits_link_establishing(output: &RouterOutput) -> bool {
+    output.events.iter().any(|event| {
+        matches!(
+            event,
+            RouterEvent::PropagationSyncState(status)
+                if status.state == PropagationClientState::LinkEstablishing
+        )
+    })
+}
+
+fn path_deadline(pair: &MailboxPair) -> Option<u64> {
+    pair.client
+        .router
+        .propagation
+        .as_ref()
+        .expect("propagation runtime")
+        .client
+        .path_deadline_ms
+}
+
+fn held_link(pair: &MailboxPair, node: &DestinationHash) -> Option<LinkId> {
+    pair.client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| runtime.transport.active_link(node))
+}
+
+/// Audit 2615 (second auditor): a sync round has its link and sent its List
+/// request; a `PathFound` for the node keeps it in `RequestSent` with its
+/// path deadline untouched and emits no `LinkEstablishing`.
+#[test]
+fn lv1412_a_path_found_in_a_running_round_leaves_the_round_alone() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let node = pair.server.propagation_destination;
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let _held = hold_nth_answer(&mut pair, requested, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent),
+        "precondition: the round is past its path wait"
+    );
+    assert!(
+        held_link(&pair, &node).is_some(),
+        "precondition: the link to the node is held"
+    );
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: a link to the node could be built"
+    );
+    let deadline = path_deadline(&pair);
+
+    let output = path_found_for(&mut pair, node);
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent),
+        "the PathFound moved the running round: {:?}",
+        output.events
+    );
+    assert_eq!(path_deadline(&pair), deadline, "the path deadline moved");
+    assert!(
+        !emits_link_establishing(&output),
+        "LinkEstablishing emitted in a running round: {:?}",
+        output.events
+    );
+}
+
+/// Audit 2615 (first auditor), the `Idle` example: no round runs, the
+/// transport holds an established link to the outbound node (opened as an
+/// upload link is, through `ensure_link`); a `PathFound` for the node keeps
+/// the client `Idle` and emits no `LinkEstablishing`.
+#[test]
+fn lv1412_a_path_found_outside_a_wait_starts_no_link_establishing() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let node = pair.server.propagation_destination;
+    let connecting = pair
+        .client
+        .router
+        .propagation
+        .as_mut()
+        .expect("propagation runtime")
+        .transport
+        .ensure_link(&mut pair.client.node, node)
+        .expect("start propagation link");
+    let to_server = pair.client.absorb_core(connecting.core);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "precondition: no round runs"
+    );
+    assert!(
+        held_link(&pair, &node).is_some(),
+        "precondition: the link to the node is held"
+    );
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: a link to the node could be built"
+    );
+
+    let output = path_found_for(&mut pair, node);
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Idle),
+        "the PathFound started a round state: {:?}",
+        output.events
+    );
+    assert!(
+        !emits_link_establishing(&output),
+        "LinkEstablishing emitted outside a wait: {:?}",
+        output.events
+    );
+}
+
+/// Per fed event of an announce's core output: the event and the router's
+/// answer to it.
+type FedAnnounce = Vec<(NodeEvent, Result<RouterOutput, RouterError>)>;
+
+/// The client asked for a path to the propagation node and then hears its
+/// announce, on a node built from `builder`. Returns the pair, every event
+/// of the announce's core output fed to the router in order with what the
+/// call returned ([`FedAnnounce`]), and the path deadline that
+/// `request_messages_from_propagation_node` set before the announce.
+fn hear_node_announce_on(builder: NodeCoreBuilder) -> (MailboxPair, FedAnnounce, Option<u64>) {
+    let (client, clock) = mailbox_client_on(PropagationClientConfig::default(), builder);
+    hear_node_announce_for(client, clock)
+}
+
+/// [`hear_node_announce_on`] with a prebuilt client (audit 2632: the
+/// identity-eviction test needs capped storage and a link cap together,
+/// which no builder alone provides).
+fn hear_node_announce_for(
+    client: ClientHarness,
+    clock: Rc<Cell<u64>>,
+) -> (MailboxPair, FedAnnounce, Option<u64>) {
+    let mut pair = mailbox_pair();
+    pair.client = client;
+    pair.client_clock = clock;
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select propagation node");
+    let _ = pair.client.absorb_router(selected);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let _ = pair.client.absorb_router(requested);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: no path to the node yet"
+    );
+    let deadline = path_deadline(&pair);
+    assert!(deadline.is_some(), "precondition: the wait has a deadline");
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    let mut results = Vec::new();
+    for packet in take_packets(announce.actions) {
+        let core = pair.client.node.handle_packet(InterfaceId(0), &packet);
+        for event in &core.events {
+            results.push((
+                event.clone(),
+                pair.client
+                    .router
+                    .handle_event(&mut pair.client.node, event),
+            ));
+        }
+    }
+    (pair, results, deadline)
+}
+
+fn connect_reports(events: &[RouterEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                RouterEvent::PropagationError {
+                    stage: PropagationStage::Connect,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// Refused dials to `node` among `events` (the core's `LinkRefused`, one per
+/// `NodeCore::connect` the link cap refuses).
+fn refused_dials(events: &[NodeEvent], node: &DestinationHash) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(event, NodeEvent::LinkRefused { destination_hash, .. }
+                if destination_hash == node)
+        })
+        .count()
+}
+
+/// LV-1412 order 2631: in `PathRequested` with path and identity known, a
+/// tick dial the link cap refuses is reported as one `Connect` error, leaves
+/// state and path deadline alone, and is not repeated before one
+/// `PATH_REQUEST_WAIT_MS` has passed.
+/// Helpers: hear_node_announce_on, connect_reports, refused_dials,
+/// path_deadline (this file).
+#[test]
+fn lv1412_a_refused_tick_dial_waits_one_path_request_interval() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let announce_ms = pair.client.node.now_ms();
+    // Drain the refusal of the announce-time dial, so the counts below are
+    // the tick's alone.
+    let _ = pair.client.node.handle_timeout();
+    let deadline = path_deadline(&pair).expect("precondition: the wait has a deadline");
+    let now = announce_ms + crate::router::PATH_REQUEST_WAIT_MS;
+    pair.client_clock.set(now);
+    let ticked = match pair.client.router.tick(&mut pair.client.node) {
+        Ok(output) => output,
+        Err(error) => panic!("the tick returned Err: {error:?}"),
+    };
+    let drained = pair.client.node.handle_timeout();
+    assert_eq!(
+        refused_dials(&drained.events, &node),
+        1,
+        "the tick dialled once: {:?}",
+        drained.events
+    );
+    assert_eq!(
+        connect_reports(&ticked.events),
+        1,
+        "the refused dial is reported once: {:?}",
+        ticked.events
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "a refused dial does not change the state"
+    );
+    assert_eq!(
+        path_deadline(&pair),
+        Some(deadline),
+        "a refused dial does not move the path deadline"
+    );
+    assert_eq!(
+        pair.client
+            .router
+            .propagation
+            .as_ref()
+            .expect("propagation runtime")
+            .next_deadline(),
+        Some((now + crate::router::PATH_REQUEST_WAIT_MS).min(deadline)),
+        "the wait asks back at the earlier of the redial and the deadline"
+    );
+    let path_requests = |pair: &MailboxPair| {
+        pair.client
+            .router
+            .propagation
+            .as_ref()
+            .expect("propagation runtime")
+            .client
+            .path_requests
+    };
+    assert_eq!(path_requests(&pair), 1, "the request from the drain start");
+
+    pair.client_clock.set(now + 250);
+    let again = match pair.client.router.tick(&mut pair.client.node) {
+        Ok(output) => output,
+        Err(error) => panic!("the second tick returned Err: {error:?}"),
+    };
+    let drained = pair.client.node.handle_timeout();
+    assert_eq!(
+        refused_dials(&drained.events, &node),
+        0,
+        "no second dial 250 ms after a refused one: {:?}",
+        drained.events
+    );
+    assert_eq!(
+        connect_reports(&again.events),
+        0,
+        "no second Connect report 250 ms after a refused dial: {:?}",
+        again.events
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "still waiting"
+    );
+    assert_eq!(path_requests(&pair), 1, "no path-request repeat either");
+}
+
+/// LV-1412 order 2631 (the second auditor's proof 2, audit 2615): a host that
+/// ticks a capped wait every millisecond gets `Ok` from every tick, at most
+/// one `Connect` report per `PATH_REQUEST_WAIT_MS`, and sees the wait end in
+/// `NoPath`. Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn lv1412_a_capped_wait_ticked_every_millisecond_reports_once_per_wait() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let mut reports = 0usize;
+    for _ in 0..(2 * PROPAGATION_PATH_TIMEOUT_MS) {
+        pair.client_clock.set(pair.client_clock.get() + 1);
+        let now = pair.client.node.now_ms();
+        let ticked = match pair.client.router.tick(&mut pair.client.node) {
+            Ok(output) => output,
+            Err(error) => panic!("tick at {now}: {error:?}"),
+        };
+        reports += connect_reports(&ticked.events);
+    }
+    let cap = (2 * PROPAGATION_PATH_TIMEOUT_MS / crate::router::PATH_REQUEST_WAIT_MS + 2) as usize;
+    assert!(
+        reports <= cap,
+        "{reports} Connect reports for one wait ticked every millisecond, cap {cap}"
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the wait ends in NoPath"
+    );
+}
+
+/// Audit 2632 finding 1: a dial is refused at the link cap, then the path is
+/// lost. Every later tick of the wait asks the host back strictly after now;
+/// at dc351ec66 the stale `next_dial_ms` fed `next_deadline` and the answer
+/// was `now` itself from the dial time to the path deadline.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_capped_wait_that_loses_its_path_never_asks_back_in_the_past() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is lost now"
+    );
+    let mut checked = 0usize;
+    for _ in 0..(2 * PROPAGATION_PATH_TIMEOUT_MS / 250) {
+        pair.client_clock.set(pair.client_clock.get() + 250);
+        let now = pair.client.node.now_ms();
+        let _ = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick of a wait without a path");
+        if pair.client.router.propagation_client_state()
+            != Some(PropagationClientState::PathRequested)
+        {
+            break;
+        }
+        checked += 1;
+        let due = pair.client.router.next_deadline();
+        assert!(
+            due.is_none_or(|due| due > now),
+            "the wait asks the host back at {due:?}, now {now}"
+        );
+    }
+    assert!(checked >= 40, "precondition: the wait lasted ({checked})");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath)
+    );
+}
+
+/// Audit 2632 finding 1 (second auditor): one tick, both deadline surfaces.
+/// After a refused dial and a lost path, a tick one `PATH_REQUEST_WAIT_MS`
+/// later must return a `core.next_deadline_ms` later than now, and
+/// `LxmfRouter::next_deadline()` must agree.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_path_lost_after_a_refused_dial_never_asks_the_host_back_in_the_past() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let start = pair.client.node.now_ms();
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("first tick");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the tick dial was refused"
+    );
+    assert!(
+        first.core.next_deadline_ms.is_some_and(|due| due > start),
+        "control: with the path present the deadline is in the future"
+    );
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is now lost"
+    );
+
+    let now = start + crate::router::PATH_REQUEST_WAIT_MS;
+    pair.client_clock.set(now);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick without a path");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: the wait still runs"
+    );
+    assert!(
+        ticked.core.next_deadline_ms.is_some_and(|due| due > now),
+        "the tick asks the host back at {:?}, now {now}",
+        ticked.core.next_deadline_ms
+    );
+    assert!(
+        pair.client
+            .router
+            .next_deadline()
+            .is_some_and(|due| due > now),
+        "router.next_deadline() is {:?}, now {now}",
+        pair.client.router.next_deadline()
+    );
+}
+
+/// Audit 2632 finding 1, the host's cost: a host that wakes when the router
+/// asks (the returned `core.next_deadline_ms`, stepped as the std driver
+/// does, clamped to 1..=1000 ms) ticks a capped wait whose path is lost a
+/// bounded number of times. At dc351ec66 one wait cost 7007 wakes.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_host_following_the_deadline_does_not_spin_after_the_path_is_lost() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is lost now"
+    );
+    let mut wake = first.core.next_deadline_ms;
+    let mut ticks = 0usize;
+    while pair.client.router.propagation_client_state()
+        == Some(PropagationClientState::PathRequested)
+        && ticks < 20_000
+    {
+        let now = pair.client.node.now_ms();
+        let step = wake.map_or(1_000, |due| due.saturating_sub(now).clamp(1, 1_000));
+        pair.client_clock.set(now + step);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick of a wait without a path");
+        wake = ticked.core.next_deadline_ms;
+        ticks += 1;
+    }
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the wait ends in NoPath"
+    );
+    assert!(
+        ticks <= 100,
+        "{ticks} host wakes for one wait without a path"
+    );
+}
+
+/// Audit 2632 finding 2: the first tick dial of a wait is refused exactly at
+/// the path deadline. The wait ends in `NoPath` in that same tick and the
+/// router does not ask the host back at or before now; at dc351ec66 it stayed
+/// in `PathRequested` and asked back at the elapsed deadline itself.
+/// Helpers: hear_node_announce_on (this file).
+#[test]
+fn audit2632_a_dial_refused_at_the_path_deadline_ends_the_wait() {
+    let (mut pair, _, deadline) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let deadline = deadline.expect("precondition: the wait has a deadline");
+    pair.client_clock.set(deadline);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick at the path deadline");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the refused dial at the deadline ends the wait in the same tick"
+    );
+    let due = pair.client.router.next_deadline();
+    assert!(
+        due.is_none_or(|due| due > deadline),
+        "the router asks the host back at {due:?}, now {deadline}"
+    );
+    assert!(
+        ticked
+            .core
+            .next_deadline_ms
+            .is_none_or(|due| due > deadline),
+        "the tick asks the host back at {:?}, now {deadline}",
+        ticked.core.next_deadline_ms
+    );
+}
+
+/// Audit 2632 finding 2 (second auditor): refused dials at the start and one
+/// interval in put the next dial on the path deadline itself
+/// (`PROPAGATION_PATH_TIMEOUT_MS` is exactly two intervals). The third tick,
+/// at the deadline, ends the wait in `NoPath` instead of leaving it in
+/// `PathRequested` with an expired deadline, as dc351ec66 did.
+/// Helpers: hear_node_announce_on, connect_reports (this file).
+#[test]
+fn audit2632_a_redial_refused_at_the_path_deadline_ends_the_wait() {
+    let (mut pair, _, deadline) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let deadline = deadline.expect("precondition: the wait has a deadline");
+    let start = pair.client.node.now_ms();
+    assert_eq!(
+        deadline,
+        start + 2 * crate::router::PATH_REQUEST_WAIT_MS,
+        "precondition: the second redial falls on the path deadline"
+    );
+    for now in [start, start + crate::router::PATH_REQUEST_WAIT_MS] {
+        pair.client_clock.set(now);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick before the deadline");
+        assert_eq!(
+            connect_reports(&ticked.events),
+            1,
+            "precondition: a refused dial at {now}"
+        );
+    }
+    pair.client_clock.set(deadline);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick at the deadline");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath),
+        "the wait ends at its deadline; the tick asked back at {:?}, now {deadline}",
+        ticked.core.next_deadline_ms
+    );
+}
+
+/// Audit 2632 finding 3: a refused wait dials and reports again when one
+/// `PATH_REQUEST_WAIT_MS` has passed, and not 1 ms earlier. Declared as
+/// pinning behaviour that already holds at dc351ec66.
+/// Helpers: hear_node_announce_on, connect_reports, refused_dials (this
+/// file).
+#[test]
+fn audit2632_a_capped_wait_dials_again_after_one_interval() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let start = pair.client.node.now_ms();
+    // Drain the refusal of the announce-time dial.
+    let _ = pair.client.node.handle_timeout();
+    let wait = crate::router::PATH_REQUEST_WAIT_MS;
+    for (at, expected) in [(start, 1), (start + wait - 1, 0), (start + wait, 1)] {
+        pair.client_clock.set(at);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("a refused dial is no Err");
+        let drained = pair.client.node.handle_timeout();
+        assert_eq!(
+            refused_dials(&drained.events, &node),
+            expected,
+            "dials at {at}, start {start}"
+        );
+        assert_eq!(
+            connect_reports(&ticked.events),
+            expected,
+            "Connect reports at {at}, start {start}"
+        );
+    }
+}
+
+/// Audit 2632, the other direction of the deadline rule: dropping a dial
+/// throttle that passed while the path was gone must not delay the dial once
+/// the path is back. The next tick after the returning announce dials at
+/// once. Holds at dc351ec66 (there the passed `next_dial_ms` also allowed
+/// the dial) and must survive the fix.
+/// Helpers: hear_node_announce_on, connect_reports, refused_dials (this
+/// file).
+#[test]
+fn audit2632_a_path_back_after_the_dial_time_lets_the_next_tick_dial() {
+    let (mut pair, _, _) = hear_node_announce_on(NodeCoreBuilder::new().max_links(Some(0)));
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+    let _ = pair.client.node.handle_timeout();
+    assert!(
+        pair.client.node.remove_path(node.as_bytes()),
+        "precondition: the path was there and is lost now"
+    );
+
+    // One tick past the dial time without a path, then the path returns:
+    // the announce reaches the node, not the router, so only the next tick
+    // can dial.
+    pair.client_clock
+        .set(pair.client.node.now_ms() + crate::router::PATH_REQUEST_WAIT_MS + 250);
+    let _ = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick of a wait without a path");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: the wait still runs"
+    );
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("second announce");
+    for packet in take_packets(announce.actions) {
+        let _ = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: the path is back"
+    );
+
+    pair.client_clock.set(pair.client.node.now_ms() + 250);
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("tick with the path back");
+    let drained = pair.client.node.handle_timeout();
+    assert_eq!(
+        refused_dials(&drained.events, &node),
+        1,
+        "the next tick dials at once: {:?}",
+        drained.events
+    );
+    assert_eq!(
+        connect_reports(&ticked.events),
+        1,
+        "the dial is reported: {:?}",
+        ticked.events
+    );
+}
+
+/// Audit 2632 (second auditor): the other way to lose `can_connect` — the
+/// node's identity is evicted while its path stays. Every tick that leaves
+/// the client in `PathRequested` returns a deadline later than now, on both
+/// surfaces, and the wait still ends in `NoPath`.
+/// Helpers: hear_node_announce_for, capped_mailbox_client_on,
+/// connect_reports, pn_fleet (this file).
+#[test]
+fn audit2632_an_evicted_identity_after_a_refused_dial_never_asks_back_in_the_past() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (client, clock) = capped_mailbox_client_on(
+        TableCaps {
+            identity_cap: 2,
+            ..TableCaps::desktop()
+        },
+        NodeCoreBuilder::new().max_links(Some(0)),
+    );
+    let (mut pair, _, _) = hear_node_announce_for(client, clock);
+    let node = pair.server.propagation_destination;
+    let first = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("the refused dial is no Err");
+    assert_eq!(
+        connect_reports(&first.events),
+        1,
+        "precondition: the first tick dial was refused"
+    );
+
+    // Two more announced identities evict the node's from the capped table;
+    // they reach the node only, so the router's wait is untouched.
+    let mut fleet = pn_fleet(3);
+    for index in 1..3 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        for packet in take_packets(announce.actions) {
+            let _ = pair.client.node.handle_packet(InterfaceId(0), &packet);
+        }
+    }
+    assert!(
+        pair.client.node.has_path(&node),
+        "precondition: the path stays"
+    );
+    assert!(
+        pair.client
+            .node
+            .storage()
+            .get_identity(node.as_bytes())
+            .is_none(),
+        "precondition: the identity is evicted"
+    );
+
+    let mut checked = 0usize;
+    for _ in 0..(2 * PROPAGATION_PATH_TIMEOUT_MS / 250) {
+        pair.client_clock.set(pair.client_clock.get() + 250);
+        let now = pair.client.node.now_ms();
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("tick of a wait without the identity");
+        if pair.client.router.propagation_client_state()
+            != Some(PropagationClientState::PathRequested)
+        {
+            break;
+        }
+        checked += 1;
+        assert!(
+            ticked.core.next_deadline_ms.is_some_and(|due| due > now),
+            "the tick asks the host back at {:?}, now {now}",
+            ticked.core.next_deadline_ms
+        );
+        assert!(
+            pair.client
+                .router
+                .next_deadline()
+                .is_some_and(|due| due > now),
+            "router.next_deadline() is {:?}, now {now}",
+            pair.client.router.next_deadline()
+        );
+    }
+    assert!(checked >= 40, "precondition: the wait lasted ({checked})");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::NoPath)
+    );
+}
+
+/// Audit 2632 (second auditor, the surviving mutant on the state check in
+/// `tick_client`'s dial branch): a
+/// successful tick dial keeps the core deadline `ensure_link` merged in the
+/// tick's output. `tick_client` overwrites the output deadline only while
+/// the client stays in `PathRequested`; a dial that moves it to
+/// `LinkEstablishing` leaves the merged handshake deadline alone. Pins
+/// behaviour that already holds at dc351ec66.
+/// Helpers: mailbox_pair, propagation_announce, take_packets (this file).
+#[test]
+fn audit2632_a_successful_tick_dial_keeps_the_core_deadline_from_ensure_link() {
+    let mut pair = mailbox_pair();
+    let node = pair.server.propagation_destination;
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(&mut pair.client.node, Some(node))
+        .expect("select propagation node");
+    let _ = pair.client.absorb_router(selected);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let _ = pair.client.absorb_router(requested);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "precondition: no path to the node yet"
+    );
+    // The announce reaches the node, not the router: path and identity are
+    // known, no link exists, and only the next tick dials.
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    for packet in take_packets(announce.actions) {
+        let _ = pair.client.node.handle_packet(InterfaceId(0), &packet);
+    }
+    assert!(
+        PropagationTransport::can_connect(&pair.client.node, &node),
+        "precondition: path and identity known"
+    );
+
+    let ticked = pair
+        .client
+        .router
+        .propagation
+        .as_mut()
+        .expect("propagation runtime")
+        .tick_client(&mut pair.client.node)
+        .expect("tick dial");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::LinkEstablishing),
+        "precondition: the tick dial succeeded"
+    );
+    assert!(
+        ticked.core.next_deadline_ms.is_some(),
+        "the dial's merged core deadline was dropped from the tick's output"
     );
 }

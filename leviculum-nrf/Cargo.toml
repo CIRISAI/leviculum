@@ -1,6 +1,6 @@
 [package]
 name = "leviculum-nrf"
-version = "0.4.9"
+version = "0.4.22"
 edition = "2021"
 authors = ["Lew Palm"]
 license = "AGPL-3.0-or-later"
@@ -11,13 +11,17 @@ description = "Reticulum firmware for nRF52840-based boards (Heltec Mesh Node T1
 # pure, host-testable crates (screen painter, SoftDevice policy) can
 # live next to the firmware.
 [workspace]
-members = ["screen", "sd-policy", "gnss-time", "gnss-presence", "gnss-init", "telemetry-policy", "ble-tx", "queue-budget", "log-line", "tx-spacing", "rx-arming", "persist-ack", "boot-trace", "channel-access", "media-state", "announce-policy", "record-log", "pn-store", "store-spike", "qspi-bitbang", "battery-scale", "boot-count", "settle-budget", "drop-budget", "heap-budget", "node-name", "sync-batch", "upload-proof", "mute-lease", "qspi-selftest", "qspi-boot", "usb-policy", "time-floor", "motion", "feedback", "serial-mux", "rtc-pcf8563", "firmware"]
+members = ["screen", "sd-policy", "gnss-time", "gnss-presence", "gnss-init", "telemetry-policy", "ble-tx", "ble-link", "queue-budget", "log-line", "tx-spacing", "rx-arming", "persist-ack", "boot-trace", "channel-access", "media-state", "announce-policy", "record-log", "pn-store", "store-spike", "qspi-bitbang", "battery-scale", "boot-count", "settle-budget", "drop-budget", "heap-budget", "node-name", "sync-batch", "upload-proof", "mute-lease", "qspi-selftest", "qspi-boot", "usb-policy", "time-floor", "motion", "feedback", "serial-mux", "rtc-pcf8563", "firmware"]
 
 [dependencies]
 leviculum-core = { path = "../leviculum-core", default-features = false }
 # The orchestration stratum (#469): what moved out of `src/` into the crate
 # every chip family binds to. This crate implements its seams.
 leviculum-firmware = { path = "firmware" }
+# The BLE seam's node side (1715), already in the graph through
+# leviculum-firmware; named directly so the two ledger A/B features
+# below can reach its switches.
+leviculum-ble-link = { path = "ble-link" }
 # Board-independent status-screen painter (pure, host-testable golden
 # frames). Pulled by both display backends: the V2 SSD1306 path via
 # `display`, the T114 ST7789 path via `bsp-t114` directly.
@@ -276,19 +280,19 @@ leviculum-motion = { path = "motion", optional = true }
 # 0.1.0 publish is stale (nrf-softdevice issue #304); we pin to git HEAD
 # for compatibility with current embassy-nrf.
 #
-# The source is our fork, not upstream (#472): `Drop for Connection`
-# upstream unwraps `state.disconnect()` (connection.rs:409 at b0ac850),
+# The source is our fork, not upstream (#472): upstream `Drop for
+# Connection` unwraps `state.disconnect()` (connection.rs:409 at b0ac850),
 # and a Connection whose last handle drops while the peer tears the link
 # down panics the board. 1d813cb2 is 5949a5b plus that one fix, seven
-# lines in connection.rs, submitted upstream as PR #315. It sits on the
-# fork's branch `leviculum-5949a5b-drop-fix`; cargo allows only one of
-# `branch` and `rev`, so the rev pins and this comment names the branch.
-# A pin bump rebases 1d813cb onto the new rev until #315 is merged
-# (docs/src/firmware/embassy-pins.md). s140 is a path dependency inside
-# the same repository, so both lines name the same source and resolve to
-# one copy.
-nrf-softdevice = { git = "https://github.com/reallew/nrf-softdevice", rev = "1d813cb", optional = true }
-nrf-softdevice-s140 = { git = "https://github.com/reallew/nrf-softdevice", rev = "1d813cb", optional = true }
+# lines in connection.rs, submitted upstream as PR #315, on the fork's
+# branch `leviculum-5949a5b-drop-fix`. The pin 1d998aa is 1d813cb plus
+# `Softdevice::try_enable` (#359), on the fork's branch `leviculum-try-enable`;
+# cargo allows only one of `branch` and `rev`, so the rev pins and this
+# comment names the branch. A pin bump rebases these commits onto the new
+# rev until #315 is merged (docs/src/firmware/embassy-pins.md). s140 is a
+# path dependency inside the same repository: one source, one copy.
+nrf-softdevice = { git = "https://github.com/reallew/nrf-softdevice", rev = "1d998aa", optional = true }
+nrf-softdevice-s140 = { git = "https://github.com/reallew/nrf-softdevice", rev = "1d998aa", optional = true }
 
 # cortex-m-rt supplies the startup runtime, panic handler, and vector
 # table that the linker needs for a no_std no_main firmware image, even
@@ -313,12 +317,12 @@ default = []
 # runtime knob on purpose — a knob would leave the ledger's code and
 # state in the control image, and the control has to be the board that
 # never had one.
-ble-dial-ledger-off = []
+ble-dial-ledger-off = ["leviculum-ble-link/dial-ledger-off"]
 
 # The same A/B control for the churn penalty (#417): enabling the
 # feature compiles `ChurnPolicy::OFF` in place of the measured policy,
 # so the rig can attribute a capture difference to the penalty alone.
-ble-churn-penalty-off = []
+ble-churn-penalty-off = ["leviculum-ble-link/churn-penalty-off"]
 
 # The #438 sub-slot offset (order 824): enabling the feature arms
 # `ChannelAccess::set_subslot_offset`, a uniform [0, slot) ms added to every
@@ -328,6 +332,15 @@ ble-churn-penalty-off = []
 # with a wire layout, and an A/B arm that is removed or made unconditional
 # once the series answers must not leave a field in it.
 subslot-offset = []
+
+# The test board's hooks (LV-1006, decided by the reviewer after order
+# 2288): the heap ballast a rig cell drives over the control envelope
+# (`TYPE_HEAP_BALLAST`, `leviculum_firmware::ballast`), so a cell can put a
+# board at the heap floor a busy field board reached. OFF by default and in
+# every release image, which then carries none of its code and refuses the
+# frame as an unknown type; `just lnflash-bundle test-hooks` builds the
+# image that has it.
+test-hooks = ["leviculum-firmware/test-hooks"]
 
 # BSP selection — exactly one must be enabled. Mutex enforced via
 # `compile_error!` in `lib.rs`. Both go through `softdevice` below and
@@ -508,6 +521,14 @@ required-features = ["bsp-t1000e"]
 [[bin]]
 name = "sd-ram-probe"
 path = "src/bin/sd-ram-probe.rs"
+
+# Measurement instrument, not firmware (#359): on a command byte it resets
+# the board during an LFRC calibration (arm A) or after one (arm B), and its
+# boot lines show whether the next boot's SoftDevice probe came through.
+# Flashed only by `just flash-t114-lfrc-reset-probe <port>`; in no bundle.
+[[bin]]
+name = "lfrc-reset-probe"
+path = "src/bin/lfrc-reset-probe.rs"
 
 # Measurement instrument, not firmware, and a destructive one: ERASES the
 # whole external flash of a SolarNode, programs two patterns over it, reads

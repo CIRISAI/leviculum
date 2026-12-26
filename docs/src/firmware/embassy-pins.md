@@ -64,8 +64,10 @@ the one standing exception, and it is not a patch.
 
 The exception points at our fork, not upstream (Codeberg #472):
 `nrf-softdevice` and `nrf-softdevice-s140` both come from
-`https://github.com/reallew/nrf-softdevice` at commit `1d813cb`, on the
-branch `leviculum-5949a5b-drop-fix`. That commit is upstream `5949a5b`
+`https://github.com/reallew/nrf-softdevice` at commit `1d998aa`, on the
+branch `leviculum-try-enable`: `1d813cb` (branch
+`leviculum-5949a5b-drop-fix`) plus `Softdevice::try_enable` (#359), with
+`enable` keeping its base behaviour. `1d813cb` is upstream `5949a5b`
 plus one fix, seven lines in `nrf-softdevice/src/ble/connection.rs`:
 upstream's `Drop for Connection` unwraps `state.disconnect()`, which
 returns an error while the SoftDevice is already tearing the link down,
@@ -77,10 +79,12 @@ the same source, because s140 is a path dependency inside that
 repository and the two must resolve to one copy.
 
 The standing rule until #315 is merged upstream: a pin bump of
-`nrf-softdevice` rebases `1d813cb` onto the new upstream rev, pushes the
-result to the fork on a branch named after the new base, and pins both
-lines to the rebased commit. Once #315 is in an upstream rev, the pin
-goes back to `embassy-rs/nrf-softdevice`.
+`nrf-softdevice` rebases both the drop-fix commit and the `try_enable`
+commits (#359) onto the new upstream rev, pushes the result to the
+fork's branch `leviculum-try-enable` (not a branch named after a base),
+and pins both lines to the rebased head. Once #315 is in an upstream
+rev, only the `try_enable` commits remain on the fork, and the pin goes
+back to `embassy-rs/nrf-softdevice` once upstream carries those too.
 
 ## The guard
 

@@ -12,6 +12,13 @@ system already does; the map is not, yet. This page is that seam,
 written before any GPU code (1454); the first slice is 1442. Tracked
 under #474 and #232.
 
+**When.** The GPU rule is not fulfilled: the window draws on iced's
+software renderer alone, and the map is CPU-drawn on every target. GPU
+map work (the tile transform of section 2, the label layer, [the GPU
+map](loquax-expedition-map.md), section 3b) does not start before the
+clean-up ends, and then only once every walk is green and Lew has
+accepted the CPU map.
+
 ## 1. The seam
 
 Per frame the core hands up three things, and nothing else:
@@ -20,7 +27,7 @@ Per frame the core hands up three things, and nothing else:
   `loquax/src/ui/scene.rs`, plus the selection 1444 adds — scene items,
   never pixels.
 - **The map**: finished RGBA tiles — `TILE` (`loquax/src/tiles.rs:70`),
-  256 px a side, `TILE_BYTES` (`loquax/src/tiles.rs:75`), 256 KiB each —
+  256 px a side, `TILE_BYTES` (`loquax/src/tiles.rs:76`), 256 KiB each —
   with the viewport transform (offset and scale, `ExactView`) and the
   ladder's choice of passes (`leviculum-map/src/ladder.rs`).
 - **The overlays**: pins, tracks and placed labels as scene items with
@@ -28,8 +35,10 @@ Per frame the core hands up three things, and nothing else:
 
 The platform layer composites those with whatever the device has:
 
-- **Linux**: iced 0.14's wgpu renderer, with the software renderer
-  (tiny-skia over softbuffer, today's whole path) as the probed
+- **Linux**: the software renderer (tiny-skia over softbuffer) is the
+  whole path today; the window's iced is built without wgpu
+  (`loquax/Cargo.toml`, the `iced` dependency). The GPU path is iced
+  0.14's wgpu renderer with the software renderer as the probed
   fallback — `iced_renderer`'s fallback compositor tries wgpu and falls
   back when no adapter comes up; `ICED_BACKEND` forces either, which
   keeps the golden tests on the software path.
@@ -80,7 +89,7 @@ word-wise conversion, `loquax/tests/window_bench.baseline:25`) — about
 **The label layer** is the one GPU-drawn map element: tiles rasterised
 *without* names, the placed names set by the GPU at screen resolution,
 crisp at every zoom. Today the names are CPU-blitted sprites
-(`Sprite::draw_faded`, `loquax/src/mapnames.rs:1383`), up to 17.08 ms
+(`loquax/src/mapnames.rs#Sprite::draw_faded`), up to 17.08 ms
 a phone frame (`loquax/examples/map_eye_bench.baseline:5`); on GPU
 targets they move into the UI track's glyph drawing, elsewhere the
 sprite blit stays. A GPU vector map — continuous zoom, rotation, tilt,
@@ -115,7 +124,7 @@ Profiled for this page: `perf record` on the map bench
 8119 samples, host, 2026-11-06). The three hottest loops:
 
 1. **The name-sprite blit** — `Sprite::of` and `Sprite::draw_faded`
-   (`loquax/src/mapnames.rs:1383`), 16.9 % of cycles. Not SIMD first:
+   (`loquax/src/mapnames.rs#Sprite::draw_faded`), 16.9 % of cycles. Not SIMD first:
    on GPU targets the label layer removes this loop from the CPU frame
    entirely. Where it stays (M9, terminal, software window),
    `std::simd` over a sprite row's u8 alpha blend; expected 2–4x on
@@ -142,7 +151,8 @@ never a promised factor. No SIMD code in this order.
 Each slice is measured by `just window-bench` and `just map-bench`
 against their committed baselines, and by the M9's flush measurement.
 
-- **S1 — the window on wgpu (1442, runs next and follows this note).**
+- **S1 — the window on wgpu (1442).** It waits for the clean-up, green
+  walks and Lew's acceptance of the CPU map.
   A moving frame at Lew's 1276 x 2099 window averaged 9.3–13.0 ms,
   2.0–10.7 ms after 1442's CPU fast paths, and averages 0.8–2.4 ms
   since 1468 and 1473 (map drag 1.65, map wheel 1.70,

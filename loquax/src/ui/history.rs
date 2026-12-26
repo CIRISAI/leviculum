@@ -146,7 +146,10 @@ pub enum StoreWrite {
     /// the positions it measured with them.
     ForgetConversation { peer: [u8; 16] },
     /// Keep one received position; one already there for the same peer and
-    /// fix time is the same fix, arrived again.
+    /// fix time is the same fix, arrived again. Only a believed reading is
+    /// ever queued (order 1834: an unverified message files nothing), so
+    /// the store needs no delete for a verdict — nothing of a held
+    /// message reaches it before the verdict says valid.
     Position(Fix),
     /// Keep the conversation's draft as it stands, the empty one deleting
     /// it (1219).
@@ -215,6 +218,11 @@ pub enum StoreRead {
     /// The messages the screen has not loaded whose text has `query` in
     /// it: answered with [`super::UiEvent::StoredHits`].
     Search(String),
+    /// The message `id` of `peer`'s conversation, a group's, whose verdict
+    /// said verified while the screen did not hold it (1744): answered with
+    /// [`super::UiEvent::Settled`], so its membership and positions are
+    /// read as they would have been on the screen.
+    Settled { peer: [u8; 16], id: [u8; 32] },
 }
 
 /// A send still being worked on at exit, as the store holds it.

@@ -415,3 +415,55 @@ hands our link request back), the heal after a rebalance, the five
 expiries of the field, and the later-proof race with its positive
 control. Wire and semantics are unchanged: a copy is accepted or not,
 a path entry is ours alone.
+
+## 10. The owner repairs its own path (no local-client exemption)
+
+A transport marks a local client's hops-0 path unresponsive and lets a
+relayed copy of the same emission take it exactly as Python does
+(`Transport.py:746-753`, then `:1819-1824`) — the exemptions, holds and
+ownership records of orders 1881 to 1931 are gone (reviewer decision
+2026-11-16; six rounds of them were each bypassed, because the daemon
+cannot tell the genuine owner from a local process replaying its
+announces). The repair sits with the one party that can prove
+ownership: the client holding the destination's key. A shared-instance
+client beats every 30 s on the two `rnpath` RPC calls (`next_hop`,
+`next_hop_if_name`; served by both daemons,
+`leviculum-std/src/rpc/handlers.rs#get_next_hop` and
+Reticulum.py:1222-1223) and, when the daemon's path to a destination it
+announced is not its own local attachment, announces afresh — a newer
+emission wins by the ordinary rule on every stack
+(`leviculum-std/src/driver/mod.rs#run_path_self_repair`, the beat;
+`leviculum-std/src/path_self_repair.rs`, the decision and its rate
+limit: at most one repair announce a minute, doubling toward 15 min
+while the path keeps flipping, logged `PATH_SELF_REPAIR`). This is
+client behaviour above the interface, in leviculum-std; boards carry
+none of it.
+
+Worst case, stated as bounds rather than as the usual case:
+
+- **Relayed or vanished path, first capture:** off-box for at most one
+  beat plus the repair announce's travel.
+- **Flapping path:** each recapture inside the flip window doubles the
+  wait between repairs, so under a path that keeps flipping back a
+  recapture can stay off-box for up to `PATH_SELF_REPAIR_MAX_INTERVAL_MS`
+  (15 min, `leviculum-std/src/path_self_repair.rs#PATH_SELF_REPAIR_MAX_INTERVAL_MS`)
+  before the next repair. A replayer buys at most one extra announce per
+  rate window.
+- **Sibling client at hops 0 on an abstract-socket daemon:** every local
+  client renders as the same `LocalInterface[rns/<name>]` through
+  `next_hop_if_name` (its `__str__`, `LocalInterface.py:372-374`), so the
+  beat sees a sibling's capture as its own healthy attachment. Such a
+  capture needs a dead request the owner itself let die, and it ends only
+  at the owner's next regular announce, which for the Loquax home is 6 h
+  (`loquax/src/home/daemon.rs#ANNOUNCE_EVERY`), unless a relayed copy
+  takes the path first and the beat repairs that.
+- **Sibling client at hops 0 on a TCP shared instance**, where each client
+  is named by its peer port (`LocalInterface.py:439`, `incoming_connection`
+  naming an `AF_INET` client by `getpeername()[1]`, at reference pin
+  d5e62d4e15c5): the beat compares the attachment name with a learned
+  baseline, and that baseline is learned from the first direct sight
+  after start and again from the first direct sight after each repair
+  announce. A capture installed before the first beat after start, or
+  between a repair announce and the next direct sight, becomes the
+  learned baseline, goes unnoticed, and ends only at the owner's next
+  regular announce, as in the abstract-socket case.

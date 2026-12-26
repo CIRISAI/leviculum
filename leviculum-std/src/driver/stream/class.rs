@@ -39,7 +39,7 @@ impl LinkHandle {
         if self.closed {
             return Err(Error::NotRunning);
         }
-        crate::driver::dispatch_committed(&self.action_dispatch_tx, || {
+        crate::driver::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             let wire = core.wire_link_id(&self.link_id).unwrap_or(self.link_id);
             let output = core.send_on_link(&self.link_id, data)?;

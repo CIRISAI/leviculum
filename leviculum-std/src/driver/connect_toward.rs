@@ -53,7 +53,7 @@ impl ReticulumNode {
         if line_is_down {
             return Err(Error::NoRouteToHop);
         }
-        let link_id = dispatch_committed(&self.action_dispatch_tx(), || {
+        let link_id = dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             let (link_id, output) = self.inner.lock_recover().connect_toward(
                 *dest,
                 dest_signing_key,

@@ -25,12 +25,13 @@
 use alloc::vec::Vec;
 use core::iter::Peekable;
 
+use embedded_graphics::geometry::Dimensions;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::primitives::Rectangle;
 use leviculum_mapfill::coverage::{Clip, Coverage};
 use leviculum_mapfill::fill::Scratch;
 use leviculum_mapfill::fixture::{Feature, Features, Fixture};
-use leviculum_mapfill::render::{Clock, Look, Pass, Placement, RenderStats, Work};
+use leviculum_mapfill::render::{Clock, Look, Pass, Placement, RenderStats, Warp, Work};
 use leviculum_mapfill::style::{Class, Profile, Style, AREAS};
 
 use crate::buildings::{Bbox, Buildings, BUILDING_ZOOM};
@@ -155,13 +156,80 @@ where
     D: Coverage<Color = Rgb565>,
     C: Clock,
 {
+    draw_in_warped(
+        tiles, area, profile, ink, style, percent, None, target, scratch, work, clock,
+    )
+}
+
+/// [`draw_in_scaled`] with each placed point bent through `warp` when
+/// one is given (1799): the region's tiles drawn through the globe's
+/// handover, over the world picture already there — a warped pass never
+/// clears its area, since the region's box is no rectangle on the
+/// sphere and the picture below is its ground.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_in_warped<D, C>(
+    tiles: &[DrawTile<'_>],
+    area: Rectangle,
+    profile: Profile,
+    ink: Ink,
+    style: Style,
+    percent: u32,
+    warp: Option<&Warp<'_>>,
+    target: &mut D,
+    scratch: &mut Scratch<'_>,
+    work: &mut Work<'_>,
+    clock: &mut C,
+) -> Result<RenderStats, D::Error>
+where
+    D: Coverage<Color = Rgb565>,
+    C: Clock,
+{
+    draw_in_relief(
+        tiles, area, profile, ink, style, percent, warp, None, None, target, scratch, work, clock,
+    )
+}
+
+/// [`draw_in_warped`] with the ground relief laid under the view when
+/// `shade` is given (1741): after the area fills and before the
+/// buildings and lines, [`crate::relief::apply`] reads the ground
+/// back through the target's rows and shades it, so the relief sits
+/// under every road, name and footprint. A target that cannot read
+/// its pixels, or a view without height data, is drawn as without it.
+///
+/// `ground` lays the ground classes (1743) over the land fill (the
+/// source's earth areas) and under every other area, so OpenStreetMap's
+/// own areas (water, towns, fields, sand) lie over them and the relief
+/// shades both.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_in_relief<D, C>(
+    tiles: &[DrawTile<'_>],
+    area: Rectangle,
+    profile: Profile,
+    ink: Ink,
+    style: Style,
+    percent: u32,
+    warp: Option<&Warp<'_>>,
+    mut shade: Option<&mut dyn crate::relief::Shade>,
+    ground: Option<&mut dyn crate::ground::Ground>,
+    target: &mut D,
+    scratch: &mut Scratch<'_>,
+    work: &mut Work<'_>,
+    clock: &mut C,
+) -> Result<RenderStats, D::Error>
+where
+    D: Coverage<Color = Rgb565>,
+    C: Clock,
+{
     let target = &mut Clip::new(target, &area);
     // Every tile of one view is at the view's zoom less its overzoom.
     let zoom = tiles
         .first()
         .map_or(0, |t| t.tile.id.z.saturating_add(t.tile.overzoom));
     let look = ink.look(zoom, style).scaled(percent);
-    let mut pass = Pass::begin(target, scratch, look, clock)?;
+    let mut pass = match warp {
+        Some(_) => Pass::begin_over(target, scratch, look, clock),
+        None => Pass::begin(target, scratch, look, clock)?,
+    };
     let mut cursors: Vec<_> = tiles
         .iter()
         .map(|t| {
@@ -172,14 +240,25 @@ where
             (at, t.fixture.features().peekable())
         })
         .collect();
+    let mut ground = ground;
     let (areas, lines) = Class::ALL.split_at(AREAS);
     for &class in areas {
         for (at, features) in &mut cursors {
             // `<=`: a blob out of class order still has every feature drawn.
             while let Some(f) = features.next_if(|f| f.class <= class) {
-                pass.feature(&f, *at, profile, target, work, clock)?;
+                pass.feature_warped(&f, *at, warp, profile, target, work, clock)?;
             }
         }
+        // The ground lies on the land (the source's earth fill, the
+        // first area class) and under every other area.
+        if class == Class::Earth {
+            if let Some(ground) = ground.take() {
+                crate::ground::apply(target, target.bounding_box(), ground)?;
+            }
+        }
+    }
+    if let Some(shade) = shade.take() {
+        crate::relief::apply(target, target.bounding_box(), shade)?;
     }
     if draws_buildings(style, ink, zoom) {
         for t in tiles {
@@ -206,29 +285,29 @@ where
     let cased = look.casing > 0 && look.mono.is_none();
     if cased {
         for (at, f) in &tunnels {
-            pass.casing(f, *at, profile, target, work, clock)?;
+            pass.casing_warped(f, *at, warp, profile, target, work, clock)?;
         }
     }
     for (at, f) in &tunnels {
-        pass.feature(f, *at, profile, target, work, clock)?;
+        pass.feature_warped(f, *at, warp, profile, target, work, clock)?;
     }
     if cased {
         walk(cursors.clone(), lines, |at, f| match Layer::of(&f) {
-            Layer::Ground => pass.casing(&f, at, profile, target, work, clock),
+            Layer::Ground => pass.casing_warped(&f, at, warp, profile, target, work, clock),
             _ => Ok(()),
         })?;
     }
     walk(cursors, lines, |at, f| match Layer::of(&f) {
-        Layer::Ground => pass.feature(&f, at, profile, target, work, clock),
+        Layer::Ground => pass.feature_warped(&f, at, warp, profile, target, work, clock),
         _ => Ok(()),
     })?;
     if cased {
         for (at, f) in &bridges {
-            pass.casing(f, *at, profile, target, work, clock)?;
+            pass.casing_warped(f, *at, warp, profile, target, work, clock)?;
         }
     }
     for (at, f) in &bridges {
-        pass.feature(f, *at, profile, target, work, clock)?;
+        pass.feature_warped(f, *at, warp, profile, target, work, clock)?;
     }
     Ok(pass.stats)
 }

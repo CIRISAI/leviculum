@@ -470,6 +470,14 @@ struct TuiArgs {
     #[arg(long, value_enum, default_value_t = tui::map::GraphicsFlag::Auto)]
     graphics: tui::map::GraphicsFlag,
 
+    /// Print a labelled row of glyphs for every way of drawing the map,
+    /// best first, and exit: the rows that show boxes are ways this
+    /// terminal's font cannot draw. Pick the best clean one on the map with
+    /// t / T; it is remembered for this terminal (and, over ssh, for this
+    /// client).
+    #[arg(long)]
+    graphics_test: bool,
+
     /// Run a key script instead of reading the keyboard, and write every
     /// `frame` it asks for to --frames. For tests and demos.
     #[arg(long, value_name = "FILE")]
@@ -733,6 +741,17 @@ fn no_daemon(error: &loquax::engine::AttachError) -> ExitCode {
             ),
             "no-daemon",
         ),
+    }
+}
+
+/// The store would not open: a later Loquax's store in the one plain
+/// sentence the phone shows (1760), in the locale's language, or with
+/// `--verbose` the file and the schemas; any other store error as it is.
+#[cfg(any(feature = "tui", feature = "gui"))]
+fn no_store(error: &loquax::store::StoreError) -> ExitCode {
+    match VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
+        true => failure(error, "no-store"),
+        false => failure(error.brief(loquax::engine::locale()), "no-store"),
     }
 }
 
@@ -1134,22 +1153,37 @@ fn gui_args(args: &Args) -> GuiArgs {
 
 /// Measured live heap for the mailbox census, under the default-off
 /// `heap-accounting` feature (order 1585): lnpnd's shim
-/// (`lnpnd/src/main.rs`), counting and forwarding to `System`.
+/// (`lnpnd/src/main.rs`), counting and forwarding to the allocator below.
 #[cfg(feature = "heap-accounting")]
 #[global_allocator]
-static ALLOC: leviculum_std::heap_accounting::CountingAllocator =
-    leviculum_std::heap_accounting::CountingAllocator;
+static ALLOC: leviculum_std::heap_accounting::CountingOver<leviculum_alloc::Global> =
+    leviculum_std::heap_accounting::CountingOver(leviculum_alloc::GLOBAL);
 
-/// The starter first (1469): on an x86-64-v3 CPU the packaged baseline
-/// build hands the process to the v3 build before a thread or a runtime
-/// exists ([`cpu`]); everything else is [`messenger`].
+/// The one allocator of every Leviculum program (1805,
+/// docs/src/architecture.md "Memory allocator"). Before it the Loquax
+/// Mailbox, linked by cargo zigbuild, ran on Zig's SmpAllocator and held
+/// 1.2 GB over about 9 MB live after 37 h on miauhaus.
+#[cfg(not(feature = "heap-accounting"))]
+#[global_allocator]
+static ALLOC: leviculum_alloc::Global = leviculum_alloc::GLOBAL;
+
+/// The allocator's housekeeping first (1805), then the starter (1469): on an
+/// x86-64-v3 CPU the packaged baseline build hands the process to the v3
+/// build before a runtime exists ([`cpu`]); the release thread the first
+/// line started ends with the exec. Everything else is [`messenger`].
 fn main() -> ExitCode {
+    leviculum_alloc::start();
     cpu::start();
     messenger()
 }
 
 #[tokio::main]
 async fn messenger() -> ExitCode {
+    // The soft descriptor limit is a shell default, not a budget (order
+    // 1942 item 3): the window, the terminal and the mailbox all hold
+    // files wide — the store, the RPC, the map's regions. Raised to the
+    // hard limit once, logged as FD_LIMIT.
+    leviculum_std::fd_limit::raise_to_hard();
     let (mut args, ask) = parse_args();
     VERBOSE.store(args.verbose, std::sync::atomic::Ordering::Relaxed);
     // Once, before any subcommand resolves the state directory: a first
@@ -1287,6 +1321,11 @@ async fn run_tui(args: TuiArgs) -> ExitCode {
     let Some(size) = size else {
         return usage(format!("--size {}: want WxH, at least 20x8", args.size));
     };
+    if args.graphics_test {
+        let colour = !args.no_color && std::env::var_os("NO_COLOR").is_none();
+        print!("{}", tui::map::graphics_test_page(colour));
+        return ExitCode::SUCCESS;
+    }
     if args.script.is_none() {
         first_start_import();
     }
@@ -2301,7 +2340,7 @@ async fn run_mailbox(command: MailboxCommand) -> ExitCode {
         };
         match loquax::store::Store::open_in(&home, address) {
             Ok(mut opened) => store(&mut opened),
-            Err(error) => failure(error, "no-store"),
+            Err(error) => no_store(&error),
         }
     };
     let now = leviculum_std::local_time::unix_now_secs();

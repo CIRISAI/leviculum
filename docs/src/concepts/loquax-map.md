@@ -15,7 +15,10 @@ proposed.** Slice (a), positions in the model shown as text, is built
 `leviculum-map`, the region tool `leviculum-map-tool`, the region file and
 its size measurement, is built (2026-10-27, leviculum 1062); slice (c),
 the terminal's map, is built (leviculum 1065); slice (d), the window's map,
-is built (2026-10-28, leviculum 1084); slice (e), the M9's, is not. The measurement it rests on is
+is built (2026-10-28, leviculum 1084); slice (e), the M9's, is built
+(2026-11-03, leviculum 1375, `loquax-m9/src/map.rs#Map`, with the regions
+read from flash by `leviculum-esp/src/flash.rs#Stores::load_regions`).
+The measurement it rests on is
 `docs/drafts/map-measurement-2026-10.md`; the decisions it rests on are the
 toolkit ([A GUI toolkit for the desktop and the M9](gui-toolkit.md),
 option B) and the vector path with our own filler (handheld-messenger.md,
@@ -28,18 +31,21 @@ Since slice (a), every position. The engine passes an incoming message's
 fields on (`Message::fields`, `leviculum-lxmf/src/message.rs:84`):
 `RouterEvent::MessageReceived` becomes `OutboxEvent::Received` with the
 fields beside id, source, title, body and the verification
-(`loquax/src/engine.rs:525`, `loquax/src/outbox.rs:330`). The core reads
+(`loquax/src/engine.rs:533`, `loquax/src/outbox.rs:330`). The core reads
 the two telemetry fields into positions (`telemetry::read`,
-`loquax/src/telemetry.rs:193`; a group's copy books its position under
-the writer, not the group, only where a group the reader joined itself
-lists that writer, `copy_writer`, `loquax/src/ui.rs:6742`, else under
-the source that signed it; a collector's
+`loquax/src/telemetry.rs:198`; a group's copy books its position under
+the writer, not the group, only where the signature was verified and a
+group the reader joined itself lists that writer at the copy's epoch,
+`copy_writer`, `loquax/src/ui.rs:7123` — a named writer the rule does
+not credit makes the reading nobody's (Lew 2026-11-13,
+[the expedition map](loquax-expedition-map.md); the chat draws a copy's
+writer by the same rule, `groups::copy_writer`, 1696, 1702, 1728); a collector's
 stream row only where the reader chose that collector, and none can be
-chosen yet, `Writers`, `loquax/src/ui.rs:6774`), the screen model keeps
+chosen yet, `Writers`, `loquax/src/ui.rs#Writers`), the screen model keeps
 each peer's latest and hands every one to the store (`take_telemetry`,
-`loquax/src/ui.rs:6686`), and the store keeps the fields whole in its
-`fields` column (`loquax/src/store.rs:3798`) and the positions in a table of
-their own (`SCHEMA_V2`, `loquax/src/store.rs:203`). The sender's timestamp
+`loquax/src/ui.rs#take_telemetry`), and the store keeps the fields whole in its
+`fields` column (`loquax/src/store.rs#SCHEMA`) and the positions in a table of
+their own (`SCHEMA_V2`, `loquax/src/store.rs:205`). The sender's timestamp
 is still not carried: `OutboxEvent`, the screen's `Message` and every type
 the model folds derive `Eq`, which an `f64` cannot, so carrying it is a
 change of its own and not the one line of plumbing the fields were.
@@ -123,15 +129,15 @@ ago` or `last position 3 h ago` (older runs keep their count), the
 list's line `📍 live` or `📍 3 h ago` (the terminal `◎ position ·
 live`), and every avatar of the peer carries a thin ring: the accent
 while live, the secondary text colour when recent, none when stale, in
-the chat's bar, the Friends sheet and on the map's pin, where
+the chat's bar, the People sheet and on the map's pin, where
 a live ring pulses (one alpha cycle of 2 s, redrawn only while the map
 is on screen) and a stale pin is drawn grey. The phone's card says the
 row's words. The facade carries `liveness`, `cadence_s` and
-`last_fix_at` on the list's, the friends' and the chat's rows.
+`last_fix_at` on the list's, the people sheet's and the chat's rows.
 
 **The list's map pin** (1224, Lew 2026-10-31). In the conversation list
 the ring gave way to a small map pin, one element with one meaning: a
-row whose peer has a fix younger than a day (the Friends sheet's rule,
+row whose peer has a fix younger than a day (the People sheet's rule,
 `scene::PositionBadge`) shows it under the time, left of the delivery
 mark or the unread count, tinted as the ring was (accent while live,
 the secondary text colour otherwise). A tap on it is the intent
@@ -209,6 +215,24 @@ and pan, `0` fits again. A fit goes no deeper than the region under its
 centre has data for (its max zoom, the outline's z10 where no region is),
 so one pin is not shown as a few metres of plain colour; `+` goes on into
 the overzoom.
+
+**Who moves the view** (1819, P0 after the desktop walk of 057b65e07
+saw the map change its zoom 26 times in 30 minutes with no input): the
+view (centre, zoom, the globe's turn) has one owner, the user's input.
+Anything else writes it only (a) once at the start, before the first
+input: the start's fit, and the first pins' fit while no input came;
+(b) on an explicit command: "fit all", "show where I am", a click on a
+pin or a peer, a message's place, and that place's region landing
+while the reader has not touched the map since (`map_place` in the
+core); (c) in a follow mode the user switched on. A region landing, a
+region evicted, a clock's beat, a resize, a screen made anew after a
+device rotation never move it; a deeper view than the regions reach
+stays put and is drawn overzoomed. The writers by frontend: the window
+`App::touched` (`loquax/src/gui.rs`), the core's `UiModel::map_place`
+and `step_in`/`step_out` (`loquax/src/ui.rs`), the phone's
+`Renderer::last` (`loquax-android/src/map.rs`), which a `MapView` made
+anew is shown instead of a fit. `just render-walk` checks it with the
+rule `view_only_by_input`.
 
 ## 2. The data path
 
@@ -547,7 +571,8 @@ offsets from the start of the file:
 - a header: `LMR1`, the version (1, 2 since 1100 with names, 3 since
   1191 with buildings, 4 since 1291 in arrival order, 5 since 1685 with
   pois), the header length
-  (64, 96 for version 2, 112 for version 3 and 4, 128 for version 5),
+  (64, 96 for version 2, 112 for version 3 and 4, at least 128 from
+  version 5),
   the bounds in
   degrees x 10^7 (west, south, east, north; west greater than east means
   across the antimeridian), the zoom range (at most 16, so x and y fit a
@@ -555,7 +580,7 @@ offsets from the start of the file:
   the tile count, where the index lies and the file's length; version 2
   adds where the label index and the string table lie, version 3 where
   the building index lies and how many sections it lists, version 5 the
-  same pair for the poi index;
+  same pair for the poi index and the minimum reader version (below);
 - the two texts, UTF-8 and both required: the attribution, one line every
   map view shows ("© OpenStreetMap contributors"), and the notice, the
   ODbL text, the derived-database sentence and the source the region was
@@ -611,15 +636,35 @@ offsets from the start of the file:
   zoom that has any, after the building sections, and a poi index after
   the building index, last in the file. Every point of interest of the
   `pois` layer goes in, every kind verbatim, named or not, and with it
-  the travel attributes the source carries about ways and areas: the
-  state of a way (surface, track grade, hiking difficulty, trail
-  visibility, fords, access), a marked route's `ref` and `network`, a
-  protected or military area's kind. Kinds, names, attribute keys and
-  values are all indices into the region's one string table, so a reader
-  skips a kind or key it does not know and new ones need no new version.
-  The layout is `leviculum-map/src/pois.rs`'s module comment; the header
-  grows to 128 bytes. A cut without pois writes version 4, which a
-  version 4 reader still reads.
+  the travel attributes the source carries about ways and areas. The cut
+  keeps the state of a way (surface, track grade, hiking difficulty,
+  trail visibility, fords, access), a marked route's `ref` and `network`
+  and a protected or military area's kind wherever the source has them;
+  the Protomaps archives carry only some of it (the source gap,
+  [the expedition map](loquax-expedition-map.md), section 4). Kinds,
+  names, attribute keys and values are all indices into the region's one
+  string table, so a reader skips a kind or key it does not know and new
+  ones need no new version. A point the source gives no `min_zoom` is
+  stored with the rank "unknown" (255), never 0. The layout is
+  `leviculum-map/src/pois.rs`'s module comment; the header grows to 128
+  bytes. A cut without pois writes version 4, which a version 4 reader
+  still reads, and `leviculum-map-tool strip-pois` turns a version 5 file
+  into exactly that file (1714).
+
+**The format grows without shutting readers out (1714).** From version
+5 the header may be longer than a reader knows, and it carries a
+minimum reader version: the oldest reader that reads the file correctly
+by reading the fields it knows and skipping the rest. A later version
+that only adds (a header field, a section, an index after the poi index)
+keeps it at 5, so every version 5 reader reads the file as version 5; a
+change an old reader would misread raises it, and that reader refuses
+the file with `RegionError::Version`. The poi section says the length of
+its head and of each record kind, so a newer writer may lengthen a
+record or add arrays after the attributes and an older reader skips
+them. The map server's index carries a pack's format version and
+minimum reader version beside it ([the map server](map-server.md)), so a
+client skips a region it cannot read and says so before it fetches a
+byte.
 
 **Buildings** (1191, the format and the cut; 1192, the draw).
 Protomaps' z15 tiles carry every OSM building. They are not in the
@@ -658,7 +703,14 @@ it; Loquax cuts its own regions, so in practice only a file copied by hand
 meets an older reader. Since 1291 every cut writes version 4, with
 buildings or without (a section count of 0), and since 1685 version 5
 when pois are cut (the autoload cuts them); this reader reads versions 1
-to 5, a version 4 reader refuses version 5. No region file is
+to 5 and every later version whose minimum reader version is 5, a
+version 4 reader refuses version 5. lnflash says the version of every
+region it writes to an M9 and reads the image's app descriptor first,
+whose version names the region version the image reads (`0.1.7+lmr5`):
+it refuses a region the image would leave off the map, and refuses a
+version 5 region for an image from before the tag or for no image it
+knows, since it cannot tell whether that image reads version 5 (1919);
+`--no-pois` writes the regions as version 4, which every image reads. No region file is
 published anywhere today: the autoload cuts its regions on the device
 from the Protomaps archive, and the committed fixtures stay version 1 to
 3, which this reader keeps reading.
@@ -763,6 +815,33 @@ runs of 58 to 78 ms on 8 workers are in both columns, the other work on
 the host, so the medians decide. Nothing was tuned in this pass: no row
 missed.
 
+**Drawing the relief** (1741, its audit 1851). `Style::relief` asks for
+the ground relief under the vector map where height packs (`*.lmh`,
+`leviculum_map::elevation`) lie beside the regions in the maps
+directory: set in `Style::PC` and so in `Style::SCREEN`, the finish of
+the window, the phone and the terminal's sixel and kitty pictures; off
+in `Style::M9` and in the M9's own style (`loquax-m9/src/map.rs`
+`style()`), since one shade plane's computation holds 16 MB of working
+planes and the board has 8 MiB of PSRAM. The frontends shade only in
+the light table and only in colour (`Painter::draw_into`,
+`loquax/src/picture.rs`): style R′ lifts lit faces toward warm white and
+holds its floor against light paper, which a dark ground would wear as
+a glow; the dark table draws as without the flag. The relief goes
+after the area fills and before the buildings and every line
+(`leviculum_map::draw::draw_in_relief`), so it shades the ground
+colours and never a road, a footprint or a name. The style is part of
+the tile cache's key, so switching the flag drops the cached tiles.
+The config's `map_relief` (1863, on by default; the phone's Advanced
+page has the switch) turns it off. The packs come with the regions:
+the autoload fetches the height pack blocks under every region that
+lands from the server's catalogue and evicts them with it
+([map server](map-server.md), "Height packs on the device").
+The packs are found and indexed by `loquax/src/relief.rs` (bounded
+reads, indexed again only when the set of pack files changes, one store
+shared by all of a tile cache's workers); the method and its parameters
+are `leviculum-map/src/relief.rs`'s module comment, the goldens
+`leviculum-map/tests/golden/relief/`.
+
 **Region sizes with buildings** (1193), cut 2026-11-01 from the Protomaps
 build of 2026-10-28 with `--locale de`, with and without `--buildings`.
 The autoload's places are its 12 by 12 km boxes at z10 to z15 (the three
@@ -819,6 +898,14 @@ The name shown follows a chain: `name:<locale>`; else `name:en` where
 `name` is in a script the locale does not read and `name:en` is in one it
 does (Latin is read by every locale, so a German map of Athens says
 Athens); else `name`.
+
+Every name the map places comes from data on the device: inside a
+loaded region from the label sections of its region file, and in the
+world view from the baked Natural Earth table
+`leviculum-map/src/outline.rs#NAMES_50M` (on the M9
+`leviculum-map/src/outline.rs#NAMES_M9`), which names the countries,
+seas, ranges and populated places with no region loaded. No name is
+fetched from a service outside them.
 
 A tile with nothing left under the profile has no entry; a reader draws
 the background there. Two entries may share a blob (the cut stores
@@ -960,12 +1047,18 @@ config, #471) says the map works without a step. Decided 2026-10-27
   s; central Berlin 20.1 MB, 7.90 MB, 412 tiles, 11.7 s; the Vogelsberg
   countryside 2.5 MB, 1.26 MB, 360 tiles, 8.4 s. At most four places per
   opening of the map, one per group of pins a few streets apart.
-- *The visible area:* the view's box, from three zooms above the view's to
-  z15. Before anything is fetched the box's tiles are located from the
-  directories and their bytes summed; over 64 MB of archive the deepest
-  zoom is lowered, down to the view's own, and an area too large even
-  there is refused with "zoom in" instead of a question. An area a region
-  holds at the view's zoom loads nothing.
+- *The visible area:* the view's box, the view's levels only — from three
+  zooms above the view's down to the view's own (1933) — less every level
+  a region already holds over the whole box (the audit of 1933), so a
+  wheel step in fetches only what is new and a zoom out finds its coarse
+  levels present. Deeper detail is cut by deeper views over their smaller
+  boxes. Before anything is fetched the box's tiles are located from the
+  directories and their bytes summed; an area over 64 MB of archive is
+  refused with "zoom in" instead of a question (the deepest zoom asked is
+  the view's own already, so the old lowering has nothing left to lower).
+  An area a region holds at the view's zoom loads nothing, and a box
+  queued for a view the reader zoomed away from is dropped at the next
+  decision.
 - *Showing it.* The region is written in place under its own name as it
   arrives (1291, Lew 2026-11-01: "watch the map fill in"): version 4,
   fetched and cut a round at a time, coarse to fine, each zoom of z0 to
@@ -984,10 +1077,20 @@ config, #471) says the map works without a step. Decided 2026-10-27
   0.27 s, every z13 tile after 10.7 s, the whole region after 58.2 s,
   where fetching everything first took 53.6 s with nothing to draw
   before the end. Every region that reaches into a view is drawn, each
-  into its own box (1077's clip), the deepest last, so loaded patches
-  join up (this replaces "one region or the outline" of section 7). A
+  into its own box (1077's clip), so loaded patches join up (this
+  replaces "one region or the outline" of section 7). On top the region
+  whose data at the view's zoom is least changed: its deepest zoom the
+  view's, then deeper ones the nearer the higher, then shallower ones
+  the deeper the higher (1836; before, the deepest drew last and the
+  same view drew differently by landing order). A region still arriving
+  or paused draws only into the squares of the tiles it has, so where it
+  has nothing yet the region under it shows (1836, Lew's rule 8a), and
+  lays no coarser stand-in over a complete region drawn under it whose
+  data there is as deep or deeper (1910); each square draws only the
+  tiles that meet it. A
   place's map is fitted again to the region when it lands, unless the
-  reader moved it.
+  reader touched the map since (1819: any key, drag or wheel ends it);
+  no other load moves the view.
 - *The screen first* (1292, Lew 2026-11-01: "the area he is looking at
   loads as fast as possible, always with the highest priority"). On the
   phone every frame, during a pan, a fling's coast and a pinch too, goes
@@ -996,19 +1099,45 @@ config, #471) says the map works without a step. Decided 2026-10-27
   uncovered at the view's zoom, the cells under the uncovered samples
   are asked for at once, nearest the screen's centre first. A cell is the
   tile three zooms above the view's (z13 at most, about 3 km in Europe;
-  above z10 only), so a pan asks for the same boxes again and a landed
-  cell is never asked twice; its load reaches from three zooms above the
-  view's to z15 as the visible area's does. Then the uncovered cells
+  from z3 up, below which the globe draws from the outline alone), so a
+  pan asks for the same boxes again and a landed cell is never asked
+  twice; its load carries the view's levels alone, from three zooms above
+  the view's to the view's own, as the visible area's does (1933: the
+  deep detail is cut only by deeper views over their smaller cells, so no
+  box bundles a wide box's coarse levels with street detail, a wheel step
+  over loaded ground loads nothing, and at any zoom the whole view fills
+  coarse first — before, a cell bundled z7 with z15 over degrees of land,
+  one such box took 7 min 37 s, and below z10 nothing loaded at all, so a
+  zoomed-out view was a patchwork of visited boxes over the world
+  outline). Then the uncovered cells
   within two tiles of the screen, those in the pan's direction first, and
   while the view moves only those (from z12). One decision every 250 ms
   while the view moves, counted from the last decision, so the frames of
-  a pan never restart the wait; every new frame at rest decides; the same
-  view and regions again decide nothing. The loader orders its queue by
+  a pan or a pinch never restart the wait; every new frame at rest
+  decides; and a frame that reaches a new zoom a wheel notch or a zoom
+  key brought decides at once, moving or not (orders 2096, 2098). The
+  window tells the scheduler each whole notch and each zoom key as one
+  step, and each step lifts the wait for one decision only; a touchpad's
+  small turns and a pinch tell nothing, and a frame at rest drops the
+  steps no moving frame used. So a pinch resting at a half step, whose
+  zoom flips back and forth on every frame, still decides at most once
+  every 250 ms, and a wheel decides at most once more per notch. The
+  same view and regions again decide nothing. The loader orders its queue by
   that decision: a box asked for by hand (a place, the pins, "load this
   area"), then the screen's, then the ones next to it, then those the
-  view left, of which it keeps the newest eight. A load the view left
-  cannot be paused, the cut reads the archive in one call, so the
-  screen's load starts beside it: two at most. Measured with the facade
+  view left, of which it keeps the newest eight. A load runs a round of
+  its cut at a time (1836): while anything for the screen runs or waits,
+  a load the view left pauses at its next round, its file kept and drawn
+  as far as it came, and the screen's load starts at once; a paused load
+  whose area is back on the screen goes on before any later box for the
+  screen starts (1910); once the screen has its box the paused loads go
+  on, before any new box starts. Two run at most, four wait paused at
+  most, past that the worst ranked is dropped and queued again. When a
+  landing for the screen needs space, the paused loads' files go first,
+  each load stopped and queued again (1910). At 200 kB/s the load walk's
+  wheel-rested-slow at the head of 1836 measured the screen waiting
+  308 ms behind loads the view left, 15.4 s before (43.6 s in 1811's
+  walk). Measured with the facade
   and a source that never answers (`a_pan_into_the_empty_loads_what_is_on_screen_at_once`,
   a frame every 16 ms): a pan of a screen and a half that rests, one that
   goes on slowly, a fling that coasts and a zoom out by two steps each
@@ -1025,6 +1154,24 @@ config, #471) says the map works without a step. Decided 2026-10-27
   "Loading the map of this area" only for a load for the screen
   (`loading_here`, 1292); a load for an area the view left says nothing,
   and "No map here yet" shows over it.
+- *Where it loads, in place (1812).* Every area of the view whose data is
+  still to come carries a treatment in the picture itself
+  (`loquax::ui::maploading`): sparse blue stripes that move while bytes
+  arrive, a blue edge and a bar along the bottom of what the screen shows
+  of it, filled to the bytes done of the bytes planned; grey still
+  stripes and a dashed edge for an area waiting its turn; red for one
+  that failed. A load that receives no byte for ten seconds stops moving
+  and turns amber. A region that already holds the view's zoom stays
+  bare, whatever box loads over it, and a completed area simply loses its
+  stripes, the map under it unmoved. One line beside the map says the
+  same in words, through the translations: "Loading the map · 42 %",
+  "No map data for 12 s", "Map not loaded · next try in 7 s" (the window
+  adds "Try now"), "The map waits its turn", and offline once for the
+  view; the phone's chip and the terminal's title carry it in place of
+  "Loading the map of this area". The stripes step eight times a second
+  only while a load moves; an idle map draws no frame for them. The load
+  walk holds it (`loading_is_visible`, `progress_moves_with_bytes`,
+  `no_treatment_when_complete`, `idle_draws_nothing`).
 - *Disk.* Loaded regions are named `auto-<box>-z<min>-<max>.lmr` and are a
   cache of `map_cache_mb` megabytes (500 by default, a hundred or more city
   places), the least recently viewed evicted first, viewed meaning drawn,
@@ -1290,6 +1437,13 @@ remembered. The techniques and the measurements behind their order are
   Termux; `braille-thin` otherwise, at 16 colours with each class in its
   own of the sixteen (`leviculum_mapfill::style::ansi16`); plain braille
   without colour. Half-blocks and the mosaic are no rung, only a choice.
+  Over ssh (1880) block elements are not taken either: the far terminal's
+  font is unknown, and Termux's drew them as boxes. A protocol it answered
+  for and octants it draws itself still are; a cursor position report after
+  an octant and a braille cell catches a width table that disagrees, never
+  a missing glyph. The memory's context carries a hash of the ssh client,
+  the footer offers `T finer drawing` until the reader steps, and
+  `loquax tui --graphics-test` prints every way's glyphs in a labelled row.
   tmux now keeps the pictures off the top: it passes them only where its
   configuration allows.
 - `t` and `T` (and `F2`) cycle every way in the ladder's order, the title
@@ -1338,7 +1492,7 @@ true`. A receiver's liveness (1209, `ui::liveness`) keeps a stream live
 for twice the promise whatever cadence it learned, so a sharer who walked
 (reports a minute apart) and then sat down stays live for half an hour
 between rest reports; the end report makes the stream not live at all,
-only as old as it is: the chat's header and the Friends sheet say the
+only as old as it is: the chat's header and the People sheet say the
 age words (`last position 2 min ago`) from then on. A receiver that does
 not know the mark sees the same fixes and an older last one.
 
@@ -1406,7 +1560,7 @@ not keep; since schema 14 the store keeps every announced fix for the
 track, marked `positions.source = 1`, one row a peer and fix time
 ([tracks on the map](loquax-tracks.md)). An announced fix newer than every
 report is the row's newest fix (`UiModel::liveness`), so the list's ⌖
-(1224), the ring and the Friends sheet show it unchanged.
+(1224), the ring and the People sheet show it unchanged.
 
 **The pin and the card.** A peer whose shown position came from the mesh
 and who is none of the reader's people (`UiModel::is_contact`: ourselves,
@@ -1529,7 +1683,8 @@ The reviewer decided three more for slice (c), 2026-10-27 (leviculum 1065):
 - **One region or the outline, never a patchwork.** Superseded by 1089:
   loaded patches must join up, so a view now draws every region that
   reaches into it whose zooms reach the view's, each inside its box, the
-  deepest last (`leviculum_map::choice::drawn`), over the outline. Until
+  one nearest the view's zoom last (`leviculum_map::choice::drawn`, 1836),
+  over the outline. Until
   then: a view drew the
   installed region of the deepest max zoom whose box holds the view's
   centre and whose zooms reach the view's (its shallowest down to eight

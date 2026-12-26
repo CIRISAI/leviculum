@@ -228,7 +228,7 @@ pub const PATH_REQUEST_TIMEOUT_MS: u64 = 15_000;
 
 /// Timeout for discovery path request entries (milliseconds).
 /// Longer than PATH_REQUEST_TIMEOUT_MS to allow multiple retries over slow
-/// links (LoRa). With 5s retry interval: 6 attempts in 30s window.
+/// links (LoRa). With 5s retry interval: up to 6 attempts in 30s window.
 pub const DISCOVERY_TIMEOUT_MS: u64 = 30_000;
 
 /// Interval between discovery path request retries (milliseconds).
@@ -260,9 +260,15 @@ pub const MAX_PATH_REQUEST_TAGS: usize = 32_000;
 /// serves the automated callers: the link-timeout rediscovery
 /// (`handle_link_timeouts`, :703), the failed-handshake recovery in
 /// `NodeCore` (:538), and two of our own, the relay's no-path solicitation
-/// and the peer-up pull. `request_path_unthrottled` skips it and serves every
+/// and the peer-up pull, and one LXMF caller: the propagation client's
+/// request for a known node whose identity the table evicted while its path
+/// stayed (`PropagationTransport::ensure_link` and `connect_or_ask` in
+/// `leviculum-lxmf`, orders 2079 and 2081), so a sync and an upload attempt
+/// on the same node within the interval put one request on the wire, not
+/// two. `request_path_unthrottled` skips it and serves every other
 /// application (711): the `ReticulumNode::request_path` API behind the client
-/// tools and the FFI, LXMF delivery and propagation, the propagation nodes'
+/// tools and the FFI, LXMF delivery, the propagation client's request for a
+/// node without a path, the propagation nodes'
 /// peer sync, and the board's telemetry. A local client's request reaching a
 /// shared instance is a packet to forward, not a request of the daemon's own,
 /// and is forwarded without the interval (Transport.py:3006-3013).
@@ -761,3 +767,63 @@ pub const BLE_TX_CHARACTERISTIC_UUID: &str = "37145b00-442d-4a94-917f-8f42c5da28
 pub const BLE_IDENTITY_CHARACTERISTIC_UUID: &str = "37145b00-442d-4a94-917f-8f42c5da28e6";
 /// Maximum simultaneous BLE peer connections (nRF52840 hardware limit ~8)
 pub const BLE_MAX_CONNECTIONS: usize = 7;
+
+/// Ceiling on the first-hop term a link stores from a shared instance's
+/// `first_hop_timeout` RPC answer (milliseconds).
+///
+/// The answer is attacker-sized: the std decoder saturates an absurd float
+/// such as `1e300` s to `u64::MAX` ms, and an establishment window built on
+/// that never ends, so the pending link holds its slot forever. The ceiling
+/// is derived from the slowest link the stack supports, a full
+/// [`MTU`] at the lowest LoRa bitrate the radio settings allow:
+///
+/// - SF12, coding rate 4/8, BW 7.8 kHz (the narrowest bandwidth both the
+///   SX127x and the SX126x table accept, `sx126x.rs` and `rnode.rs`):
+///   `compute_bitrate(12, 8, 7_800)` = 12 × 4 × 7 800 / (8 × 4 096)
+///   = 11 bps (integer floor of 11.43).
+/// - One MTU at that rate: 500 B × 8 × 1 000 / 11 = 363 636 ms.
+/// - Safety factor 2: 727 273 ms.
+/// - Rounded up to the next quarter hour: 900 000 ms (15 min).
+///
+/// Every sane answer sits far below this and is stored unchanged.
+///
+/// Deviation: the reference applies no bound. A Python client takes its
+/// daemon's answer as given, for a link (`reference/Reticulum/RNS/Link.py:283`)
+/// and for a packet receipt (`Packet.py:433-434`), and the daemon prices it
+/// from whatever bitrate an interface declares (`Transport.py:2700-2703`). An
+/// honest answer from a daemon whose next-hop interface runs below about
+/// 4.4 bps (one 500-byte MTU, 4 000 bits, in more than 900 s) is therefore
+/// cut to the ceiling here, so such a link or receipt gives up sooner than a
+/// Python client would. This is accepted under the deviation rule: the wire
+/// is unchanged, a sane answer is kept as it is, and the gain is that an
+/// absurd answer can no longer hold a link slot forever, stall a receipt for
+/// millennia, or crash a client on an overflow. No radio the stack drives
+/// is that slow.
+pub const MAX_FIRST_HOP_EXTRA_MS: u64 = 900_000;
+
+/// Ceiling on a whole `first_hop_timeout` answer (milliseconds): the
+/// [`MAX_FIRST_HOP_EXTRA_MS`] term plus the one per-hop timeout the answer
+/// already contains (`Transport.py:2700-2703`).
+pub const MAX_FIRST_HOP_TIMEOUT_MS: u64 = MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS;
+
+/// A shared instance's `first_hop_timeout` answer, bounded by
+/// [`MAX_FIRST_HOP_TIMEOUT_MS`]. The one rule for that answer: the std
+/// decoder applies it where the answer leaves the RPC, and the two core
+/// entry points that take an answer from any caller, the link
+/// (`Link::set_first_hop_timeout_ms`) and the packet receipt
+/// (`Transport::record_shared_instance_first_hop_timeout`), apply it again.
+///
+/// An answer at or below the ceiling is returned unchanged and logs
+/// nothing; one past it is cut to the ceiling and logs once, with the raw
+/// and the clamped value.
+pub fn clamp_first_hop_timeout_ms(first_hop_timeout_ms: u64) -> u64 {
+    if first_hop_timeout_ms > MAX_FIRST_HOP_TIMEOUT_MS {
+        crate::tracing::warn!(
+            raw_ms = first_hop_timeout_ms,
+            clamped_extra_ms = MAX_FIRST_HOP_EXTRA_MS,
+            "first-hop timeout answer clamped"
+        );
+        return MAX_FIRST_HOP_TIMEOUT_MS;
+    }
+    first_hop_timeout_ms
+}

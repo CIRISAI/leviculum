@@ -3,7 +3,7 @@
 //! "a key in the list builds the rows on screen" and mean it on any host.
 //!
 //! The model counts what its presentation builds ([`UiModel::counters`]),
-//! the store what it reads and commits ([`crate::store::Store::counters`]);
+//! the store what it reads and commits (`crate::store::Store::counters`);
 //! a test adds the two. [`crate::ui::update`] starts the model's count
 //! afresh, so after an event and the scene the shell builds for it the
 //! count is that event's; a test that measures a frame without an event

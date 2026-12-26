@@ -1375,3 +1375,17 @@ fn it_is_reached_by_who_knows_it() {
     assert!(run.wire.len() > before, "the packet is proven");
     assert_eq!(run.told(), Vec::new());
 }
+
+/// Upstream's path self-repair (`run_path_self_repair` in leviculum-std)
+/// announces afresh whatever this list names, so a destination that never
+/// announces stays off it, whatever the cache still holds.
+#[test]
+fn the_self_repair_list_never_names_one() {
+    for marked in [false, true] {
+        let mut run = Run::leaf(marked);
+        run.register();
+        run.left_in_the_cache();
+        let named = !run.node.announced_destination_hashes().is_empty();
+        assert_eq!(named, !marked, "marked never-announce: {marked}");
+    }
+}

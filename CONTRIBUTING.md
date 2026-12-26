@@ -1,7 +1,7 @@
 # Contributing
 
 For a contributor about to open a PR: the one rule, what a change must
-pass, and how commits are attributed.
+pass, and how commits are attributed. How code in this project is written and checked: see "About AI in this project" in the [README](README.md#about-ai-in-this-project).
 
 ## A check is not implemented until it has been observed failing
 
@@ -23,12 +23,13 @@ Four tiers, each including the ones before it:
 * **Per batch of work:** `cargo fmt`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `just guards` (the sub-ten-second
   guards and censuses, about 20 s) and `cargo test --workspace`; then
-  `just standard` (Tier 1, about 15 minutes warm) once the batch is
-  done.
+  `just standard` (Tier 1; Tier 0's whole-workspace run alone takes
+  about 25 minutes warm on the land gate) once the batch is done.
 * **Before pushing:** `just fast` (Tier 0: fmt, clippy, the rustdoc,
-  citation, submodule and commit-trailer gates and the workspace lib
-  tests). The pre-push hook runs it for you once `scripts/install-ci.sh`
-  has set `core.hooksPath`. A change that touches a core type runs
+  citation, submodule and commit-trailer gates and the whole
+  `cargo test --workspace`, once; over 25 minutes warm). The pre-push
+  hook runs it for you once `scripts/install-ci.sh` has set
+  `core.hooksPath`. A change that touches a core type runs
   `just standard` first; a protocol- or daemon-touching one adds
   `periculum run conformance`, every scenario green. The corpus grows,
   so `periculum list conformance` prints the live count rather than
@@ -87,13 +88,29 @@ version newer than the one there.
   Several passes between two landings share one bump.
 * **The base.** Both print what they compared against first,
   `base=<sha12> (origin/master, <date>)`, and every `OWED` line names
-  the unit's `base_version=` and `head_version=`. `--base <sha>`
-  compares against any other commit instead. A base that is not an
-  ancestor of HEAD stops the script with `base is not an ancestor of
-  HEAD; fetch origin` and exit 2, which a gate reads as its own
-  infrastructure, not as owed versions (exit 1). A base that is an
-  ancestor but stale looks fresh to git; run `git fetch origin` before
-  the guard and read the date on the base line.
+  the unit's `base_version=` and `head_version=`; `loquax-android`'s
+  also names `code=`, `base_code=` and `code_floor=`, the code it has
+  to grow past (the base's, or the first one a commit since a code-less
+  base carries). `--base <sha>` compares against any other commit
+  instead. A base that is not an ancestor of HEAD stops the script with
+  `base is not an ancestor of HEAD; fetch origin` and exit 2, which a
+  gate reads as its own infrastructure, not as owed versions (exit 1).
+  A base that is an ancestor but stale looks fresh to git; run `git
+  fetch origin` before the guard and read the date on the base line.
+* **Failures.** Two more cases are infrastructure, not owed versions:
+  a code-unit manifest that does not parse at a commit the floor is
+  read from (`FAIL loquax-android/Cargo.toml at <sha12>: manifest does
+  not parse: ...`), and a changed `loquax-android` with no
+  `version-code` line at HEAD (`FAIL unit=loquax-android no
+  version-code line under [package.metadata.android]`). The guard
+  prints the `FAIL` line instead of an `OWED` line and exits 2. The
+  bump exits 2 too, with one line on stderr: `bump-touched:
+  loquax-android/Cargo.toml at <sha12>: manifest does not parse: ...`
+  for the manifest, and `bump-touched: no version-code line under
+  [package.metadata.android]` for the missing line, which names no
+  unit. On a manifest that does not parse it stops before it writes
+  anything; on the missing line it may already have moved other units'
+  manifests, so discard those (`git checkout -- .`) before the fix.
 * **What only the maintainer moves.** Minor and major. At a release
   `0.10.0-dev.N` becomes `0.10.0` and the next window opens as
   `0.11.0-dev.1`; no script does that step.

@@ -2836,6 +2836,88 @@ impl TestDaemon {
         let last_result = result.get("last_result").and_then(|v| v.as_u64());
         Ok((state, last_result))
     }
+
+    /// The `Link.status` of the Python client's outbound propagation link
+    /// (`PENDING` 0x00 .. `CLOSED` 0x04, `RNS/Link.py:110-114`), `None`
+    /// while it has none.
+    pub async fn lxmf_propagation_link_status(&self) -> Result<Option<u64>, HarnessError> {
+        let result = self
+            .query("lxmf_propagation_link_status", serde_json::json!({}))
+            .await?;
+        Ok(result.as_u64())
+    }
+
+    /// Test-only: tear the Python client's propagation link down and keep
+    /// its router from cleaning the closed link up until
+    /// [`Self::lxmf_release_propagation_link_hold`], so the next
+    /// [`Self::lxmf_request_from_propagation_node`] meets a link that exists
+    /// but is not ACTIVE, and its caller reads that state undisturbed.
+    pub async fn lxmf_close_propagation_link(&self) -> Result<(), HarnessError> {
+        self.query("lxmf_close_propagation_link", serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
+    /// Ends the hold [`Self::lxmf_close_propagation_link`] set, so the
+    /// router cleans the closed link up again. True when a hold was in
+    /// place.
+    pub async fn lxmf_release_propagation_link_hold(&self) -> Result<bool, HarnessError> {
+        let result = self
+            .query("lxmf_release_propagation_link_hold", serde_json::json!({}))
+            .await?;
+        Ok(result.as_bool().unwrap_or(false))
+    }
+
+    /// Request ids (hex) the Python client's propagation link still holds as
+    /// SENT although it already handled a response for them: responses the
+    /// reference dropped because they arrived before it registered the
+    /// request (`scripts/test_daemon.py`, `lxmf_propagation_stranded`).
+    /// Only requests that drive a sync (list and get) are reported, never a
+    /// confirm-purge.
+    pub async fn lxmf_propagation_stranded(&self) -> Result<Vec<String>, HarnessError> {
+        let result = self
+            .query("lxmf_propagation_stranded", serde_json::json!({}))
+            .await?;
+        result
+            .as_array()
+            .ok_or_else(|| HarnessError::ParseError("stranded is not a list".into()))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| HarnessError::ParseError("stranded id is not hex".into()))
+            })
+            .collect()
+    }
+
+    /// Test-only: the next `count` packet requests of this daemon register
+    /// their receipt only after the response for them was handled, which
+    /// forces the reference to drop that response.
+    pub async fn lxmf_hold_request_registration(&self, count: u32) -> Result<(), HarnessError> {
+        self.query(
+            "lxmf_hold_request_registration",
+            serde_json::json!({ "count": count }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// One entry per held registration: true when the response was handled
+    /// before the receipt was registered, i.e. the forced race happened.
+    pub async fn lxmf_held_registrations(&self) -> Result<Vec<bool>, HarnessError> {
+        let result = self
+            .query("lxmf_held_registrations", serde_json::json!({}))
+            .await?;
+        result
+            .as_array()
+            .ok_or_else(|| HarnessError::ParseError("holds is not a list".into()))?
+            .iter()
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| HarnessError::ParseError("hold is not a bool".into()))
+            })
+            .collect()
+    }
 }
 
 /// Python LXMF client info returned by `lxmf_init`.

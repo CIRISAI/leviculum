@@ -13,14 +13,16 @@ The table in section 3, the four changes to slice one it asks for
 (section 3, Compose) were decided by Lew on 2026-10-26 at 18:15, and slice
 1 of section 7, the keymap, is built (leviculum 1030). The layout in
 section 5 is Lew's (2026-10-26: Signal's shape in text mode, ours right,
-theirs left) and slice 2, the chat layout, is built in monochrome
-(leviculum 1033; section 5, "Built", names where it differs). Slice 4,
+theirs left) and slice 2, the chat layout, is built (leviculum 1033 in
+monochrome, its colour half leviculum 1042; section 5, "Built", names
+where it differs). Slice 3, the mouse, is built (leviculum 1036). Slice 4,
 the search, is built (leviculum 1041; section 5, "Built 2026-10-26, the
 search", names where it differs). Slice 5, names from announces, is
 built (leviculum 1047; section 5, "Built 2026-10-26, names", names where
-it differs). The slice
+it differs). Slice 6, history, is built (leviculum 1049). The slice
 order in section 7 is the plan the later slices are ordered from. The
-colour part of section 5 ("Colour") is proposed, not decided.
+colour part of section 5 ("Colour") was decided by Lew on 2026-10-26 and
+is built: the token table is `leviculum-ui/src/tokens.rs#tokens`.
 
 ## 1. The principles (Lew, 2026-10-26)
 
@@ -905,7 +907,7 @@ falls from 5.9:1 to 4.3:1.
 
 1. `--no-color`, or `NO_COLOR` set and not empty: monochrome.
 2. `--color truecolor|256|16`: that tier. `lnomad` had the flag with two
-   values (`lnomad/src/main.rs:65`); `loquax` has it now
+   values (`lnomad/src/main.rs:71`); `loquax` has it now
    (`loquax/src/main.rs:454`), and both have `16`.
 3. `COLORTERM` is `truecolor` or `24bit`: truecolor (the rule
    `resolve_depth` had before 1042).
@@ -939,23 +941,23 @@ first rung it is.
 #### 2. Light or dark
 
 `loquax` asks the terminal for its background before raw mode
-(`loquax/src/tui.rs:251`), the same query `lnomad` makes: OSC 11, with
+(`loquax/src/tui.rs:281`), the same query `lnomad` makes: OSC 11, with
 `COLORFGBG` as the fallback, 100 ms to answer
 (`leviculum-ui-ratatui/src/background.rs:12`), decided by
 `resolve_theme` (`leviculum-ui/src/theme.rs:73`). It was hardcoded to
 `auto` there until 1042. Built as proposed:
 
 - a key `theme = auto|dark|light` in `loquax`'s config file
-  (`loquax/src/config.rs:367`, which holds `key = value` lines), `auto` the
+  (`loquax/src/config.rs:415`, which holds `key = value` lines), `auto` the
   default;
 - `--theme auto|dark|light` on the command line over the key, as `lnomad`
-  has it (`lnomad/src/main.rs:57`);
+  has it (`lnomad/src/main.rs:63`);
 - a terminal that does not answer in time and sets no `COLORFGBG` gives
   dark, as in `lnomad`;
 - a palette action `theme` toggles for the session, the way `t` calls
   `toggle_theme` in lnomad (`lnomad/src/app/intent.rs:352`); no key, the
   keymap is decided. Its toast names the theme it turned to
-  (`loquax/src/ui.rs:6144`).
+  (`loquax/src/ui.rs:6293`).
 
 #### 3. What colour carries and what it must not carry alone
 
@@ -1152,7 +1154,7 @@ to 8.6:1 in 256; the ladder's three tones are among the values measured.
 #### 5. Tests the layout slice will carry
 
 - **The frames stay plain text.** The `frame` step of the key script
-  (`loquax/src/tui.rs:1329`) writes characters only, and the existing
+  (`loquax/src/tui.rs:1370`) writes characters only, and the existing
   snapshot frames keep pinning the monochrome look.
 - **A script step `styles <name>`** writes one frame's per-cell style as a
   map in the letters above: `.` `,` `=` for the three tints, `s` for a
@@ -1215,7 +1217,7 @@ these differences from the text above:
   for a selected block and `r` for reverse video; the build writes `^`
   for both, because a selected block in 16 colours and in monochrome is
   reverse video and a map of styles cannot tell the two apart. The
-  letters (`style_letter`, `loquax/src/tui.rs:1484`): `.` ours, `,`
+  letters (`style_letter`, `loquax/src/tui.rs:1525`): `.` ours, `,`
   theirs, `=` the date pill, `!` the unread rule, `^` a selected block's
   tint or reverse video, `t` the toast, `e` the error colour, blank for
   the pane. Where two tokens share their colours the earlier letter wins:

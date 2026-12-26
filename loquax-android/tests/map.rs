@@ -585,6 +585,13 @@ fn a_missing_region_loads_by_itself_and_the_frame_says_so() {
         shown.loading && shown.notice.is_none(),
         "still loading: {shown:?}"
     );
+    // 1812: the chip's one line says how far the view is, here nothing
+    // of nothing planned yet; the picture shows where.
+    assert_eq!(
+        shown.load_line.as_deref(),
+        Some("Loading the map · 0 %"),
+        "{shown:?}"
+    );
 
     let home = self::home();
     source(home.path(), refused_port);
@@ -626,6 +633,12 @@ fn a_missing_region_loads_by_itself_and_the_frame_says_so() {
         assert!(last.notice.is_none(), "no internet said once: {last:?}");
     }
     assert!(last.offline && !last.loading_here, "{last:?}");
+    // 1812: offline is said once for the view, in the chip's line.
+    assert_eq!(
+        last.load_line.as_deref(),
+        Some("Offline · the map loads when the network is back"),
+        "{last:?}"
+    );
 }
 
 /// A tap on a pin's marker selects it and names it; the selected pin is
@@ -898,7 +911,16 @@ fn the_phone_never_shows_the_world_twice() {
         ..MapRequest::default()
     };
     let (shown, rgba) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
-    assert_eq!((shown.zoom, shown.min_zoom), (3, 3));
+    // The floor is the globe's own (order 1833): its disk fills this
+    // width a bit deeper than z3; the view never sits below it and never
+    // tiles.
+    assert!(
+        shown.zoom_milli >= shown.min_zoom_milli && shown.zoom_milli < shown.min_zoom_milli + 1000,
+        "asked z0, got z{} with the floor at {}",
+        shown.zoom_milli,
+        shown.min_zoom_milli
+    );
+    let floor_zoom = shown.zoom;
     assert_eq!(period(&rgba, 1080), None);
     let out = MapRequest {
         zoom_by: -2,
@@ -907,7 +929,7 @@ fn the_phone_never_shows_the_world_twice() {
         ..ask.clone()
     };
     let (shown, _) = frame(&loquax_android::map::render(&out, Some(Vec::new()), now()));
-    assert_eq!(shown.zoom, 3, "zooming out stops at one world");
+    assert_eq!(shown.zoom, floor_zoom, "zooming out stops at one world");
     let first = MapRequest {
         x: None,
         y: None,
@@ -919,7 +941,7 @@ fn the_phone_never_shows_the_world_twice() {
         Some(Vec::new()),
         now(),
     ));
-    assert_eq!((shown.zoom, shown.y), (3, 1 << 31));
+    assert_eq!((shown.zoom, shown.y), (floor_zoom, 1 << 31));
 }
 
 /// The first view with no pin is the newest region, the Florence fixture
@@ -962,8 +984,8 @@ fn a_frame_with_margins_covers_them() {
         moving: true,
         ..request(home.path(), false)
     };
-    // A frame while the finger moves draws a few missing tiles a worker
-    // and owes the rest (`MOVING_TILES_PER_WORKER`), so with few cores the
+    // A frame while the finger moves draws a few missing tiles a core and
+    // owes the rest (`loquax::budget::Budgets::frame_tiles`), so with few cores the
     // first one shows stand-ins: ask again while it owes any, as Java does
     // (1167). Each answer draws more, so this ends.
     let (mut shown, mut big) = frame(&loquax_android::map::render(&wide, Some(Vec::new()), now()));
@@ -1789,6 +1811,107 @@ fn a_view_without_a_region_says_no_map_here_yet() {
     assert!(shown.no_map && !shown.loading, "{shown:?}");
 }
 
+/// Lew's smoke screenshot of 988ef9b3 (order 1799, with finding 16):
+/// "No map here yet" stood over a fully drawn Natural Earth globe.
+/// Where the world data serves the zoom there IS a map: the chip comes
+/// only past the outline's deepest zoom, over ground no region covers.
+/// Past it, over the plain overzoomed land, the chip stays (the z16
+/// control above).
+#[test]
+fn the_world_view_is_a_map_and_shows_no_chip() {
+    let home = home();
+    let berlin = project(LatLon::from_degrees(52.52, 13.405));
+    for zoom in [4u8, 10] {
+        let away = MapRequest {
+            x: Some(berlin.x),
+            y: Some(berlin.y),
+            zoom: Some(zoom),
+            ..request(home.path(), false)
+        };
+        let (shown, _) = frame(&loquax_android::map::render(&away, Some(Vec::new()), now()));
+        assert!(!shown.no_map, "z{zoom}: {shown:?}");
+    }
+}
+
+/// Lew's smoke of bbbdf610 and the 13:44/13:45 screenshots (order
+/// 1799): on the globe the own dot stood in space above the disk and
+/// the "LC" pin sat on Iceland instead of Great Britain — pins and the
+/// own position were projected through the flat view while the ground
+/// was the blend's. Every mark goes through the frame's own blend: on
+/// its ground within a pixel, and a pin on the far side of the sphere
+/// is not drawn at all.
+#[test]
+fn marks_project_through_the_blend_of_the_frame() {
+    use leviculum_map::blend::Blend;
+    let view_at = project(LatLon::from_degrees(50.0, 0.0));
+    let (w, h) = (480u32, 320u32);
+    let shows = leviculum_map::viewport::ExactView::new(view_at, 2000, w, h);
+    let blend = Blend::with_t(view_at, 2.0, w, h, 0.0);
+    let london = pin(7, "lew", 51.5, -0.1);
+    let far = pin(8, "far", -45.0, 179.0);
+    let pins = vec![london.clone(), far];
+    let marks = loquax_android::map::marks(&pins, &shows, Some(&blend), (0, 0), 1.0, 20_000, None);
+    assert_eq!(marks.len(), 1, "the far-side pin is not drawn: {marks:?}");
+    let (bx, by) = blend.to_screen(london.at);
+    let m = &marks[0];
+    assert!(
+        (f64::from(m.x) - bx).abs() <= 1.0 && (f64::from(m.y) - by).abs() <= 1.0,
+        "mark at ({}, {}), the blend puts the ground at ({bx:.1}, {by:.1})",
+        m.x,
+        m.y
+    );
+}
+
+/// Audit of 1818 condition 3: a pin at a known place sits within 1 px
+/// of the blend's own `to_screen` of that place at every step of the
+/// handover, t = 0, 0.25, 0.5, 0.75 and 1, at z4, z6 and z8 of the
+/// globe blend. The control is the flat view's own projection, which
+/// in the middle of the ladder is pixels away: the test can tell a mark
+/// that skipped the blend.
+#[test]
+fn a_pin_sits_on_its_ground_at_every_step_of_the_handover() {
+    use leviculum_map::blend::Blend;
+    let view_at = project(LatLon::from_degrees(50.0, 0.0));
+    let (w, h) = (480u32, 320u32);
+    let pins = vec![pin(7, "lew", 50.3, 0.4), pin(9, "ann", 49.8, -0.3)];
+    let mut apart = 0.0f64;
+    for zoom in [4u32, 6, 8] {
+        let shows = leviculum_map::viewport::ExactView::new(view_at, zoom * 1000, w, h);
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let blend = Blend::with_t(view_at, f64::from(zoom), w, h, t);
+            // One pin a call: near z4 the two would join in a cluster.
+            for p in &pins {
+                let marks = loquax_android::map::marks(
+                    core::slice::from_ref(p),
+                    &shows,
+                    Some(&blend),
+                    (0, 0),
+                    1.0,
+                    20_000,
+                    None,
+                );
+                assert_eq!(marks.len(), 1, "z{zoom} t{t}: {marks:?}");
+                let m = &marks[0];
+                let (bx, by) = blend.to_screen(p.at);
+                let off = (f64::from(m.x) - bx).hypot(f64::from(m.y) - by);
+                assert!(
+                    off <= 1.0,
+                    "z{zoom} t{t} {}: the mark at ({}, {}), its ground at ({bx:.1}, {by:.1})",
+                    p.label,
+                    m.x,
+                    m.y
+                );
+                let (fx, fy) = shows.to_screen(p.at);
+                apart = apart.max((fx - bx).hypot(fy - by));
+            }
+        }
+    }
+    assert!(
+        apart > 3.0,
+        "the flat projection is {apart:.2} px from the blend's at most"
+    );
+}
+
 /// The Maps page's call (1201, 1207) for `home`: no frame, the regions;
 /// a refusal as `ok: false`.
 fn regions(home: &Path, change: impl FnOnce(&mut (Option<String>, Option<bool>))) -> MapRegions {
@@ -1865,8 +1988,10 @@ fn the_maps_page_lists_sizes_and_deletes_regions() {
     assert_eq!(left.region_bytes, len);
     assert!(!maps.join("auto-old.lmr").exists());
 
-    // Florence still draws; once its region is deleted the frame says
-    // there is no map here.
+    // Florence still draws; once its region is deleted the frame falls
+    // back to the world data — the zoom held to the outline's deepest,
+    // the credit Natural Earth's, and no "no map here yet" chip, since
+    // up to that zoom the world data IS a map (1799, the chip rule).
     let before = frame(&loquax_android::map::render(
         &request(home.path(), false),
         Some(Vec::new()),
@@ -1874,6 +1999,7 @@ fn the_maps_page_lists_sizes_and_deletes_regions() {
     ))
     .0;
     assert!(!before.no_map, "{before:?}");
+    assert_eq!(before.zoom, 16, "{before:?}");
     let none = regions(home.path(), |ask| ask.0 = Some("firenze.lmr".to_string()));
     assert!(none.ok && none.regions.is_empty() && none.region_bytes == 0);
     let after = frame(&loquax_android::map::render(
@@ -1882,7 +2008,12 @@ fn the_maps_page_lists_sizes_and_deletes_regions() {
         now(),
     ))
     .0;
-    assert!(after.no_map, "the deleted region is not drawn: {after:?}");
+    assert!(
+        !after.no_map
+            && after.attribution == "Natural Earth"
+            && u32::from(after.max_zoom) == u32::from(leviculum_map::outline::MAX_ZOOM),
+        "the deleted region is not drawn: {after:?}"
+    );
 }
 
 /// 1201: the crosshair centres on the phone's fix at the zoom it asks,
@@ -2050,6 +2181,17 @@ fn a_coast_moves_less_each_frame_and_stops_at_the_worlds_edge() {
     };
     let (rest, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
     assert!(rest.fling, "map_fling is on when the config does not say");
+    if rest.turns {
+        // The globe build still turns at z4: a drag is a turn about the
+        // disk's centre with all the room it wants, and the Mercator
+        // edge contract below is the flat map's (1762, order 1833).
+        assert_eq!(
+            (rest.room_north, rest.room_south),
+            (u32::MAX >> 1, u32::MAX >> 1),
+            "a turning view's coast has no Mercator edge"
+        );
+        return;
+    }
     let world = 256u32 << 4;
     let span = |s: &MapShown| s.room_north + s.room_south;
     assert!(span(&rest).abs_diff(world - H) <= 1, "{rest:?}");
@@ -2534,20 +2676,23 @@ fn a_pan_into_the_empty_loads_what_is_on_screen_at_once() {
 /// A region shows itself while it downloads (1291): the autoload writes it
 /// in place, coarse to fine, and every frame on its area shows what has
 /// arrived, the z14 tiles standing in for the z15 ones not there yet, and
-/// says `filling`, so Java asks again in a quarter second. The source is
-/// the loopback server throttled to 8 kB/s, the Grunewald archive (z12 to
-/// z15, 80 kB) about ten seconds of it. While it loads the frames go
-/// from the outline through at least two pictures of stand-ins, and the
-/// whole region ends it.
+/// says `filling` or shows a coarser stand-in, so Java asks again soon.
+/// The source is the loopback server throttled to 8 kB/s, the Grunewald
+/// archive (z12 to z15, 80 kB) about ten seconds of it.
 ///
-/// The link stops at [`REGION_HOLD`], inside the region's tiles, until a
-/// frame has said `filling` (1610): the tiles arrive in a window of under
-/// five seconds, and on a shared runner (pipeline 617) the frames came
-/// slowly enough that none fell into it, `frames 51 filling 0 while
-/// loading [25, 99, 100]`. Held, the half-written region is there for as
-/// long as the host takes to draw it, so the test asks what the product
-/// promises, that a frame drawn on a region still arriving says so, and
-/// not whether the host drew one in time.
+/// Since order 1933 the screen loads coarse first and in small cuts: the
+/// screen's own box (its zoom and the one above) lands first and whole,
+/// then the cells around it, each the view's three levels. So the frame
+/// is not filled by one big region arriving slowly under it — the
+/// `filling` flag, which marked that one arriving region's stand-in
+/// tiles, no longer fires here (the screen box lands whole, and the
+/// coarse cells draw as valid overzoom, not as owed tiles). What the
+/// product still promises, and this measures, is the *picture*: while
+/// the region downloads the frame goes from the world outline through at
+/// least one coarser stand-in to the whole region, each nearer the last,
+/// and it ends filled. The throttle makes the download span frames so
+/// the progression is seen; no byte-level hold is needed, since the
+/// assertion is on the sequence of pictures, not on catching one flag.
 #[test]
 fn a_region_fills_the_frame_in_while_it_downloads() {
     use leviculum_mapcut::serve::Serve;
@@ -2555,7 +2700,6 @@ fn a_region_fills_the_frame_in_while_it_downloads() {
     const ARCHIVE: &[u8] = include_bytes!("../../leviculum-mapcut/fixtures/grunewald.pmtiles");
     let serve = Serve::start(vec![("o.pmtiles".into(), ARCHIVE.to_vec())]).expect("serve");
     serve.throttle(8_000, Duration::from_millis(20));
-    serve.hold_at(REGION_HOLD);
     let home = tempfile::tempdir().expect("home");
     std::fs::create_dir_all(home.path().join("maps")).expect("maps");
     std::fs::write(
@@ -2573,13 +2717,8 @@ fn a_region_fills_the_frame_in_while_it_downloads() {
     // A liveness bound: the throttled link takes about 36 s on the host.
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut frames: Vec<(MapShown, Vec<u8>)> = Vec::new();
-    let mut held = true;
     loop {
         let (shown, rgba) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
-        if held && shown.filling {
-            serve.release();
-            held = false;
-        }
         let done = !shown.loading && !shown.filling && !shown.pending && frames.len() > 1;
         frames.push((shown, rgba));
         if done {
@@ -2587,12 +2726,39 @@ fn a_region_fills_the_frame_in_while_it_downloads() {
         }
         assert!(
             Instant::now() < deadline,
-            "the region never landed (held at {} bytes: {held})",
+            "the region never landed ({} bytes sent)",
             serve.sent()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
     let last = &frames[frames.len() - 1].1;
+    // The audit of 1933: the coarse-to-fine progression must be caught
+    // on a slow runner too, so the cadence is asserted, not hoped for.
+    // Every frame that changed the picture while loading — a cell
+    // arriving on screen — except the one that completed it must carry
+    // a quick-ask reason (`loading_here`: a load for the screen runs;
+    // `filling`; or `pending`), so `MapView` asks again a quarter
+    // second later, never on the idle 1.5 s clock, while cells arrive.
+    let changes: Vec<(usize, bool)> = frames
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0].1 != w[1].1 && w[1].0.loading)
+        .map(|(i, w)| {
+            let s = &w[1].0;
+            (i + 1, s.loading_here || s.filling || s.pending)
+        })
+        .collect();
+    if let Some(&(done_at, _)) = changes.last() {
+        let slow: Vec<usize> = changes
+            .iter()
+            .filter(|(i, quick)| *i != done_at && !quick)
+            .map(|(i, _)| *i)
+            .collect();
+        assert!(
+            slow.is_empty(),
+            "cells arrived while the phone was on the slow poll: frames {slow:?}"
+        );
+    }
     // The distinct pictures while the region loads, each with how like
     // the last it is, per cent.
     let mut states: Vec<(Vec<u8>, usize)> = Vec::new();
@@ -2602,28 +2768,259 @@ fn a_region_fills_the_frame_in_while_it_downloads() {
         }
     }
     let near: Vec<usize> = states.iter().map(|s| s.1).collect();
-    let filling = frames.iter().filter(|(s, _)| s.filling).count();
-    println!(
-        "frames {} filling {filling} while loading {near:?}",
-        frames.len()
-    );
-    assert!(filling > 0, "a frame said the region is arriving");
+    println!("frames {} while loading {near:?}", frames.len());
+    // The outline and at least one coarser stand-in before the whole
+    // region: the frame fills in, coarse to fine (1933).
     assert!(
         near.len() >= 3,
-        "the outline and two pictures of stand-ins: {near:?}"
+        "the outline and at least one stand-in before the whole: {near:?}"
     );
     assert!(
         near[0] < near[near.len() - 1],
         "the region came nearer: {near:?}"
     );
+    // It ends filled: the last loading picture is all but the final one.
+    assert!(
+        near[near.len() - 1] >= 95,
+        "the region filled the frame: {near:?}"
+    );
 }
 
-/// Where the link of [`a_region_fills_the_frame_in_while_it_downloads`]
-/// stops until a frame says `filling`: a body byte inside the region's
-/// tiles. The plan's directories end, and the first tiles are drawn, by
-/// byte 57 003; the last tile of the region arrives by byte 92 364; the
-/// same on one CPU and on ten (1610).
-const REGION_HOLD: u64 = 75_000;
+/// A fault at rest heals with frames asked only as Java asks them
+/// (1821, the audit of 1811). The source answers 503 while the map
+/// opens; every box of the view fails in turn and waits to retry. The
+/// test asks for a frame only when the last one named a reason, in
+/// `MapView`'s order: at once while `pending`, a quarter second after
+/// `filling` or `loading_here`, 1.5 s after `loading`, and — the piece
+/// the audit returned 1811 for — at `retry_in_ms`, the loader's next
+/// own move, while a box waits to retry. The moment the frames' only
+/// reason is that wait, the source answers again: the screen box
+/// retries and fills the view with no touch, and the off-screen boxes
+/// queued behind it (the Ahead cell) land after it, in order.
+#[test]
+fn a_fault_at_rest_heals_with_frames_asked_only_as_java_asks() {
+    use leviculum_map::region::Bounds;
+    use leviculum_mapcut::serve::Serve;
+    use loquax::mapload::StepKind;
+    use loquax::ui::map::LoadReason;
+    use std::time::{Duration, Instant};
+    let serve = Serve::start(vec![("p.pmtiles".into(), first_tile_archive())]).expect("serve");
+    serve.fail(true);
+    let home = tempfile::tempdir().expect("home");
+    let maps_dir = home.path().join("maps");
+    std::fs::create_dir_all(&maps_dir).expect("maps");
+    std::fs::write(
+        home.path().join(loquax::config::CONFIG_FILE),
+        format!("map_source = \"{}\"\n", serve.url("p.pmtiles")),
+    )
+    .expect("config");
+    loquax_android::map::hold_rung(home.path(), Some(0));
+    let at = project(LatLon::from_degrees(FIRST_TILE_AT.0, FIRST_TILE_AT.1));
+    let ask = MapRequest {
+        dir: home.path().display().to_string(),
+        w: W,
+        h: H,
+        density_milli: 1000,
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom: Some(15),
+        ..MapRequest::default()
+    };
+    let view = Viewport::new(at, 15, W, H);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut t: u64 = 0;
+    let mut healed = false;
+    loop {
+        loquax_android::map::tune_clock(home.path(), Some(t));
+        let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        // Java's reasons to ask for the next frame; none ends the loop.
+        let dt = if shown.pending {
+            16
+        } else if shown.filling || shown.loading_here {
+            250
+        } else if shown.loading {
+            1500
+        } else if let Some(wait) = shown.retry_in_ms {
+            // Every box of the view sat failed and the frames kept
+            // coming on the loader's word alone: the fault has shown
+            // what it had to; the source answers from here on.
+            if !healed {
+                serve.fail(false);
+                healed = true;
+            }
+            wait.max(1)
+        } else {
+            break;
+        };
+        t += dt;
+        assert!(
+            Instant::now() < deadline,
+            "the frames never settled (healed: {healed})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        healed,
+        "no frame named the loader's wait while every box sat failed: \
+         the frames stopped and the fault never healed"
+    );
+    // The view filled by itself once the source answered.
+    let maps = Maps::new(Some(maps_dir));
+    assert_eq!(
+        loquax::ui::viewload::uncovered(&view, &maps.headers()),
+        0.0,
+        "the view filled at rest, hands off"
+    );
+    // The screen's box landed first, and an off-screen (Ahead) box
+    // queued behind its wait landed after it.
+    let events = loquax_android::map::load_events(home.path()).expect("events");
+    let dones: Vec<_> = events.iter().filter(|e| e.step == StepKind::Done).collect();
+    assert!(
+        dones
+            .first()
+            .is_some_and(|e| e.want.reason == LoadReason::Screen),
+        "the screen's own box landed first: {dones:?}"
+    );
+    let v = view.bounds();
+    let outside =
+        |b: &Bounds| b.east < v.west || v.east < b.west || b.north < v.south || v.north < b.south;
+    assert!(
+        dones.iter().skip(1).any(|e| outside(&e.want.bounds)),
+        "an off-screen box landed after the screen's: {dones:?}"
+    );
+}
+
+/// An Ahead box fails before the screen box, and the loader never asks
+/// the phone to wake for nothing (1835, the audit of 1821). The screen
+/// starts covered (the cut start region), so the first boxes to load are
+/// the uncovered cells next to it: they fail and book the off-screen
+/// ladder's 30 s wait. Then the view jumps onto uncovered ground and the
+/// screen's own boxes fail on the screen ladder. Once the Ahead box's
+/// wait has passed it is due but cannot start — `start_next` holds
+/// everything behind the waiting screen boxes — and a loader that names
+/// that overdue instant as its wake (`retry_in_ms` 0) makes MapView
+/// (MapView.java:1252-1264, `max(50, retry_in_ms)`) redraw every 50 ms
+/// for the rest of the screen box's wait. Frames are asked only as
+/// MapView asks them; while nothing is running, no two consecutive
+/// frames may be asked less than 1 s apart, and the wakes over the whole
+/// fault stay countable: one per real retry instant, not hundreds.
+#[test]
+fn audit_an_ahead_fault_before_the_screens_spins_no_frames() {
+    use leviculum_mapcut::serve::Serve;
+    use loquax::mapload::StepKind;
+    use loquax::ui::map::LoadReason;
+    use std::time::{Duration, Instant};
+    let serve = Serve::start(vec![("p.pmtiles".into(), first_tile_archive())]).expect("serve");
+    let home = tempfile::tempdir().expect("home");
+    let maps_dir = home.path().join("maps");
+    std::fs::create_dir_all(&maps_dir).expect("maps");
+    std::fs::write(
+        home.path().join(loquax::config::CONFIG_FILE),
+        format!("map_source = \"{}\"\n", serve.url("p.pmtiles")),
+    )
+    .expect("config");
+    loquax_android::map::hold_rung(home.path(), Some(0));
+    let at = project(LatLon::from_degrees(FIRST_TILE_AT.0, FIRST_TILE_AT.1));
+    // The screen and 600 px around it are on disk before the first
+    // frame: the view owes nothing, its uncovered neighbours everything.
+    start_region(&maps_dir, &serve.url("p.pmtiles"), at, (W, H));
+    serve.fail(true);
+    let view = Viewport::new(at, 16, W, H);
+    // 300 px east: the screen stays on the start region, the grown view
+    // (AHEAD_PX) reaches past its edge, so only Ahead cells are asked.
+    let p1 = view.to_world((W / 2 + 300) as i32, (H / 2) as i32);
+    // 1100 px west: the screen is past the region's west edge entirely,
+    // and the failed east cells leave the grown view (they become Away).
+    let p2 = view.to_world(W as i32 / 2 - 1100, (H / 2) as i32);
+    let mut ask = MapRequest {
+        dir: home.path().display().to_string(),
+        w: W,
+        h: H,
+        density_milli: 1000,
+        x: Some(p1.x),
+        y: Some(p1.y),
+        zoom: Some(16),
+        ..MapRequest::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut t: u64 = 0;
+    let mut moved_at: Option<u64> = None;
+    let mut last_idle: Option<u64> = None;
+    let mut wakes: u32 = 0;
+    loop {
+        loquax_android::map::tune_clock(home.path(), Some(t));
+        let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        let idle = !shown.pending && !shown.filling && !shown.loading_here && !shown.loading;
+        if idle {
+            if let Some(prev) = last_idle {
+                assert!(
+                    t.saturating_sub(prev) >= 1_000,
+                    "two frames {} ms apart while nothing runs: the loader \
+                     named a wake of {:?} ms at which nothing could start",
+                    t - prev,
+                    shown.retry_in_ms
+                );
+            }
+            last_idle = Some(t);
+        } else {
+            last_idle = None;
+        }
+        // Java's reasons to ask for the next frame, MapView's order.
+        let dt = if shown.pending {
+            16
+        } else if shown.filling || shown.loading_here {
+            250
+        } else if shown.loading {
+            1500
+        } else if let Some(wait) = shown.retry_in_ms {
+            // The neighbours sat failed and the frames' only reason is
+            // their wait: the view moves onto uncovered ground — a
+            // user's jump, whose own frame follows the gesture at once
+            // — and the screen's own boxes start failing after them,
+            // long before the neighbours' 30 s wait is over.
+            if moved_at.is_none() {
+                moved_at = Some(t);
+                ask.x = Some(p2.x);
+                ask.y = Some(p2.y);
+                16
+            } else {
+                wakes += 1;
+                wait.max(50)
+            }
+        } else {
+            panic!("the loader stopped naming a wake while boxes wait (t={t})");
+        };
+        t += dt;
+        if moved_at.is_some_and(|from| t >= from + 65_000) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the walk never reached its end (moved: {moved_at:?}, t={t})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The order the audit asked for: an Ahead box failed first, the
+    // screen's own box after it.
+    let events = loquax_android::map::load_events(home.path()).expect("events");
+    let fails: Vec<_> = events
+        .iter()
+        .filter(|e| e.step == StepKind::Failed)
+        .collect();
+    assert!(
+        fails
+            .first()
+            .is_some_and(|e| e.want.reason != LoadReason::Screen),
+        "an off-screen box failed first: {fails:?}"
+    );
+    assert!(
+        fails.iter().any(|e| e.want.reason == LoadReason::Screen),
+        "the screen's own box failed after it: {fails:?}"
+    );
+    // The wakes over the fault are the real retry instants, not a 50 ms
+    // spin: a bound in tens, where the spin asks hundreds.
+    assert!(wakes <= 48, "{wakes} wakes over {t} ms");
+}
 
 /// The first-tile walk of 1527: the Grunewald, a synthetic archive of it
 /// ([`leviculum_mapcut::pmtiles::padded`]: a real z15 tile in every slot,
@@ -3004,4 +3401,1521 @@ fn the_position_sheet_shows_a_map_with_the_own_dot_alone() {
     let control = sheet(false);
     assert!(control.zoom >= 15, "the radar's zoom: {}", control.zoom);
     assert!(!control.marks.is_empty(), "the pins as marks");
+}
+
+// -------------------------------------------------------------------
+// The phone's load walk (1821, the audit of 1811): `just load-walk`
+// sessions on the phone's real path — the facade's `render()`, frames
+// asked only as `MapView` asks them — so the walk's rules judge both
+// frontends. Rows and pictures go beside the window's when
+// `LOQUAX_LOAD_WALK` names a directory. The bounds mirror
+// `loquax/tests/support/load_walk.rs`, which the window's walk owns.
+// -------------------------------------------------------------------
+
+/// A rest must fill within this at full speed (the window walk's
+/// `FILL_FAST_MS`).
+const PHONE_FILL_MS: u64 = 15_000;
+/// After a fault ends the view must fill, untouched, within this (the
+/// window walk's `RECOVER_MS`).
+const PHONE_RECOVER_MS: u64 = 25_000;
+/// A box started more often than this without a failure between spins
+/// (the window walk's `SPIN_STARTS`).
+const PHONE_SPIN_STARTS: usize = 2;
+/// A frame whose most common pixel covers more than this is blank (the
+/// window walk's `BLANK_SHARE`).
+const PHONE_BLANK_SHARE: f64 = 0.99;
+
+/// The share of `rgba` the map's own clear colour covers: a frame that
+/// lost its picture shows the ground and nothing else, while a
+/// legitimately uniform picture (the fixture's unbroken forest, drawn
+/// coarse while finer tiles arrive) is drawn data of another colour.
+/// `ground` is the frame's own `MapShown::ground`, `0xAARRGGBB`.
+fn phone_blank_share(rgba: &[u8], ground: u32) -> f64 {
+    let g = [
+        (ground >> 16) as u8,
+        (ground >> 8) as u8,
+        ground as u8,
+        0xff,
+    ];
+    let mut hits = 0u32;
+    let mut total = 0u32;
+    for px in rgba.chunks_exact(4).step_by(4) {
+        hits += u32::from(px == g);
+        total += 1;
+    }
+    f64::from(hits) / f64::from(total.max(1))
+}
+
+/// One verdict row of the phone walk, the walk's columns.
+struct PhoneVerdict {
+    session: &'static str,
+    rule: &'static str,
+    pass: bool,
+    value: String,
+    limit: String,
+    note: String,
+    image: String,
+}
+
+/// One session of the phone walk: the facade driven on the real clock,
+/// each frame asked only for a reason the last one named.
+struct PhoneWalk {
+    name: &'static str,
+    home: tempfile::TempDir,
+    serve: leviculum_mapcut::serve::Serve,
+    ask: MapRequest,
+    view: Viewport,
+    start: std::time::Instant,
+    /// Every asked frame: when, uncovered share, blank, idle (nothing
+    /// pending, filling, loading or owed on screen), and the wake the
+    /// frame named (`retry_in_ms`).
+    frames: Vec<(u64, f64, bool, bool, Option<u64>)>,
+    /// A blank frame right after a picture, kept as evidence: the rule's
+    /// failure is a picture somebody can look at.
+    blank_evidence: Vec<(u64, Vec<u8>)>,
+    /// The pauses: label, filled-within, bound, took, picture.
+    checks: Vec<(String, bool, u64, u64, Vec<u8>)>,
+    /// When the fault ended and when the view filled after it.
+    cleared_at: Option<u64>,
+    filled_at: Option<u64>,
+}
+
+impl PhoneWalk {
+    fn new(name: &'static str) -> Self {
+        let serve =
+            leviculum_mapcut::serve::Serve::start(vec![("p.pmtiles".into(), first_tile_archive())])
+                .expect("serve");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir_all(home.path().join("maps")).expect("maps");
+        std::fs::write(
+            home.path().join(loquax::config::CONFIG_FILE),
+            format!("map_source = \"{}\"\n", serve.url("p.pmtiles")),
+        )
+        .expect("config");
+        loquax_android::map::hold_rung(home.path(), Some(0));
+        let at = project(LatLon::from_degrees(FIRST_TILE_AT.0, FIRST_TILE_AT.1));
+        let ask = MapRequest {
+            dir: home.path().display().to_string(),
+            w: W,
+            h: H,
+            density_milli: 1000,
+            x: Some(at.x),
+            y: Some(at.y),
+            zoom: Some(15),
+            ..MapRequest::default()
+        };
+        Self {
+            name,
+            home,
+            serve,
+            ask,
+            view: Viewport::new(at, 15, W, H),
+            start: std::time::Instant::now(),
+            frames: Vec::new(),
+            checks: Vec::new(),
+            cleared_at: None,
+            filled_at: None,
+            blank_evidence: Vec::new(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn uncovered_now(&self) -> f64 {
+        let maps = Maps::new(Some(self.home.path().join("maps")));
+        loquax::ui::viewload::uncovered(&self.view, &maps.headers())
+    }
+
+    /// One frame, recorded; the picture and what it said.
+    fn frame_once(&mut self) -> (MapShown, Vec<u8>) {
+        let (shown, rgba) = frame(&loquax_android::map::render(
+            &self.ask,
+            Some(Vec::new()),
+            now(),
+        ));
+        let blank = phone_blank_share(&rgba, shown.ground) > PHONE_BLANK_SHARE;
+        if blank && self.frames.last().is_some_and(|f| !f.2) {
+            self.blank_evidence.push((self.now_ms(), rgba.clone()));
+        }
+        let idle = !shown.pending && !shown.filling && !shown.loading_here && !shown.loading;
+        self.frames.push((
+            self.now_ms(),
+            self.uncovered_now(),
+            blank,
+            idle,
+            shown.retry_in_ms,
+        ));
+        (shown, rgba)
+    }
+
+    /// Frames asked only as `MapView` asks them, until none is owed or
+    /// `until` returns true; whether `until` ended it. `heal` ends the
+    /// fault the first time the frames' only reason is a retry wait.
+    fn run_java(&mut self, mut until: impl FnMut(&Self, &MapShown) -> bool, heal: bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let (shown, _) = self.frame_once();
+            if until(self, &shown) {
+                return true;
+            }
+            let dt = if shown.pending {
+                16
+            } else if shown.filling || shown.loading_here {
+                250
+            } else if shown.loading {
+                1500
+            } else if let Some(wait) = shown.retry_in_ms {
+                if heal && self.cleared_at.is_none() {
+                    self.serve.fail(false);
+                    self.cleared_at = Some(self.now_ms());
+                }
+                wait.max(1)
+            } else {
+                return false;
+            };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: the frames never settled",
+                self.name
+            );
+            std::thread::sleep(std::time::Duration::from_millis(dt.min(2_000)));
+        }
+    }
+
+    /// At rest until the view fills and nothing is owed; the pause's
+    /// picture and whether it filled within `bound_ms`.
+    fn rest(&mut self, label: &str, bound_ms: u64) {
+        let from = self.now_ms();
+        let filled = self.run_java(
+            |w, s| {
+                w.frames.last().is_some_and(|f| f.1 == 0.0)
+                    && !s.loading
+                    && !s.filling
+                    && !s.pending
+                    && s.retry_in_ms.is_none()
+            },
+            false,
+        );
+        let took = self.now_ms() - from;
+        let (_, rgba) = self.frame_once();
+        self.checks.push((
+            label.to_string(),
+            filled && took <= bound_ms,
+            bound_ms,
+            took,
+            rgba,
+        ));
+    }
+
+    /// The walk's verdict rows.
+    fn rules(&self) -> Vec<PhoneVerdict> {
+        let mut out = Vec::new();
+        for (n, (label, filled, bound, took, _)) in self.checks.iter().enumerate() {
+            out.push(PhoneVerdict {
+                session: self.name,
+                rule: "view_filled_at_rest",
+                pass: *filled,
+                value: format!("filled in {took} ms"),
+                limit: format!("0 within {bound} ms"),
+                note: label.clone(),
+                image: self.image_name(n),
+            });
+        }
+        if let Some(cleared) = self.cleared_at {
+            let took = self.filled_at.map(|at| at.saturating_sub(cleared));
+            out.push(PhoneVerdict {
+                session: self.name,
+                rule: "fault_recovers",
+                pass: took.is_some_and(|ms| ms <= PHONE_RECOVER_MS),
+                value: match took {
+                    Some(ms) => format!("filled {ms} ms after the fault ended"),
+                    None => "never filled".to_string(),
+                },
+                limit: format!("within {PHONE_RECOVER_MS} ms"),
+                note: "hands off, frames only as MapView asks them".to_string(),
+                image: String::new(),
+            });
+        }
+        // frame_never_blank: every asked frame is at the same view here,
+        // so a blank frame after a picture is a lost picture.
+        let blanked: Vec<u64> = self
+            .frames
+            .windows(2)
+            .filter(|p| !p[0].2 && p[1].2)
+            .map(|p| p[1].0)
+            .collect();
+        out.push(PhoneVerdict {
+            session: self.name,
+            rule: "frame_never_blank",
+            pass: blanked.is_empty(),
+            value: format!("{} blank frames after a picture", blanked.len()),
+            limit: "0".to_string(),
+            note: blanked
+                .iter()
+                .take(3)
+                .map(|t| format!("t={t}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+            image: self
+                .blank_evidence
+                .first()
+                .map(|(t, _)| format!("load-{}-blank-t{t}", self.name))
+                .unwrap_or_default(),
+        });
+        // no_busy_wake (1835): no frame drawn while the loader is idle
+        // names a wake of 0 ms. MapView asks its next frame at
+        // `max(50, retry_in_ms)` (MapView.java:1252-1264), so a 0 wake
+        // at which nothing can start redraws the phone every 50 ms
+        // until the next real retry.
+        let busy_wakes: Vec<u64> = self
+            .frames
+            .iter()
+            .filter(|f| f.3 && f.4 == Some(0))
+            .map(|f| f.0)
+            .collect();
+        out.push(PhoneVerdict {
+            session: self.name,
+            rule: "no_busy_wake",
+            pass: busy_wakes.is_empty(),
+            value: format!("{} idle frames with a 0 ms wake named", busy_wakes.len()),
+            limit: "0".to_string(),
+            note: busy_wakes
+                .iter()
+                .take(3)
+                .map(|t| format!("t={t}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+            image: String::new(),
+        });
+        // no_spin, from the loader's events through the facade.
+        let events = loquax_android::map::load_events(self.home.path()).unwrap_or_default();
+        let mut spins = Vec::new();
+        let mut running: Vec<leviculum_map::region::Bounds> = Vec::new();
+        let mut starts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for e in &events {
+            let b = e.want.bounds;
+            match e.step {
+                loquax::mapload::StepKind::Started => {
+                    if running.contains(&b) {
+                        spins.push(format!("t={} started while running", e.at_ms));
+                    }
+                    running.push(b);
+                    let n = starts.entry(format!("{b:?}")).or_default();
+                    *n += 1;
+                    if *n > PHONE_SPIN_STARTS {
+                        spins.push(format!("t={} start {n}", e.at_ms));
+                    }
+                }
+                loquax::mapload::StepKind::Done => running.retain(|rb| *rb != b),
+                loquax::mapload::StepKind::Failed => {
+                    running.retain(|rb| *rb != b);
+                    starts.remove(&format!("{b:?}"));
+                }
+                // A dropped load ends there; it starts again later (1836).
+                loquax::mapload::StepKind::Held(loquax::mapload::Held::Dropped) => {
+                    running.retain(|rb| *rb != b)
+                }
+                loquax::mapload::StepKind::Skipped
+                | loquax::mapload::StepKind::Held(_)
+                | loquax::mapload::StepKind::Heights => {}
+            }
+        }
+        out.push(PhoneVerdict {
+            session: self.name,
+            rule: "no_spin",
+            pass: spins.is_empty(),
+            value: format!("{} spins", spins.len()),
+            limit: "0".to_string(),
+            note: spins.into_iter().take(3).collect::<Vec<_>>().join("; "),
+            image: String::new(),
+        });
+        out
+    }
+
+    fn image_name(&self, n: usize) -> String {
+        format!(
+            "load-{}-{:02}-{}",
+            self.name,
+            n,
+            self.checks[n].0.replace(' ', "_")
+        )
+    }
+
+    /// Rows and pictures beside the window walk's, when
+    /// `LOQUAX_LOAD_WALK` names a directory.
+    fn write_out(&self, verdicts: &[PhoneVerdict], rows: &mut String) {
+        for v in verdicts {
+            rows.push_str(&format!(
+                "load\tsession\t{}\t{}x{}\t\t15\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                v.session,
+                W,
+                H,
+                v.image,
+                v.rule,
+                v.value.replace(['\t', '\n'], " "),
+                v.limit.replace(['\t', '\n'], " "),
+                if v.pass { "pass" } else { "FAIL" },
+                v.note.replace(['\t', '\n'], " "),
+            ));
+        }
+        let Some(out) = std::env::var_os("LOQUAX_LOAD_WALK").map(PathBuf::from) else {
+            return;
+        };
+        let full = out.join("full");
+        std::fs::create_dir_all(&full).expect("the pictures directory");
+        for (n, (_, _, _, _, rgba)) in self.checks.iter().enumerate() {
+            let mut data = Vec::new();
+            let mut e = png::Encoder::new(&mut data, W, H);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            let mut writer = e.write_header().expect("header");
+            writer.write_image_data(rgba).expect("data");
+            writer.finish().expect("finish");
+            std::fs::write(full.join(format!("{}.png", self.image_name(n))), data)
+                .expect("the picture");
+        }
+        for (t, rgba) in &self.blank_evidence {
+            let mut data = Vec::new();
+            let mut e = png::Encoder::new(&mut data, W, H);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            let mut writer = e.write_header().expect("header");
+            writer.write_image_data(rgba).expect("data");
+            writer.finish().expect("finish");
+            std::fs::write(
+                full.join(format!("load-{}-blank-t{t}.png", self.name)),
+                data,
+            )
+            .expect("the evidence picture");
+        }
+    }
+}
+
+/// The phone's sessions: a plain fill at rest, revisited, and the 503
+/// fault that heals hands off — the audit's scenario, judged by the
+/// walk's rules on the phone's own path.
+#[test]
+fn the_phone_load_walk_holds_its_rules() {
+    let mut rows = String::new();
+    let mut failed = Vec::new();
+
+    let mut walk = PhoneWalk::new("phone-rest");
+    walk.rest("start-z15", PHONE_FILL_MS);
+    walk.rest("again-z15", PHONE_FILL_MS);
+    let verdicts = walk.rules();
+    walk.write_out(&verdicts, &mut rows);
+    for v in verdicts {
+        eprintln!(
+            "load-walk {} {}: {} ({}; limit {})",
+            v.session,
+            v.rule,
+            if v.pass { "pass" } else { "FAIL" },
+            v.value,
+            v.limit
+        );
+        if !v.pass {
+            failed.push(format!(
+                "{} {}: {} ({})",
+                v.session, v.rule, v.value, v.note
+            ));
+        }
+    }
+
+    let mut walk = PhoneWalk::new("phone-fault-503");
+    walk.serve.fail(true);
+    // The fault: frames keep coming while boxes fail and wait; the
+    // source answers again the first time the only reason is a wait,
+    // and the view must fill hands off.
+    let filled = walk.run_java(
+        |w, s| {
+            w.cleared_at.is_some()
+                && w.frames.last().is_some_and(|f| f.1 == 0.0)
+                && !s.loading
+                && !s.filling
+                && !s.pending
+        },
+        true,
+    );
+    if filled {
+        walk.filled_at = Some(walk.now_ms());
+    }
+    let (_, rgba) = walk.frame_once();
+    walk.checks.push((
+        "after-fault".to_string(),
+        filled,
+        PHONE_RECOVER_MS,
+        walk.filled_at
+            .zip(walk.cleared_at)
+            .map(|(a, b)| a.saturating_sub(b))
+            .unwrap_or(PHONE_RECOVER_MS),
+        rgba,
+    ));
+    let verdicts: Vec<PhoneVerdict> = walk
+        .rules()
+        .into_iter()
+        // The fault session's pauses are the fault's own record: the
+        // fill rule there is fault_recovers'.
+        .filter(|v| v.rule != "view_filled_at_rest")
+        .collect();
+    walk.write_out(&verdicts, &mut rows);
+    for v in verdicts {
+        eprintln!(
+            "load-walk {} {}: {} ({}; limit {})",
+            v.session,
+            v.rule,
+            if v.pass { "pass" } else { "FAIL" },
+            v.value,
+            v.limit
+        );
+        if !v.pass {
+            failed.push(format!("{} {}: {}", v.session, v.rule, v.value));
+        }
+    }
+
+    if let Some(out) = std::env::var_os("LOQUAX_LOAD_WALK").map(PathBuf::from) {
+        std::fs::create_dir_all(&out).expect("the out directory");
+        std::fs::write(out.join("rows-load-phone.tsv"), &rows).expect("the rows");
+    }
+    eprintln!("load-walk-complete phone");
+    assert!(
+        failed.is_empty(),
+        "the phone load walk's rules failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// Lew on his phone, APK 057b65e0 (order 1818, P0): "Zooming closer,
+/// somewhere below country level, the position jumps: suddenly I am
+/// maybe 1000 km away. I wanted to zoom in on Morocco and was in
+/// Spain." A pinch holds a GEOGRAPHIC point under the fingers; the view
+/// kept the MERCATOR point of the focus instead
+/// (`ExactView::zoom_about`), which in a blended frame is not the point
+/// drawn there, and every step of a continuous pinch drifted the view a
+/// little more. Through the facade, as Java drives it: a pinch from the
+/// world down past the handover, the focus off the screen's centre,
+/// keeps the ground that started under the focus within 2 px of it in
+/// every frame; and pinching back out returns to where it began.
+#[test]
+fn a_pinch_through_the_handover_keeps_the_place_under_the_focus() {
+    use leviculum_map::blend::Blend;
+    let home = home();
+    // Morocco, as on Lew's phone (audit of 1818, condition 10): the
+    // pinch must keep the place through the globe's blend.
+    let at = project(LatLon::from_degrees(32.0, -6.0));
+    let focus = (120.0, 80.0);
+    let mut ask = MapRequest {
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom: None,
+        zoom_milli: Some(2_600),
+        about_x: focus.0 as i32,
+        about_y: focus.1 as i32,
+        ..request(home.path(), false)
+    };
+    let (first, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+    let blend = |s: &MapShown| {
+        Blend::new(
+            World { x: s.x, y: s.y },
+            f64::from(s.zoom_milli) / 1000.0,
+            W,
+            H,
+        )
+    };
+    let held = blend(&first)
+        .to_world(focus.0, focus.1)
+        .expect("the focus is on the world");
+    let mut shown = first;
+    let mut worst: f64 = 0.0;
+    let mut steps: Vec<i32> = vec![55; 60];
+    steps.extend(std::iter::repeat_n(-55, 60));
+    for (i, by) in steps.into_iter().enumerate() {
+        ask.x = Some(shown.x);
+        ask.y = Some(shown.y);
+        ask.zoom_milli = Some(shown.zoom_milli);
+        ask.zoom_by_milli = by;
+        (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        let (px, py) = blend(&shown).to_screen(held);
+        let off = ((px - focus.0).powi(2) + (py - focus.1).powi(2)).sqrt();
+        worst = worst.max(off);
+        assert!(
+            off <= 2.0,
+            "step {i} (z{}): the ground under the focus moved {off:.1} px \
+             (worst so far {worst:.1})",
+            shown.zoom_milli
+        );
+    }
+    // Back out to where it began: the same place under the focus and the
+    // start's view, within 2 px of its centre.
+    let b = blend(&shown);
+    let (cx, cy) = b.to_screen(at);
+    let dist = ((cx - f64::from(W) / 2.0).powi(2) + (cy - f64::from(H) / 2.0).powi(2)).sqrt();
+    assert!(
+        shown.zoom_milli == 2_600 && dist <= 2.0,
+        "back out: z{} and the start centre {dist:.1} px off the middle",
+        shown.zoom_milli
+    );
+}
+
+/// The reviewer's blue screen (order 1833, P0 item 4): quick pinches
+/// took the drifted view over open ocean, past the outline's deepest
+/// zoom — sea colour, "Loading the map of this area…", no land — and
+/// 22 zoom-outs on the device brought no land back. The drift that put
+/// the view there is fixed; this drives the facade's half of the way
+/// back: quick pinches out over the open Atlantic, as Java sends them,
+/// must walk the zoom down to the world and clear the no-map state.
+/// If the device still wedges with this green, what wedges is the
+/// app's loader loop, not the view (order 1821's lane).
+#[test]
+fn a_pinch_out_over_open_sea_brings_the_world_back() {
+    let home = home();
+    // Mid-Atlantic, 51 N 22 W: no region, and past z7 no outline either.
+    let at = project(LatLon::from_degrees(51.0, -22.0));
+    let base = MapRequest {
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom: None,
+        zoom_milli: Some(10_000),
+        ..request(home.path(), false)
+    };
+    let mut java = loquax_android::gesture::Gesture::new(W, H);
+    let render = |java: &mut loquax_android::gesture::Gesture, moving: bool, first: bool| {
+        let mut ask = MapRequest {
+            dir: base.dir.clone(),
+            density_milli: base.density_milli,
+            ..java.ask()
+        };
+        ask.moving = moving;
+        if first {
+            ask.x = base.x;
+            ask.y = base.y;
+            ask.zoom_milli = base.zoom_milli;
+        }
+        let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        java.place(&shown, moving, false, false);
+        shown
+    };
+    let first = render(&mut java, false, true);
+    assert_eq!(first.zoom_milli, 10_000, "the sea view starts at z10");
+    let focus = (f64::from(W) / 2.0, f64::from(H) / 2.0);
+    let quick = 1.5f64.powf(1.0 / 12.0);
+    let mut last = first;
+    for _ in 0..22 {
+        for e in 0..12 {
+            java.on_scale(1.0 / quick, focus.0, focus.1);
+            if e % 6 == 5 {
+                render(&mut java, true, false);
+            }
+        }
+        last = render(&mut java, false, false);
+    }
+    assert!(
+        last.zoom_milli <= last.min_zoom_milli + 50,
+        "22 pinches out should reach the world's floor, not stop at z{}",
+        last.zoom_milli
+    );
+    assert!(
+        !last.no_map,
+        "at the floor the world outline is a map (z{})",
+        last.zoom_milli
+    );
+}
+
+/// The globe pinch's place-hold near the limb (audit of 1818, condition
+/// 1): a pinch from the floor to z11+ with the focus off-centre keeps
+/// the ground under the focus within 1 px per event, at places that put
+/// the focus near the disk's edge. The auditors' test, on the globe, the
+/// only world view since 1809.
+/// One stated exception, as the condition allows: at 51 N the ground
+/// under the focus lies at Mercator's edge latitude, the hold pulls the
+/// view's centre onto that edge, and `Blend::turned`'s never-flip clamp
+/// (north up, 1762) stops it there — `mapframe::walk_held` names this.
+/// While the centre sits ON the edge (`shown.y == 0` or the south edge)
+/// the constrained best is measured 5.63 px an event at this size
+/// (2026-11-14), and the asserted bound there is 6.5 px.
+#[test]
+fn a_globe_pinch_through_the_whole_handover_keeps_the_place_every_step() {
+    use leviculum_map::blend::Blend;
+    let home = home();
+    let focus = (120.0f64, 80.0f64);
+    let blend = |s: &MapShown| {
+        Blend::new(
+            World { x: s.x, y: s.y },
+            f64::from(s.zoom_milli) / 1000.0,
+            W,
+            H,
+        )
+    };
+    let mut blended = 0usize;
+    for (lat, lon) in [
+        (32.0, -6.0),
+        (51.0, 10.0),
+        (0.0, 0.0),
+        (-60.0, 0.0),
+        (10.0, 179.95),
+    ] {
+        let at = project(LatLon::from_degrees(lat, lon));
+        let mut ask = MapRequest {
+            x: Some(at.x),
+            y: Some(at.y),
+            zoom: None,
+            zoom_milli: Some(2_000),
+            about_x: focus.0 as i32,
+            about_y: focus.1 as i32,
+            ..request(home.path(), false)
+        };
+        let (mut shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        for i in 0..400 {
+            let before = blend(&shown).to_world(focus.0, focus.1);
+            let z0 = shown.zoom_milli;
+            ask.x = Some(shown.x);
+            ask.y = Some(shown.y);
+            ask.zoom_milli = Some(shown.zoom_milli);
+            ask.zoom_by_milli = 55;
+            (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+            if shown.zoom_milli <= z0 {
+                break;
+            }
+            let b = blend(&shown);
+            if b.t() > 0.0 && b.t() < 1.0 {
+                blended += 1;
+            }
+            if let Some(g) = before {
+                let (px, py) = b.to_screen(g);
+                let off = (px - focus.0).hypot(py - focus.1);
+                // On Mercator's edge the never-flip clamp constrains the
+                // hold (`walk_held`): the stated bound, not the free one.
+                let edge = shown.y == 0 || shown.y == u32::MAX;
+                let bound = match edge {
+                    true => 6.5,
+                    false => 1.0,
+                };
+                assert!(
+                    off <= bound,
+                    "{lat},{lon} step {i} z{} (edge {edge}): the ground under the focus moved {off:.2} px in one pinch event",
+                    shown.zoom_milli
+                );
+            }
+        }
+        assert!(
+            shown.zoom_milli >= 11_000,
+            "{lat},{lon}: the pinch stopped at z{}",
+            shown.zoom_milli
+        );
+    }
+    assert!(blended > 20, "only {blended} blended frames crossed");
+}
+
+/// The reviewer's device finding of 2026-11-14 (order 1833, P0): on the
+/// emulator, a pinch over Morocco ends about 300 km from the fingers,
+/// quick pinches end over Greenland, and APKs 057b65e0 and 97e8144b4
+/// behave pixel-identically — the fix of 74c266230 never ran on the
+/// device's path, because MapView.java encodes every gesture as a
+/// bitmap-linear pan plus a zoom about the SCREEN'S CENTRE, and the
+/// walk drove `zoom_about` with the focus directly, a path the device
+/// never takes. This test drives `loquax_android::map::render` through
+/// `loquax_android::gesture::Gesture`, the mirror of MapView.java's
+/// arithmetic, with the reviewer's gestures: a slow continuous pinch
+/// (fingers 60 to 540 px over 3 s, five frames a gesture) and
+/// seventeen quick 1.5x pinches, focus held on the own-position dot at
+/// 32 N 6 W, off the screen's centre; then the same out again. The
+/// ground under the fingers — leftover transform applied, as Java
+/// draws the frame — stays within 2 px of them at every landed frame
+/// and within 1 px at every rest (measured worst 0.175 px over the
+/// whole chain, 2026-11-14).
+#[test]
+fn a_phone_pinch_as_java_sends_it_keeps_the_place() {
+    let home = home();
+    // The view starts north-east of the dot, so the dot — and the
+    // fingers on it — sit off the screen's centre, as on the reviewer's
+    // emulator (focus (558,1026) on 1224x2194).
+    let at = project(LatLon::from_degrees(37.0, 1.5));
+    let base = MapRequest {
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom: None,
+        zoom_milli: Some(2_000),
+        own_lat_e6: Some(32_000_000),
+        own_lon_e6: Some(-6_000_000),
+        ..request(home.path(), false)
+    };
+    let mut java = loquax_android::gesture::Gesture::new(W, H);
+    let render = |java: &mut loquax_android::gesture::Gesture, moving: bool, first: bool| {
+        let mut ask = MapRequest {
+            dir: base.dir.clone(),
+            density_milli: base.density_milli,
+            own_lat_e6: base.own_lat_e6,
+            own_lon_e6: base.own_lon_e6,
+            ..java.ask()
+        };
+        ask.moving = moving;
+        if first {
+            ask.x = base.x;
+            ask.y = base.y;
+            ask.zoom_milli = base.zoom_milli;
+        }
+        let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        java.place(&shown, moving, false, false);
+        shown
+    };
+    use leviculum_map::blend::Blend;
+    let blend = |s: &MapShown| {
+        Blend::new(
+            World { x: s.x, y: s.y },
+            f64::from(s.zoom_milli) / 1000.0,
+            W,
+            H,
+        )
+    };
+    let first = render(&mut java, false, true);
+    // The fingers land on the dot's whole pixel and stay there; the
+    // ground under them is what every later frame must keep there. (The
+    // dot's own centre sits up to half a pixel from the fingers, and a
+    // pinch rightly magnifies that half pixel along with everything
+    // else.)
+    let fx = first.own_x.expect("the dot is drawn") as f64;
+    let fy = first.own_y.expect("the dot is drawn") as f64;
+    let ground = loquax::mapframe::ground_under(
+        &ExactView::new(
+            World {
+                x: first.x,
+                y: first.y,
+            },
+            first.zoom_milli,
+            W,
+            H,
+        ),
+        fx,
+        fy,
+    )
+    .expect("the fingers are on the world");
+    let judge =
+        |java: &loquax_android::gesture::Gesture, shown: &MapShown, bound: f64, when: &str| {
+            let (px, py) = blend(shown).to_screen(ground);
+            let (sx, sy) = java.drawn(px, py);
+            let off = (sx - fx).hypot(sy - fy);
+            assert!(
+                off <= bound,
+                "{when} z{}: the ground under the fingers is {off:.1} px from them",
+                shown.zoom_milli
+            );
+        };
+    let asks_again = 2;
+    // Four slow pinches in, fingers 60 to 540 px over 3 s each: 180
+    // detector events a gesture, a frame landing every fifth event.
+    let per_event = (540f64 / 60.0).powf(1.0 / 180.0);
+    for _ in 0..4 {
+        for e in 0..180 {
+            java.on_scale(per_event, fx, fy);
+            if e % 5 == 4 {
+                let shown = render(&mut java, true, false);
+                judge(&java, &shown, 2.0, "slow in");
+                // A pending answer asks again at once, with no new event
+                // (MapView.drawFrames): the zoom's remainder of scale must
+                // not walk the ground (order 1840, the emulator's logcat).
+                // On the globe; Equal Earth, removed by order 1809,
+                // ended 1.0x px off at rest at z14.68 with them.
+                for _ in 0..asks_again {
+                    let shown = render(&mut java, true, false);
+                    judge(&java, &shown, 2.0, "slow in, asked again");
+                }
+            }
+        }
+        let shown = render(&mut java, false, false);
+        judge(&java, &shown, 1.0, "slow in, rest");
+    }
+    let deep = java.zoom_milli().expect("a frame landed");
+    assert!(deep >= 11_000, "the slow pinches reached only z{deep}");
+    // Seventeen quick 1.5x pinches out, twelve events each, frames
+    // every sixth event, then the same back in: the floor holds, and
+    // the dot never leaves the fingers.
+    let quick = 1.5f64.powf(1.0 / 12.0);
+    for way in [-1.0f64, 1.0] {
+        for _ in 0..17 {
+            for e in 0..12 {
+                java.on_scale(quick.powf(way), fx, fy);
+                if e % 6 == 5 {
+                    let shown = render(&mut java, true, false);
+                    judge(&java, &shown, 2.0, "quick");
+                    for _ in 0..asks_again {
+                        let shown = render(&mut java, true, false);
+                        judge(&java, &shown, 2.0, "quick, asked again");
+                    }
+                }
+            }
+            let shown = render(&mut java, false, false);
+            judge(&java, &shown, 1.0, "quick, rest");
+        }
+    }
+    let end = java.zoom_milli().expect("a frame landed");
+    assert!(
+        end >= deep,
+        "seventeen out and in should end deep again, not z{end}"
+    );
+}
+
+/// A slow pinch on the emulator's map view through the device's entry
+/// (orders 1833 and 1840): `loquax_android::map::render` driven by the
+/// mirror of MapView.java at the size and density of lev-apk's
+/// `levapk-phone`, the globe at its floor turned so the own dot sits
+/// where the reviewer's fresh start showed it, the fingers `frac` off
+/// the dot's pixel, `pinches` of the reviewer's slow pinch (fingers 60
+/// to 540 px from the focus, the scale detector silent under a span of
+/// 490 px) with `asks_between` frames asked after each event's frame.
+/// The ground first under the fingers stays within 2 px of them on every
+/// frame and within 1 px at every rest.
+fn device_pinch(
+    places: &[(f64, f64, (f64, f64))],
+    frac: (f64, f64),
+    pinches: usize,
+    asks_between: usize,
+) {
+    use leviculum_map::blend::Blend;
+    // The emulator's map view and density (lev-apk's `levapk-phone`).
+    const DW: u32 = 1224;
+    const DH: u32 = 2194;
+    let blend = |s: &MapShown| {
+        Blend::new(
+            World { x: s.x, y: s.y },
+            f64::from(s.zoom_milli) / 1000.0,
+            DW,
+            DH,
+        )
+    };
+    // The places and where the reviewer's fresh globe showed the dot,
+    // in the view's pixels (screen y less the view's top, 253).
+    for &(lat, lon, dot) in places {
+        let home = home();
+        // Moving frames at the cheapest rung: the geometry is the same at
+        // every rung, and a device-sized frame at the full one costs a
+        // fifth of a second in a debug build.
+        loquax_android::map::hold_rung(home.path(), Some(2));
+        let own = project(LatLon::from_degrees(lat, lon));
+        let mut java = loquax_android::gesture::Gesture::new(DW, DH);
+        let base = MapRequest {
+            dir: home.path().display().to_string(),
+            density_milli: 2875,
+            avatars: true,
+            own_lat_e6: Some((lat * 1e6).round() as i32),
+            own_lon_e6: Some((lon * 1e6).round() as i32),
+            ..MapRequest::default()
+        };
+        let ask = |java: &mut loquax_android::gesture::Gesture| MapRequest {
+            dir: base.dir.clone(),
+            density_milli: base.density_milli,
+            avatars: true,
+            own_lat_e6: base.own_lat_e6,
+            own_lon_e6: base.own_lon_e6,
+            ..java.ask()
+        };
+        let land =
+            |java: &mut loquax_android::gesture::Gesture, mut ask: MapRequest, moving: bool| {
+                ask.moving = moving;
+                let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+                java.place(&shown, moving, false, false);
+                shown
+            };
+        // The globe at its floor, turned so the dot sits where the
+        // reviewer's fresh start showed it.
+        let floor = {
+            let mut first = ask(&mut java);
+            first.x = Some(own.x);
+            first.y = Some(own.y);
+            first.zoom_milli = Some(1_000);
+            land(&mut java, first, false).min_zoom_milli
+        };
+        let mut centre = own;
+        for _ in 0..60 {
+            let (ox, oy) = Blend::new(centre, f64::from(floor) / 1000.0, DW, DH).to_screen(own);
+            let (ex, ey) = (dot.0 - ox, dot.1 - oy);
+            if ex.hypot(ey) < 0.01 {
+                break;
+            }
+            // Half the error a step, less where that leaves the world.
+            let Some(next) = [0.5, 0.25, 0.1].into_iter().find_map(|f| {
+                loquax::mapframe::ground_under(
+                    &ExactView::new(centre, floor, DW, DH),
+                    f64::from(DW) / 2.0 - f * ex,
+                    f64::from(DH) / 2.0 - f * ey,
+                )
+            }) else {
+                break;
+            };
+            centre = next;
+        }
+        let mut java = loquax_android::gesture::Gesture::new(DW, DH);
+        let mut start = ask(&mut java);
+        start.x = Some(centre.x);
+        start.y = Some(centre.y);
+        start.zoom_milli = Some(floor);
+        let first = land(&mut java, start, false);
+        // At 60 S the never-flip clamp keeps the centre on Mercator's
+        // edge short of the reviewer's spot: the dot sits where it can.
+        let (Some(ox), Some(oy)) = (first.own_x, first.own_y) else {
+            panic!("{lat},{lon}: the fresh globe shows no dot");
+        };
+        let (ox, oy) = (f64::from(ox), f64::from(oy));
+        assert!(
+            (ox - f64::from(DW) / 2.0).hypot(oy - f64::from(DH) / 2.0) >= 150.0,
+            "{lat},{lon}: the dot at ({ox}, {oy}) is too near the centre to tell a pinch about it from one about the centre"
+        );
+        let (fx, fy) = (ox + frac.0, oy + frac.1);
+        let ground = loquax::mapframe::ground_under(
+            &ExactView::new(
+                World {
+                    x: first.x,
+                    y: first.y,
+                },
+                first.zoom_milli,
+                DW,
+                DH,
+            ),
+            fx,
+            fy,
+        )
+        .expect("the fingers are on the world");
+        let off = |java: &loquax_android::gesture::Gesture, shown: &MapShown| {
+            let (px, py) = blend(shown).to_screen(ground);
+            let (sx, sy) = java.drawn(px, py);
+            (sx - fx).hypot(sy - fy)
+        };
+        let mut worst_moving = 0.0f64;
+        let mut at_rest = Vec::new();
+        let mut last = first.clone();
+        for _ in 0..pinches {
+            let mut prev: Option<f64> = None;
+            for step in 0..=60 {
+                let span = 120.0 + 960.0 * f64::from(step) / 60.0;
+                if span < 490.0 {
+                    continue;
+                }
+                if let Some(p) = prev {
+                    java.on_scale(span / p, fx, fy);
+                }
+                prev = Some(span);
+                // The event's frame, then the frames a pending answer
+                // asks again before the next event.
+                for _ in 0..=asks_between {
+                    let a = ask(&mut java);
+                    let shown = land(&mut java, a, true);
+                    worst_moving = worst_moving.max(off(&java, &shown));
+                }
+            }
+            let a = ask(&mut java);
+            let shown = land(&mut java, a, false);
+            at_rest.push((shown.zoom_milli, off(&java, &shown)));
+            last = shown;
+        }
+        // The ground under the fingers at the end against the ground
+        // they were put on, on the sphere: the emulator's kilometres.
+        let km = blend(&last).to_world(fx, fy).map_or(f64::INFINITY, |end| {
+            let rad = |e7: i32| f64::from(e7) * 1e-7_f64.to_radians();
+            let (a, b) = (
+                leviculum_map::mercator::unproject(ground),
+                leviculum_map::mercator::unproject(end),
+            );
+            let h = ((rad(b.lat_e7) - rad(a.lat_e7)) / 2.0).sin().powi(2)
+                + rad(a.lat_e7).cos()
+                    * rad(b.lat_e7).cos()
+                    * ((rad(b.lon_e7) - rad(a.lon_e7)) / 2.0).sin().powi(2);
+            2.0 * 6371.0 * h.sqrt().asin()
+        });
+        let rests: Vec<String> = at_rest
+            .iter()
+            .map(|(z, d)| format!("z{z}:{d:.1}"))
+            .collect();
+        eprintln!(
+            "{lat},{lon}: moving worst {worst_moving:.2} px, at rest {}, {km:.2} km at the end",
+            rests.join(" ")
+        );
+        assert!(
+            worst_moving <= 2.0 && at_rest.iter().all(|(_, d)| *d <= 1.0),
+            "{lat},{lon}: the ground under the fingers left them: moving worst {worst_moving:.1} px, at rest {}, {km:.1} km at the end",
+            rests.join(" ")
+        );
+    }
+}
+
+/// The reviewer's emulator finding of 2026-11-14 on b74eb7e34
+/// (`attachments/2026-11-14-pinch-b74eb7e3`): slow pinches from the
+/// globe with the fingers on the own dot, off the screen's centre, lose
+/// the place by a fixed distance on the ground (48 km at 32 N, 53 km at
+/// 51 N, 150 km at 60 S), made in the first two pinches and then carried.
+/// The device's logcat (order 1840, MAPGESTURE and Java's own lines)
+/// shows the mechanism: a frame that is `pending` makes Java ask again at
+/// once, with no new event, 7 to 15 frames between two scale events. The
+/// zoom's thousandths leave a remainder of scale (1.0000844 after a step
+/// of 45 millizooms) that Java encodes as a pan about the about point,
+/// (1/s - 1) * about = -0.047 px at (558, 773); the next ask has neither
+/// pan nor zoom, the library answered it with no held ground, and Java's
+/// fallback (`off -= sigma * asked`) dropped the offset the first frame
+/// had left. Every two frames the ground slid 0.05 px towards the view's
+/// top left corner, about a hundred times a pinch. This drives
+/// `loquax_android::map::render` through the mirror of MapView.java with
+/// the device's size and density, the reviewer's slow pinch (fingers
+/// 60 to 540 px from the focus, the scale detector silent under a span
+/// of 490 px) and `ASKS_BETWEEN` frames asked between two events, at the
+/// reviewer's three places.
+#[test]
+fn a_pinch_whose_frames_ask_again_between_events_keeps_the_place() {
+    // The scale detector's focal point on the emulator (MAPTOUCH,
+    // fingers at the dot's centroid 557.5 px): a fraction off the dot's
+    // pixel. One pinch: the ratchet showed 3.8 px in it.
+    device_pinch(
+        &[
+            (32.0, -6.0, (558.0, 773.0)),
+            (51.0, 10.0, (678.0, 620.0)),
+            (-60.0, 179.9, (564.0, 840.0)),
+        ],
+        (-0.07, -0.15),
+        1,
+        2,
+    );
+}
+
+/// The focus between pixels (order 1840, the second mechanism of the
+/// emulator's run on b74eb7e34): Java rounded the about point to a whole
+/// pixel while it showed the zoom about the fingers, and on the globe the
+/// turn that holds the ground under the rounded pixel changes the
+/// foreshortening there, so the fingers' own ground slid a hundredth of a
+/// pixel an event, which the pinch magnified: with the focus half a pixel
+/// off, 0.4, 1.0, 2.1 and 4.9 px at the rests of four slow pinches at
+/// 51 N (2.3 km after six). The about point now carries its thousandths.
+#[test]
+fn a_pinch_whose_focus_lies_between_pixels_keeps_the_place() {
+    device_pinch(&[(51.0, 10.0, (678.0, 620.0))], (-0.5, -0.5), 4, 0);
+}
+
+/// The first auditor's test of order 1833's round 2 (finding 3): the own
+/// dot through the frame's own blend, view centred 150 px and more away.
+/// On the globe, the only world view since order 1809.
+#[test]
+fn the_own_dot_sits_on_its_ground_in_every_blended_frame() {
+    use leviculum_map::blend::Blend;
+    let home = home();
+    let at = project(LatLon::from_degrees(32.0, -6.0));
+    let mut judged = 0usize;
+    let mut blended = 0usize;
+    for zm in (2_000u32..=8_000).step_by(250) {
+        // The view's centre 160 px from the dot (order 1840): a dot in
+        // the middle sits right through any projection. East where the
+        // disk reaches that far, else south-east.
+        let centre = [(160.0, 0.0), (113.0, 113.0)]
+            .into_iter()
+            .find_map(|(dx, dy)| {
+                loquax::mapframe::ground_under(
+                    &ExactView::new(at, zm, W, H),
+                    f64::from(W) / 2.0 + dx,
+                    f64::from(H) / 2.0 + dy,
+                )
+            })
+            .expect("a centre 160 px from the dot on the world");
+        let ask = MapRequest {
+            x: Some(centre.x),
+            y: Some(centre.y),
+            zoom: None,
+            zoom_milli: Some(zm),
+            own_lat_e6: Some(32_000_000),
+            own_lon_e6: Some(-6_000_000),
+            ..request(home.path(), false)
+        };
+        let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        let b = Blend::new(
+            World {
+                x: shown.x,
+                y: shown.y,
+            },
+            f64::from(shown.zoom_milli) / 1000.0,
+            W,
+            H,
+        );
+        if b.t() > 0.0 && b.t() < 1.0 {
+            blended += 1;
+        }
+        let (gx, gy) = b.to_screen(at);
+        let (Some(ox), Some(oy)) = (shown.own_x, shown.own_y) else {
+            panic!("z{}: the own dot is not drawn", shown.zoom_milli);
+        };
+        let off = (ox as f64 - gx).hypot(oy as f64 - gy);
+        let from_centre = (gx - f64::from(W) / 2.0).hypot(gy - f64::from(H) / 2.0);
+        assert!(
+            from_centre >= 150.0,
+            "z{}: the dot is only {from_centre:.0} px from the view's centre",
+            shown.zoom_milli
+        );
+        assert!(
+            off <= 1.5,
+            "z{} t={:.2}: the own dot is {off:.1} px from its ground as the frame draws it",
+            shown.zoom_milli,
+            b.t()
+        );
+        judged += 1;
+    }
+    assert!(judged > 10, "only {judged} frames judged");
+    assert!(blended > 2, "only {blended} blended frames judged");
+}
+
+/// The first auditor's test of order 1833's round 2 (MapView.java feeds
+/// the scale detector, then the gesture detector, and a focal point that
+/// jitters by a pixel fires `onScroll`, which put the focus on pointer
+/// 0) while the detector was in progress.
+#[test]
+fn a_pinch_with_the_detectors_scroll_keeps_the_place_under_the_focal_point() {
+    // A jittering focal point makes onScroll fire, which set the focus to
+    // pointer 0, not to the pinch's focal point; and MapView.onTouchEvent
+    // fed the scale detector before the gesture detector, a zoom about
+    // the focal point's new place of a frame not yet moved there. The
+    // events go through the mirror's `on_touch`, in Java's order.
+    use leviculum_map::blend::Blend;
+    let home = home();
+    let at = project(LatLon::from_degrees(32.0, -6.0));
+    let base = MapRequest {
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom: None,
+        zoom_milli: Some(2_000),
+        ..request(home.path(), false)
+    };
+    let mut java = loquax_android::gesture::Gesture::new(W, H);
+    let render = |java: &mut loquax_android::gesture::Gesture, moving: bool, first: bool| {
+        let mut ask = MapRequest {
+            dir: base.dir.clone(),
+            density_milli: base.density_milli,
+            ..java.ask()
+        };
+        ask.moving = moving;
+        if first {
+            ask.x = base.x;
+            ask.y = base.y;
+            ask.zoom_milli = base.zoom_milli;
+        }
+        let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+        java.place(&shown, moving, false, false);
+        shown
+    };
+    let blend = |s: &MapShown| {
+        Blend::new(
+            World { x: s.x, y: s.y },
+            f64::from(s.zoom_milli) / 1000.0,
+            W,
+            H,
+        )
+    };
+    let first = render(&mut java, false, true);
+    let (f0x, fy) = (200.0f64, 160.0f64);
+    let ground = loquax::mapframe::ground_under(
+        &ExactView::new(
+            World {
+                x: first.x,
+                y: first.y,
+            },
+            first.zoom_milli,
+            W,
+            H,
+        ),
+        f0x,
+        fy,
+    )
+    .expect("the focal point is on the world");
+    let judge = |java: &loquax_android::gesture::Gesture,
+                 shown: &MapShown,
+                 fx: f64,
+                 bound: f64,
+                 when: &str| {
+        let (px, py) = blend(shown).to_screen(ground);
+        let (sx, sy) = java.drawn(px, py);
+        let off = (sx - fx).hypot(sy - fy);
+        assert!(
+            off <= bound,
+            "{when} z{} (blended {}): the ground under the pinch's focal point is {off:.1} px from it",
+            shown.zoom_milli,
+            shown.blended
+        );
+    };
+    let per_event = (540f64 / 60.0).powf(1.0 / 180.0);
+    let mut blended = 0usize;
+    let mut fx = f0x;
+    for _ in 0..3 {
+        for e in 0..180 {
+            let nx = f0x + f64::from(e % 2);
+            let dx = -(nx - fx);
+            // Pointer 0 sits 120 px left of the focal point.
+            let scroll = (dx != 0.0).then_some((dx, 0.0, nx - 120.0, fy));
+            java.on_touch(scroll, Some((per_event, nx, fy)));
+            fx = nx;
+            if e % 5 == 4 {
+                let shown = render(&mut java, true, false);
+                if shown.blended {
+                    blended += 1;
+                }
+                judge(&java, &shown, fx, 2.0, "moving");
+            }
+        }
+        let shown = render(&mut java, false, false);
+        judge(&java, &shown, fx, 1.0, "rest");
+    }
+    assert!(blended > 3, "only {blended} blended frames crossed");
+}
+
+/// The emulator's own frames (order 1840): the views the APK of
+/// e744ad10e drew at the rests of six slow pinches from the globe at
+/// 32 N 6 W (and five at 51 N 10 E), read from its logcat (`MAPGESTURE ... moving=false to_x=
+/// to_y= to_z=`), and the fingers' focal point it asked about
+/// (`about_x=558 about_xm=-87`, `about_y=773 about_ym=-151`). The
+/// ground first under the fingers stays within a pixel of them in each:
+/// the place holds on the device's path. The own dot, which the
+/// reviewer's method measures, sat 0.25 px from the fingers on the
+/// floor's globe, as the frame draws it at a whole pixel (557.745,
+/// 772.663 against the fingers' 557.913, 772.849): 2.8 km, which six
+/// pinches magnify to the 33 px the emulator showed, and this checks
+/// that too, so the dot's distance is the start's and not the pinch's.
+#[test]
+fn the_emulators_rest_frames_hold_the_ground_under_the_fingers() {
+    use leviculum_map::blend::Blend;
+    const DW: u32 = 1224;
+    const DH: u32 = 2194;
+    // Per run: the fix, the fingers' focal point as asked, and per rest
+    // (to_x, to_y, to_z) with the dot's distance from the fingers on the
+    // emulator's screenshot after that pinch.
+    type Rest = (u32, u32, u32, f64);
+    type Run<'a> = ((f64, f64), (f64, f64), &'a [Rest]);
+    let runs: [Run<'_>; 2] = [
+        (
+            (32.0, -6.0),
+            (558.0 - 0.087, 773.0 - 0.151),
+            &[
+                (2_109_381_111, 1_932_960_304, 5_009, 1.0),
+                (2_091_648_139, 1_834_455_481, 6_109, 1.4),
+                (2_083_379_698, 1_787_090_305, 7_209, 2.8),
+                (2_079_456_585, 1_764_132_516, 8_309, 6.4),
+                (2_077_502_643, 1_752_551_169, 9_409, 15.6),
+                (2_076_771_729, 1_748_177_955, 10_509, 33.3),
+            ],
+        ),
+        (
+            (51.0, 10.0),
+            (679.0 + 0.012, 621.0 - 0.257),
+            &[
+                (2_211_566_306, 1_774_019_582, 5_008, 2.0),
+                (2_241_281_061, 1_604_846_328, 6_107, 4.1),
+                (2_255_132_873, 1_518_432_493, 7_206, 9.2),
+                (2_261_900_703, 1_473_508_978, 8_305, 21.8),
+                (2_265_532_147, 1_448_401_400, 9_404, 68.4),
+            ],
+        ),
+    ];
+    for ((lat, lon), fingers, rests) in runs {
+        let own = project(LatLon::from_degrees(lat, lon));
+        // Both runs start on the floor's globe about 0 N 0 E.
+        let floor = Blend::new(
+            World {
+                x: 2_147_483_648,
+                y: 2_147_483_648,
+            },
+            3.909,
+            DW,
+            DH,
+        );
+        let ground = floor
+            .to_world(fingers.0, fingers.1)
+            .expect("the fingers are on the globe");
+        for &(x, y, z, seen) in rests {
+            let b = Blend::new(World { x, y }, f64::from(z) / 1000.0, DW, DH);
+            let (gx, gy) = b.to_screen(ground);
+            let held = (gx - fingers.0).hypot(gy - fingers.1);
+            assert!(
+                held <= 1.0,
+                "{lat},{lon} z{z}: the emulator drew the ground first under the fingers {held:.2} px from them"
+            );
+            let (dx, dy) = b.to_screen(own);
+            let dot = (dx - fingers.0).hypot(dy - fingers.1);
+            eprintln!("{lat},{lon} z{z}: ground {held:.2} px, fix {dot:.2} px, screenshot {seen}");
+            assert!(
+                (dot - seen).abs() <= 1.0 + 0.03 * seen,
+                "{lat},{lon} z{z}: the fix is {dot:.2} px from the fingers in the frame, the screenshot showed {seen}"
+            );
+        }
+    }
+}
+
+/// Lew on the APK of 254c3f3aa (order 1883, P0): while a finger turns the
+/// globe, the earth slides off the picture's centre and snaps back when
+/// it lifts. The desktop's rule of 1799 ("a turning globe's frame is
+/// never translated") on the phone's path: MapView.java's arithmetic
+/// (`loquax_android::gesture::Gesture`) through a one-finger drag at the
+/// zoom floor, where — as on the device — the finger keeps moving while
+/// each frame renders, so every frame lands with a drag share it did not
+/// absorb. That share is the next frame's turn; the frame shown must sit
+/// exactly where the rest frame sat, unscaled, after every landing and
+/// between landings.
+#[test]
+fn a_drag_on_the_turning_globe_never_moves_the_shown_frame() {
+    let home = home();
+    let at = project(LatLon::from_degrees(32.0, -6.0));
+    let mut ask = MapRequest {
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom: None,
+        zoom_milli: Some(2_000),
+        ..request(home.path(), false)
+    };
+    let (start, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+    // To the floor, the whole globe in view, as the device smoke starts.
+    ask.x = Some(start.x);
+    ask.y = Some(start.y);
+    ask.zoom_milli = Some(start.min_zoom_milli);
+    let (rest, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
+    assert!(rest.turns, "the floor's frame is the globe: {rest:?}");
+    let (w, h) = (f64::from(W), f64::from(H));
+    for (name, step) in [
+        ("horizontal", (6.0, 0.0)),
+        ("vertical", (0.0, -6.0)),
+        ("diagonal", (5.0, 5.0)),
+        ("to the pole", (0.0, 9.0)),
+    ] {
+        let mut java = loquax_android::gesture::Gesture::new(W, H);
+        let render =
+            |java: &mut loquax_android::gesture::Gesture, ask: &MapRequest, moving: bool| {
+                let (shown, _) = frame(&loquax_android::map::render(ask, Some(Vec::new()), now()));
+                java.place(&shown, moving, false, false);
+                shown
+            };
+        let first = MapRequest {
+            dir: ask.dir.clone(),
+            density_milli: ask.density_milli,
+            x: Some(rest.x),
+            y: Some(rest.y),
+            zoom_milli: Some(rest.zoom_milli),
+            moving: false,
+            ..java.ask()
+        };
+        render(&mut java, &first, false);
+        let mut finger = (w * 0.4, h * 0.5);
+        let mut pending: Option<MapRequest> = None;
+        let mut landed = 0usize;
+        let mut turned = false;
+        for e in 0..30 {
+            // Android's distance is the one the content moves against.
+            finger = (finger.0 + step.0, finger.1 + step.1);
+            java.on_scroll(-step.0, -step.1, finger.0, finger.1);
+            if let Some(asked) = pending.take() {
+                // The frame asked two moves ago lands now: the finger
+                // moved on while it rendered.
+                let shown = render(&mut java, &asked, true);
+                assert!(shown.turns, "{name} event {e}: the drag left the globe");
+                turned |= (shown.x, shown.y) != (rest.x, rest.y);
+                landed += 1;
+            }
+            let corner = java.drawn(0.0, 0.0);
+            let far = java.drawn(w, h);
+            let moved = corner.0.hypot(corner.1).max((far.0 - w).hypot(far.1 - h));
+            assert!(
+                moved <= 0.01,
+                "{name} event {e}: the turning globe's frame is drawn {moved:.2} px off \
+                 its place (corner at ({:.2}, {:.2}), far corner at ({:.2}, {:.2}))",
+                corner.0,
+                corner.1,
+                far.0,
+                far.1
+            );
+            if e % 2 == 1 {
+                pending = Some(MapRequest {
+                    dir: ask.dir.clone(),
+                    density_milli: ask.density_milli,
+                    ..java.ask()
+                });
+            }
+        }
+        assert!(
+            landed >= 10 && turned,
+            "{name}: {landed} frames landed, turned {turned}"
+        );
+    }
+}
+
+/// LV-1077 through the map library (audit of 2203, condition 1): the
+/// small phone of the lev-apk smoke 20261128T155926 sat on the globe at
+/// z3.729 while a region loaded, so a re-ask was owed when the locate
+/// frame (the crosshair, `at_*` at z16) landed. `MapView.place` carried
+/// that frame as a gesture's continuation, a = 2^(3.729 - 16), the next
+/// request asked `zoom_by_milli=-12271` and the library drew the globe
+/// again. A jump's frame is the view asked: it lands as drawn whatever is
+/// owed, the next request asks no zoom and the view stays at z16 at
+/// Berlin. Driven through the device's gesture mirror, as Java asks.
+#[test]
+fn a_locate_answered_while_a_re_ask_is_owed_stays_at_the_street() {
+    use loquax_android::gesture::{jumps, Gesture};
+    let home = tempfile::tempdir().expect("home");
+    let maps = home.path().join("maps");
+    std::fs::create_dir_all(&maps).expect("maps");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../leviculum-map/fixtures");
+    for name in ["wide.lmr", "mitte.lmr"] {
+        std::fs::copy(fixtures.join("berlin").join(name), maps.join(name)).expect("a region");
+    }
+    std::fs::write(
+        home.path().join(loquax::config::CONFIG_FILE),
+        "map_autoload = off\n",
+    )
+    .expect("config");
+    loquax_android::map::hold_rung(home.path(), Some(0));
+    let dir = home.path().display().to_string();
+    let berlin = LatLon::from_degrees(52.52, 13.405);
+    let at = project(berlin);
+    let mut java = Gesture::new(W, H);
+    let render =
+        |ask: &MapRequest| frame(&loquax_android::map::render(ask, Some(Vec::new()), now())).0;
+    // The globe frame the smoke sat on.
+    let globe = MapRequest {
+        dir: dir.clone(),
+        density_milli: 1000,
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom_milli: Some(3_729),
+        moving: false,
+        ..java.ask()
+    };
+    let shown = render(&globe);
+    assert_eq!(shown.zoom_milli, 3_729, "the globe frame at z3.729");
+    java.place(&shown, false, jumps(&globe), false);
+    // The locate, answered while a load's re-ask is owed.
+    let locate = MapRequest {
+        dir: dir.clone(),
+        density_milli: 1000,
+        at_lat_e6: Some(52_520_000),
+        at_lon_e6: Some(13_405_000),
+        at_zoom_milli: Some(16_000),
+        moving: false,
+        ..java.ask()
+    };
+    assert!(jumps(&locate), "a locate is a jump");
+    let shown = render(&locate);
+    assert_eq!(shown.zoom_milli, 16_000, "the locate answered at z16");
+    java.place(&shown, false, jumps(&locate), true);
+    // The owed re-ask, as drawFrames builds it.
+    let next = MapRequest {
+        dir: dir.clone(),
+        density_milli: 1000,
+        moving: false,
+        ..java.ask()
+    };
+    assert_eq!(
+        next.zoom_by_milli, 0,
+        "the request after the locate asks a zoom of {} thousandths",
+        next.zoom_by_milli
+    );
+    let after = render(&next);
+    let centre = leviculum_map::mercator::unproject(World {
+        x: after.x,
+        y: after.y,
+    });
+    assert_eq!(
+        after.zoom_milli, 16_000,
+        "the frame after the locate stays at z16"
+    );
+    let (lat, lon) = (centre.lat_e7 / 10, centre.lon_e7 / 10);
+    assert!(
+        (lat - 52_520_000).abs() <= 1_000 && (lon - 13_405_000).abs() <= 1_000,
+        "the frame after the locate stays at Berlin, not {lat} {lon} (e6)"
+    );
 }

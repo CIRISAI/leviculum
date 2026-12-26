@@ -31,7 +31,7 @@ What enforces it today:
   takes `enable_transport(false)` before the shared instance, the TCP leaf
   and the own-node mode are chosen.
 - The Mailbox is a propagation client and nothing more:
-  `enable_propagation_client` (`loquax/src/engine.rs:1893`). Loquax does not
+  `enable_propagation_client` (`loquax/src/engine.rs:1964`). Loquax does not
   link the propagation node's crate, `leviculum-lxmf-node`, except as a
   dev-dependency for its tests (`loquax/Cargo.toml`, under
   `[dev-dependencies]`); the propagation node on a home host is `lnpnd`,
@@ -80,7 +80,7 @@ What enforces it today:
   (`NotAdmitted`) before it is read when the link's identity is not an
   admitted device: the gate in `route` (`loquax/src/home/server.rs:151`),
   through `refuse_unless_admitted` (`loquax/src/home/server.rs:222`), which
-  asks `is_admitted` (`loquax/src/store.rs:2946`). A link that was not
+  asks `is_admitted` (`loquax/src/store.rs:3148`). A link that was not
   identified gets status 1 before that. Each handler keeps its own check
   as a second line.
 - Every refusal says so in the log with the device's hash: the free-text
@@ -110,7 +110,9 @@ What enforces it today:
 with its devices' port, a client that never paired asking `/about`,
 `/pages`, `/send` and a pull over a real link, the refusals in the
 mailbox's log with its hash, the store unchanged, and the paired device's
-answers in the same cell. Owed by order 1677.
+answers in the same cell. Written by order 1680: the cell is periculum's
+`regression/loquax_mailbox_unpaired_device_gets_nothing.toml` (periculum
+f0d1755, 2026-11-11).
 
 ## M4. Rendezvous is the mesh's job
 
@@ -139,7 +141,7 @@ mail):
   receipts and positions. Pictures and files wait for a fast medium, and
   the client says so ("3 Bilder warten aufs Auto"). The core knows the
   path's next-hop bitrate, `next_hop_interface_bitrate`
-  (`leviculum-core/src/node/mod.rs:4762`).
+  (`leviculum-core/src/node/mod.rs#NodeCore::next_hop_interface_bitrate`).
 - **The Mailbox's announces over LoRa follow the slow cadence**: 5 minutes
   while moving, an hour while still ([announce cadence](announce-cadence.md)).
 
@@ -151,7 +153,7 @@ cannot read yet.
 
 **O5, the LoRa cadence for the Mailbox's announces, not built.** The
 Mailbox announces at start and every 360 minutes on every interface,
-`ANNOUNCE_EVERY` (`loquax/src/home/daemon.rs:74`), whatever moves.
+`loquax/src/home/daemon.rs#ANNOUNCE_EVERY`, whatever moves.
 
 ## M6. Every Loquax is a home; an external Mailbox is a second one
 

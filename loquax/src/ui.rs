@@ -157,6 +157,7 @@ pub mod listing;
 pub mod liveness;
 pub mod mailbox_page;
 pub mod map;
+pub mod maploading;
 pub mod owed;
 pub mod pager;
 pub mod photos;
@@ -1060,6 +1061,11 @@ impl Conversation {
     /// The newest reports' fixes, newest first, the few the liveness is
     /// judged from: by the summary's indices (1463), or a walk when it
     /// is behind.
+    ///
+    /// A conversation holds no group of its own, so a copy's writer is not
+    /// vouched for here (1696) and its fix is read under the source. Only
+    /// the fix times and the share mark are read of these, never `peer`:
+    /// that is [`UiModel::message_fix`]'s business, which knows the groups.
     pub fn report_fixes(&self) -> Vec<Fix> {
         match self.summary.reports(&self.messages) {
             Some(newest) => newest
@@ -1078,6 +1084,7 @@ impl Conversation {
 
     /// The newest report with a position: the row that says whether the
     /// position is alive (1209). A report without one says so and no more.
+    /// Only its presence is read: see [`Conversation::report_fixes`].
     pub fn newest_fix_report(&self) -> Option<usize> {
         self.messages
             .iter()
@@ -1393,17 +1400,32 @@ pub struct UiModel<B> {
     pub map_from: Pane,
     /// The left button held down on the map, a click or a drag.
     pub map_press: Option<map::MapPress>,
+    /// The place a "go to the place" command centred the map on, while
+    /// no input moved the map since (1819): its region landing fits the
+    /// view to it, the command's second half. Any key, drag or wheel on
+    /// the map ends it; a load that lands after that moves nothing.
+    pub map_place: Option<leviculum_map::mercator::World>,
     /// Whether going to a place loads its region by itself (`map_autoload`,
     /// on in the shell's config by default; off here until the shell says).
     pub map_autoload: bool,
     /// The config's `map_theme`, which each frontend resolves against the
     /// theme it draws in (`picture::map_theme`); `None` for unset.
     pub map_theme: Option<ThemeFlag>,
+    /// The config's `map_relief` (1863): the ground relief under the
+    /// light map; on unless the config says off.
+    pub map_relief: bool,
+    /// The config's `map_ground` (1743): the ground map's style under the
+    /// light map; pastel unless the config says otherwise.
+    pub map_ground: crate::config::GroundFlag,
     /// The word the map's title carries while a region loads.
     pub map_loading: Option<String>,
     /// A load runs or waits for what is on screen (1527): the title says
     /// [`MAP_LOADING_HERE`], the window's chip too.
     pub map_here: bool,
+    /// What of the map's view is still to come (1812): each area's state
+    /// from the loader's report, drawn over the map in place and said in
+    /// one line ([`maploading::Loads::line`]), the title's here.
+    pub map_loads: maploading::Loads,
     /// The glyph test pattern is over the map (`g`, 1093).
     pub map_glyph_test: bool,
     /// The tick until which the map's title names the way it is drawn,
@@ -1667,11 +1689,15 @@ impl<B: InputBuffer + Default> UiModel<B> {
             map_setup: map::MapSetup::default(),
             map_picture: None,
             map_press: None,
+            map_place: None,
             map_from: Pane::Messages,
             map_autoload: false,
             map_theme: None,
+            map_relief: true,
+            map_ground: crate::config::GroundFlag::Pastel,
             map_loading: None,
             map_here: false,
+            map_loads: maploading::Loads::default(),
             map_glyph_test: false,
             map_named_until: None,
             map_wants: Vec::new(),
@@ -2973,6 +2999,7 @@ impl<B> UiModel<B> {
             tracks: Some(&self.voice_tracks),
             lang: self.lang,
             names: Some(&self.names),
+            groups: Some(&self.groups),
             transfers: Some(&self.transfers),
             writers: self.writers(),
         }
@@ -2999,6 +3026,13 @@ impl<B> UiModel<B> {
         }
         hash.word(conversation.notes.len() as u64);
         hash.word(conversation.earlier as u64);
+        // A copy's position and writer line are read under the writer the
+        // conversation's group vouches for (1696): a membership that comes
+        // or goes moves them.
+        if let Some(group) = self.group(&conversation.peer) {
+            hash.word(group.epoch);
+            hash.word(group.members.len() as u64);
+        }
         if let Some(rule) = conversation.new_rule {
             hash.word(rule.at as u64);
             hash.word(rule.count as u64);
@@ -3167,8 +3201,21 @@ pub enum UiEvent {
         key: u64,
         transfer: transfer::Transfer,
     },
+    /// How far a client's catch-up pull came (1697): the engine took in
+    /// `done` of the pull's `total` entries. The mailbox's state line says
+    /// it while older messages load, and [`UiEvent::FetchDone`] clears it.
+    PullProgress { done: u64, total: u64 },
     /// The fetch finished: how many messages were new, or why it failed.
     FetchDone(Result<usize, String>),
+    /// A client's pull from its home ended (#232): what it found of the
+    /// home (`None` for a drain, which judged nothing), then the fetch's
+    /// result. Every frontend that ends a pull sends this one event, so
+    /// the order of the two (the reach before the fetch's end, which
+    /// clears a catch-up) lives here and not in each shell.
+    PullEnded {
+        reach: Option<crate::home::board::Reach>,
+        result: Result<usize, String>,
+    },
     /// The propagation node `node` answered [`UiEffect::AskPn`] (1409):
     /// the statuses, or `None` when the link failed, the request went
     /// unanswered or the node refused, which leaves every id open.
@@ -3190,6 +3237,13 @@ pub enum UiEvent {
     },
     /// The store's answer to [`StoreRead::Search`].
     StoredHits { query: String, hits: Vec<StoredHit> },
+    /// The store's answer to [`StoreRead::Settled`] (1744): the message of
+    /// `peer`'s conversation whose verdict came while the screen did not
+    /// hold it, as the store keeps it now; `None` where it keeps none.
+    Settled {
+        peer: [u8; 16],
+        message: Option<Message>,
+    },
     /// How the shell draws the map: the cell's pixels and the zooms its
     /// regions reach.
     MapSetup(map::MapSetup),
@@ -3493,6 +3547,8 @@ pub enum MapLoad {
     /// Whether a load runs or waits for what is on screen (1527, the
     /// loader's `loading_here`): "Loading the map of this area".
     Here(bool),
+    /// What of the view is still to come, area by area (1812).
+    Loads(maploading::Loads),
 }
 
 /// What the shell is asked to do.
@@ -3934,9 +3990,9 @@ fn fold<B: InputBuffer + Default>(model: &mut UiModel<B>, event: UiEvent) -> Vec
         UiEvent::Rooms(event) => rooms::fold(model, event),
         UiEvent::Explore(event) => explore::fold(model, event),
         UiEvent::MapSetup(setup) => {
-            if let Some(state) = model.map.as_mut() {
-                state.zoom = state.zoom.clamp(setup.zooms.0, setup.zooms.1);
-            }
+            // The regions changed under the map: the view stays where the
+            // reader left it (1819), deeper than the regions reach drawn
+            // overzoomed; the next key steps from there.
             // The drawing changed under the reader: the title names it a
             // moment. The first setup changes nothing the reader chose.
             let old = &model.map_setup;
@@ -4120,7 +4176,26 @@ fn fold<B: InputBuffer + Default>(model: &mut UiModel<B>, event: UiEvent) -> Vec
         UiEvent::Profile { open } => model.show_profile(open),
         UiEvent::Info(at) => model.show_info(at),
         UiEvent::ProfileFacts(facts) => {
+            // A catch-up under way outlives a facts refresh (1697): the
+            // shell rebuilds the facts from the link's state and would
+            // say "connected" over the count; the count goes with the
+            // pull's end ([`UiEvent::FetchDone`]) or with a mailbox that
+            // stopped answering.
+            let counting = match &model.profile.mailbox {
+                profile::Mailbox::Away {
+                    word: Some(word @ crate::home::board::Word::CatchingUp { .. }),
+                    ..
+                } => Some(*word),
+                _ => None,
+            };
             model.profile = *facts;
+            if let (Some(counting), profile::Mailbox::Away { word, .. }) =
+                (counting, &mut model.profile.mailbox)
+            {
+                if !matches!(word, Some(crate::home::board::Word::Unreachable)) {
+                    *word = Some(counting);
+                }
+            }
             Vec::new()
         }
         UiEvent::MailboxTold(told) => {
@@ -4213,6 +4288,7 @@ fn fold<B: InputBuffer + Default>(model: &mut UiModel<B>, event: UiEvent) -> Vec
             model.on_stored_hits(&query, hits);
             Vec::new()
         }
+        UiEvent::Settled { peer, message } => take_settled(model, peer, message),
         UiEvent::SendUnproven(detail) => on_send_unproven(model, detail),
         UiEvent::SendProgress(permille) => {
             if let Some(&(c, m)) = model.sending.front() {
@@ -4238,6 +4314,22 @@ fn fold<B: InputBuffer + Default>(model: &mut UiModel<B>, event: UiEvent) -> Vec
                 }
             }
             Vec::new()
+        }
+        UiEvent::PullProgress { done, total } => {
+            // The quiet line in the mailbox's own state (1697): never a
+            // second place, and gone with the pull's end.
+            if let profile::Mailbox::Away { word, .. } = &mut model.profile.mailbox {
+                *word = Some(crate::home::board::Word::CatchingUp { done, of: total });
+            }
+            Vec::new()
+        }
+        UiEvent::PullEnded { reach, result } => {
+            // The reach first: the fetch's end clears a catch-up word, and
+            // only the pull's judgement of the home says it is unreachable.
+            if let Some(reach) = reach {
+                fold_reach(model, reach);
+            }
+            update(model, UiEvent::FetchDone(result))
         }
         UiEvent::FetchDone(result) => {
             let synced = result.is_ok();
@@ -4316,11 +4408,40 @@ pub fn position_fields(location: leviculum_lxmf::telemetry::Location) -> Vec<Fie
     )]
 }
 
+/// What a client's pull found of its home (#232,
+/// [`crate::home::board::Reach::after`]), folded before the pull's fetch
+/// ends ([`UiEvent::PullEnded`]): an unreachable home is the mailbox's word
+/// [`crate::home::board::Word::Unreachable`], which the header says, and a
+/// home that answered, with messages or with a refusal, takes that word
+/// back. Any other word, such as a running catch-up, is the fetch's end's.
+fn fold_reach<B>(model: &mut UiModel<B>, reach: crate::home::board::Reach) {
+    use crate::home::board::{Reach, Word};
+    if let profile::Mailbox::Away { word, .. } = &mut model.profile.mailbox {
+        match reach {
+            Reach::Unreachable => *word = Some(Word::Unreachable),
+            Reach::Connected | Reach::Refused(_) if *word == Some(Word::Unreachable) => {
+                *word = None
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The fetch ended. One the reader asked for says how it went either way;
 /// one the schedule started says only what the reader must know: new
 /// messages, and the first failure in a row, not every retry's.
 fn on_fetch_done<B>(model: &mut UiModel<B>, result: Result<usize, String>) -> Vec<UiEffect> {
     model.fetching = false;
+    // The catch-up line goes with the pull (1697), whatever its end. Only
+    // the pull's own judgement of the home ([`UiEvent::PullEnded`], which
+    // folds it before this) says it is unreachable (#232): a
+    // pull whose home answered or refused and that then failed, for
+    // instance one whose history could not be kept here, did reach it.
+    if let profile::Mailbox::Away { word, .. } = &mut model.profile.mailbox {
+        if matches!(word, Some(crate::home::board::Word::CatchingUp { .. })) {
+            *word = None;
+        }
+    }
     // A pull ended: the next began after every petname and peer state the
     // home took so far, and brings nothing older than them (1635, 1640).
     model.owed_petnames.fetch_done();
@@ -4785,11 +4906,13 @@ fn open_map_at<B: InputBuffer>(model: &mut UiModel<B>, fix: &Fix) {
         selected: Some(fix.peer),
     });
     model.map_press = None;
+    model.map_place = Some(at);
     model.remember_map_from();
     model.focus = Pane::Map;
     model.selection = None;
     // Going to a place loads its region (1089): the map is shown at once
-    // over what is there, and fitted again when the region lands.
+    // over what is there, and fitted again when the region lands, unless
+    // the reader moved the map meanwhile (`map_place`).
     if model.map_autoload {
         model
             .map_wants
@@ -4799,7 +4922,8 @@ fn open_map_at<B: InputBuffer>(model: &mut UiModel<B>, fix: &Fix) {
 
 /// A region load moved on: the title's word, a toast for a failure, and a
 /// place's map fitted again to the region that landed under it, unless the
-/// reader moved it meanwhile.
+/// reader moved it meanwhile: only the command's own fit, never another
+/// load's, and none after any input on the map (1819).
 fn map_load<B: InputBuffer>(model: &mut UiModel<B>, load: MapLoad) {
     match load {
         MapLoad::Started(_) => model.map_loading = Some(MAP_LOADING.to_string()),
@@ -4807,10 +4931,12 @@ fn map_load<B: InputBuffer>(model: &mut UiModel<B>, load: MapLoad) {
             model.map_loading = None;
             let area = model.map_area();
             let setup = model.map_setup.clone();
+            let pending = model.map_place;
             if let Some(state) = model.map.as_mut() {
-                if want.reason != map::LoadReason::Place || state.centre != want.centre {
+                if want.reason != map::LoadReason::Place || pending != Some(want.centre) {
                     return;
                 }
+                model.map_place = None;
                 let (centre, zoom) = map::fit_at(want.centre, area, &setup);
                 state.centre = centre;
                 state.zoom = zoom;
@@ -4823,6 +4949,7 @@ fn map_load<B: InputBuffer>(model: &mut UiModel<B>, load: MapLoad) {
             }
         }
         MapLoad::Here(here) => model.map_here = here,
+        MapLoad::Loads(loads) => model.map_loads = loads,
     }
 }
 
@@ -4840,6 +4967,7 @@ fn viewport_unit(view: &leviculum_map::viewport::Viewport) -> f64 {
 fn open_map<B: InputBuffer>(model: &mut UiModel<B>) {
     let pins = model.map_pins();
     let (centre, zoom) = map::fit(&pins, model.map_area(), &model.map_setup);
+    model.map_place = None;
     model.map = Some(map::MapState {
         centre,
         zoom,
@@ -4881,6 +5009,19 @@ fn pan_map(state: &mut map::MapState, area: Rect, setup: &map::MapSetup, dx: i8,
     map::settle(state, area, setup);
 }
 
+/// One zoom step in from `zoom`, no deeper than the regions' deepest of
+/// `setup`; a view the regions narrowed under (1819) stays where it is
+/// rather than stepping out.
+fn step_in(zoom: u8, setup: &map::MapSetup) -> u8 {
+    zoom.saturating_add(1).min(setup.zooms.1.max(zoom))
+}
+
+/// One zoom step out from `zoom`, no shallower than `setup`'s
+/// shallowest; a view below it stays where it is.
+fn step_out(zoom: u8, setup: &map::MapSetup) -> u8 {
+    zoom.saturating_sub(1).max(setup.zooms.0.min(zoom))
+}
+
 /// A key on the open map.
 fn map_key<B: InputBuffer>(model: &mut UiModel<B>, cmd: keys::MapCmd) -> Vec<UiEffect> {
     use keys::MapCmd;
@@ -4902,13 +5043,16 @@ fn map_key<B: InputBuffer>(model: &mut UiModel<B>, cmd: keys::MapCmd) -> Vec<UiE
         ))
     });
     let own = model.address;
+    // Every key on the map is the reader's: a place's load that lands
+    // after it moves nothing (1819).
+    model.map_place = None;
     let Some(state) = model.map.as_mut() else {
         return Vec::new();
     };
     match cmd {
-        MapCmd::ZoomIn => state.zoom = state.zoom.saturating_add(1).min(setup.zooms.1),
+        MapCmd::ZoomIn => state.zoom = step_in(state.zoom, &setup),
         MapCmd::ZoomOut => {
-            state.zoom = state.zoom.saturating_sub(1).max(setup.zooms.0);
+            state.zoom = step_out(state.zoom, &setup);
             map::settle(state, area, &setup);
         }
         MapCmd::Pan(dx, dy) => pan_map(state, area, &setup, dx, dy),
@@ -4963,6 +5107,8 @@ fn map_key<B: InputBuffer>(model: &mut UiModel<B>, cmd: keys::MapCmd) -> Vec<UiE
         }
         MapCmd::Drawing(forward) => {
             let n = setup.drawings.len();
+            // The reader stepped: the footer's offer is answered (1880).
+            model.map_setup.finer_hint = false;
             if n > 0 {
                 let next = match forward {
                     true => (setup.drawing + 1) % n,
@@ -5392,8 +5538,9 @@ fn map_drag<B: InputBuffer>(model: &mut UiModel<B>, col: u16, row: u16) {
     let (Some(press), Some(state)) = (model.map_press.as_mut(), model.map.as_mut()) else {
         return;
     };
+    model.map_place = None;
     press.reach(col, row);
-    state.centre = press.centre_at(col, row, state, &setup);
+    state.centre = press.centre_at(col, row, state, &setup, area);
     map::settle(state, area, &setup);
 }
 
@@ -5535,10 +5682,11 @@ fn wheel<B: InputBuffer>(model: &mut UiModel<B>, col: u16, row: u16, down: bool)
         // it rolls back.
         Some(Pane::Map) => {
             let (setup, area) = (model.map_setup.clone(), model.map_area());
+            model.map_place = None;
             if let Some(state) = model.map.as_mut() {
                 let zoom = match down {
-                    true => state.zoom.saturating_sub(1).max(setup.zooms.0),
-                    false => state.zoom.saturating_add(1).min(setup.zooms.1),
+                    true => step_out(state.zoom, &setup),
+                    false => step_in(state.zoom, &setup),
                 };
                 map::zoom_at(state, area, &setup, col, row, zoom);
             }
@@ -5557,6 +5705,7 @@ fn tilt<B: InputBuffer>(model: &mut UiModel<B>, col: u16, row: u16, right: bool)
     }
     if hit::pane_at(model, col, row) == Some(Pane::Map) {
         let (setup, area) = (model.map_setup.clone(), model.map_area());
+        model.map_place = None;
         if let Some(state) = model.map.as_mut() {
             pan_map(state, area, &setup, if right { 1 } else { -1 }, 0);
         }
@@ -6466,7 +6615,10 @@ fn on_engine<B: InputBuffer>(model: &mut UiModel<B>, event: OutboxEvent) -> Vec<
                 ))]);
             }
             // A receipt alone is a state, not a message (1230): it changes
-            // the messages it names and nothing else.
+            // the messages it names and nothing else. It is a protocol
+            // receipt of OUR messages, not a claim about a position or a
+            // group, so it is not under order 1834's position/group gate
+            // (the handshake comment below says why).
             if lev
                 .as_ref()
                 .is_some_and(|lev| receipts::alone(&body, &fields, lev))
@@ -6491,12 +6643,6 @@ fn on_engine<B: InputBuffer>(model: &mut UiModel<B>, event: OutboxEvent) -> Vec<
             {
                 return Vec::new();
             }
-            // The copy's writer is judged by the group state before this
-            // message: no message vouches for its own claim (the audit of
-            // 1787). A copy that comes before its membership is judged
-            // again when the membership comes ([`groups`]).
-            let writer = copy_writer(&model.groups, source, &fields);
-            model.learn_group(source, false, &fields);
             let state = groups::is_state(&String::from_utf8_lossy(&body), &fields);
             // When this device took it, for its ledger and the Info sheet's
             // "Received"; the bubble shows when its writer wrote it (1445).
@@ -6546,7 +6692,35 @@ fn on_engine<B: InputBuffer>(model: &mut UiModel<B>, event: OutboxEvent) -> Vec<
                 .filter(|m| m.is_reaction())
                 .and_then(Message::reaction);
             model.changed.insert((peer, activity));
-            let mut effects = take_telemetry(model, index, placed, message_id, writer);
+            // THE gate (order 1834, Lew's decision of 2026-11-14): nothing
+            // a message says is believed before its signature is verified.
+            // A verified message's claims apply here; an unverified one is
+            // kept as placed with its verdict pending, and
+            // [`apply_verdict`] applies them through this same path when
+            // the verdict says valid — never when it says INVALID.
+            // Nothing behind this gate needs to know about verification.
+            // THE gate's position/group half: a verified message's
+            // readings and group claims apply here; an unverified one is
+            // held, and [`apply_verdict`] applies them on a valid
+            // verdict. The read-receipt handshake below is NOT gated —
+            // see the call to `take_lev`.
+            let received = model.now.map(|now| now.unix_secs);
+            let mut effects = match verified {
+                true => apply_message_claims(model, index, placed, message_id, received),
+                false => Vec::new(),
+            };
+            // The read-receipt handshake (1230, 1233) is the peer's own
+            // protocol capability and the receipts it sends of OUR
+            // messages, not a claim about anyone's position or group. It
+            // is learned for every received message, verified or not, as
+            // LXMF has always done: gating it would stop this device
+            // sending read receipts to a peer whose message has not yet
+            // verified — the normal case until a path to the sender
+            // resolves — which regresses on-the-air interop with
+            // Python-RNS peers (Priority 1). It is outside the reviewer's
+            // enumerated derived state (order 1834: pin, track, liveness,
+            // stored row, group membership/epoch/name/admin/inviter,
+            // position-shared).
             effects.extend(model.take_lev(source, lev.as_ref()));
             // A group's state (1307) is kept and stored, and asks for no
             // attention: no unread, no toast, no cursor. A group the
@@ -6632,44 +6806,131 @@ fn on_engine<B: InputBuffer>(model: &mut UiModel<B>, event: OutboxEvent) -> Vec<
             message_id,
             source,
             valid,
-        } => apply_verdict(model, message_id, source, valid),
+        } => return apply_verdict(model, message_id, source, valid),
         _ => {}
     }
     Vec::new()
 }
 
+/// What a received message's position and group claims change, applied
+/// once its signature is VERIFIED: the one path that derived state takes
+/// (order 1834, Lew's decision of 2026-11-14). A verified message takes
+/// it at arrival; a held one takes it from [`apply_verdict`] when the
+/// verdict says valid, with the message already placed. The read-receipt
+/// handshake is deliberately not here — it is learned for every message
+/// at arrival (the `Received` arm's `take_lev`), as LXMF has always done. On both paths the copy's writer is judged by
+/// the group state from before this message's own word — the membership
+/// it carried applies after the judging, and the early-copy refiling
+/// skips the carrying message ([`groups`]) — so no message vouches for
+/// its own copy. `received` is when this device took the message: the
+/// arrival clock, or the held message's own time at the verdict (the
+/// audits of 1816: an older reading does not replace a newer pin either
+/// way, [`Fix::newer_than`]).
+fn apply_message_claims<B>(
+    model: &mut UiModel<B>,
+    index: usize,
+    placed: usize,
+    message_id: [u8; 32],
+    received: Option<i64>,
+) -> Vec<UiEffect> {
+    let Some(conversation) = model.conversations.get(index) else {
+        return Vec::new();
+    };
+    let source = conversation.peer;
+    let Some(message) = conversation.messages.get(placed) else {
+        return Vec::new();
+    };
+    let key = message.activity;
+    let fields = message.fields.clone();
+    // The copy's writer, judged before this message's own membership is
+    // learned (the audit of 1787): no message vouches for its own claim.
+    let writer = copy_writer(&model.groups, source, &fields, true, groups::CopyUse::Book);
+    model.learn_group(source, false, &fields, Some(key));
+    // The readings; the read-receipt handshake is not here (it is learned
+    // for every message at arrival, verified or not — see the `Received`
+    // arm), so a valid verdict does not repeat it.
+    take_telemetry(model, index, placed, message_id, writer, received)
+}
+
 /// A held message's signature, checked once its sender's key arrived: the
 /// block changes in place and the ledger says when. Only the messages the
 /// screen holds are here; the shell writes the verdict to the store for the
-/// rest.
-fn apply_verdict<B>(model: &mut UiModel<B>, message_id: [u8; 32], source: [u8; 16], valid: bool) {
+/// rest. Unverified is not the end (order 1834): nothing of a held
+/// message was applied at arrival, so a valid verdict applies its claims
+/// now, through the same path a verified arrival takes
+/// ([`apply_message_claims`], with the message's own time), and an
+/// INVALID verdict applies nothing — there is nothing to take back.
+/// A verdict on a message the screen does not hold asks the store for it
+/// when it is a group's ([`settled_elsewhere`], 1744), so its claims are
+/// not lost.
+fn apply_verdict<B>(
+    model: &mut UiModel<B>,
+    message_id: [u8; 32],
+    source: [u8; 16],
+    valid: bool,
+) -> Vec<UiEffect> {
     let now = model.now;
-    let Some(conversation) = model.conversations.iter_mut().find(|c| c.peer == source) else {
-        return;
+    let mut effects = Vec::new();
+    let Some(index) = model.conversations.iter().position(|c| c.peer == source) else {
+        return settled_elsewhere(model, message_id, source, valid);
     };
-    let peer = conversation.peer;
-    let changed = &mut model.changed;
-    conversation.messages.for_each_mut(|message| {
-        if message.outbound
-            || message.id != Some(message_id)
-            || message.signature != Signature::Unverified
-        {
-            return;
-        }
-        let (signature, line) = match valid {
-            true => (
-                Signature::Verified,
-                "signature verified, once the sender's key arrived",
-            ),
-            false => (
-                Signature::Invalid,
-                "signature INVALID against the sender's key",
-            ),
+    let conversation = &model.conversations[index];
+    // Which held messages this verdict flips: judged before any change.
+    let flipped: Vec<usize> = conversation
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            !m.outbound && m.id == Some(message_id) && m.signature == Signature::Unverified
+        })
+        .map(|(m, _)| m)
+        .collect();
+    // Whether the screen holds the message at all (1744): a verdict on one
+    // it does not hold is asked of the store ([`settled_elsewhere`]).
+    let held = conversation
+        .messages
+        .iter()
+        .any(|m| !m.outbound && m.id == Some(message_id));
+    let (signature, line) = match valid {
+        true => (
+            Signature::Verified,
+            "signature verified, once the sender's key arrived",
+        ),
+        false => (
+            Signature::Invalid,
+            "signature INVALID against the sender's key",
+        ),
+    };
+    for &at in &flipped {
+        let key = {
+            let conversation = &mut model.conversations[index];
+            let Some(mut message) = conversation.messages.get_mut(at) else {
+                continue;
+            };
+            message.signature = signature;
+            message.note(now, line);
+            message.activity
         };
-        message.signature = signature;
-        message.note(now, line);
-        changed.insert((peer, message.activity));
-    });
+        model.changed.insert((source, key));
+        // The held claims, applied through the same path a verified
+        // arrival takes, with the message's own time (the audits of
+        // 1816). A reading the writer rule still refuses is said in its
+        // one `POSITION_REFUSED` event here, when the claims are judged
+        // — a held message's claims were not judged at arrival (Lew
+        // 2026-11-13, decision 2: one event per refused reading, said
+        // where the judging happens). INVALID: nothing was applied at
+        // arrival — the gate in the `Received` arm held everything — so
+        // nothing happens.
+        if valid {
+            let received = model.conversations[index].messages[at]
+                .at
+                .map(|a| a.unix_secs);
+            effects.extend(apply_message_claims(model, index, at, message_id, received));
+            // A group this message's membership ended, now believed: as
+            // a verified state arrival would ([`groups`]).
+            model.forget_deleted_groups();
+        }
+    }
     if !valid {
         let from = model.names.label(&source, model.lang);
         model.toast(
@@ -6677,18 +6938,96 @@ fn apply_verdict<B>(model: &mut UiModel<B>, message_id: [u8; 32], source: [u8; 1
             format!("invalid signature on a message from {from}"),
         );
     }
+    // A verified group's message the screen does not hold (1744): the
+    // store is asked for it, and [`take_settled`] applies its claims as
+    // the loop above would have.
+    if !held {
+        effects.extend(settled_elsewhere(model, message_id, source, valid));
+    }
+    effects
 }
 
-/// The telemetry in the newest message of conversation `index`, just
-/// received: each position into the peer's latest where it is newer, and
-/// into the store; each blob that did not decode named in `tui.log`, the
-/// bytes kept with the message.
+/// A verdict on a message the screen does not hold (the shell's store
+/// settled it, 1079): a group's, verified, is asked of the store (1744),
+/// and [`take_settled`] applies its claims as [`apply_verdict`] would
+/// have.
+fn settled_elsewhere<B>(
+    model: &UiModel<B>,
+    message_id: [u8; 32],
+    source: [u8; 16],
+    valid: bool,
+) -> Vec<UiEffect> {
+    match valid && model.groups.contains_key(&source) {
+        true => Vec::from([UiEffect::Store(history::StoreRead::Settled {
+            peer: source,
+            id: message_id,
+        })]),
+        false => Vec::new(),
+    }
+}
+
+/// The store's answer to [`history::StoreRead::Settled`] (1744): a group's
+/// message that was verified while the screen did not hold it. Its claims
+/// are applied as [`apply_message_claims`] applies a placed one's: the
+/// copy's writer judged by the one rule before its own membership is
+/// learned, then the membership, then the readings with the message's own
+/// time. Nothing for a message the screen holds now (that one was applied
+/// when it was verified), one that is not verified, or one of a sender
+/// that is no group here.
+fn take_settled<B>(
+    model: &mut UiModel<B>,
+    peer: [u8; 16],
+    message: Option<Message>,
+) -> Vec<UiEffect> {
+    let Some(message) = message else {
+        return Vec::new();
+    };
+    let Some(id) = message.id else {
+        return Vec::new();
+    };
+    if message.outbound
+        || message.signature != Signature::Verified
+        || !model.groups.contains_key(&peer)
+    {
+        return Vec::new();
+    }
+    let held = model
+        .conversations
+        .iter()
+        .find(|c| c.peer == peer)
+        .is_some_and(|c| c.messages.iter().any(|m| !m.outbound && m.id == Some(id)));
+    if held {
+        return Vec::new();
+    }
+    let writer = copy_writer(
+        &model.groups,
+        peer,
+        &message.fields,
+        true,
+        groups::CopyUse::Book,
+    );
+    model.learn_group(peer, false, &message.fields, None);
+    let received = message.at.map(|at| at.unix_secs);
+    let effects = read_positions(model, peer, &message, id, writer, received);
+    model.forget_deleted_groups();
+    effects
+}
+
+/// The telemetry of message `placed` of conversation `index`, its claims
+/// being applied ([`apply_message_claims`]): each position into the
+/// peer's latest where it is newer, and into the store; each blob that
+/// did not decode named in `tui.log`, the bytes kept with the message. A
+/// reading the writer rule refused is nobody's: not filed at all, said
+/// in one `POSITION_REFUSED` event per reading and nowhere on screen
+/// (Lew 2026-11-13, rule 2). `received` is when this device took the
+/// message ([`apply_message_claims`]).
 fn take_telemetry<B>(
     model: &mut UiModel<B>,
     index: usize,
     placed: usize,
     message_id: [u8; 32],
-    writer: [u8; 16],
+    owner: leviculum_lxmf::lev::ReadingOwner,
+    received: Option<i64>,
 ) -> Vec<UiEffect> {
     let Some(conversation) = model.conversations.get(index) else {
         return Vec::new();
@@ -6700,13 +7039,35 @@ fn take_telemetry<B>(
         return Vec::new();
     }
     let source = conversation.peer;
+    let message = message.clone();
+    read_positions(model, source, &message, message_id, owner, received)
+}
+
+/// Each position `message` from `source` carries, judged by the writer
+/// rule ([`Writers`]) with the copy's writer `owner` the caller judged
+/// before the message's own group state was learned, into the peer's
+/// latest where it is newer, booked under the message's key: the read of
+/// [`take_telemetry`], and of [`take_settled`] for a message the screen
+/// does not hold (1744). A blob that did not decode is named all the
+/// same.
+fn read_positions<B>(
+    model: &mut UiModel<B>,
+    source: [u8; 16],
+    message: &Message,
+    message_id: [u8; 32],
+    owner: leviculum_lxmf::lev::ReadingOwner,
+    received: Option<i64>,
+) -> Vec<UiEffect> {
+    if !telemetry::has_telemetry(&message.fields) {
+        return Vec::new();
+    }
     let key = message.activity;
-    let received = model.now.map(|now| now.unix_secs);
-    // The writer rule ([`Writers`]), with the copy's writer the caller
-    // judged before the message's own group state was learned; a blob that
-    // did not decode is named all the same.
     let rows = model.writers().rows(&source);
-    let read = read_with(writer, rows, source, &message.fields, received);
+    let own = match owner.filed_under(&source) {
+        Some(under) => telemetry::Own::Under(under),
+        None => telemetry::Own::Refused,
+    };
+    let read = telemetry::read_judged(own, source, &message.fields, received, rows);
     let mut effects = Vec::new();
     for unreadable in &read.unreadable {
         effects.push(UiEffect::Log(telemetry::unreadable_line(
@@ -6722,6 +7083,17 @@ fn take_telemetry<B>(
             read.dropped_rows,
         )));
     }
+    if let leviculum_lxmf::lev::ReadingOwner::Refused(refusal) = &owner {
+        let t_ms = received.unwrap_or(0) * 1000;
+        for _ in 0..read.refused {
+            effects.push(UiEffect::Log(telemetry::refused_line(
+                &source,
+                &message_id,
+                refusal,
+                t_ms,
+            )));
+        }
+    }
     for mut fix in read.fixes {
         fix.message = Some(key);
         model.take_fix(fix);
@@ -6730,40 +7102,34 @@ fn take_telemetry<B>(
 }
 
 /// Whose position the readings of a message from `source` with `fields`
-/// are (1687, the audits of 1757): LXMF's one rule,
-/// [`leviculum_lxmf::lev::Lev::reading_writer`], with what the reader knows of its groups. A
-/// group copy's named writer counts only when `source` is a group the
-/// reader has joined, the copy's epoch is one the reader knows (at most
-/// the group's newest), that membership lists the writer and does not
-/// mark it as left, and the `lev` map is the source's own word. In every
-/// other case the readings are the source's own. A group is joined only
-/// by the reader's own Join or because the reader made it ([`groups`],
-/// the audit of 1787), so no message vouches for itself.
-pub fn copy_writer(groups: &groups::Groups, source: [u8; 16], fields: &[Field]) -> [u8; 16] {
-    leviculum_lxmf::lev::Lev::reading_writer(fields, &source, |copy| {
-        groups.get(&source).is_some_and(|group| {
-            group.standing == groups::Standing::Joined
-                && copy.epoch <= group.epoch
-                && group
-                    .members
-                    .iter()
-                    .any(|m| m.address == copy.sender && !m.left)
-        })
-    })
-}
-
-/// The readings of a message from `source` under the writer rule, with
-/// the copy's writer already judged ([`copy_writer`]), the stream rows as
-/// `rows` says. The one definition every place that files or shows a
-/// received position goes through: [`Writers`], [`take_telemetry`].
-fn read_with(
-    writer: [u8; 16],
-    rows: telemetry::Rows,
+/// are (1687, the audits of 1757 and 1808; Lew 2026-11-13): LXMF's one
+/// rule, [`leviculum_lxmf::lev::Lev::reading_writer`], with the
+/// signature's verdict and what the reader knows of its groups. A group
+/// copy's named writer counts only when the signature was verified and
+/// the reader's group `source` vouches for it ([`groups::vouches_for`],
+/// the one membership test, for the map and the chat alike): a group the
+/// reader has joined, at an epoch the reader knows, whose membership at
+/// that epoch lists the writer, and the `lev` map is the source's own
+/// word. `used` is the one difference between the two: a position is
+/// booked only from a joined group ([`groups::CopyUse::Book`]); the chat
+/// also draws a left or ended group's earlier copies under their writers
+/// ([`groups::CopyUse::Draw`], decision D2 of order 1824). A message that
+/// names no writer is the source's own reading. Everything else is
+/// NOBODY's: it moves no pin, no track, no liveness, for anyone (rule
+/// 2). A group is joined only by the reader's own Join or because the
+/// reader made it ([`groups`], the audit of 1787), so no message vouches
+/// for itself. A group that names its own address as its inviter
+/// vouches for nobody (1728).
+pub fn copy_writer(
+    groups: &groups::Groups,
     source: [u8; 16],
     fields: &[Field],
-    received: Option<i64>,
-) -> telemetry::Read {
-    telemetry::read_as(writer, source, fields, received, rows)
+    verified: bool,
+    used: groups::CopyUse,
+) -> leviculum_lxmf::lev::ReadingOwner {
+    leviculum_lxmf::lev::Lev::reading_writer(fields, &source, verified, |copy| {
+        groups::vouches_for(groups, &source, copy, used)
+    })
 }
 
 /// What the writer rule knows of the reader (the audits of 1757 and 1787):
@@ -6785,47 +7151,75 @@ impl Writers<'_> {
         }
     }
 
-    /// The readings of a message from `source` with `fields`.
-    pub fn read(
-        &self,
-        source: [u8; 16],
-        fields: &[Field],
-        received: Option<i64>,
-    ) -> telemetry::Read {
-        let writer = copy_writer(self.groups, source, fields);
-        read_with(writer, self.rows(&source), source, fields, received)
+    /// The readings of a received `message` from `source`, judged by the
+    /// one writer rule with the signature's verdict ([`copy_writer`]): a
+    /// refused reading, and every reading of an INVALID message, is
+    /// nobody's — counted, not read ([`telemetry::Own::Refused`]).
+    pub fn read(&self, source: [u8; 16], message: &Message) -> telemetry::Read {
+        let owner = copy_writer(
+            self.groups,
+            source,
+            &message.fields,
+            message.signature == Signature::Verified,
+            groups::CopyUse::Book,
+        );
+        let own = match (message.signature == Signature::Invalid, owner) {
+            (true, _) => telemetry::Own::Refused,
+            (false, owner) => match owner.filed_under(&source) {
+                Some(under) => telemetry::Own::Under(under),
+                None => telemetry::Own::Refused,
+            },
+        };
+        telemetry::read_judged(
+            own,
+            source,
+            &message.fields,
+            message.at.map(|at| at.unix_secs),
+            self.rows(&source),
+        )
     }
 
     /// The fix a received message from `peer` carries, the one its
     /// position line, its Info and the map name ([`telemetry::shown_fix`]):
     /// a report's, and a text's that came with a telemetry field. `None`
-    /// for one of ours ([`own_fix`]) and for a message without a readable
-    /// position. A named writer nobody vouches for leaves the fix the
-    /// source's ([`copy_writer`]).
+    /// for one of ours ([`own_fix`]), for a message without a readable
+    /// position, for one whose signature is INVALID, and for a reading
+    /// the writer rule refused (Lew 2026-11-13, rule 2: nobody's shows
+    /// nowhere).
     pub fn fix(&self, peer: [u8; 16], message: &Message) -> Option<Fix> {
         if message.outbound || !telemetry::has_telemetry(&message.fields) {
             return None;
         }
-        let read = self.read(peer, &message.fields, message.at.map(|at| at.unix_secs));
-        telemetry::shown_fix(&read).cloned()
+        telemetry::shown_fix(&self.read(peer, message)).cloned()
     }
 }
 
 /// The fix a received message from `peer` carries that `peer` itself
 /// measured: what its liveness is judged from ([`Conversation::liveness`]).
-/// `None` for one of ours, for a message without a readable position, for
-/// a stream row (another's, whoever delivered it) and for any message that
-/// names a group copy's writer: that is the writer's fix where the
-/// reader's group vouches for it and the source's where it does not
-/// ([`copy_writer`]), and which of the two needs the reader's groups,
-/// which a conversation's liveness does not hold. So no such message
-/// counts toward the source's liveness, though [`Writers::fix`] shows a
-/// refused one as the source's.
+/// `None` for one of ours, for a message without a readable position,
+/// for one whose signature is not VERIFIED (order 1834: an unverified
+/// word is held, an INVALID one refused — neither moves liveness or the
+/// share mark), for a stream row (another's, whoever delivered it) and
+/// for any message that names a copy's writer: the one rule
+/// ([`leviculum_lxmf::lev::Lev::reading_writer`], with no group
+/// knowledge, as a conversation's liveness holds none) judges such a
+/// message `Writer` or `Refused`, never `Source`, and a refused reading
+/// moves no liveness either (Lew 2026-11-13, rule 2; rule 5: liveness
+/// and filing share the one definition of "names a copy's writer").
 pub fn peers_own_fix(peer: [u8; 16], message: &Message) -> Option<Fix> {
     if message.outbound
         || !telemetry::has_telemetry(&message.fields)
-        || telemetry::claimed_writer(&message.fields).is_some()
+        || message.signature != Signature::Verified
     {
+        return None;
+    }
+    let owner = leviculum_lxmf::lev::Lev::reading_writer(
+        &message.fields,
+        &peer,
+        message.signature == Signature::Verified,
+        |_| false,
+    );
+    if owner != leviculum_lxmf::lev::ReadingOwner::Source {
         return None;
     }
     let received = message.at.map(|at| at.unix_secs);
@@ -6834,7 +7228,9 @@ pub fn peers_own_fix(peer: [u8; 16], message: &Message) -> Option<Fix> {
 }
 
 /// The fix a message of ours carries, measured by `own`: a position we
-/// shared (1201). `None` for any other message.
+/// shared (1201). `None` for any other message. Ours are nobody's copy: a
+/// group's home stamps the copies it distributes, never the message a
+/// writer keeps (1696).
 pub fn own_fix(own: [u8; 16], message: &Message) -> Option<Fix> {
     if !message.outbound || !telemetry::has_telemetry(&message.fields) {
         return None;
@@ -7015,9 +7411,69 @@ impl<B> UiModel<B> {
         })
     }
 
+    /// The reader's own place is never another's word (1728, the second
+    /// audit of 1824, order 1871): a group's copy or a collector's row
+    /// naming the reader (`via` is not the peer) moves no pin of the
+    /// reader's, joins no track of the reader's and stores nothing. One
+    /// the reader's own address signed (another device of the reader's)
+    /// stays. This predicate is the one statement of the rule; the paths
+    /// that fill [`UiModel::positions`] and [`UiModel::tracks`] each apply
+    /// it where they write:
+    ///
+    /// - [`Self::take_fix`], every received reading (a message's own and a
+    ///   stream row's at arrival, a settled copy, and a group's early
+    ///   copies refiled when their membership comes): it returns before
+    ///   anything is written, the store included.
+    /// - [`Self::restore_positions`] and [`Self::restore_tracks`], the
+    ///   store's fixes at start: they skip such a fix, so a row an older
+    ///   Loquax stored is not brought back. The shells restore before the
+    ///   engine says `Ready`, while [`UiModel::address`] is still unset, so
+    ///   the restore takes the owner's address as its own parameter and
+    ///   judges by it, never by `address` (order 1877). Each caller has the
+    ///   owner's address when it restores: the desktop's start
+    ///   (`shell.rs`) from the address it opened the store with (the home
+    ///   node's for a client, else the identity's delivery address); the
+    ///   phone's `known()` from its caller, which is the session's start
+    ///   (the address it opened the store with) or the sessionless map's
+    ///   `pins_in` (the client's home address it opened the store with).
+    ///   The store keeps such rows from the reader in two places as well:
+    ///   a writable open deletes them (`store::Store::open`, order 1871),
+    ///   and its reader of fixes, which every open uses, the read-only
+    ///   one included, never hands one out (`Store::fixes_between`, order
+    ///   1877).
+    /// - [`Self::mesh_position`], a position the mesh announced: its `via`
+    ///   is its peer by construction, so the rule never refuses one; the
+    ///   reader's own announce is the reader's own word.
+    /// - [`UiEvent::OwnFix`] in [`update`], this device's own reading, into
+    ///   the reader's track only: `peer` and `via` are both the reader's
+    ///   address by construction, so there is nothing to refuse.
+    ///
+    /// `reader` is the address the rule is judged against: the model's
+    /// own once `Ready` set it, the owner's handed to a restore before.
+    /// With no reader known (`None`) the rule refuses nothing. The
+    /// restores always pass the owner's address; [`Self::take_fix`]
+    /// passes `address`, so a reading it files before `Ready` is not
+    /// judged by this rule.
+    fn anothers_word_about_the_reader(reader: Option<[u8; 16]>, fix: &Fix) -> bool {
+        Some(fix.peer) == reader && fix.via != fix.peer
+    }
+
     /// One position received: the peer's latest when it is newer than what
     /// the screen holds, and for the store either way, which keeps the track.
+    /// Every reading received from another is filed here, a message's own
+    /// and a stream row's, at arrival ([`read_positions`]) and when a
+    /// group's membership comes after its copy ([`groups`]'s early copies).
+    /// It is not the only writer of `positions` and `tracks`: the store's
+    /// restore at start ([`Self::restore_positions`],
+    /// [`Self::restore_tracks`]), the mesh's announces
+    /// ([`Self::mesh_position`]) and this device's own reading
+    /// ([`UiEvent::OwnFix`], the track only) write them too; each applies the rule that
+    /// the reader's own place is never another's word where it writes
+    /// ([`Self::anothers_word_about_the_reader`] names them all).
     fn take_fix(&mut self, fix: Fix) {
+        if Self::anothers_word_about_the_reader(self.address, &fix) {
+            return;
+        }
         let newer = self
             .positions
             .get(&fix.peer)
@@ -7033,8 +7489,16 @@ impl<B> UiModel<B> {
     }
 
     /// The store's fixes at start, every peer's in time order: the tracks.
-    pub fn restore_tracks(&mut self, fixes: Vec<Fix>) {
+    /// Another's word about the reader is skipped (order 1871,
+    /// `anothers_word_about_the_reader`): an older Loquax may have
+    /// stored one. `owner` is the store owner's address, the reader's:
+    /// the shells restore before `Ready` sets [`UiModel::address`] (order
+    /// 1877).
+    pub fn restore_tracks(&mut self, owner: [u8; 16], fixes: Vec<Fix>) {
         for fix in fixes {
+            if Self::anothers_word_about_the_reader(Some(owner), &fix) {
+                continue;
+            }
             tracks::insert(
                 alloc::sync::Arc::make_mut(self.tracks.entry(fix.peer).or_default()),
                 tracks::TrackFix::of(&fix),
@@ -7074,9 +7538,17 @@ impl<B> UiModel<B> {
             .collect()
     }
 
-    /// The store's latest positions at start, one a peer.
-    pub fn restore_positions(&mut self, fixes: Vec<Fix>) {
+    /// The store's latest positions at start, one a peer. Another's word
+    /// about the reader places no pin (order 1871,
+    /// `anothers_word_about_the_reader`): an older Loquax may have
+    /// stored one. `owner` is the store owner's address, the reader's:
+    /// the shells restore before `Ready` sets [`UiModel::address`] (order
+    /// 1877).
+    pub fn restore_positions(&mut self, owner: [u8; 16], fixes: Vec<Fix>) {
         for fix in fixes {
+            if Self::anothers_word_about_the_reader(Some(owner), &fix) {
+                continue;
+            }
             let newer = self
                 .positions
                 .get(&fix.peer)
@@ -7444,7 +7916,7 @@ fn home_sent<B: InputBuffer>(
         unix_secs: sent_at,
         ..now
     });
-    model.learn_group(destination, true, &fields);
+    model.learn_group(destination, true, &fields, None);
     let mut message = Message::ours(String::from_utf8_lossy(&body).into_owned(), at);
     message.id = Some(message_id);
     message.delivery = Some(DeliveryState::Sent);
@@ -7679,6 +8151,12 @@ pub struct View {
     pub map_glyph_test: bool,
     /// The time zone view over the open map (1684).
     pub time_zones: bool,
+    /// The config's `map_relief` (1863): the terminal's picture lays the
+    /// relief under the light map only with it on, as the window and the
+    /// phone do.
+    pub map_relief: bool,
+    /// The config's `map_ground` (1743), as the window takes it.
+    pub map_ground: crate::config::GroundFlag,
 }
 
 /// The map pane's title.
@@ -7834,6 +8312,16 @@ fn fetch_shown<B>(model: &UiModel<B>) -> bool {
 /// takes the first that fits. The word is long, so the narrower forms say
 /// `pn` (1153: "mailbox" now means the user's Loquax Mailbox).
 fn mailbox_words<B>(model: &UiModel<B>) -> Vec<String> {
+    // A home's client whose mailbox does not answer says so first (#232):
+    // the core's word, which only a pull that found the home unreachable
+    // sets ([`UiEvent::PullEnded`]), not every failed fetch.
+    if let profile::Mailbox::Away {
+        word: Some(word @ crate::home::board::Word::Unreachable),
+        ..
+    } = &model.profile.mailbox
+    {
+        return vec![word.text().resolve(model.lang)];
+    }
     if model.mailbox.node.is_none() {
         // Without a relay nothing is said until a send needs one (1279, walk
         // finding 21): "no propagation node" in every chat was the default
@@ -8487,9 +8975,12 @@ fn view_fresh<B: InputBuffer>(model: &UiModel<B>) -> View {
         });
     // The screen's own load says so in words (1527), as the phone's chip
     // does.
-    let loading_word = match model.map_here {
-        true => Some(MAP_LOADING_HERE.to_string()),
-        false => model.map_loading.clone(),
+    // Since 1812 the loads' one line where it has one: how far, stalled,
+    // failed and when it retries, offline.
+    let loading_word = match (model.map_loads.line(model.lang), model.map_here) {
+        (Some(line), _) => Some(line),
+        (None, true) => Some(MAP_LOADING_HERE.to_string()),
+        (None, false) => model.map_loading.clone(),
     };
     let (messages_title, messages_title_right) = match &map {
         Some(shown) => (
@@ -8573,6 +9064,8 @@ fn view_fresh<B: InputBuffer>(model: &UiModel<B>) -> View {
         map_theme: model.map_theme,
         map_glyph_test: map.is_some() && model.map_glyph_test,
         time_zones: map.is_some() && model.time_zones,
+        map_relief: model.map_relief,
+        map_ground: model.map_ground,
         map,
     }
 }
@@ -8782,7 +9275,18 @@ fn footer<B>(model: &UiModel<B>) -> Vec<FooterItem<FooterAct>> {
             FooterItem::action("Esc", "close", FooterAct::PaletteClose),
         ];
     }
-    keys::footer(keys::panes_of(model.focus), model.ctx(), FooterAct::Row)
+    let mut items = keys::footer(keys::panes_of(model.focus), model.ctx(), FooterAct::Row);
+    // Over ssh the map started safe, the far terminal's font unknown: one
+    // button to step up to a finer drawing, first so a narrow footer keeps
+    // it (1880). `T` is the step towards the finer ways.
+    if model.focus == Pane::Map && model.map.is_some() && model.map_setup.finer_hint {
+        let finer = Action::Map(keys::MapCmd::Drawing(false));
+        items.insert(
+            0,
+            FooterItem::action("T", "finer drawing", FooterAct::Row(Some(finer))),
+        );
+    }
+    items
 }
 
 /// The help overlay's text, every row of the keymap ([`keys::help_groups`]).
@@ -10822,6 +11326,104 @@ pub(crate) mod tests {
         }
     }
 
+    /// 1697 C, measured: what the list does when history arrives during a
+    /// catch-up. On a list apart (the phone's facade, the M9) the cursor
+    /// rule of 1546 holds the selected row on its screen line while the
+    /// arriving rows reorder around it, as long as the window can scroll;
+    /// where the list's end pins the window ("the line gives way only
+    /// where the list ends"), the row drifts at most one line per arrival
+    /// and never leaves the screen or the selection. The order itself
+    /// moves (newest write first is the list's design, as on any
+    /// messenger); what holds still is the reader's place.
+    #[test]
+    fn history_arriving_during_a_catch_up_keeps_the_selected_row_on_its_line() {
+        let peers: [[u8; 16]; 8] = core::array::from_fn(|i| [0xd0 + i as u8; 16]);
+        let id = |p: usize, n: u8| {
+            let mut id = [0u8; 32];
+            id[0] = 0xd0 + p as u8;
+            id[1] = n;
+            id
+        };
+        let mut model = UiModel::<Field>::new(&[]);
+        model.home_client = true;
+        model.list_apart = true;
+        model.history = true;
+        let visible = 3;
+        model.viewing = Viewing {
+            list_rows: visible,
+            apart: true,
+            ..Viewing::default()
+        };
+        // Eight conversations, oldest first, so the order is P7..P0.
+        for (p, peer) in peers.iter().enumerate() {
+            engine(
+                &mut model,
+                OutboxEvent::Received {
+                    message_id: id(p, 0),
+                    source: *peer,
+                    title: Vec::new(),
+                    body: b"history".to_vec(),
+                    fields: Vec::new(),
+                    verified: true,
+                    sent_at: 100 + p as i64,
+                },
+            );
+        }
+        // The reader stands on P4's row and the window settles on it.
+        let _ = update(&mut model, UiEvent::Open { peer: peers[4] });
+        let place = |model: &UiModel<Field>| {
+            let order = model.order();
+            let at = order
+                .iter()
+                .position(|&i| model.conversations[i].peer == peers[4])
+                .expect("the reader's row is listed");
+            let (_, _, top) = model.list_window(&order);
+            (at, top.expect("a list apart knows its top"))
+        };
+        let (at, top) = place(&model);
+        let line = at - top;
+        assert!(at >= top && line < visible, "the reader's row is on screen");
+        // The catch-up goes on: other peers' history bumps their rows
+        // above the selection, one conversation at a time.
+        let mut was_at = at;
+        for (n, p) in [0usize, 1, 2, 3].into_iter().enumerate() {
+            engine(
+                &mut model,
+                OutboxEvent::Received {
+                    message_id: id(p, 1),
+                    source: peers[p],
+                    title: Vec::new(),
+                    body: b"more history".to_vec(),
+                    fields: Vec::new(),
+                    verified: true,
+                    sent_at: 200 + n as i64,
+                },
+            );
+            let (now_at, now_top) = place(&model);
+            assert_eq!(now_at, was_at + 1, "each bump moves the row down the order");
+            was_at = now_at;
+            match now_at + visible <= peers.len() {
+                // The window can scroll: the row keeps its line exactly.
+                true => assert_eq!(
+                    now_at - now_top,
+                    line,
+                    "the selected row keeps its line while rows move around it"
+                ),
+                // The list's end pins the window: the line gives way, at
+                // most one line per arrival, and the row stays on screen.
+                false => assert!(
+                    now_at - now_top <= line + (now_at + visible - peers.len())
+                        && now_at - now_top < visible,
+                    "at the list's end the row drifts bounded, never off screen"
+                ),
+            }
+            assert_eq!(
+                model.conversations[model.selected].peer, peers[4],
+                "the selection stays on the reader's conversation"
+            );
+        }
+    }
+
     /// A new device's first pull marks nothing read (1429): a device that
     /// joined a home with an archive of messages across three conversations
     /// pulls from cursor 0. On the terminal the first arriving conversation
@@ -12739,6 +13341,327 @@ pub(crate) mod tests {
         assert_eq!(wide.compose_title, "to Unknown");
     }
 
+    /// A home's client whose mailbox does not answer (#232): the header
+    /// says so in the core's word ([`crate::home::board::Word::Unreachable`],
+    /// "Mailbox unreachable"), on a wide pane in the mailbox's row and on a
+    /// narrow one at the title's right end. It has no relay of its own, so
+    /// before this the header said nothing and only a toast spoke.
+    #[test]
+    fn the_header_says_a_home_that_does_not_answer_is_unreachable() {
+        use crate::home::board::Word;
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.home_client = true;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: Some(Word::Unreachable),
+        };
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::Resize {
+                width: 120,
+                height: 30,
+            },
+        );
+        assert_eq!(
+            text(&view(&model).messages[0]).trim(),
+            "Mailbox unreachable"
+        );
+        model.lang = strings::Lang::De;
+        assert_eq!(
+            text(&view(&model).messages[0]).trim(),
+            "Postfach nicht erreichbar"
+        );
+        // Any other state of the home leaves the header as it was.
+        model.lang = strings::Lang::En;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: Some(Word::Connected),
+        };
+        assert_eq!(text(&view(&model).messages[0]).trim(), "");
+    }
+
+    /// Only a pull that found the home unreachable puts the word in the
+    /// header (#232), not every failed fetch: a failure without
+    /// a judgement of the home (a local store that would not write) and a
+    /// refusal leave it out; a home that answers again takes it back.
+    #[test]
+    fn only_a_home_found_unreachable_puts_the_word_in_the_header() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.home_client = true;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: None,
+        };
+        update(&mut model, UiEvent::FetchDone(Err("seen store".into())));
+        assert_eq!(view(&model).messages_title_right, "", "a local failure");
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Refused(Status::NotAdmitted)),
+                result: Err("refused".into()),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "", "a refusal");
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Unreachable),
+                result: Err("no path".into()),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Connected),
+                result: Ok(0),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "", "it answered");
+    }
+
+    /// A home's client whose mailbox is `Away` with no word yet: the start
+    /// of the audit tests of #232 below.
+    fn away_home_client() -> UiModel<Field> {
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.home_client = true;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: None,
+        };
+        model
+    }
+
+    /// Audit: a pull that brought progress, reached a home that answered, and
+    /// then failed locally (history could not be kept, runner.rs) must
+    /// not put "Mailbox unreachable" in the header (order: only then).
+    #[test]
+    fn audit_a_home_that_answered_after_progress_is_not_called_unreachable() {
+        use crate::home::board::Reach;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 3, total: 10 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Connected),
+                result: Err("history could not be kept".into()),
+            },
+        );
+        assert_ne!(
+            view(&model).messages_title_right,
+            "Mailbox unreachable",
+            "a home that answered is not unreachable"
+        );
+    }
+
+    /// Audit: a home that answered with a refusal after progress is not an
+    /// unreachable home.
+    #[test]
+    fn audit_a_refusal_after_progress_is_not_called_unreachable() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 1, total: 4 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Refused(Status::NotAdmitted)),
+                result: Err("refused".into()),
+            },
+        );
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// Audit: unreachable first, then the home answers with a refusal. The
+    /// header must stop calling it unreachable.
+    #[test]
+    fn audit_a_refusing_home_is_not_left_called_unreachable() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Unreachable),
+                result: Err("no path".into()),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Refused(Status::NotAdmitted)),
+                result: Err("refused".into()),
+            },
+        );
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// Audit, positive control: progress, then a home found unreachable,
+    /// does say so; progress, then success, says nothing.
+    #[test]
+    fn audit_progress_then_unreachable_says_unreachable() {
+        use crate::home::board::Reach;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 2, total: 9 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Unreachable),
+                result: Err("link stale".into()),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(&mut model, UiEvent::PullProgress { done: 1, total: 2 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Connected),
+                result: Ok(1),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "");
+    }
+
+    /// A pull that brought pages and then could not keep its history here
+    /// (the home answered) must not put "Mailbox unreachable" in the
+    /// header, on a narrow pane nor in the wide pane's mailbox row.
+    #[test]
+    fn catchup_then_local_failure_is_not_unreachable() {
+        use crate::home::board::Reach;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 1, total: 10 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Connected),
+                result: Err("seen store".into()),
+            },
+        );
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::Resize {
+                width: 120,
+                height: 30,
+            },
+        );
+        assert_ne!(
+            text(&view(&model).messages[0]).trim(),
+            "Mailbox unreachable"
+        );
+    }
+
+    /// A home that refused during a catch-up answered; the header must not
+    /// call it unreachable.
+    #[test]
+    fn catchup_then_refusal_is_not_unreachable() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 3, total: 10 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Refused(Status::NotAdmitted)),
+                result: Err("refused".into()),
+            },
+        );
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// A home found unreachable that then answers with a refusal is no
+    /// longer unreachable; the header must not keep the stale word.
+    #[test]
+    fn refusal_after_unreachable_clears_the_word() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Unreachable),
+                result: Err("no path".into()),
+            },
+        );
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Refused(Status::NotAdmitted)),
+                result: Err("refused".into()),
+            },
+        );
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// The phone's and the desktop's pull end alike (one event, #232): a
+    /// catch-up whose pull found the home unreachable says so, in the
+    /// profile's mailbox word and so in the header.
+    #[test]
+    fn a_pull_ending_unreachable_after_progress_says_unreachable() {
+        use crate::home::board::{Reach, Word};
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 2, total: 7 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Unreachable),
+                result: Err("no path".into()),
+            },
+        );
+        match &model.profile.mailbox {
+            profile::Mailbox::Away { word, .. } => assert_eq!(*word, Some(Word::Unreachable)),
+            other => panic!("not away: {other:?}"),
+        }
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// The same pull end from a home that answered is not unreachable, even
+    /// when the pull failed afterwards here.
+    #[test]
+    fn a_pull_ending_connected_after_progress_is_not_unreachable() {
+        use crate::home::board::{Reach, Word};
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 2, total: 7 });
+        update(
+            &mut model,
+            UiEvent::PullEnded {
+                reach: Some(Reach::Connected),
+                result: Err("history could not be kept".into()),
+            },
+        );
+        match &model.profile.mailbox {
+            profile::Mailbox::Away { word, .. } => assert_ne!(*word, Some(Word::Unreachable)),
+            other => panic!("not away: {other:?}"),
+        }
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// A connected reach takes back only the unreachable word; a catch-up
+    /// in flight is the fetch's end's to clear (kills the guard mutant in
+    /// [`fold_reach`]).
+    #[test]
+    fn connected_keeps_a_catchup_word_until_fetch_done() {
+        use crate::home::board::{Reach, Word};
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 2, total: 5 });
+        fold_reach(&mut model, Reach::Connected);
+        match &model.profile.mailbox {
+            profile::Mailbox::Away { word, .. } => {
+                assert_eq!(*word, Some(Word::CatchingUp { done: 2, of: 5 }))
+            }
+            other => panic!("not away: {other:?}"),
+        }
+    }
+
     /// The header says the relay by the name its announce carries, "a
     /// relay" without one, in the reader's language; its hash never (1587).
     /// Another node's announce names nothing, a choice of another node
@@ -14544,6 +15467,51 @@ pub(crate) mod tests {
         )
     }
 
+    /// [`arrive`] with the signature not verified: the sender's key has
+    /// not arrived yet.
+    fn arrive_unverified(
+        model: &mut UiModel<Field>,
+        from: [u8; 16],
+        id: u8,
+        body: &str,
+        fields: Vec<(i64, Vec<u8>)>,
+    ) -> Vec<UiEffect> {
+        update(
+            model,
+            UiEvent::Engine(OutboxEvent::Received {
+                sent_at: 0,
+                message_id: [id; 32],
+                source: from,
+                title: Vec::new(),
+                body: body.as_bytes().to_vec(),
+                fields,
+                verified: false,
+            }),
+        )
+    }
+
+    /// The shell's verdict on a held message, once the sender's key came.
+    fn verdict(model: &mut UiModel<Field>, from: [u8; 16], id: u8, valid: bool) -> Vec<UiEffect> {
+        update(
+            model,
+            UiEvent::Engine(OutboxEvent::Verified {
+                message_id: [id; 32],
+                source: from,
+                valid,
+            }),
+        )
+    }
+
+    /// Whether any message of `peer`'s conversation shows a fix measured
+    /// by `names`.
+    fn a_message_fix_names(model: &UiModel<Field>, peer: [u8; 16], names: [u8; 16]) -> bool {
+        let Some(c) = model.conversations.iter().position(|c| c.peer == peer) else {
+            return false;
+        };
+        (0..model.conversations[c].messages.len())
+            .any(|m| model.message_fix(c, m).map(|f| f.peer) == Some(names))
+    }
+
     fn report_of(telemetry: &Telemetry) -> Vec<(i64, Vec<u8>)> {
         vec![(FIELD_TELEMETRY, telemetry.encode_field_value())]
     }
@@ -14811,84 +15779,268 @@ pub(crate) mod tests {
         );
     }
 
+    /// 1696, 1702, 1728: only a group the reader joined (by its own Join,
+    /// or made) speaks for its members' positions, and only in a message
+    /// whose signature is verified. A copy field in a person's message
+    /// books its position under that person, never under the name it
+    /// carries; a copy from a joined group whose membership names the
+    /// writer present at the copy's epoch books it under the writer
+    /// (1687).
     #[test]
-    fn a_broken_blob_is_kept_with_its_message_and_logged() {
-        let mut model = UiModel::<Field>::new(&[PEER]);
-        clock(&mut model, 26, 14, 0);
-        let broken = vec![(FIELD_TELEMETRY, vec![0xc4, 0x01, 0x07])];
-        let effects = arrive(&mut model, PEER, 1, "", broken.clone());
-        match effects.as_slice() {
-            [UiEffect::Log(line)] => assert!(
-                line.starts_with("TELEMETRY_UNREADABLE source=abab"),
-                "{line}"
-            ),
-            other => panic!("not logged: {other:?}"),
-        }
-        assert_eq!(
-            model.conversations[0].messages[0].fields, broken,
-            "kept raw"
-        );
-        assert!(model.positions.is_empty());
-        assert!(shown(&model).contains(&"◎ telemetry, unreadable (kept)  14:00".to_string()));
-    }
+    fn only_a_known_group_books_a_copy_position_under_its_writer() {
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
 
-    #[test]
-    fn a_stale_fix_is_dimmed_in_the_header_and_still_aged() {
-        let mut model = UiModel::<Field>::new(&[PEER]);
-        model.tier = Tier::Ansi256;
+        const GROUP: [u8; 16] = [0x60; 16];
+        const MALLORY: [u8; 16] = [0x3a; 16];
+        let copy = |sender: [u8; 16]| {
+            let mut fields: Vec<leviculum_lxmf::Field> = Lev {
+                group_copy: Some(GroupCopy {
+                    sender,
+                    sent_ms: 1_793_015_000_000,
+                    epoch: 1,
+                }),
+                ..Lev::default()
+            }
+            .fields()
+            .to_vec();
+            fields.extend(report_of(&fix_at(52_000_000, 13_000_000, two_pm() - 60)));
+            fields
+        };
+
+        let mut model = UiModel::<Field>::new(&[PEER, OTHER]);
         clock(&mut model, 26, 14, 0);
-        update(
-            &mut model,
-            UiEvent::Resize {
-                width: 120,
-                height: 40,
+        arrive(&mut model, MALLORY, 1, "", copy(OTHER));
+        assert!(
+            !model.positions.contains_key(&OTHER),
+            "a stranger's copy moved another's pin: {:?}",
+            model.positions.keys().collect::<Vec<_>>()
+        );
+        // Under the writer rule of order 1816 (the reviewer's decision D2 of
+        // order 1824) a reading the rule refuses is NOBODY's: homenode's
+        // fallback to the signed source is gone.
+        assert!(
+            !model.positions.contains_key(&MALLORY),
+            "a refused reading moved the source's pin"
+        );
+
+        // The same copy from a group the reader joined, its membership
+        // naming the writer: under the writer, as 1687 had it.
+        model.groups.insert(
+            GROUP,
+            groups::GroupInfo {
+                standing: groups::Standing::Joined,
+                members: vec![groups::GroupMember {
+                    address: OTHER,
+                    name: "Other".into(),
+                    admin: false,
+                    joined: true,
+                    left: false,
+                    since: Some(0),
+                    left_from: None,
+                }],
+                // The membership of the copy's epoch (1816).
+                epoch: 1,
+                ..groups::GroupInfo::new(GROUP)
             },
         );
-        arrive(
-            &mut model,
-            PEER,
-            1,
-            "",
-            report_of(&fix_at(
-                1_000_000,
-                1_000_000,
-                two_pm() - telemetry::STALE_AFTER_SECS,
-            )),
+        arrive(&mut model, GROUP, 2, "", copy(OTHER));
+        assert!(
+            !model.positions.contains_key(&GROUP),
+            "no pin for the group"
         );
-        let fresh = view(&model).messages[0].cells[1].st;
-        assert_eq!(fresh, RStyle::default(), "two hours is still current");
-        clock(&mut model, 26, 14, 1);
-        let row = &view(&model).messages[0];
-        assert!(text(row).contains("· 2 h ago"));
-        assert_eq!(row.cells[1].st, layout::painted(model.tokens().muted));
+        assert_eq!(model.positions[&OTHER].location.latitude_e6, 52_000_000);
+        assert_eq!(model.positions[&OTHER].via, GROUP);
     }
 
-    #[test]
-    fn a_fix_from_the_future_shows_its_claim_and_does_not_hold_the_header() {
-        let mut model = UiModel::<Field>::new(&[PEER]);
+    // 1702: who may speak for a member. The reviewer's attack tests on
+    // 1696 (notizen/2026-11-11-experiment-1696-a-gegen-b.md), each a door
+    // a stranger or a former member could move a pin through.
+
+    const ATK_MALLORY: [u8; 16] = [0x3a; 16];
+    const ATK_BOB: [u8; 16] = [0xb0; 16];
+    const ATK_STRANGER: [u8; 16] = [0x5e; 16];
+    const ATK_GROUP: [u8; 16] = [0x60; 16];
+    const ATK_ME: [u8; 16] = [0x11; 16];
+
+    fn atk_copy_at(writer: [u8; 16], lat: i32, epoch: u64) -> Vec<(i64, Vec<u8>)> {
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
+        let mut fields = report_of(&fix_at(lat, 13_000_000, two_pm() - 60));
+        Lev {
+            group_copy: Some(GroupCopy {
+                sender: writer,
+                sent_ms: (two_pm() - 60) as u64 * 1000,
+                epoch,
+            }),
+            ..Lev::default()
+        }
+        .put_into(&mut fields);
+        fields
+    }
+
+    fn atk_copy(writer: [u8; 16], lat: i32) -> Vec<(i64, Vec<u8>)> {
+        atk_copy_at(writer, lat, 1)
+    }
+
+    /// A joined group at roster epoch `epoch` naming `members` (address,
+    /// left).
+    fn atk_model_at(members: &[([u8; 16], bool)], epoch: u64) -> UiModel<Field> {
+        use super::groups::{GroupInfo, GroupMember, Standing};
+        let mut model = UiModel::<Field>::new(&[ATK_MALLORY, ATK_BOB]);
+        model.address = Some(ATK_ME);
         clock(&mut model, 26, 14, 0);
+        model.groups.insert(
+            ATK_GROUP,
+            GroupInfo {
+                standing: Standing::Joined,
+                epoch,
+                members: members
+                    .iter()
+                    .map(|(address, left)| GroupMember {
+                        address: *address,
+                        name: "M".into(),
+                        admin: false,
+                        joined: true,
+                        left: *left,
+                        since: Some(0),
+                        left_from: left.then_some(epoch),
+                    })
+                    .collect(),
+                ..GroupInfo::new(ATK_GROUP)
+            },
+        );
+        model
+    }
+
+    fn atk_model(members: &[([u8; 16], bool)]) -> UiModel<Field> {
+        // At the epoch of the copies `atk_copy` makes: under the writer
+        // rule of 1816 the reader vouches only for a copy whose epoch's
+        // membership it holds (order 1824 moved this from 0).
+        atk_model_at(members, 1)
+    }
+
+    fn atk_stream(rows: &[([u8; 16], i32)]) -> Vec<(i64, Vec<u8>)> {
+        let rows: Vec<StreamEntry> = rows
+            .iter()
+            .map(|(source, lat)| StreamEntry {
+                source: source.to_vec(),
+                timestamp: leviculum_lxmf::msgpack::Number::Int(two_pm() - 60),
+                telemetry: fix_at(*lat, 13_000_000, two_pm() - 60).encode(),
+                appearance: None,
+            })
+            .collect();
+        vec![(FIELD_TELEMETRY_STREAM, encode_stream_field_value(&rows))]
+    }
+
+    /// A stranger's direct message with a group_copy naming Bob: no pin of
+    /// Bob's moves, the bubble's fix is Mallory's.
+    #[test]
+    fn atk1_a_strangers_group_copy_mark_moves_no_members_pin() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_MALLORY, 1, "", atk_copy(ATK_BOB, 1_000_000));
+        assert!(!model.positions.contains_key(&ATK_BOB), "Bob's pin moved");
+        // Under the writer rule of order 1816 (the reviewer's decision D2 of
+        // order 1824) a reading the rule refuses is NOBODY's: homenode's
+        // fallback to the signed source is gone.
+        assert!(!model.positions.contains_key(&ATK_MALLORY));
+        let c = model.conversation(ATK_MALLORY);
+        assert!(model.message_fix(c, 0).is_none(), "nobody's shows nowhere");
+        // No writer is drawn over Mallory's bubble.
+        assert!(chat::bubbles(&model, c).iter().all(|b| b.writer.is_none()));
+    }
+
+    /// A known group's copy naming somebody its membership does not: the
+    /// group keeps the reading.
+    #[test]
+    fn atk2_a_known_groups_copy_of_a_non_member_books_under_the_group() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
         arrive(
             &mut model,
-            PEER,
+            ATK_GROUP,
             1,
             "",
-            report_of(&fix_at(1_000_000, 1_000_000, two_pm() + 7200)),
+            atk_copy(ATK_STRANGER, 2_000_000),
         );
-        assert_eq!(view(&model).messages_title_right, "pos ahead");
-        // Its liveness counts from when it came, not from the claim (1209).
-        let rows = shown(&model).join(" ");
-        assert!(rows.contains("◎ Live position  14:00"), "{rows:?}");
-        // An honest fix a minute later replaces it: the claim sorted at 14:00.
-        clock(&mut model, 26, 14, 2);
+        assert!(
+            !model.positions.contains_key(&ATK_STRANGER),
+            "a non-member got a pin"
+        );
+        // Under the writer rule of order 1816 (the reviewer's decision D2 of
+        // order 1824) a reading the rule refuses is NOBODY's: homenode's
+        // fallback to the signed source is gone.
+        // A group is not a place.
+        assert!(!model.positions.contains_key(&ATK_GROUP));
+        let c = model.conversation(ATK_GROUP);
+        assert!(model.message_fix(c, 0).is_none(), "nobody's shows nowhere");
+    }
+
+    /// Door 3: a member the roster marks as left no longer speaks for a
+    /// copy made at or after the roster that says so.
+    #[test]
+    fn atk3_a_member_who_left_no_longer_moves_his_pin() {
+        let mut model = atk_model(&[(ATK_BOB, true)]);
+        arrive(&mut model, ATK_GROUP, 1, "", atk_copy(ATK_BOB, 3_000_000));
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a member who left still moves a pin"
+        );
+        // Under the writer rule of order 1816 (the reviewer's decision D2 of
+        // order 1824) a reading the rule refuses is NOBODY's: homenode's
+        // fallback to the signed source is gone.
+        assert!(!model.positions.contains_key(&ATK_GROUP));
+        let c = model.conversation(ATK_GROUP);
+        assert!(model.message_fix(c, 0).is_none(), "nobody's shows nowhere");
+    }
+
+    /// Door 3's other half: a copy the home made before the leave (an
+    /// older epoch than the roster that names him gone) stays his.
+    #[test]
+    fn a_copy_from_before_a_members_leave_stays_his() {
+        let mut model = atk_model_at(&[(ATK_BOB, true)], 3);
         arrive(
             &mut model,
-            PEER,
-            2,
+            ATK_GROUP,
+            1,
             "",
-            report_of(&fix_at(2_000_000, 1_000_000, two_pm() + 60)),
+            atk_copy_at(ATK_BOB, 3_100_000, 2),
         );
-        assert_eq!(model.positions[&PEER].location.latitude_e6, 2_000_000);
-        assert_eq!(view(&model).messages_title_right, "pos 1 min");
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 3_100_000);
+        assert_eq!(model.positions[&ATK_BOB].via, ATK_GROUP);
+        let c = model.conversation(ATK_GROUP);
+        assert_eq!(model.message_fix(c, 0).expect("a fix").peer, ATK_BOB);
+    }
+
+    /// Our own outbound message in a group chat, carrying a copy field
+    /// naming Bob: it is ours, and no pin moves when the bubble is read.
+    #[test]
+    fn atk4_our_own_message_is_ours_whatever_copy_field_it_carries() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_GROUP, 1, "", atk_copy(ATK_BOB, 4_000_000));
+        let c = model.conversation(ATK_GROUP);
+        model.positions.clear();
+        model.conversations[c]
+            .messages
+            .for_each_mut(|m| m.outbound = true);
+        let fix = model.message_fix(c, 0).expect("our fix");
+        assert_eq!(fix.peer, ATK_ME, "an outbound message's fix is ours");
+        assert!(model.positions.is_empty());
+    }
+
+    /// Door 1: a stranger's collector row naming Bob moves no pin of Bob's.
+    #[test]
+    fn atk5_a_strangers_stream_row_moves_no_pin_of_the_source_it_names() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(
+            &mut model,
+            ATK_MALLORY,
+            1,
+            "",
+            atk_stream(&[(ATK_BOB, 5_000_000)]),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a stranger's stream row moved Bob's pin (via {:?})",
+            model.positions.get(&ATK_BOB).map(|f| f.via)
+        );
     }
 
     #[test]
@@ -14903,7 +16055,7 @@ pub(crate) mod tests {
             telemetry: Vec::new(),
             source: crate::telemetry::Source::Telemetry,
         };
-        model.restore_positions(vec![fix(2, 200), fix(1, 100)]);
+        model.restore_positions(READER, vec![fix(2, 200), fix(1, 100)]);
         assert_eq!(model.positions[&PEER].location.latitude_e6, 2);
         model.delete_conversation(PEER, true);
         assert!(model.positions.is_empty());
@@ -14955,6 +16107,8 @@ pub(crate) mod tests {
                         admin: false,
                         joined: true,
                         left,
+                        since: Some(0),
+                        left_from: left.then_some(0),
                     })
                     .collect(),
                 ..groups::GroupInfo::new(GROUP)
@@ -15094,8 +16248,10 @@ pub(crate) mod tests {
             copied_report(PEER, 1, 10_000_000, 60),
         );
         assert!(!model.positions.contains_key(&PEER), "a group left");
-        // Each is the group's own reading (the second audit of 1757).
-        assert_eq!(stored_under(&mut model), [GROUP, GROUP, GROUP]);
+        // Each is nobody's reading (Lew 2026-11-13, rule 2): refused
+        // copies move no pin and write no row, the group's included.
+        assert!(stored_under(&mut model).is_empty());
+        assert!(!model.positions.contains_key(&GROUP));
     }
 
     /// The positive control: a joined group's copy naming a current member
@@ -15168,7 +16324,7 @@ pub(crate) mod tests {
         }
         let store = crate::store::Store::open(&path, READER).expect("store again");
         let mut again = UiModel::<Field>::new(&[]);
-        again.restore_positions(store.positions().expect("positions"));
+        again.restore_positions(READER, store.positions().expect("positions"));
         assert!(
             !again.positions.contains_key(&PEER),
             "{:?}",
@@ -15383,9 +16539,10 @@ pub(crate) mod tests {
     }
 
     /// A copy whose epoch is newer than the membership the reader holds is
-    /// the group's reading when it comes (the second audit of 1757), and
-    /// filed under its writer once that membership comes (the second audit
-    /// of 1787, decided in loquax-expedition-map.md).
+    /// nobody's reading when it comes (Lew 2026-11-13: a reading the rule
+    /// refuses moves no pin, for the group address too — a group is not a
+    /// place), and is filed under its writer once that membership comes,
+    /// so one reading has exactly one owner.
     #[test]
     fn a_copy_before_its_membership_is_filed_once_the_membership_comes() {
         let mut model = reader_with_peers_pin(&[PEER, OTHER]);
@@ -15403,8 +16560,9 @@ pub(crate) mod tests {
             !model.positions.contains_key(&OTHER),
             "epoch 2 not known yet"
         );
+        assert!(!model.positions.contains_key(&GROUP), "a group is no place");
         // Control: an early copy naming someone the new list leaves out
-        // stays filed under nobody.
+        // stays nobody's reading.
         let outsider = leviculum_lxmf::lev::Lev {
             group_copy: Some(copy_claim(STRANGER, 2)),
             ..leviculum_lxmf::lev::Lev::default()
@@ -15420,10 +16578,9 @@ pub(crate) mod tests {
         assert!(!model.positions.contains_key(&STRANGER));
         assert_eq!(model.positions[&OTHER].location.latitude_e6, 10_000_000);
         assert_eq!(model.positions[&OTHER].via, GROUP);
-        // Both early copies were the group's reading when they came (the
-        // second audit of 1757); the one its membership vouches for is
-        // filed under its writer when that comes.
-        assert_eq!(stored_under(&mut model), [GROUP, GROUP, OTHER]);
+        // Nobody's until the membership came; then the vouched copy is
+        // OTHER's alone, the outsider's stays nobody's.
+        assert_eq!(stored_under(&mut model), [OTHER]);
     }
 
     /// A stranger's stream naming PEER as a row's measurer moves no pin:
@@ -15460,25 +16617,34 @@ pub(crate) mod tests {
         );
     }
 
-    /// A stranger's forged copy, a report and a text with a fix: the
-    /// position every surface shows is the stranger's own (the second
-    /// audit of 1757), never PEER's. The terminal bubble draws its line
-    /// and the Info its place for the stranger, PEER's pin stays, and the
-    /// stranger's liveness leaves a message that names a writer out
-    /// ([`peers_own_fix`]).
+    /// A stranger's forged copy, a report and a text with a fix: nobody's
+    /// reading (Lew 2026-11-13, back to 1792's rule — a refused reading
+    /// moves no pin, no track, no liveness, for the named writer, the
+    /// source or a group). No position line, no Info place, no pin for
+    /// the stranger, PEER's stays; the refusal is a structured event per
+    /// reading, nothing on screen.
     #[test]
-    fn audit_a_forged_copy_shows_as_the_strangers_position_only() {
+    fn audit_a_forged_copy_shows_no_position_anywhere() {
         let mut model = reader_with_peers_pin(&[PEER]);
         let copy = || leviculum_lxmf::lev::Lev {
             group_copy: Some(copy_claim(PEER, 1)),
             ..leviculum_lxmf::lev::Lev::default()
         };
-        arrive(
+        let effects = arrive(
             &mut model,
             STRANGER,
             2,
             "",
             lev_with_fix(copy(), 10_000_000),
+        );
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                UiEffect::Log(line) if line.starts_with("POSITION_REFUSED source=5e5e")
+                    && line.contains("reason=unvouched")
+                    && line.contains(" t=")
+            )),
+            "refused, said in one event: {effects:?}"
         );
         arrive(
             &mut model,
@@ -15489,35 +16655,1248 @@ pub(crate) mod tests {
         );
         update(&mut model, UiEvent::Open { peer: STRANGER });
         let rows = shown(&model).join("\n");
-        assert!(rows.contains("Position from"), "{rows}");
+        assert!(!rows.contains("Position from"), "{rows}");
         assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
-        assert_eq!(model.positions[&STRANGER].location.latitude_e6, 10_000_000);
+        assert!(!model.positions.contains_key(&STRANGER));
         let c = model
             .conversations
             .iter()
             .position(|c| c.peer == STRANGER)
             .expect("row");
         for m in 0..model.conversations[c].messages.len() {
-            assert_eq!(
-                model.message_fix(c, m).map(|f| f.peer),
-                Some(STRANGER),
-                "message {m}"
-            );
+            assert_eq!(model.message_fix(c, m), None, "message {m}");
             let key = model.conversations[c].messages[m].activity;
             let info = info::message_info(&model, STRANGER, key).expect("info");
             let place = super::strings::Text::key(super::strings::StrId::InfoPlace)
                 .resolve(super::strings::Lang::En);
             assert!(
-                info.rows
+                !info
+                    .rows
                     .iter()
                     .map(|row| row.resolve(super::strings::Lang::En))
                     .any(|(label, _)| label == place),
-                "message {m}"
+                "message {m} shows a place"
             );
         }
+        assert!(!stored_under(&mut model).contains(&STRANGER));
         let now = model.now.map(|now| now.unix_secs);
         assert_eq!(model.conversations[c].liveness(now).last_fix_at, None);
         assert_eq!(model.liveness(&STRANGER).last_fix_at, None);
+    }
+
+    /// The second audit of 1808 and Lew 2026-11-13, rule 1: a group
+    /// copy's reading is its named writer's only when the message's
+    /// signature was verified. An unverified copy from the joined group's
+    /// own address moves no member's pin, writes no store row and shows
+    /// no Info line. Held, not judged (order 1834): no `POSITION_REFUSED`
+    /// event at arrival — the verdict judges it — and no text on screen.
+    #[test]
+    fn audit2_an_unverified_copy_from_a_joined_groups_address_moves_no_members_pin() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let effects = arrive_unverified(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
+        assert!(!model.positions.contains_key(&GROUP), "a group is no place");
+        assert!(stored_under(&mut model).is_empty());
+        assert!(!a_message_fix_names(&model, GROUP, PEER));
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                UiEffect::Log(line) if line.starts_with("POSITION_REFUSED")
+            )),
+            "held, not judged: {effects:?}"
+        );
+        assert!(model.toasts.is_empty(), "nothing on screen");
+    }
+
+    /// The positive control: the same copy with its signature verified
+    /// still moves the member's pin.
+    #[test]
+    fn audit2_a_verified_copy_from_the_joined_group_still_moves_its_members_pin() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        arrive(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 10_000_000);
+        assert_eq!(model.positions[&PEER].via, GROUP);
+        assert_eq!(stored_under(&mut model), [PEER]);
+    }
+
+    /// An early copy (epoch ahead of the reader's list) that is also
+    /// unverified is not filed under its writer when the membership
+    /// comes: the verdict is still owed. Once it says valid, the
+    /// membership already vouches and the reading is filed.
+    #[test]
+    fn audit2_an_unverified_early_copy_is_not_filed_under_its_writer_when_the_membership_comes() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let copy = leviculum_lxmf::lev::Lev {
+            group_copy: Some(copy_claim(OTHER, 2)),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        arrive_unverified(&mut model, GROUP, 2, "", lev_with_fix(copy, 10_000_000));
+        arrive(
+            &mut model,
+            GROUP,
+            3,
+            "",
+            lev_only(membership(2, &[PEER, OTHER])),
+        );
+        assert!(!model.positions.contains_key(&OTHER));
+        assert!(!model.positions.contains_key(&GROUP));
+        assert!(!stored_under(&mut model).contains(&OTHER));
+        verdict(&mut model, GROUP, 2, true);
+        assert_eq!(model.positions[&OTHER].location.latitude_e6, 10_000_000);
+        assert_eq!(stored_under(&mut model), [OTHER]);
+    }
+
+    /// An unverified copy, then the verdict `valid: false`: no member
+    /// keeps a position, store row or Info line from that message (the
+    /// audit of 1808, Lew 2026-11-13).
+    #[test]
+    fn an_unverified_copy_found_invalid_leaves_no_position_store_row_or_info_line() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        arrive_unverified(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        verdict(&mut model, GROUP, 2, false);
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
+        assert!(!model.positions.contains_key(&GROUP));
+        assert!(!a_message_fix_names(&model, GROUP, PEER));
+        assert!(stored_under(&mut model).is_empty());
+    }
+
+    /// A reading held back for want of a signature is filed once the
+    /// verdict says valid (Lew 2026-11-13, rule 3).
+    #[test]
+    fn an_unverified_copys_reading_is_filed_once_the_verdict_says_valid() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        arrive_unverified(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "held while the verdict is owed"
+        );
+        let c = model
+            .conversations
+            .iter()
+            .position(|c| c.peer == GROUP)
+            .expect("row");
+        let held_at = model.conversations[c].messages.last().expect("message").at;
+        // The verdict comes five minutes later: the reading is filed with
+        // the message's time, not the verdict's (the audits of 1816).
+        clock(&mut model, 26, 14, 5);
+        verdict(&mut model, GROUP, 2, true);
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 10_000_000);
+        assert_eq!(model.positions[&PEER].via, GROUP);
+        assert_eq!(
+            model.positions[&PEER].received_at,
+            held_at.map(|at| at.unix_secs),
+            "the message's time, not the verdict's"
+        );
+        assert_eq!(stored_under(&mut model), [PEER]);
+    }
+
+    /// A valid verdict does not end the judging: a copy nobody vouches
+    /// for stays nobody's. A held message's claims are not judged at
+    /// arrival (order 1834), so its one `POSITION_REFUSED` event is said
+    /// where the judging happens: at the valid verdict, exactly once
+    /// (Lew 2026-11-13 decision 2: one event per refused reading).
+    #[test]
+    fn a_valid_verdict_on_an_unvouched_copy_still_refuses_and_says_so() {
+        let mut model = reader_with_peers_pin(&[PEER]);
+        let refused = |effects: &[UiEffect]| {
+            effects
+                .iter()
+                .filter(|e| {
+                    matches!(e, UiEffect::Log(line) if line.starts_with("POSITION_REFUSED source=5e5e"))
+                })
+                .count()
+        };
+        let effects = arrive_unverified(
+            &mut model,
+            STRANGER,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(refused(&effects), 0, "held, not judged: {effects:?}");
+        let effects = verdict(&mut model, STRANGER, 2, true);
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
+        assert!(!model.positions.contains_key(&STRANGER));
+        assert_eq!(
+            refused(&effects),
+            1,
+            "one event per refused reading, said at the judging: {effects:?}"
+        );
+    }
+
+    /// A member marked left from epoch 2 still vouches for a copy of
+    /// epoch 1, written while it was in (Lew 2026-11-13, rule 4); its
+    /// copies from epoch 2 on are nobody's.
+    #[test]
+    fn a_member_marked_left_at_a_later_epoch_vouches_for_copies_before_it() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        // Epoch 2 lists PEER as left.
+        let mut left = membership(2, &[]);
+        if let Some(members) = &mut left.members {
+            members.members.push(leviculum_lxmf::lev::Member {
+                address: PEER,
+                name: String::new(),
+                flags: leviculum_lxmf::lev::MEMBER_LEFT,
+            });
+        }
+        arrive(&mut model, GROUP, 2, "", lev_only(left));
+        let copy = |epoch| leviculum_lxmf::lev::Lev {
+            group_copy: Some(copy_claim(PEER, epoch)),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        arrive(&mut model, GROUP, 3, "", lev_with_fix(copy(2), 11_000_000));
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "left from epoch 2: its epoch-2 copy is nobody's"
+        );
+        arrive(&mut model, GROUP, 4, "", lev_with_fix(copy(1), 10_000_000));
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 10_000_000,
+            "written while it was in"
+        );
+    }
+
+    /// The store's member epochs read back as written, a longer array
+    /// from a later version is read past, and bytes that are no epochs
+    /// leave the members unchanged.
+    #[test]
+    fn member_epochs_read_back_and_unknown_bytes_change_nothing() {
+        use leviculum_lxmf::msgpack;
+        let member = groups::GroupMember {
+            address: PEER,
+            name: String::new(),
+            admin: false,
+            joined: true,
+            left: false,
+            since: Some(3),
+            left_from: Some(7),
+        };
+        let info = groups::GroupInfo {
+            members: vec![member.clone()],
+            ..groups::GroupInfo::new(GROUP)
+        };
+        let bytes = info.epochs_bytes();
+        let mut blank = groups::GroupMember {
+            since: None,
+            left_from: None,
+            ..member.clone()
+        };
+        groups::GroupInfo::epochs_from(core::slice::from_mut(&mut blank), Some(&bytes));
+        assert_eq!(blank, member);
+        // A later version's fourth element is skipped, the epochs read.
+        let mut longer = Vec::new();
+        msgpack::array(&mut longer, 1);
+        msgpack::array(&mut longer, 4);
+        msgpack::bin(&mut longer, &PEER);
+        msgpack::uint(&mut longer, 4 + 1);
+        msgpack::uint(&mut longer, 0);
+        msgpack::string(&mut longer, "later");
+        let mut m = member.clone();
+        groups::GroupInfo::epochs_from(core::slice::from_mut(&mut m), Some(&longer));
+        assert_eq!((m.since, m.left_from), (Some(4), None));
+        // Bytes that are no epochs, and none at all: unchanged.
+        let mut m = member.clone();
+        groups::GroupInfo::epochs_from(core::slice::from_mut(&mut m), Some(b"nonsense"));
+        assert_eq!(m, member);
+        let mut m = member.clone();
+        groups::GroupInfo::epochs_from(core::slice::from_mut(&mut m), None);
+        assert_eq!(m, member);
+    }
+
+    /// Membership at the copy's epoch (Lew 2026-11-13, rule 4): a member
+    /// listed only from epoch 2 is no voucher for a copy of epoch 1; that
+    /// reading is nobody's. The control: the same member's copy at epoch
+    /// 2 files.
+    #[test]
+    fn a_member_listed_only_from_a_later_epoch_vouches_for_no_older_copy() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        arrive(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            lev_only(membership(2, &[PEER, OTHER])),
+        );
+        let old = leviculum_lxmf::lev::Lev {
+            group_copy: Some(copy_claim(OTHER, 1)),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        arrive(&mut model, GROUP, 3, "", lev_with_fix(old, 10_000_000));
+        assert!(
+            !model.positions.contains_key(&OTHER),
+            "epoch 1 never listed OTHER"
+        );
+        let newer = leviculum_lxmf::lev::Lev {
+            group_copy: Some(copy_claim(OTHER, 2)),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        arrive(&mut model, GROUP, 4, "", lev_with_fix(newer, 11_000_000));
+        assert_eq!(model.positions[&OTHER].location.latitude_e6, 11_000_000);
+    }
+
+    /// Third audit of 1757: a membership list from the group's address whose
+    /// signature nobody could check, later found INVALID, must not change
+    /// who the reader's group lists. Secure outcome: PEER, listed by the
+    /// genuine membership, still vouches for its verified copy afterwards.
+    #[test]
+    fn audit3_an_unverified_membership_found_invalid_unlists_no_member() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        // The forged list: epoch 5, PEER left out.
+        arrive_unverified(&mut model, GROUP, 2, "", lev_only(membership(5, &[OTHER])));
+        verdict(&mut model, GROUP, 2, false);
+        // A genuine, verified copy naming PEER at the genuine epoch.
+        arrive(
+            &mut model,
+            GROUP,
+            3,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 10_000_000,
+            "an unverified, invalid membership unlisted PEER"
+        );
+        assert_eq!(model.groups[&GROUP].standing, groups::Standing::Joined);
+    }
+
+    /// Second auditor, audit of 1816: the group state the reading rule
+    /// trusts must not be writable by an unverified message. A stranger
+    /// who knows the group's address sends an unverifiable message with
+    /// source = the group and a membership that drops PEER and marks the
+    /// reader left. Neither may take effect: the reader stays Joined and
+    /// the group's genuine, verified copy naming PEER still files.
+    #[test]
+    fn audit2_an_unverified_membership_neither_unlists_a_member_nor_marks_the_reader_left() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let mut forged = membership(2, &[]);
+        if let Some(members) = &mut forged.members {
+            members.members.push(leviculum_lxmf::lev::Member {
+                address: READER,
+                name: String::new(),
+                flags: leviculum_lxmf::lev::MEMBER_LEFT,
+            });
+        }
+        arrive_unverified(&mut model, GROUP, 2, "", lev_only(forged));
+        assert!(
+            matches!(
+                model.groups.get(&GROUP).expect("group").standing,
+                groups::Standing::Joined
+            ),
+            "an unverified list took the reader out of its group"
+        );
+        arrive(
+            &mut model,
+            GROUP,
+            3,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 10_000_000,
+            "an unverified list unlisted a member and refused their genuine copy"
+        );
+    }
+
+    /// The twin (the audits of 1816): the same held, unverified list whose
+    /// verdict comes back VALID then applies — PEER is unlisted at epoch
+    /// 5, and its copy at the new epoch is refused.
+    #[test]
+    fn an_unverified_memberships_list_applies_once_the_verdict_says_valid() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        arrive_unverified(&mut model, GROUP, 2, "", lev_only(membership(5, &[OTHER])));
+        assert_eq!(
+            model.groups.get(&GROUP).expect("group").epoch,
+            1,
+            "held while the verdict is owed"
+        );
+        verdict(&mut model, GROUP, 2, true);
+        assert_eq!(
+            model.groups.get(&GROUP).expect("group").epoch,
+            5,
+            "a valid list applies"
+        );
+        arrive(
+            &mut model,
+            GROUP,
+            3,
+            "",
+            copied_report(PEER, 5, 10_000_000, 60),
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "the applied list no longer vouches for PEER"
+        );
+    }
+
+    /// Second auditor, audit of 1816, decision 4 ("membership at the
+    /// copy's epoch"): PEER left at epoch 2 and was relisted at epoch 5.
+    /// A verified copy from the group stamped epoch 3 — the gap in which
+    /// PEER was out — must be nobody's reading.
+    #[test]
+    fn audit2_a_rejoined_members_gap_copy_is_still_nobodys() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let mut left = membership(2, &[]);
+        if let Some(members) = &mut left.members {
+            members.members.push(leviculum_lxmf::lev::Member {
+                address: PEER,
+                name: String::new(),
+                flags: leviculum_lxmf::lev::MEMBER_LEFT,
+            });
+        }
+        arrive(&mut model, GROUP, 2, "", lev_only(left));
+        arrive(
+            &mut model,
+            GROUP,
+            3,
+            "",
+            lev_only(membership(5, &[PEER, OTHER])),
+        );
+        let gap = leviculum_lxmf::lev::Lev {
+            group_copy: Some(copy_claim(PEER, 3)),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        arrive(&mut model, GROUP, 4, "", lev_with_fix(gap, 10_000_000));
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "PEER was out at epoch 3: the gap copy must move no pin"
+        );
+    }
+
+    /// Third audit of 1757, the assert sharpened as the audit of 1828
+    /// asked: proven against a real store, not against the shape of the
+    /// queued deletes. A genuine verified group copy keeps PEER's row at
+    /// fix time T; a forged, unverifiable message claiming PEER's address
+    /// repeats T and is then found INVALID. Secure outcome: after every
+    /// queued write is applied, PEER's row at T still exists and carries
+    /// the genuine copy's message key (under order 1834 the forged
+    /// message never filed anything, so there is nothing to delete).
+    #[cfg(feature = "history")]
+    #[test]
+    fn audit3_an_invalid_message_takes_back_no_row_another_message_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.db");
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let mut store = crate::store::Store::open(&path, READER).expect("store");
+        store.write(&model.take_writes()).expect("write");
+        arrive(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 10_000_000);
+        let genuine = model
+            .conversations
+            .iter()
+            .find(|c| c.peer == GROUP)
+            .and_then(|c| c.messages.last())
+            .expect("message")
+            .activity;
+        store.write(&model.take_writes()).expect("write");
+        let t = two_pm() - 60;
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t)),
+        );
+        store.write(&model.take_writes()).expect("write");
+        verdict(&mut model, PEER, 3, false);
+        store.write(&model.take_writes()).expect("write");
+        let rows: Vec<_> = store
+            .positions()
+            .expect("positions")
+            .into_iter()
+            .filter(|f| f.peer == PEER && f.location.last_update == t)
+            .collect();
+        assert_eq!(rows.len(), 1, "the genuine copy's row at t is gone");
+        assert_eq!(
+            rows[0].message,
+            Some(genuine),
+            "the row is the genuine copy's"
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 10_000_000,
+            "the genuine pin stays"
+        );
+        assert!(
+            model
+                .tracks
+                .get(&PEER)
+                .is_some_and(|track| track.iter().any(|f| f.t == t)),
+            "the genuine track point stays"
+        );
+    }
+
+    /// The audits of 1816, the relay pass-through: a message whose `lev`
+    /// map names another writer is nobody's reading even without a group
+    /// copy. A relay passes a member's plain `FIELD_TELEMETRY` through
+    /// with `lev.writer` naming the member: no pin for the relay, none
+    /// for the member, and the refusal says `reason=foreign-word`.
+    #[test]
+    fn a_relays_passed_through_telemetry_naming_a_member_is_nobodys_reading() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let relayed = leviculum_lxmf::lev::Lev {
+            writer: Some(PEER),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        let effects = arrive(&mut model, OTHER, 2, "", lev_with_fix(relayed, 10_000_000));
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "the member's pin stays"
+        );
+        assert!(
+            !model.positions.contains_key(&OTHER),
+            "the relay gets no pin from a foreign word"
+        );
+        assert!(stored_under(&mut model).is_empty());
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                UiEffect::Log(line) if line.starts_with("POSITION_REFUSED")
+                    && line.contains("reason=foreign-word")
+            )),
+            "refused, said with its reason: {effects:?}"
+        );
+    }
+
+    /// The audits of 1816: every malformed-byte stop in
+    /// [`groups::GroupInfo::epochs_from`] leaves the members unchanged —
+    /// an inner element that is no array, a short array, an address cut
+    /// off, missing epochs, and a longer array whose extra element cannot
+    /// be read.
+    #[test]
+    fn member_epochs_malformed_bytes_change_nothing() {
+        use leviculum_lxmf::msgpack;
+        let member = groups::GroupMember {
+            address: PEER,
+            name: String::new(),
+            admin: false,
+            joined: true,
+            left: false,
+            since: Some(3),
+            left_from: Some(7),
+        };
+        let unchanged = |bytes: &[u8]| {
+            let mut m = member.clone();
+            groups::GroupInfo::epochs_from(core::slice::from_mut(&mut m), Some(bytes));
+            assert_eq!(m, member, "changed by {bytes:?}");
+        };
+        // An inner element that is no array.
+        let mut inner_no_array = Vec::new();
+        msgpack::array(&mut inner_no_array, 1);
+        msgpack::uint(&mut inner_no_array, 9);
+        unchanged(&inner_no_array);
+        // An inner array too short for address and epochs.
+        let mut short = Vec::new();
+        msgpack::array(&mut short, 1);
+        msgpack::array(&mut short, 2);
+        msgpack::bin(&mut short, &PEER);
+        msgpack::uint(&mut short, 4);
+        unchanged(&short);
+        // An address cut off.
+        let mut no_address = Vec::new();
+        msgpack::array(&mut no_address, 1);
+        msgpack::array(&mut no_address, 3);
+        unchanged(&no_address);
+        // Epochs missing after the address.
+        let mut no_epochs = Vec::new();
+        msgpack::array(&mut no_epochs, 1);
+        msgpack::array(&mut no_epochs, 3);
+        msgpack::bin(&mut no_epochs, &PEER);
+        unchanged(&no_epochs);
+        // A longer array whose extra element is cut off: the row is not
+        // taken, half-read bytes say nothing.
+        let mut cut_extra = Vec::new();
+        msgpack::array(&mut cut_extra, 1);
+        msgpack::array(&mut cut_extra, 4);
+        msgpack::bin(&mut cut_extra, &PEER);
+        msgpack::uint(&mut cut_extra, 4 + 1);
+        msgpack::uint(&mut cut_extra, 0);
+        unchanged(&cut_extra);
+    }
+
+    /// Audit of 1828, adapted to the gate (order 1834: an unverified
+    /// message files nothing, so the first assert flips from "filed
+    /// while the verdict is owed" to "held, nothing filed"): the
+    /// INVALID message leaves no track point at `t` even when the peer
+    /// has genuine readings at OTHER times.
+    #[test]
+    fn audit4_an_invalid_readings_track_point_goes_though_the_peer_has_other_readings() {
+        let mut model = reader_with_peers_pin(&[PEER]);
+        let t = two_pm() - 60;
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t)),
+        );
+        assert!(
+            model
+                .tracks
+                .get(&PEER)
+                .is_none_or(|tr| !tr.iter().any(|f| f.t == t)),
+            "held while the verdict is owed: nothing filed"
+        );
+        verdict(&mut model, PEER, 3, false);
+        assert!(
+            model
+                .tracks
+                .get(&PEER)
+                .is_none_or(|tr| !tr.iter().any(|f| f.t == t)),
+            "the INVALID message's own track point stayed"
+        );
+    }
+
+    /// Audit of 1828: an INVALID message does not stand behind another
+    /// INVALID message's track point.
+    #[test]
+    fn audit4_two_invalid_readings_at_one_time_leave_no_track_point() {
+        let mut model = reader_with_peers_pin(&[PEER]);
+        let t = two_pm() - 60;
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t)),
+        );
+        arrive_unverified(
+            &mut model,
+            PEER,
+            4,
+            "",
+            report_of(&fix_at(11_500_000, 13_000_000, t)),
+        );
+        verdict(&mut model, PEER, 3, false);
+        verdict(&mut model, PEER, 4, false);
+        assert!(
+            model
+                .tracks
+                .get(&PEER)
+                .is_none_or(|tr| !tr.iter().any(|f| f.t == t)),
+            "two INVALID messages kept each other's track point"
+        );
+    }
+
+    /// Audit of 1828, adapted to the gate (order 1834: the middle assert
+    /// flips from "the forged pin shows while the verdict is owed" to
+    /// "the genuine pin stays throughout — nothing was applied"): a
+    /// forged, newer reading found INVALID takes nothing; PEER's genuine
+    /// pin (52 N) never left.
+    #[test]
+    fn audit4_an_invalid_newer_reading_gives_the_pin_back_to_the_genuine_one() {
+        let mut model = reader_with_peers_pin(&[PEER]);
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, two_pm() - 60)),
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "held while the verdict is owed: the pin does not move"
+        );
+        verdict(&mut model, PEER, 3, false);
+        assert_eq!(
+            model.positions.get(&PEER).map(|f| f.location.latitude_e6),
+            Some(52_000_000),
+            "the INVALID message took PEER's genuine pin away"
+        );
+    }
+
+    /// Audit of 1828: the forged message files (PEER, t) first, the
+    /// group's verified copy repeats t. After the INVALID verdict the
+    /// genuine reading at t is PEER's pin and its track point stays.
+    #[test]
+    fn audit4_a_forged_first_reading_found_invalid_leaves_the_genuine_pin_at_the_same_time() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let t = two_pm() - 60;
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t)),
+        );
+        arrive(
+            &mut model,
+            GROUP,
+            4,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        verdict(&mut model, PEER, 3, false);
+        assert_eq!(
+            model.positions.get(&PEER).map(|f| f.location.latitude_e6),
+            Some(10_000_000),
+            "the genuine copy's reading at t is not PEER's pin"
+        );
+        assert!(
+            model
+                .tracks
+                .get(&PEER)
+                .is_some_and(|tr| tr.iter().any(|f| f.t == t)),
+            "the genuine track point at t went"
+        );
+    }
+
+    /// Audit of 1828: nothing a message says is believed before its
+    /// signature is verified. An unverified invitation naming the
+    /// reader's joined group changes nothing of it (name, admin name,
+    /// inviter, standing, members).
+    #[test]
+    fn audit4_an_unverified_invitation_changes_no_known_group() {
+        let mut model = reader_with_peers_pin(&[PEER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let before = model.groups[&GROUP].clone();
+        arrive_unverified(&mut model, STRANGER, 2, "", lev_only(invitation_to(GROUP)));
+        assert!(
+            model.groups[&GROUP] == before,
+            "an unverified invitation changed the joined group"
+        );
+    }
+
+    /// Second auditor, audit of 1828: one unverified message from the
+    /// joined group carries BOTH the membership that first lists STRANGER
+    /// (epoch 5) and STRANGER's copy stamped epoch 5. When the verdict
+    /// comes back valid, the held membership applies — but the copy must
+    /// still be judged by the group state from before its own message
+    /// (the concept page's rule): this same message must not vouch for
+    /// its own copy through the early-copy refiling. Secure outcome: the
+    /// epoch moves to 5, and no pin and no stored row appear for
+    /// STRANGER from this message.
+    #[test]
+    fn audit2_a_valid_memberships_own_copy_is_not_its_own_voucher() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let mut lev = membership(5, &[PEER, STRANGER]);
+        lev.group_copy = Some(copy_claim(STRANGER, 5));
+        arrive_unverified(&mut model, GROUP, 2, "", lev_with_fix(lev, 10_000_000));
+        let _ = model.take_writes();
+        verdict(&mut model, GROUP, 2, true);
+        assert_eq!(
+            model.groups.get(&GROUP).expect("group").epoch,
+            5,
+            "the held membership applies on the valid verdict"
+        );
+        assert!(
+            !model.positions.contains_key(&STRANGER),
+            "the message vouched for its own copy through file_early_copies"
+        );
+        assert!(
+            !stored_under(&mut model).contains(&STRANGER),
+            "nothing of the self-vouched copy reaches the store"
+        );
+    }
+
+    /// Second auditor, audit of 1828, adapted to the gate (order 1834:
+    /// the forged reading is never filed, so its point never exists and
+    /// no delete is ever queued — the original's `ForgetPosition` assert
+    /// went with the variant). A genuine verified group copy files PEER's
+    /// track point at t1; a forged, unverifiable message claiming PEER's
+    /// address carries a plain reading at t2. Found INVALID, it leaves
+    /// what it found: the point at t1 stays, no point at t2 ever shows,
+    /// and no store write for (PEER, t2) is queued.
+    #[test]
+    fn audit2_an_invalid_readings_own_track_point_goes_the_genuine_stays() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        arrive(
+            &mut model,
+            GROUP,
+            2,
+            "",
+            copied_report(PEER, 1, 10_000_000, 300),
+        );
+        let t1 = two_pm() - 300;
+        let t2 = two_pm() - 60;
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t2)),
+        );
+        let _ = model.take_writes();
+        verdict(&mut model, PEER, 3, false);
+        let track = model.tracks.get(&PEER).expect("track");
+        assert!(
+            track.iter().any(|f| f.t == t1),
+            "the genuine copy's track point stays"
+        );
+        assert!(
+            !track.iter().any(|f| f.t == t2),
+            "the INVALID message's reading was never filed"
+        );
+        let writes = model.take_writes();
+        assert!(
+            writes.iter().all(|w| !matches!(
+                w,
+                StoreWrite::Position(f) if f.peer == PEER && f.location.last_update == t2
+            )),
+            "nothing of the INVALID message reaches the store: {writes:?}"
+        );
+    }
+
+    /// Order 1834, the gate on every kind of derived state at once: an
+    /// unverified message carrying a membership, an invitation, a group
+    /// status and a reading changes no group, no pin, no track — the
+    /// whole of each compared, not one field — and queues no position
+    /// and no group row for the store.
+    #[test]
+    fn an_unverified_message_changes_no_derived_state() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let _ = model.take_writes();
+        let groups_before = model.groups.clone();
+        let positions_before = model.positions.clone();
+        let tracks_before = model.tracks.clone();
+        let mut lev = membership(5, &[OTHER]);
+        lev.invite = invitation_to([0x3a; 16]).invite;
+        lev.status = Some(leviculum_lxmf::lev::GroupStatus {
+            original: [40; 32],
+            delivered: 2,
+            read: 0,
+            members: 2,
+            readers: 0,
+            on_device: None,
+            rungs: Vec::new(),
+        });
+        arrive_unverified(&mut model, GROUP, 2, "", lev_with_fix(lev, 11_000_000));
+        assert_eq!(model.groups, groups_before, "a group changed");
+        assert_eq!(model.positions, positions_before, "a pin changed");
+        assert_eq!(model.tracks, tracks_before, "a track changed");
+        let writes = model.take_writes();
+        assert!(
+            writes
+                .iter()
+                .all(|w| !matches!(w, StoreWrite::Position(_) | StoreWrite::Group(_))),
+            "an unverified message queued derived state: {writes:?}"
+        );
+    }
+
+    /// Order 1834: the held invitation applies when the verdict says
+    /// valid — through the same path a verified arrival takes — and a
+    /// second unverified invitation whose verdict says INVALID leaves
+    /// everything as it was.
+    #[test]
+    fn an_unverified_invitation_applies_once_the_verdict_says_valid() {
+        const NEW_GROUP: [u8; 16] = [0x3a; 16];
+        let mut model = reader_with_peers_pin(&[PEER]);
+        arrive_unverified(&mut model, PEER, 2, "", lev_only(invitation_to(NEW_GROUP)));
+        assert!(
+            !model.groups.contains_key(&NEW_GROUP),
+            "held while the verdict is owed"
+        );
+        verdict(&mut model, PEER, 2, true);
+        let group = model
+            .groups
+            .get(&NEW_GROUP)
+            .expect("the valid invitation applies");
+        assert_eq!(group.name, "Familie");
+        assert_eq!(group.inviter, Some(PEER));
+        let before = model.groups.clone();
+        arrive_unverified(
+            &mut model,
+            STRANGER,
+            3,
+            "",
+            lev_only(invitation_to([0x3b; 16])),
+        );
+        verdict(&mut model, STRANGER, 3, false);
+        assert_eq!(model.groups, before, "an INVALID invitation applied");
+    }
+
+    /// Order 1834: a plain reading is held while the verdict is owed —
+    /// no pin, no track, no liveness, no store row — and an INVALID
+    /// verdict applies nothing. Replaces the take-back test of rounds
+    /// three to five (`a_plain_reading_filed_before_an_invalid_verdict_
+    /// is_taken_back`): there is nothing to take back.
+    #[test]
+    fn a_plain_reading_is_held_and_an_invalid_verdict_applies_nothing() {
+        let mut model = reader_with_peers_pin(&[PEER]);
+        let liveness_before = model.liveness(&PEER).last_fix_at;
+        let t = two_pm() - 60;
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t)),
+        );
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 52_000_000,
+            "the pin does not move while the verdict is owed"
+        );
+        assert!(
+            model
+                .tracks
+                .get(&PEER)
+                .is_none_or(|tr| !tr.iter().any(|f| f.t == t)),
+            "no track point while the verdict is owed"
+        );
+        assert_eq!(
+            model.liveness(&PEER).last_fix_at,
+            liveness_before,
+            "no liveness from an unbelieved word"
+        );
+        assert!(
+            !stored_under(&mut model).contains(&PEER),
+            "no store row while the verdict is owed"
+        );
+        verdict(&mut model, PEER, 3, false);
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
+        assert!(!stored_under(&mut model).contains(&PEER));
+    }
+
+    /// Order 1834: a genuine verified reading arriving between two
+    /// forged repeats of the same (peer, fix time), both found INVALID,
+    /// is stored and pinned exactly once — proven against a real store,
+    /// every queued write applied as the shell applies them.
+    #[cfg(feature = "history")]
+    #[test]
+    fn a_genuine_reading_between_forged_ones_is_stored_and_pinned_exactly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.db");
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        let mut store = crate::store::Store::open(&path, READER).expect("store");
+        let t = two_pm() - 60;
+        let settle = |model: &mut UiModel<Field>, store: &mut crate::store::Store| {
+            let writes = model.take_writes();
+            store.write(&writes).expect("write");
+        };
+        settle(&mut model, &mut store);
+        // The forged repeat before the genuine reading…
+        arrive_unverified(
+            &mut model,
+            PEER,
+            3,
+            "",
+            report_of(&fix_at(11_000_000, 13_000_000, t)),
+        );
+        settle(&mut model, &mut store);
+        // …the genuine, verified copy at the same (peer, fix time)…
+        arrive(
+            &mut model,
+            GROUP,
+            4,
+            "",
+            copied_report(PEER, 1, 10_000_000, 60),
+        );
+        let genuine = model
+            .conversations
+            .iter()
+            .find(|c| c.peer == GROUP)
+            .and_then(|c| c.messages.last())
+            .expect("message")
+            .activity;
+        settle(&mut model, &mut store);
+        // …and the forged repeat after it; both verdicts INVALID.
+        arrive_unverified(
+            &mut model,
+            PEER,
+            5,
+            "",
+            report_of(&fix_at(11_500_000, 13_000_000, t)),
+        );
+        settle(&mut model, &mut store);
+        verdict(&mut model, PEER, 3, false);
+        verdict(&mut model, PEER, 5, false);
+        settle(&mut model, &mut store);
+        let rows: Vec<_> = store
+            .positions()
+            .expect("positions")
+            .into_iter()
+            .filter(|f| f.peer == PEER && f.location.last_update == t)
+            .collect();
+        assert_eq!(rows.len(), 1, "stored exactly once");
+        assert_eq!(rows[0].message, Some(genuine), "the genuine message's row");
+        assert_eq!(rows[0].location.latitude_e6, 10_000_000);
+        assert_eq!(
+            model.positions[&PEER].location.latitude_e6, 10_000_000,
+            "pinned exactly once: the genuine reading"
+        );
+        assert_eq!(
+            model
+                .tracks
+                .get(&PEER)
+                .map(|tr| tr.iter().filter(|f| f.t == t).count()),
+            Some(1),
+            "one track point at t"
+        );
+    }
+
+    /// Order 1834 and the audit of 1828: a group status is applied
+    /// exactly once. Held while the verdict is owed, applied on valid —
+    /// one `group-status` ledger line on the original, its rung moved —
+    /// and never applied twice.
+    #[test]
+    fn a_held_group_status_notes_the_original_once_on_the_valid_verdict() {
+        let mut model = reader_with_peers_pin(&[PEER, OTHER]);
+        in_group(
+            &mut model,
+            groups::Standing::Joined,
+            &[(READER, false), (PEER, false)],
+        );
+        model.restore(vec![restored(
+            GROUP,
+            vec![stored(40, true, "hi", Some(DeliveryState::Sent))],
+            0,
+        )]);
+        let status_lines = |model: &UiModel<Field>| {
+            model
+                .conversations
+                .iter()
+                .find(|c| c.peer == GROUP)
+                .and_then(|c| c.messages.iter().find(|m| m.outbound))
+                .map(|m| {
+                    m.ledger
+                        .iter()
+                        .filter(|l| l.what.starts_with("group-status"))
+                        .count()
+                })
+        };
+        let status = leviculum_lxmf::lev::Lev {
+            status: Some(leviculum_lxmf::lev::GroupStatus {
+                original: [40; 32],
+                delivered: 2,
+                read: 0,
+                members: 2,
+                readers: 0,
+                on_device: None,
+                rungs: Vec::new(),
+            }),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        arrive_unverified(&mut model, GROUP, 7, "", lev_only(status));
+        assert_eq!(
+            status_lines(&model),
+            Some(0),
+            "held while the verdict is owed: no status line"
+        );
+        verdict(&mut model, GROUP, 7, true);
+        assert_eq!(status_lines(&model), Some(1), "applied exactly once");
+        let delivery = model
+            .conversations
+            .iter()
+            .find(|c| c.peer == GROUP)
+            .and_then(|c| c.messages.iter().find(|m| m.outbound))
+            .and_then(|m| m.delivery);
+        assert_eq!(
+            delivery,
+            Some(DeliveryState::Arrived),
+            "the rung moved once"
+        );
+    }
+
+    /// Order 1834 scope: the read-receipt handshake is NOT under the
+    /// position/group gate — gating it would stop this device sending
+    /// read receipts to a peer whose message has not verified (the
+    /// normal case until a path resolves), regressing Python-RNS interop
+    /// (the loquax-android facade proves it). An unverified message's
+    /// receipt of OUR message still moves the rung, as before 1834.
+    #[test]
+    fn an_unverified_receipt_still_moves_the_delivery_rung() {
+        let mut model = UiModel::<Field>::new(&[]);
+        clock(&mut model, 26, 14, 0);
+        model.restore(vec![restored(
+            PEER,
+            vec![stored(41, true, "hi", Some(DeliveryState::Sent))],
+            0,
+        )]);
+        let receipt = leviculum_lxmf::lev::Lev {
+            receipt: Some(leviculum_lxmf::lev::Receipt {
+                read_at: u32::try_from(two_pm()).unwrap_or(0),
+                ids: vec![[41; 32]],
+            }),
+            ..leviculum_lxmf::lev::Lev::default()
+        };
+        let delivery = |model: &UiModel<Field>| {
+            model
+                .conversations
+                .iter()
+                .find(|c| c.peer == PEER)
+                .and_then(|c| c.messages.iter().find(|m| m.outbound))
+                .and_then(|m| m.delivery)
+        };
+        arrive_unverified(&mut model, PEER, 8, "thanks", lev_only(receipt));
+        assert!(
+            matches!(delivery(&model), Some(DeliveryState::Read { .. })),
+            "the handshake is not gated: {:?}",
+            delivery(&model)
+        );
+    }
+
+    /// The restore entry's gate (order 1834): a stored invitation whose
+    /// verdict is still owed makes no group at start — its verdict
+    /// applies it on this run exactly as live. The control: restored
+    /// verified, the group is there.
+    #[test]
+    fn a_restored_unverified_invitation_makes_no_group_at_start() {
+        let restored_with = |signature| {
+            let mut model = UiModel::<Field>::new(&[]);
+            clock(&mut model, 26, 14, 0);
+            let mut message = stored(3, false, "join us", None);
+            message.signature = signature;
+            message.fields = lev_only(invitation_to(GROUP));
+            model.restore(vec![restored(STRANGER, vec![message], 0)]);
+            model
+        };
+        // The restore entry's gate (order 1834): a message whose verdict
+        // is still owed teaches nothing at start either.
+        let model = restored_with(Signature::Unverified);
+        assert!(
+            !model.groups.contains_key(&GROUP),
+            "an unverified stored invitation made a group at start"
+        );
+        let control = restored_with(Signature::Verified);
+        assert!(control.groups.contains_key(&GROUP), "the control applies");
+    }
+
+    /// A restored stored message with its signature still unverified,
+    /// carrying a member-naming copy: it sets no member's `message_fix`
+    /// (the second audit of 1808). The control: restored verified, it
+    /// does.
+    #[test]
+    fn a_restored_unverified_copy_sets_no_members_message_fix() {
+        let restored_with = |signature| {
+            let mut model = UiModel::<Field>::new(&[]);
+            clock(&mut model, 26, 14, 0);
+            in_group(
+                &mut model,
+                groups::Standing::Joined,
+                &[(READER, false), (PEER, false)],
+            );
+            let mut message = stored(3, false, "", None);
+            message.signature = signature;
+            message.fields = copied_report(PEER, 1, 10_000_000, 60);
+            model.restore(vec![restored(GROUP, vec![message], 0)]);
+            model
+        };
+        let model = restored_with(Signature::Unverified);
+        assert!(!a_message_fix_names(&model, GROUP, PEER));
+        let control = restored_with(Signature::Verified);
+        assert!(a_message_fix_names(&control, GROUP, PEER));
     }
 
     // The second audit of 1757: a `FIELD_TELEMETRY` reading is the named
@@ -15532,10 +17911,11 @@ pub(crate) mod tests {
         model.message_fix(c, m).map(|f| f.peer)
     }
 
-    /// A stranger's direct message naming PEER as a copy's writer: the
-    /// reading is the stranger's own, PEER's pin stays.
+    /// A stranger's direct message naming PEER as a copy's writer:
+    /// nobody's reading (Lew 2026-11-13, rule 2). PEER's pin stays and
+    /// the stranger gets none from it.
     #[test]
-    fn a_strangers_message_naming_a_writer_is_the_strangers_reading() {
+    fn a_strangers_message_naming_a_writer_is_nobodys_reading() {
         let mut model = reader_with_peers_pin(&[PEER]);
         arrive(
             &mut model,
@@ -15545,16 +17925,16 @@ pub(crate) mod tests {
             copied_report(PEER, 1, 10_000_000, 60),
         );
         assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
-        assert_eq!(model.positions[&STRANGER].location.latitude_e6, 10_000_000);
-        assert_eq!(model.positions[&STRANGER].via, STRANGER);
-        assert_eq!(stored_under(&mut model), [STRANGER]);
-        assert_eq!(shown_peer(&model, STRANGER), Some(STRANGER));
+        assert!(!model.positions.contains_key(&STRANGER));
+        assert!(stored_under(&mut model).is_empty());
+        assert_eq!(shown_peer(&model, STRANGER), None);
     }
 
     /// A joined group's copy naming someone its membership does not list:
-    /// the group's reading, nobody else's.
+    /// nobody's reading — not the writer's, not the group's (Lew
+    /// 2026-11-13, rule 2: a group is not a place).
     #[test]
-    fn a_joined_groups_copy_naming_a_non_member_is_the_groups_reading() {
+    fn a_joined_groups_copy_naming_a_non_member_is_nobodys_reading() {
         let mut model = reader_with_peers_pin(&[PEER, OTHER]);
         in_group(
             &mut model,
@@ -15569,15 +17949,15 @@ pub(crate) mod tests {
             copied_report(OTHER, 1, 10_000_000, 60),
         );
         assert!(!model.positions.contains_key(&OTHER));
-        assert_eq!(model.positions[&GROUP].location.latitude_e6, 10_000_000);
-        assert_eq!(stored_under(&mut model), [GROUP]);
-        assert_eq!(shown_peer(&model, GROUP), Some(GROUP));
+        assert!(!model.positions.contains_key(&GROUP));
+        assert!(stored_under(&mut model).is_empty());
+        assert_eq!(shown_peer(&model, GROUP), None);
     }
 
-    /// A joined group's copy naming a member who has left: the group's
+    /// A joined group's copy naming a member who has left: nobody's
     /// reading; the left member's pin stays where it was.
     #[test]
-    fn a_copy_naming_a_member_who_left_is_the_groups_reading() {
+    fn a_copy_naming_a_member_who_left_is_nobodys_reading() {
         let mut model = reader_with_peers_pin(&[PEER]);
         in_group(
             &mut model,
@@ -15592,15 +17972,15 @@ pub(crate) mod tests {
             copied_report(PEER, 1, 10_000_000, 60),
         );
         assert_eq!(model.positions[&PEER].location.latitude_e6, 52_000_000);
-        assert_eq!(model.positions[&GROUP].location.latitude_e6, 10_000_000);
-        assert_eq!(stored_under(&mut model), [GROUP]);
-        assert_eq!(shown_peer(&model, GROUP), Some(GROUP));
+        assert!(!model.positions.contains_key(&GROUP));
+        assert!(stored_under(&mut model).is_empty());
+        assert_eq!(shown_peer(&model, GROUP), None);
     }
 
     /// A joined group's copy naming a listed member, in a `lev` map that
-    /// names another writer (1482): not the group's own word, so no
-    /// copy's writer counts and the reading is the group's. The control:
-    /// the same copy in the group's own map is the member's.
+    /// names another writer (1482): not the group's own word, so the
+    /// reading is nobody's (Lew 2026-11-13, rule 2). The control: the
+    /// same copy in the group's own map is the member's.
     #[test]
     fn a_map_naming_another_writer_vouches_for_no_copy() {
         let mut model = reader_with_peers_pin(&[PEER, OTHER]);
@@ -15614,7 +17994,7 @@ pub(crate) mod tests {
             writer,
             ..leviculum_lxmf::lev::Lev::default()
         };
-        arrive(
+        let effects = arrive(
             &mut model,
             GROUP,
             2,
@@ -15622,9 +18002,17 @@ pub(crate) mod tests {
             lev_with_fix(lev(Some([0x77; 16])), 10_000_000),
         );
         assert!(!model.positions.contains_key(&OTHER));
-        assert_eq!(model.positions[&GROUP].location.latitude_e6, 10_000_000);
-        assert_eq!(stored_under(&mut model), [GROUP]);
-        assert_eq!(shown_peer(&model, GROUP), Some(GROUP));
+        assert!(!model.positions.contains_key(&GROUP));
+        assert!(stored_under(&mut model).is_empty());
+        assert_eq!(shown_peer(&model, GROUP), None);
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                UiEffect::Log(line) if line.starts_with("POSITION_REFUSED source=6f6f")
+                    && line.contains("reason=foreign-word")
+            )),
+            "refused, said in one event: {effects:?}"
+        );
         arrive(
             &mut model,
             GROUP,
@@ -15667,11 +18055,11 @@ pub(crate) mod tests {
     }
 
     /// The restored history: a stranger's message naming PEER as a copy's
-    /// writer is stored as the stranger's reading, so the model rebuilt
-    /// from the store has the stranger's pin there and PEER's own.
+    /// writer was nobody's reading (Lew 2026-11-13, rule 2), so the model
+    /// rebuilt from the store holds only PEER's own pin.
     #[cfg(feature = "history")]
     #[test]
-    fn a_restored_strangers_message_naming_a_writer_is_the_strangers_reading() {
+    fn a_restored_strangers_message_naming_a_writer_restores_no_pin_of_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("store.db");
         let mut model = UiModel::<Field>::new(&[PEER]);
@@ -15697,13 +18085,13 @@ pub(crate) mod tests {
         }
         let store = crate::store::Store::open(&path, READER).expect("store again");
         let mut again = UiModel::<Field>::new(&[]);
-        again.restore_positions(store.positions().expect("positions"));
+        again.restore_positions(READER, store.positions().expect("positions"));
         let held: Vec<([u8; 16], i32)> = again
             .positions
             .iter()
             .map(|(peer, fix)| (*peer, fix.location.latitude_e6))
             .collect();
-        assert_eq!(held, [(STRANGER, 10_000_000), (PEER, 52_000_000)]);
+        assert_eq!(held, [(PEER, 52_000_000)]);
     }
 
     /// A node's `lev.position` announce at `lat`, fixed `ago` seconds
@@ -15948,9 +18336,12 @@ pub(crate) mod tests {
         model.address = Some([0x01; 16]);
         model.names.remember(PEER, "bob");
         model.names.remember(OTHER, "Alice");
+        // Ours is the fix we shared, so its `via` is our own address: a
+        // stored fix naming us via another is another's word about us,
+        // which the restore skips (order 1871).
         let fix = |peer: [u8; 16], lat: i32, lon: i32, ago: i64| Fix {
             peer,
-            via: PEER,
+            via: if peer == [0x01; 16] { peer } else { PEER },
             message: None,
             received_at: Some(two_pm()),
             location: fix_at(lat, lon, two_pm() - ago)
@@ -15959,11 +18350,14 @@ pub(crate) mod tests {
             telemetry: Vec::new(),
             source: crate::telemetry::Source::Telemetry,
         };
-        model.restore_positions(vec![
-            fix(PEER, 43_775_000, 11_261_000, 240),
-            fix(OTHER, 43_776_000, 11_266_000, 3 * 3600),
-            fix([0x01; 16], 43_774_000, 11_258_000, 60),
-        ]);
+        model.restore_positions(
+            [0x01; 16],
+            vec![
+                fix(PEER, 43_775_000, 11_261_000, 240),
+                fix(OTHER, 43_776_000, 11_266_000, 3 * 3600),
+                fix([0x01; 16], 43_774_000, 11_258_000, 60),
+            ],
+        );
         update(
             &mut model,
             UiEvent::MapSetup(map::MapSetup {
@@ -16102,6 +18496,50 @@ pub(crate) mod tests {
             ..model.map_setup.clone()
         };
         update(model, UiEvent::MapSetup(setup));
+    }
+
+    /// Over ssh with nothing remembered the shell offers a finer drawing in
+    /// the map's footer, first; a step answers it, and outside the map, or
+    /// without the shell's offer, there is no such button (1880).
+    #[test]
+    fn the_map_footer_offers_a_finer_drawing_until_the_reader_steps() {
+        let footer = |model: &UiModel<Field>| -> Vec<String> {
+            view(model)
+                .footer
+                .iter()
+                .map(|item| format!("{} {}", item.key, item.label))
+                .collect()
+        };
+        let mut model = mapped();
+        offered(&mut model, 2);
+        let setup = map::MapSetup {
+            finer_hint: true,
+            ..model.map_setup.clone()
+        };
+        update(&mut model, UiEvent::MapSetup(setup));
+        assert!(
+            !footer(&model).contains(&"T finer drawing".to_string()),
+            "no map open"
+        );
+        update(&mut model, key(KeyCode::Char('M')));
+        let open = footer(&model);
+        assert_eq!(
+            open.first().map(String::as_str),
+            Some("T finer drawing"),
+            "{open:?}"
+        );
+        assert_eq!(
+            update(&mut model, key(KeyCode::Char('T'))),
+            vec![UiEffect::MapDrawing(1)]
+        );
+        assert!(
+            !footer(&model).contains(&"T finer drawing".to_string()),
+            "answered"
+        );
+        let mut plain = mapped();
+        offered(&mut plain, 2);
+        update(&mut plain, key(KeyCode::Char('M')));
+        assert!(!footer(&plain).contains(&"T finer drawing".to_string()));
     }
 
     /// `t` asks the shell for the next drawing, `T` and the wrap for the
@@ -16900,6 +19338,54 @@ pub(crate) mod tests {
         assert_eq!(update(&mut model, key(KeyCode::Enter)), []);
     }
 
+    /// 1819 (P0), the core's half: the place's region landing fits the
+    /// view only while the place is the last thing that moved it. A key
+    /// zoomed out meanwhile, about the centre, so the centre is still the
+    /// place's: the load's fit took the view back to the region's zoom,
+    /// a background write after the reader's move.
+    #[test]
+    fn a_place_load_landing_after_the_reader_zoomed_keeps_the_zoom() {
+        let mut model = frankfurt(true);
+        let effects = update(&mut model, key(KeyCode::Enter));
+        let [UiEffect::LoadMap(want)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        update(&mut model, UiEvent::MapLoad(MapLoad::Started(want.clone())));
+        let mut setup = model.map_setup.clone();
+        setup.zooms = (0, 20);
+        update(&mut model, UiEvent::MapSetup(setup.clone()));
+        update(&mut model, key(KeyCode::Char('-')));
+        let moved = model.map.expect("open");
+        assert_eq!(moved.centre, want.centre, "the control: about the centre");
+        setup.regions.push(landed(want));
+        update(&mut model, UiEvent::MapSetup(setup));
+        update(&mut model, UiEvent::MapLoad(MapLoad::Done(want.clone())));
+        assert_eq!(model.map.expect("open"), moved, "the load moved the view");
+    }
+
+    /// 1819 (P0): a region evicted or deleted narrows the regions' zooms;
+    /// the view the reader zoomed to stays where it is (drawn overzoomed)
+    /// instead of being clamped by the background.
+    #[test]
+    fn narrower_zooms_from_the_regions_never_move_the_view() {
+        let mut model = frankfurt(true);
+        update(&mut model, key(KeyCode::Enter));
+        let mut setup = model.map_setup.clone();
+        setup.zooms = (0, 20);
+        update(&mut model, UiEvent::MapSetup(setup.clone()));
+        for _ in 0..7 {
+            update(&mut model, key(KeyCode::Char('+')));
+        }
+        let deep = model.map.expect("open");
+        assert!(deep.zoom > 15, "the control: {}", deep.zoom);
+        setup.zooms = (0, 15);
+        update(&mut model, UiEvent::MapSetup(setup));
+        assert_eq!(model.map.expect("open"), deep);
+        // The next key in from past the deepest stays put, never out.
+        update(&mut model, key(KeyCode::Char('+')));
+        assert_eq!(model.map.expect("open").zoom, deep.zoom);
+    }
+
     /// With `map_autoload = off` going to a place asks for nothing.
     #[test]
     fn with_the_autoload_off_nothing_is_loaded() {
@@ -16911,8 +19397,8 @@ pub(crate) mod tests {
     }
 
     /// `d` on the map asks for the visible area, whether the autoload is on
-    /// or not: from three zooms above the view's to z15, the deepest lowered
-    /// no further than the view's. Over an area held already it says so.
+    /// or not: the view's levels alone, from three zooms above the view's to
+    /// the view's own (1933). Over an area held already it says so.
     #[test]
     fn the_key_loads_the_visible_area_and_a_held_one_is_not_loaded() {
         let mut model = frankfurt(false);
@@ -16925,7 +19411,7 @@ pub(crate) mod tests {
         };
         assert_eq!(want.reason, map::LoadReason::View);
         assert_eq!(want.bounds, shown.bounds());
-        assert_eq!(want.zooms, (state.zoom - 3, 15));
+        assert_eq!(want.zooms, (state.zoom - 3, state.zoom));
         assert_eq!(want.floor, state.zoom);
         let mut setup = model.map_setup.clone();
         setup.regions.push(landed(want));
@@ -19510,5 +21996,2283 @@ pub(crate) mod tests {
             restarted.restore(store.restore().expect("restored"));
             check(&restarted, "restarted");
         }
+    }
+
+    // 1728: the audit of 1702 (audits/1702-who-may-speak-for-a-member-
+    // three-open-doors.md). A group speaks for its members only after the
+    // reader's own Join, or its own invitation as admin; a group the reader
+    // left or that ended only for copies from before; only a verified
+    // message; the chat names a writer by the roster as the map does.
+
+    const AUD_CAROL: [u8; 16] = [0xca; 16];
+
+    /// A membership of `epoch` naming `members` (address, name, flags).
+    fn aud_members(
+        epoch: u64,
+        members: &[([u8; 16], &str, u64)],
+        ended: bool,
+    ) -> leviculum_lxmf::lev::Members {
+        use leviculum_lxmf::lev::{Member, Members};
+        Members {
+            epoch,
+            members: members
+                .iter()
+                .map(|(address, name, flags)| Member {
+                    address: *address,
+                    name: (*name).into(),
+                    flags: *flags,
+                })
+                .collect(),
+            ended,
+        }
+    }
+
+    fn aud_fields(lev: leviculum_lxmf::lev::Lev) -> Vec<(i64, Vec<u8>)> {
+        let mut fields = Vec::new();
+        lev.put_into(&mut fields);
+        fields
+    }
+
+    /// A copy's text field from `writer` at `epoch`, no position; its
+    /// writer's time moves with the epoch, so two copies are two lines.
+    fn aud_text(writer: [u8; 16], epoch: u64) -> Vec<(i64, Vec<u8>)> {
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
+        aud_fields(Lev {
+            group_copy: Some(GroupCopy {
+                sender: writer,
+                sent_ms: (two_pm() - 30) as u64 * 1000 + epoch,
+                epoch,
+            }),
+            ..Lev::default()
+        })
+    }
+
+    fn aud_writers(model: &UiModel<Field>, peer: [u8; 16]) -> Vec<Option<[u8; 16]>> {
+        let c = model
+            .conversations
+            .iter()
+            .position(|c| c.peer == peer)
+            .expect("the conversation");
+        chat::bubbles(model, c)
+            .iter()
+            .map(|b| b.writer.as_ref().map(|w| w.0))
+            .collect()
+    }
+
+    /// Mallory invites the reader to ATK_GROUP; the reader does not join.
+    fn aud_invited() -> UiModel<Field> {
+        let mut model = atk_fresh();
+        arrive(
+            &mut model,
+            ATK_MALLORY,
+            1,
+            "",
+            aud_fields(atk_invite(ATK_GROUP)),
+        );
+        model
+    }
+
+    /// The reader joined ATK_GROUP through Mallory's invitation; its
+    /// membership at `epoch` names Bob (and the reader) present.
+    fn aud_joined(epoch: u64) -> UiModel<Field> {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED};
+        let mut model = aud_invited();
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Join {
+                group: intent::Target::Peer(ATK_GROUP),
+            }),
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(
+                    epoch,
+                    &[
+                        (ATK_BOB, "Bob", MEMBER_JOINED),
+                        (ATK_ME, "Me", MEMBER_JOINED),
+                    ],
+                    false,
+                )),
+                ..Lev::default()
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Joined)
+        );
+        model
+    }
+
+    #[test]
+    fn audit_an_invited_group_that_names_the_reader_left_speaks_for_no_member() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_invited();
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(
+                    2,
+                    &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                    false,
+                )),
+                ..Lev::default()
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Invited),
+            "an invited group's word moved the reader's standing"
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            atk_copy_at(ATK_BOB, 9_100_000, 1),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "an invited group naming the reader left moved Bob's pin"
+        );
+        arrive(&mut model, ATK_GROUP, 4, "Bob: hello", aud_text(ATK_BOB, 1));
+        assert!(
+            aud_writers(&model, ATK_GROUP)
+                .iter()
+                .all(|w| *w != Some(ATK_BOB)),
+            "an invited group's text is drawn under Bob"
+        );
+    }
+
+    #[test]
+    fn audit_an_invited_group_that_says_it_ended_speaks_for_no_member() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED};
+        let mut model = aud_invited();
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(2, &[(ATK_BOB, "Bob", MEMBER_JOINED)], true)),
+                ..Lev::default()
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Invited),
+            "an invited group's end moved the reader's standing"
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            atk_copy_at(ATK_BOB, 9_200_000, 1),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "an invited group that says it ended moved Bob's pin"
+        );
+        arrive(&mut model, ATK_GROUP, 4, "Bob: hello", aud_text(ATK_BOB, 1));
+        assert!(
+            aud_writers(&model, ATK_GROUP)
+                .iter()
+                .all(|w| *w != Some(ATK_BOB)),
+            "an ended invited group's text is drawn under Bob"
+        );
+    }
+
+    /// One message from an invited group: a membership naming the reader
+    /// left (or the group ended), a copy mark naming Bob, a position.
+    fn aud_one_message(ended: bool) -> UiModel<Field> {
+        use leviculum_lxmf::lev::{GroupCopy, MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_invited();
+        let mut fields = report_of(&fix_at(9_300_000, 13_000_000, two_pm() - 60));
+        let mut lev = leviculum_lxmf::lev::Lev {
+            members: Some(aud_members(
+                2,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                ended,
+            )),
+            ..Default::default()
+        };
+        lev.group_copy = Some(GroupCopy {
+            sender: ATK_BOB,
+            sent_ms: (two_pm() - 60) as u64 * 1000,
+            epoch: 1,
+        });
+        lev.put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 2, "", fields);
+        model
+    }
+
+    /// The first auditor's version (1744): the same message carries a
+    /// stream row naming Bob too.
+    #[test]
+    fn audit_one_message_from_an_invited_group_naming_the_reader_left_moves_no_pin() {
+        use leviculum_lxmf::lev::{GroupCopy, MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_invited();
+        let mut fields = report_of(&fix_at(9_300_000, 13_000_000, two_pm() - 60));
+        fields.extend(atk_stream(&[(ATK_BOB, 9_600_000)]));
+        let mut lev = leviculum_lxmf::lev::Lev {
+            members: Some(aud_members(
+                2,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            )),
+            ..Default::default()
+        };
+        lev.group_copy = Some(GroupCopy {
+            sender: ATK_BOB,
+            sent_ms: (two_pm() - 60) as u64 * 1000,
+            epoch: 1,
+        });
+        lev.put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 2, "", fields);
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "one message from an invited group moved Bob's pin"
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Invited)
+        );
+    }
+
+    #[test]
+    fn audit_one_ended_membership_message_from_an_invited_group_moves_no_pin() {
+        let model = aud_one_message(true);
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "one ended membership from an invited group moved Bob's pin"
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Invited)
+        );
+    }
+
+    /// An invited group's word never joins the reader, and a later Join of
+    /// the reader's own still does.
+    #[test]
+    fn an_invited_group_joins_only_by_the_readers_own_join() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED};
+        let mut model = aud_invited();
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(2, &[(ATK_ME, "Me", MEMBER_JOINED)], false)),
+                ..Lev::default()
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Invited)
+        );
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Join {
+                group: intent::Target::Peer(ATK_GROUP),
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Joined)
+        );
+    }
+
+    #[test]
+    fn audit_a_group_the_reader_left_does_not_rejoin_the_reader_by_its_own_word() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED};
+        let mut model = aud_joined(2);
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Left)
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(
+                    4,
+                    &[
+                        (ATK_BOB, "Bob", MEMBER_JOINED),
+                        (ATK_ME, "Me", MEMBER_JOINED),
+                    ],
+                    false,
+                )),
+                ..Lev::default()
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Left),
+            "a group the reader left joined the reader by its own word"
+        );
+    }
+
+    /// The reader joined at epoch 2 and left; a copy the home made at
+    /// epoch 3 or later is from after the leave: no pin, no writer.
+    #[test]
+    fn a_later_copy_from_a_group_the_reader_left_moves_no_pin_and_draws_no_writer() {
+        let mut model = aud_joined(2);
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            atk_copy_at(ATK_BOB, 9_400_000, 3),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a copy from after the leave moved Bob's pin"
+        );
+        arrive(&mut model, ATK_GROUP, 4, "Bob: later", aud_text(ATK_BOB, 3));
+        assert!(
+            aud_writers(&model, ATK_GROUP)
+                .iter()
+                .all(|w| *w != Some(ATK_BOB)),
+            "a copy from after the leave is drawn under Bob"
+        );
+    }
+
+    /// Its twin: a copy from before the leave moves no pin (only a joined
+    /// group books a position) and is drawn under its writer, Bob.
+    #[test]
+    fn an_earlier_copy_from_a_group_the_reader_left_moves_no_pin_and_draws_the_writer() {
+        let mut model = aud_joined(2);
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            atk_copy_at(ATK_BOB, 9_500_000, 2),
+        );
+        // Only a joined group vouches for a copy's position (order 1816,
+        // D2 of order 1824): the pin stays; the chat still draws the copy
+        // under its writer, below.
+        assert!(!model.positions.contains_key(&ATK_BOB));
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            4,
+            "Bob: earlier",
+            aud_text(ATK_BOB, 2),
+        );
+        assert!(
+            aud_writers(&model, ATK_GROUP).contains(&Some(ATK_BOB)),
+            "a copy from before the leave lost its writer"
+        );
+    }
+
+    /// The positive half of the first condition: a group the reader really
+    /// joined and then left keeps its history under its writers.
+    #[test]
+    fn a_group_the_reader_joined_and_left_keeps_its_history_under_its_writers() {
+        let mut model = aud_joined(2);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "Bob: before",
+            aud_text(ATK_BOB, 2),
+        );
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Left)
+        );
+        assert!(
+            aud_writers(&model, ATK_GROUP).contains(&Some(ATK_BOB)),
+            "the history before the leave lost its writer"
+        );
+    }
+
+    /// The same for a group whose admin ended it: copies from before the
+    /// end keep their writer, a copy the home made after it does not.
+    #[test]
+    fn a_group_that_ended_keeps_its_writers_only_before_the_end() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_joined(2);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "Bob: before",
+            aud_text(ATK_BOB, 2),
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            4,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(
+                    3,
+                    &[
+                        (ATK_BOB, "Bob", MEMBER_LEFT),
+                        (ATK_ME, "Me", MEMBER_LEFT | MEMBER_JOINED),
+                    ],
+                    true,
+                )),
+                ..Lev::default()
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Ended)
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            5,
+            "",
+            atk_copy_at(ATK_BOB, 9_600_000, 3),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a copy from after the end moved Bob's pin"
+        );
+        assert_eq!(
+            aud_writers(&model, ATK_GROUP)
+                .iter()
+                .filter(|w| **w == Some(ATK_BOB))
+                .count(),
+            1,
+            "only the copy from before the end is drawn under Bob"
+        );
+    }
+
+    /// A reaction in an invited group's conversation names no member in
+    /// the list's line.
+    #[test]
+    fn audit_an_invited_groups_reaction_names_no_member_in_the_list() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED};
+        let mut model = aud_invited();
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_fields(Lev {
+                members: Some(aud_members(2, &[(ATK_BOB, "Bob", MEMBER_JOINED)], false)),
+                ..Lev::default()
+            }),
+        );
+        let (body, mut fields) = shaped("columba", [0x99; 32], HEART);
+        fields.extend(aud_text(ATK_BOB, 1));
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            std::str::from_utf8(&body).expect("utf-8"),
+            fields,
+        );
+        let c = model.conversation(ATK_GROUP);
+        let message = model.conversations[c]
+            .messages
+            .iter()
+            .last()
+            .expect("the reaction")
+            .clone();
+        let line = chat::reaction_line(&model, &ATK_GROUP, &message);
+        assert!(
+            line.as_deref().is_none_or(|l| !l.contains("Bob")),
+            "an invited group's reaction is Bob's: {line:?}"
+        );
+    }
+
+    #[test]
+    fn audit_a_joined_groups_reaction_names_its_member() {
+        let mut model = aud_joined(2);
+        let (body, mut fields) = shaped("columba", [0x99; 32], HEART);
+        fields.extend(aud_text(ATK_BOB, 2));
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            std::str::from_utf8(&body).expect("utf-8"),
+            fields,
+        );
+        let c = model.conversation(ATK_GROUP);
+        let message = model.conversations[c]
+            .messages
+            .iter()
+            .last()
+            .expect("the reaction")
+            .clone();
+        let line = chat::reaction_line(&model, &ATK_GROUP, &message).expect("a line");
+        assert!(line.contains("Bob"), "{line}");
+    }
+
+    /// The chat names a writer by the roster, as positions do: a joined
+    /// group's copy of somebody its membership does not name draws no
+    /// writer, whatever its text says.
+    #[test]
+    fn a_joined_groups_copy_of_a_non_member_draws_no_writer() {
+        let mut model = aud_joined(2);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "Stranger: hi",
+            aud_text(ATK_STRANGER, 2),
+        );
+        assert_eq!(aud_writers(&model, ATK_GROUP), vec![None]);
+    }
+
+    /// A member who left at an earlier epoch than the copy's draws no
+    /// writer; a copy from before the leave still shows his.
+    #[test]
+    fn a_copy_of_a_member_who_left_draws_its_writer_only_from_before_the_leave() {
+        let mut model = atk_model_at(&[(ATK_BOB, true)], 3);
+        let c = model.conversation(ATK_GROUP);
+        arrive(&mut model, ATK_GROUP, 1, "M: before", aud_text(ATK_BOB, 2));
+        arrive(&mut model, ATK_GROUP, 2, "M: after", aud_text(ATK_BOB, 3));
+        let writers: Vec<_> = chat::bubbles(&model, c)
+            .iter()
+            .map(|b| b.writer.as_ref().map(|w| w.0))
+            .collect();
+        assert_eq!(writers.len(), 2, "{writers:?}");
+        assert_eq!(writers, vec![Some(ATK_BOB), None]);
+    }
+
+    /// A stored group that names its own address as its inviter, standing
+    /// joined, speaks for nobody after a restart.
+    #[test]
+    fn audit_a_stored_self_invited_group_speaks_for_no_member_after_restore() {
+        use super::groups::{GroupInfo, GroupMember, Standing};
+        let mut model = atk_fresh();
+        model.restore(vec![history::Restored {
+            peer: ATK_MALLORY,
+            pinned: false,
+            flags: Default::default(),
+            unread: 0,
+            messages: Vec::new(),
+            earlier: 0,
+            draft: Default::default(),
+            group: Some(GroupInfo {
+                name: "Trap".into(),
+                inviter: Some(ATK_MALLORY),
+                standing: Standing::Joined,
+                epoch: 1,
+                members: vec![GroupMember {
+                    address: ATK_BOB,
+                    name: "Bob".into(),
+                    admin: false,
+                    joined: true,
+                    left: false,
+                    since: Some(0),
+                    left_from: None,
+                }],
+                ..GroupInfo::new(ATK_MALLORY)
+            }),
+            listing: None,
+        }]);
+        arrive(&mut model, ATK_MALLORY, 1, "", atk_copy(ATK_BOB, 9_700_000));
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a stored self-invited group moved Bob's pin"
+        );
+        arrive(&mut model, ATK_MALLORY, 2, "Bob: hi", aud_text(ATK_BOB, 1));
+        assert!(aud_writers(&model, ATK_MALLORY)
+            .iter()
+            .all(|w| *w != Some(ATK_BOB)));
+    }
+
+    /// A stranger's invitation naming a group the reader joined changes
+    /// nothing of it: not its name, its admin's name, its inviter or the
+    /// reader's name for it.
+    #[test]
+    fn audit_a_strangers_invitation_onto_a_joined_group_changes_nothing_of_it() {
+        use leviculum_lxmf::lev::{Invite, Lev, PUBLIC_KEY_BYTES};
+        let mut model = aud_joined(2);
+        let before = model.group(&ATK_GROUP).cloned().expect("the group");
+        let label = model.names.label(&ATK_GROUP, model.lang);
+        arrive(
+            &mut model,
+            ATK_STRANGER,
+            9,
+            "",
+            aud_fields(Lev {
+                invite: Some(Invite {
+                    group: ATK_GROUP,
+                    public_key: [0x44; PUBLIC_KEY_BYTES],
+                    name: "Hijacked".into(),
+                    admin_name: "Stranger".into(),
+                    epoch: 9,
+                }),
+                ..Lev::default()
+            }),
+        );
+        let after = model.group(&ATK_GROUP).expect("the group");
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.admin_name, before.admin_name);
+        assert_eq!(after.inviter, before.inviter);
+        assert_eq!(after.standing, before.standing);
+        assert_eq!(model.names.label(&ATK_GROUP, model.lang), label);
+    }
+
+    /// A member's stream row through the group speaks for that member
+    /// only: a row naming another present member, or the reader, moves no
+    /// pin; the writer's own row does.
+    #[test]
+    fn audit_a_members_stream_row_through_the_group_moves_no_other_members_pin() {
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
+        let mut model = atk_model(&[(ATK_BOB, false), (AUD_CAROL, false), (ATK_ME, false)]);
+        let mut fields = atk_stream(&[
+            (AUD_CAROL, 9_800_000),
+            (ATK_ME, 9_810_000),
+            (ATK_BOB, 9_820_000),
+        ]);
+        Lev {
+            group_copy: Some(GroupCopy {
+                sender: ATK_BOB,
+                sent_ms: (two_pm() - 60) as u64 * 1000,
+                epoch: 0,
+            }),
+            ..Lev::default()
+        }
+        .put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 1, "", fields);
+        assert!(
+            !model.positions.contains_key(&AUD_CAROL),
+            "Bob's row moved Carol's pin"
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "Bob's row moved the reader's own pin"
+        );
+        // Under order 1792/1816 (D2 of order 1824) a stream row is filed
+        // only for a collector the reader chose, whoever wrote the copy:
+        // Bob's own row is dropped too (homenode filed it under him).
+        assert!(!model.positions.contains_key(&ATK_BOB));
+    }
+
+    /// A message in a joined group's name whose signature is not verified
+    /// speaks for no member: no writer's pin, no writer over its text.
+    #[test]
+    fn audit_an_unverified_message_in_a_joined_groups_name_speaks_for_no_member() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        aud_arrive_unverified(&mut model, 1, "M: hi", atk_copy(ATK_BOB, 9_900_000));
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "an unverified copy moved Bob's pin"
+        );
+        assert_eq!(aud_writers(&model, ATK_GROUP), vec![None]);
+    }
+
+    /// Its twin: the same message, once its verdict says verified, books
+    /// under the member and draws his name.
+    #[test]
+    fn an_unverified_copy_books_under_its_member_once_verified() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        aud_arrive_unverified(&mut model, 1, "M: hi", atk_copy(ATK_BOB, 9_950_000));
+        // Before its verdict it speaks for nobody (1744: the twin pins both
+        // halves, so it fails where the wait is gone).
+        assert!(!model.positions.contains_key(&ATK_BOB));
+        assert_eq!(aud_writers(&model, ATK_GROUP), vec![None]);
+        update(
+            &mut model,
+            UiEvent::Engine(OutboxEvent::Verified {
+                message_id: [1; 32],
+                source: ATK_GROUP,
+                valid: true,
+            }),
+        );
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_950_000);
+        assert_eq!(model.positions[&ATK_BOB].via, ATK_GROUP);
+        assert_eq!(aud_writers(&model, ATK_GROUP), vec![Some(ATK_BOB)]);
+    }
+
+    fn aud_arrive_unverified(
+        model: &mut UiModel<Field>,
+        id: u8,
+        body: &str,
+        fields: Vec<(i64, Vec<u8>)>,
+    ) {
+        update(
+            model,
+            UiEvent::Engine(OutboxEvent::Received {
+                sent_at: 0,
+                message_id: [id; 32],
+                source: ATK_GROUP,
+                title: Vec::new(),
+                body: body.as_bytes().to_vec(),
+                fields,
+                verified: false,
+            }),
+        );
+    }
+
+    /// A joined group's copy that names the reader as its writer, with a
+    /// position: the reader's own place is never a group's word.
+    #[test]
+    fn a_group_copy_naming_the_reader_moves_no_pin_of_the_readers() {
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_ME, false)]);
+        arrive(&mut model, ATK_GROUP, 1, "", atk_copy(ATK_ME, 9_990_000));
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "a group's copy moved the reader's own pin"
+        );
+    }
+
+    /// The reader's own Join and Leave are written to the store at once
+    /// (1728): a restart lists the group as the reader left it, joined or
+    /// left with the epoch it left at. Before, the store kept "invited"
+    /// after a Join, and only a group's word that it ended moved such a
+    /// row on, the door the audit closed.
+    #[test]
+    fn a_join_and_a_leave_reach_the_store() {
+        let groups_written = |model: &mut UiModel<Field>| -> Vec<(groups::Standing, Option<u64>)> {
+            model
+                .take_writes()
+                .into_iter()
+                .filter_map(|w| match w {
+                    StoreWrite::Group(g) if g.address == ATK_GROUP => {
+                        Some((g.standing, g.closed_at))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut model = aud_invited();
+        let _ = groups_written(&mut model);
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Join {
+                group: intent::Target::Peer(ATK_GROUP),
+            }),
+        );
+        assert_eq!(
+            groups_written(&mut model),
+            vec![(groups::Standing::Joined, None)]
+        );
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        assert_eq!(
+            groups_written(&mut model),
+            vec![(groups::Standing::Left, Some(1))]
+        );
+    }
+
+    /// Its twin: a position the reader's own address signed (another
+    /// device of the reader's) is the reader's.
+    #[test]
+    fn a_position_the_readers_own_address_signed_is_the_readers() {
+        let mut model = atk_fresh();
+        arrive(
+            &mut model,
+            ATK_ME,
+            1,
+            "",
+            report_of(&fix_at(9_995_000, 13_000_000, two_pm() - 60)),
+        );
+        assert_eq!(model.positions[&ATK_ME].location.latitude_e6, 9_995_000);
+    }
+
+    // 1744: the audit of 1728 (audits/1728-who-may-speak-for-a-member-
+    // three-open-doors-fix-or-revert.md). A membership whose signature is
+    // not verified changes nothing of a group the reader knows: not its
+    // members, epoch, standing or `closed_at`, and it deletes nothing. It
+    // waits for the verdict, as a position does, and is taken then.
+
+    /// A membership of `epoch` naming `members`, `ended` or not, as fields.
+    fn aud_roster(
+        epoch: u64,
+        members: &[([u8; 16], &str, u64)],
+        ended: bool,
+    ) -> Vec<(i64, Vec<u8>)> {
+        aud_fields(leviculum_lxmf::lev::Lev {
+            members: Some(aud_members(epoch, members, ended)),
+            ..leviculum_lxmf::lev::Lev::default()
+        })
+    }
+
+    fn aud_verdict(model: &mut UiModel<Field>, id: u8, valid: bool) -> Vec<UiEffect> {
+        update(
+            model,
+            UiEvent::Engine(OutboxEvent::Verified {
+                message_id: [id; 32],
+                source: ATK_GROUP,
+                valid,
+            }),
+        )
+    }
+
+    fn aud_state(model: &UiModel<Field>) -> Option<(groups::Standing, u64, Option<u64>, usize)> {
+        model
+            .group(&ATK_GROUP)
+            .map(|g| (g.standing, g.epoch, g.closed_at, g.members.len()))
+    }
+
+    #[test]
+    fn audit_an_unverified_membership_does_not_end_a_joined_group() {
+        use leviculum_lxmf::lev::MEMBER_JOINED;
+        let mut model = aud_joined(2);
+        aud_arrive_unverified(
+            &mut model,
+            3,
+            "",
+            aud_roster(3, &[(ATK_BOB, "Bob", MEMBER_JOINED)], true),
+        );
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Joined, 2, None, 2)),
+            "an unverified membership ended a joined group"
+        );
+        arrive(&mut model, ATK_GROUP, 4, "Bob: hi", aud_text(ATK_BOB, 2));
+        assert_eq!(aud_writers(&model, ATK_GROUP).last(), Some(&Some(ATK_BOB)));
+    }
+
+    #[test]
+    fn audit_an_unverified_epoch_does_not_widen_a_left_groups_history() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_invited();
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Join {
+                group: intent::Target::Peer(ATK_GROUP),
+            }),
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_roster(
+                2,
+                &[(ATK_BOB, "Bob", MEMBER_LEFT), (ATK_ME, "Me", MEMBER_JOINED)],
+                false,
+            ),
+        );
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Left, 2, Some(3), 2))
+        );
+        // Bob had left at epoch 2: his copy of epoch 2 is nobody's.
+        arrive(&mut model, ATK_GROUP, 3, "Bob: late", aud_text(ATK_BOB, 2));
+        assert_eq!(aud_writers(&model, ATK_GROUP), vec![None]);
+        aud_arrive_unverified(
+            &mut model,
+            4,
+            "",
+            aud_roster(
+                9,
+                &[(ATK_BOB, "Bob", MEMBER_LEFT), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            ),
+        );
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Left, 2, Some(3), 2)),
+            "an unverified membership moved a left group's epoch"
+        );
+        assert!(
+            aud_writers(&model, ATK_GROUP)
+                .iter()
+                .all(|w| *w != Some(ATK_BOB)),
+            "an unverified epoch drew Bob over a copy from after his leave"
+        );
+    }
+
+    /// The positive twin: the same membership, once its verdict says
+    /// verified, is taken: the reader removed, the group left from its
+    /// epoch on.
+    #[test]
+    fn an_unverified_membership_is_taken_once_verified() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_joined(2);
+        aud_arrive_unverified(
+            &mut model,
+            3,
+            "",
+            aud_roster(
+                3,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            ),
+        );
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Joined, 2, None, 2)),
+            "an unverified membership was taken before its verdict"
+        );
+        aud_verdict(&mut model, 3, true);
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Left, 3, Some(3), 2)),
+            "a verified membership was not taken"
+        );
+    }
+
+    /// An invalid verdict leaves the group as it was.
+    #[test]
+    fn an_unverified_membership_found_invalid_is_never_taken() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_joined(2);
+        aud_arrive_unverified(
+            &mut model,
+            3,
+            "",
+            aud_roster(
+                3,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            ),
+        );
+        aud_verdict(&mut model, 3, false);
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Joined, 2, None, 2))
+        );
+    }
+
+    #[test]
+    fn audit_the_homes_removal_of_the_reader_closes_a_joined_group_at_its_epoch() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_joined(2);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            aud_roster(
+                3,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            ),
+        );
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Left, 3, Some(3), 2))
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            4,
+            "Bob: before",
+            aud_text(ATK_BOB, 2),
+        );
+        arrive(&mut model, ATK_GROUP, 5, "Bob: after", aud_text(ATK_BOB, 3));
+        assert!(
+            aud_writers(&model, ATK_GROUP).ends_with(&[Some(ATK_BOB), None]),
+            "{:?}",
+            aud_writers(&model, ATK_GROUP)
+        );
+    }
+
+    #[test]
+    fn audit2_the_homes_remove_of_the_reader_closes_the_group_from_its_epoch() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_joined(5);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            3,
+            "",
+            aud_roster(
+                6,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            ),
+        );
+        let group = model.group(&ATK_GROUP).expect("the group");
+        assert_eq!(group.standing, groups::Standing::Left);
+        assert_eq!(group.closed_at, Some(6));
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            4,
+            "",
+            atk_copy_at(ATK_BOB, 9_700_000, 5),
+        );
+        // Only a joined group vouches for a copy's position (order 1816,
+        // the reviewer's decision D2 of order 1824): a group the reader
+        // left moves no pin, not even for its copies from before the
+        // leave (homenode booked those under their writer).
+        assert!(!model.positions.contains_key(&ATK_BOB));
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            5,
+            "",
+            atk_copy_at(ATK_BOB, 9_710_000, 6),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a copy from the epoch the reader was removed at moved Bob's pin"
+        );
+    }
+
+    #[test]
+    fn audit2_an_unverified_membership_does_not_evict_the_reader() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut model = aud_joined(2);
+        aud_arrive_unverified(
+            &mut model,
+            3,
+            "",
+            aud_roster(
+                3,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                false,
+            ),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| (g.standing, g.closed_at)),
+            Some((groups::Standing::Joined, None)),
+            "an unverified membership evicted the reader"
+        );
+        // The reader is still in it: a copy of the membership it holds
+        // (epoch 2; one of epoch 3 would wait for that membership, 1787)
+        // books under Bob.
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            4,
+            "",
+            atk_copy_at(ATK_BOB, 9_720_000, 2),
+        );
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_720_000);
+    }
+
+    /// A group the reader made, with its conversation.
+    fn aud_own_group() -> UiModel<Field> {
+        use super::groups::{GroupInfo, GroupMember, Standing};
+        let mut model = atk_fresh();
+        let member = |address: [u8; 16], name: &str, admin: bool| GroupMember {
+            address,
+            name: name.into(),
+            admin,
+            joined: true,
+            left: false,
+            since: Some(0),
+            left_from: None,
+        };
+        model.groups.insert(
+            ATK_GROUP,
+            GroupInfo {
+                name: "Ours".into(),
+                standing: Standing::Joined,
+                ours: true,
+                epoch: 2,
+                members: vec![member(ATK_ME, "Me", true), member(ATK_BOB, "Bob", false)],
+                ..GroupInfo::new(ATK_GROUP)
+            },
+        );
+        arrive(&mut model, ATK_GROUP, 2, "Bob: hi", aud_text(ATK_BOB, 2));
+        model
+    }
+
+    fn aud_ended_roster() -> Vec<(i64, Vec<u8>)> {
+        use leviculum_lxmf::lev::{MEMBER_ADMIN, MEMBER_JOINED};
+        aud_roster(
+            3,
+            &[
+                (ATK_ME, "Me", MEMBER_ADMIN | MEMBER_JOINED),
+                (ATK_BOB, "Bob", MEMBER_JOINED),
+            ],
+            true,
+        )
+    }
+
+    #[test]
+    fn audit2_an_unverified_end_of_the_readers_own_group_deletes_nothing() {
+        let mut model = aud_own_group();
+        aud_arrive_unverified(&mut model, 3, "", aud_ended_roster());
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Joined),
+            "an unverified end ended the reader's own group"
+        );
+        assert!(
+            model.conversations.iter().any(|c| c.peer == ATK_GROUP),
+            "an unverified end deleted the reader's own group's conversation"
+        );
+    }
+
+    /// The positive twin: the end, once verified, ends the reader's own
+    /// group and its conversation leaves this device.
+    #[test]
+    fn audit2_a_verified_end_of_the_readers_own_group_ends_it() {
+        let mut model = aud_own_group();
+        aud_arrive_unverified(&mut model, 3, "", aud_ended_roster());
+        assert!(
+            model.group(&ATK_GROUP).is_some(),
+            "the end was taken before its verdict"
+        );
+        aud_verdict(&mut model, 3, true);
+        assert!(
+            model.group(&ATK_GROUP).is_none(),
+            "a verified end kept the group"
+        );
+        assert!(
+            !model.conversations.iter().any(|c| c.peer == ATK_GROUP),
+            "a verified end kept the conversation"
+        );
+    }
+
+    #[test]
+    fn audit2_an_unverified_membership_of_the_highest_epoch_does_not_freeze_the_roster() {
+        use leviculum_lxmf::lev::MEMBER_JOINED;
+        let mut model = aud_joined(2);
+        aud_arrive_unverified(
+            &mut model,
+            3,
+            "",
+            aud_roster(
+                u64::MAX,
+                &[
+                    (ATK_MALLORY, "Mallory", MEMBER_JOINED),
+                    (ATK_ME, "Me", MEMBER_JOINED),
+                ],
+                false,
+            ),
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            4,
+            "",
+            aud_roster(
+                3,
+                &[
+                    (ATK_BOB, "Bob", MEMBER_JOINED),
+                    (AUD_CAROL, "Carol", MEMBER_JOINED),
+                    (ATK_ME, "Me", MEMBER_JOINED),
+                ],
+                false,
+            ),
+        );
+        assert_eq!(
+            aud_state(&model),
+            Some((groups::Standing::Joined, 3, None, 3)),
+            "an unverified epoch froze the roster"
+        );
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            5,
+            "Carol: hi",
+            aud_text(AUD_CAROL, 3),
+        );
+        assert_eq!(
+            aud_writers(&model, ATK_GROUP).last(),
+            Some(&Some(AUD_CAROL))
+        );
+    }
+
+    /// A restart reads the groups again from the messages it restored
+    /// (`learn_groups`): an unverified membership among them changes
+    /// nothing of the group the store kept.
+    #[test]
+    fn an_unverified_membership_restored_changes_nothing() {
+        use leviculum_lxmf::lev::{MEMBER_JOINED, MEMBER_LEFT};
+        let mut before = aud_joined(2);
+        aud_arrive_unverified(
+            &mut before,
+            3,
+            "",
+            aud_roster(
+                3,
+                &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", MEMBER_LEFT)],
+                true,
+            ),
+        );
+        let c = before.conversation(ATK_GROUP);
+        let mut messages = Vec::new();
+        before.conversations[c]
+            .messages
+            .for_each_mut(|m| messages.push(m.clone()));
+        let mut kept = restored(ATK_GROUP, messages, 0);
+        let mut group = aud_joined(2).group(&ATK_GROUP).cloned().expect("group");
+        group.ours = true;
+        kept.group = Some(group);
+        let mut after = atk_fresh();
+        after.restore(vec![kept]);
+        assert_eq!(
+            after
+                .group(&ATK_GROUP)
+                .map(|g| (g.standing, g.epoch, g.closed_at)),
+            Some((groups::Standing::Joined, 2, None)),
+            "a restored unverified membership changed the group"
+        );
+    }
+
+    /// The verdict on a group's message the screen does not hold (the
+    /// shell's store settled it, 1079): the store is asked for it, and its
+    /// answer reads the copy's position under its member, as a verdict on
+    /// a message on the screen does (1744).
+    #[cfg(feature = "history")]
+    #[test]
+    fn a_verdict_on_a_group_message_the_screen_does_not_hold_moves_its_members_pin() {
+        let home = tempfile::tempdir().expect("home");
+        let mut store = crate::store::Store::open_in(home.path(), ATK_ME).expect("store");
+        // The message as the store kept it when it came, unverified.
+        let mut then = atk_model(&[(ATK_BOB, false)]);
+        aud_arrive_unverified(&mut then, 1, "", atk_copy(ATK_BOB, 9_960_000));
+        let c = then.conversation(ATK_GROUP);
+        let mut kept = Vec::new();
+        then.conversations[c]
+            .messages
+            .for_each_mut(|m| kept.push(m.clone()));
+        let [message] = kept.as_slice() else {
+            panic!("one message, not {}", kept.len());
+        };
+        store
+            .write(&[StoreWrite::Message {
+                peer: ATK_GROUP,
+                message: message.clone(),
+            }])
+            .expect("write");
+        // The screen now holds the group, not that message.
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_BOB, 0));
+        store.settle_verdict(&[1; 32], true).expect("settled");
+        let effects = aud_verdict(&mut model, 1, true);
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                UiEffect::Store(history::StoreRead::Settled { peer, id })
+                    if *peer == ATK_GROUP && *id == [1; 32]
+            )),
+            "the store was not asked: {effects:?}"
+        );
+        assert!(!model.positions.contains_key(&ATK_BOB));
+        let answer = store.settled(ATK_GROUP, [1; 32]).expect("read");
+        assert_eq!(
+            answer.as_ref().map(|m| m.signature),
+            Some(Signature::Verified)
+        );
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: answer,
+            },
+        );
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_960_000);
+        assert_eq!(model.positions[&ATK_BOB].via, ATK_GROUP);
+    }
+
+    /// Its twin: an invalid verdict asks the store nothing and moves no pin.
+    #[test]
+    fn an_invalid_verdict_on_a_group_message_the_screen_does_not_hold_asks_nothing() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_BOB, 0));
+        assert!(aud_verdict(&mut model, 1, false).is_empty());
+        assert!(!model.positions.contains_key(&ATK_BOB));
+    }
+
+    /// A settled message the screen holds after all was read with its
+    /// verdict: the store's answer reads nothing twice.
+    #[test]
+    fn a_settled_message_the_screen_holds_is_not_read_again() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        aud_arrive_unverified(&mut model, 1, "", atk_copy(ATK_BOB, 9_970_000));
+        aud_verdict(&mut model, 1, true);
+        model.positions.clear();
+        let c = model.conversation(ATK_GROUP);
+        let mut held = Vec::new();
+        model.conversations[c]
+            .messages
+            .for_each_mut(|m| held.push(m.clone()));
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: held.pop(),
+            },
+        );
+        assert!(model.positions.is_empty(), "a held message was read again");
+    }
+
+    #[test]
+    fn a_broken_blob_is_kept_with_its_message_and_logged() {
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        clock(&mut model, 26, 14, 0);
+        let broken = vec![(FIELD_TELEMETRY, vec![0xc4, 0x01, 0x07])];
+        let effects = arrive(&mut model, PEER, 1, "", broken.clone());
+        match effects.as_slice() {
+            [UiEffect::Log(line)] => assert!(
+                line.starts_with("TELEMETRY_UNREADABLE source=abab"),
+                "{line}"
+            ),
+            other => panic!("not logged: {other:?}"),
+        }
+        assert_eq!(
+            model.conversations[0].messages[0].fields, broken,
+            "kept raw"
+        );
+        assert!(model.positions.is_empty());
+        assert!(shown(&model).contains(&"◎ telemetry, unreadable (kept)  14:00".to_string()));
+    }
+
+    #[test]
+    fn a_stale_fix_is_dimmed_in_the_header_and_still_aged() {
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.tier = Tier::Ansi256;
+        clock(&mut model, 26, 14, 0);
+        update(
+            &mut model,
+            UiEvent::Resize {
+                width: 120,
+                height: 40,
+            },
+        );
+        arrive(
+            &mut model,
+            PEER,
+            1,
+            "",
+            report_of(&fix_at(
+                1_000_000,
+                1_000_000,
+                two_pm() - telemetry::STALE_AFTER_SECS,
+            )),
+        );
+        let fresh = view(&model).messages[0].cells[1].st;
+        assert_eq!(fresh, RStyle::default(), "two hours is still current");
+        clock(&mut model, 26, 14, 1);
+        let row = &view(&model).messages[0];
+        assert!(text(row).contains("· 2 h ago"));
+        assert_eq!(row.cells[1].st, layout::painted(model.tokens().muted));
+    }
+
+    #[test]
+    fn a_fix_from_the_future_shows_its_claim_and_does_not_hold_the_header() {
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        clock(&mut model, 26, 14, 0);
+        arrive(
+            &mut model,
+            PEER,
+            1,
+            "",
+            report_of(&fix_at(1_000_000, 1_000_000, two_pm() + 7200)),
+        );
+        assert_eq!(view(&model).messages_title_right, "pos ahead");
+        // Its liveness counts from when it came, not from the claim (1209).
+        let rows = shown(&model).join(" ");
+        assert!(rows.contains("◎ Live position  14:00"), "{rows:?}");
+        // An honest fix a minute later replaces it: the claim sorted at 14:00.
+        clock(&mut model, 26, 14, 2);
+        arrive(
+            &mut model,
+            PEER,
+            2,
+            "",
+            report_of(&fix_at(2_000_000, 1_000_000, two_pm() + 60)),
+        );
+        assert_eq!(model.positions[&PEER].location.latitude_e6, 2_000_000);
+        assert_eq!(view(&model).messages_title_right, "pos 1 min");
+    }
+
+    /// Door 1 under order 1792/1816 (D2 of order 1824): a stream row is
+    /// filed only when its deliverer is a collector the reader chose.
+    /// Rows from any other deliverer are dropped, a row about the source
+    /// itself and a joined group's copy carrying rows alike. The positive
+    /// twin: the same rows from a chosen collector are filed under the
+    /// measurers they name, and a row naming the reader still moves no
+    /// pin of the reader's (1728).
+    ///
+    /// This test pins existing behaviour: it was green before order 1871
+    /// changed anything, so it was never red first (the audit of 1871).
+    #[test]
+    fn stream_rows_from_a_deliverer_the_reader_did_not_choose_are_dropped() {
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_STRANGER, true)]);
+        arrive(
+            &mut model,
+            ATK_MALLORY,
+            1,
+            "",
+            atk_stream(&[(ATK_MALLORY, 5_100_000)]),
+        );
+        // Under order 1792/1816 (D2 of order 1824) a stream row is filed
+        // only for a collector the reader chose: Mallory's row about
+        // herself is dropped too (homenode filed it under her).
+        assert!(!model.positions.contains_key(&ATK_MALLORY));
+        let mut fields = atk_stream(&[(ATK_BOB, 5_200_000), (ATK_STRANGER, 5_300_000)]);
+        leviculum_lxmf::lev::Lev {
+            group_copy: Some(leviculum_lxmf::lev::GroupCopy {
+                sender: ATK_BOB,
+                sent_ms: (two_pm() - 60) as u64 * 1000,
+                epoch: 0,
+            }),
+            ..leviculum_lxmf::lev::Lev::default()
+        }
+        .put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 2, "", fields);
+        assert!(!model.positions.contains_key(&ATK_BOB), "rows are dropped");
+        assert!(
+            !model.positions.contains_key(&ATK_STRANGER),
+            "a row of a member who left counted"
+        );
+        // The positive twin: the reader chose Mallory as a collector, so
+        // the same rows are filed under the measurers they name, via her.
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_STRANGER, true)]);
+        model.collectors.insert(ATK_MALLORY);
+        arrive(
+            &mut model,
+            ATK_MALLORY,
+            1,
+            "",
+            atk_stream(&[(ATK_MALLORY, 5_100_000)]),
+        );
+        assert_eq!(
+            model.positions[&ATK_MALLORY].location.latitude_e6,
+            5_100_000
+        );
+        arrive(
+            &mut model,
+            ATK_MALLORY,
+            2,
+            "",
+            atk_stream(&[
+                (ATK_BOB, 5_200_000),
+                (ATK_STRANGER, 5_300_000),
+                (ATK_ME, 5_400_000),
+            ]),
+        );
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 5_200_000);
+        assert_eq!(model.positions[&ATK_BOB].via, ATK_MALLORY);
+        assert_eq!(
+            model.positions[&ATK_STRANGER].location.latitude_e6,
+            5_300_000
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "a chosen collector's row moved the reader's own pin"
+        );
+    }
+
+    /// The legitimate case: a member's copy from the joined group.
+    #[test]
+    fn atk6_a_members_copy_books_under_the_member() {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_GROUP, 1, "", atk_copy(ATK_BOB, 6_000_000));
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 6_000_000);
+        assert_eq!(model.positions[&ATK_BOB].via, ATK_GROUP);
+        assert!(!model.positions.contains_key(&ATK_GROUP));
+        let c = model.conversation(ATK_GROUP);
+        assert_eq!(model.message_fix(c, 0).expect("a fix").peer, ATK_BOB);
+    }
+
+    fn atk_invite(group: [u8; 16]) -> leviculum_lxmf::lev::Lev {
+        use leviculum_lxmf::lev::{Invite, Lev, PUBLIC_KEY_BYTES};
+        Lev {
+            invite: Some(Invite {
+                group,
+                public_key: [0x33; PUBLIC_KEY_BYTES],
+                name: "Trap".into(),
+                admin_name: "Mallory".into(),
+                epoch: 1,
+            }),
+            ..Lev::default()
+        }
+    }
+
+    fn atk_members(names: &[[u8; 16]]) -> leviculum_lxmf::lev::Members {
+        use leviculum_lxmf::lev::{Member, Members, MEMBER_JOINED};
+        Members {
+            epoch: 1,
+            members: names
+                .iter()
+                .map(|address| Member {
+                    address: *address,
+                    name: "Bob".into(),
+                    flags: MEMBER_JOINED,
+                })
+                .collect(),
+            ended: false,
+        }
+    }
+
+    fn atk_fresh() -> UiModel<Field> {
+        let mut model = UiModel::<Field>::new(&[ATK_MALLORY, ATK_BOB]);
+        model.address = Some(ATK_ME);
+        clock(&mut model, 26, 14, 0);
+        model
+    }
+
+    /// Door 2: Mallory invites the reader to a "group" whose address is
+    /// her own, tells it a membership naming Bob, then sends a copy. The
+    /// reader never joined anything, and no group is made.
+    #[test]
+    fn atk7_an_invitation_onto_the_senders_own_address_makes_no_group() {
+        use leviculum_lxmf::lev::Lev;
+        let mut model = atk_fresh();
+        let mut invite = Vec::new();
+        atk_invite(ATK_MALLORY).put_into(&mut invite);
+        arrive(&mut model, ATK_MALLORY, 1, "", invite);
+        assert!(
+            model.group(&ATK_MALLORY).is_none(),
+            "a person's own address became a group"
+        );
+        let mut members = Vec::new();
+        Lev {
+            members: Some(atk_members(&[ATK_BOB])),
+            ..Lev::default()
+        }
+        .put_into(&mut members);
+        arrive(&mut model, ATK_MALLORY, 2, "", members);
+        arrive(&mut model, ATK_MALLORY, 3, "", atk_copy(ATK_BOB, 7_000_000));
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "an invitation nobody accepted let Mallory move Bob's pin"
+        );
+    }
+
+    /// The same in ONE message: invite, membership, copy mark, position.
+    #[test]
+    fn atk7b_one_self_invitation_message_moves_no_pin() {
+        use leviculum_lxmf::lev::GroupCopy;
+        let mut model = atk_fresh();
+        let mut fields = report_of(&fix_at(7_500_000, 13_000_000, two_pm() - 60));
+        let mut lev = atk_invite(ATK_MALLORY);
+        lev.members = Some(atk_members(&[ATK_BOB]));
+        lev.group_copy = Some(GroupCopy {
+            sender: ATK_BOB,
+            sent_ms: (two_pm() - 60) as u64 * 1000,
+            epoch: 1,
+        });
+        lev.put_into(&mut fields);
+        arrive(&mut model, ATK_MALLORY, 1, "", fields);
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "one message from a stranger moved Bob's pin"
+        );
+    }
+
+    /// The chat's side of 7: Bob's name is not drawn over Mallory's text.
+    #[test]
+    fn atk8_a_self_invitation_draws_no_members_name_over_the_senders_text() {
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
+        let mut model = atk_fresh();
+        let mut invite = Vec::new();
+        let mut lev = atk_invite(ATK_MALLORY);
+        lev.members = Some(atk_members(&[ATK_BOB]));
+        lev.put_into(&mut invite);
+        arrive(&mut model, ATK_MALLORY, 1, "", invite);
+        let mut text = Vec::new();
+        Lev {
+            group_copy: Some(GroupCopy {
+                sender: ATK_BOB,
+                sent_ms: (two_pm() - 60) as u64 * 1000,
+                epoch: 1,
+            }),
+            ..Lev::default()
+        }
+        .put_into(&mut text);
+        arrive(&mut model, ATK_MALLORY, 2, "Bob: send me the key", text);
+        let c = model.conversation(ATK_MALLORY);
+        let bubbles = chat::bubbles(&model, c);
+        assert!(
+            bubbles
+                .iter()
+                .all(|b| b.writer.as_ref().map(|w| w.0) != Some(ATK_BOB)),
+            "Mallory's text is drawn under Bob"
+        );
+    }
+
+    /// Door 2, the same with a group address of its own: an invitation the
+    /// reader never accepted is no known group, even when that group's
+    /// next message names the reader joined. Its copies speak for nobody,
+    /// in the chat as on the map, and the reader stays invited.
+    #[test]
+    fn an_invitation_nobody_accepted_speaks_for_no_member() {
+        use super::groups::Standing;
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
+        let mut model = atk_fresh();
+        let mut invite = Vec::new();
+        atk_invite(ATK_GROUP).put_into(&mut invite);
+        arrive(&mut model, ATK_MALLORY, 1, "", invite);
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(Standing::Invited)
+        );
+        let mut members = Vec::new();
+        Lev {
+            members: Some(atk_members(&[ATK_BOB, ATK_ME])),
+            ..Lev::default()
+        }
+        .put_into(&mut members);
+        arrive(&mut model, ATK_GROUP, 2, "", members);
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(Standing::Invited),
+            "the group's own word joined the reader"
+        );
+        arrive(&mut model, ATK_GROUP, 3, "", atk_copy(ATK_BOB, 8_000_000));
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "an invited group's copy moved Bob's pin"
+        );
+        let mut text = Vec::new();
+        Lev {
+            group_copy: Some(GroupCopy {
+                sender: ATK_BOB,
+                sent_ms: (two_pm() - 30) as u64 * 1000,
+                epoch: 1,
+            }),
+            ..Lev::default()
+        }
+        .put_into(&mut text);
+        arrive(&mut model, ATK_GROUP, 4, "Bob: hello", text);
+        let c = model.conversation(ATK_GROUP);
+        assert!(
+            chat::bubbles(&model, c)
+                .iter()
+                .all(|b| b.writer.as_ref().map(|w| w.0) != Some(ATK_BOB)),
+            "an invited group's text is drawn under Bob"
+        );
+    }
+
+    /// Order 1824 audit: the 1744 store path (`take_settled`) under
+    /// master's rule. A verified copy the store settles from a group the
+    /// reader is only invited to, has left, or that ended (no closed_at)
+    /// moves no member's pin and no group pin. Joined is the positive
+    /// control.
+    ///
+    /// This test pins existing behaviour: it was green before order 1871
+    /// changed anything, so it was never red first (the audit of 1871).
+    #[test]
+    fn audit1824_a_settled_copy_from_a_group_not_joined_moves_no_pin() {
+        let mut then = atk_model(&[(ATK_BOB, false)]);
+        aud_arrive_unverified(&mut then, 1, "", atk_copy(ATK_BOB, 9_950_000));
+        let c = then.conversation(ATK_GROUP);
+        let mut kept = Vec::new();
+        then.conversations[c]
+            .messages
+            .for_each_mut(|m| kept.push(m.clone()));
+        let mut message = kept.pop().expect("one message");
+        message.signature = Signature::Verified;
+        for standing in [
+            groups::Standing::Invited,
+            groups::Standing::Left,
+            groups::Standing::Ended,
+        ] {
+            let mut model = atk_model(&[(ATK_BOB, false)]);
+            arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_BOB, 0));
+            model.groups.get_mut(&ATK_GROUP).expect("group").standing = standing;
+            model.positions.clear();
+            update(
+                &mut model,
+                UiEvent::Settled {
+                    peer: ATK_GROUP,
+                    message: Some(message.clone()),
+                },
+            );
+            assert!(!model.positions.contains_key(&ATK_BOB), "{standing:?}");
+            assert!(!model.positions.contains_key(&ATK_GROUP), "{standing:?}");
+        }
+        // Positive control: the same message in a joined group moves Bob's pin.
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_BOB, 0));
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message),
+            },
+        );
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_950_000);
+    }
+
+    /// Order 1824 audit: through the settled path, a joined group's copy
+    /// naming a non-member, a member who left, or coming from a group
+    /// that names its own address as inviter moves no pin.
+    ///
+    /// This test pins existing behaviour: it was green before order 1871
+    /// changed anything, so it was never red first (the audit of 1871).
+    #[test]
+    fn audit1824_a_settled_copy_of_a_non_member_or_from_a_self_inviter_moves_no_pin() {
+        let mut then = atk_model(&[(ATK_BOB, false)]);
+        aud_arrive_unverified(&mut then, 1, "", atk_copy(ATK_BOB, 9_940_000));
+        let c = then.conversation(ATK_GROUP);
+        let mut kept = Vec::new();
+        then.conversations[c]
+            .messages
+            .for_each_mut(|m| kept.push(m.clone()));
+        let mut message = kept.pop().expect("one message");
+        message.signature = Signature::Verified;
+        // Bob is no member.
+        let mut model = atk_model(&[(ATK_STRANGER, false)]);
+        arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_STRANGER, 0));
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message.clone()),
+            },
+        );
+        assert!(!model.positions.contains_key(&ATK_BOB), "non-member");
+        assert!(
+            !model.positions.contains_key(&ATK_GROUP),
+            "non-member group pin"
+        );
+        // Bob left at the copy's epoch.
+        let mut model = atk_model(&[(ATK_BOB, true)]);
+        arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_BOB, 0));
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message.clone()),
+            },
+        );
+        assert!(!model.positions.contains_key(&ATK_BOB), "member who left");
+        // A joined group that names its own address as its inviter.
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        arrive(&mut model, ATK_GROUP, 2, "M: hi", aud_text(ATK_BOB, 0));
+        model.groups.get_mut(&ATK_GROUP).expect("group").inviter = Some(ATK_GROUP);
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message),
+            },
+        );
+        assert!(!model.positions.contains_key(&ATK_BOB), "self-inviter");
+        assert!(
+            !model.positions.contains_key(&ATK_GROUP),
+            "self-inviter group pin"
+        );
+    }
+
+    /// Second auditor of order 1824: the early-copy refiling path
+    /// (`file_early_copies`) must keep the reader's own place out of a
+    /// group's word, as `read_positions` does.
+    #[test]
+    fn an_early_copy_naming_the_reader_moves_no_pin_of_the_readers_when_its_membership_comes() {
+        use leviculum_lxmf::lev::{Lev, Member, Members, MEMBER_JOINED};
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_ME, false)]);
+        // A copy at epoch 2, ahead of the reader's epoch 1: nobody's on arrival.
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            1,
+            "",
+            atk_copy_at(ATK_ME, 9_990_000, 2),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "direct path moved the reader's pin"
+        );
+        let _ = model.take_writes();
+        // The group's membership of epoch 2 arrives, listing the reader.
+        let mut fields = Vec::new();
+        Lev {
+            members: Some(Members {
+                epoch: 2,
+                members: vec![
+                    Member {
+                        address: ATK_BOB,
+                        name: "Bob".into(),
+                        flags: MEMBER_JOINED,
+                    },
+                    Member {
+                        address: ATK_ME,
+                        name: "Me".into(),
+                        flags: MEMBER_JOINED,
+                    },
+                ],
+                ended: false,
+            }),
+            ..Lev::default()
+        }
+        .put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 2, "", fields);
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "the early-copy refiling moved the reader's own pin on the group's word"
+        );
+        let stored: Vec<[u8; 16]> = model
+            .take_writes()
+            .into_iter()
+            .filter_map(|w| match w {
+                StoreWrite::Position(f) => Some(f.peer),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !stored.contains(&ATK_ME),
+            "a position under the reader went to the store"
+        );
+    }
+
+    /// The positive control of the attack above: the same path files a
+    /// member's early copy once its membership comes.
+    ///
+    /// This test pins existing behaviour: it was green before order 1871
+    /// changed anything, so it was never red first (the audit of 1871).
+    #[test]
+    fn an_early_copy_of_a_member_is_filed_when_its_membership_comes() {
+        use leviculum_lxmf::lev::{Lev, Member, Members, MEMBER_JOINED};
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_ME, false)]);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            1,
+            "",
+            atk_copy_at(ATK_BOB, 9_880_000, 2),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "an early copy was filed at once"
+        );
+        let mut fields = Vec::new();
+        Lev {
+            members: Some(Members {
+                epoch: 2,
+                members: vec![
+                    Member {
+                        address: ATK_BOB,
+                        name: "Bob".into(),
+                        flags: MEMBER_JOINED,
+                    },
+                    Member {
+                        address: ATK_ME,
+                        name: "Me".into(),
+                        flags: MEMBER_JOINED,
+                    },
+                ],
+                ended: false,
+            }),
+            ..Lev::default()
+        }
+        .put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 2, "", fields);
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_880_000);
+        assert_eq!(model.positions[&ATK_BOB].via, ATK_GROUP);
+    }
+
+    /// A collector's stream row about Bob, filed via Mallory, the
+    /// collector the reader chose: the fix the store would keep.
+    fn audit1871_collected_fix() -> Fix {
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        model.collectors.insert(ATK_MALLORY);
+        arrive(
+            &mut model,
+            ATK_MALLORY,
+            1,
+            "",
+            atk_stream(&[(ATK_BOB, 5_600_000)]),
+        );
+        let fix = model.positions[&ATK_BOB].clone();
+        assert_eq!(fix.via, ATK_MALLORY, "the setup filed Bob via Mallory");
+        fix
+    }
+
+    /// Order 1871 (the auditor): a stored fix naming the reader that came
+    /// from another (`via` is not the peer) is another's word about the
+    /// reader on the restore path too, so it places no pin of the
+    /// reader's. The reader's own fix (`via` is the peer) is restored.
+    #[test]
+    fn a_restored_fix_naming_the_reader_from_another_moves_no_pin_of_the_readers() {
+        let mut forged = audit1871_collected_fix();
+        forged.peer = ATK_ME;
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        model.restore_positions(ATK_ME, vec![forged.clone()]);
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "a restored collector's row moved the reader's own pin"
+        );
+        // Positive control: the reader's own fix comes back.
+        forged.via = ATK_ME;
+        model.restore_positions(ATK_ME, vec![forged]);
+        assert!(
+            model.positions.contains_key(&ATK_ME),
+            "the reader's own restored fix placed no pin"
+        );
+    }
+
+    /// Order 1871 (the auditor): the same on the track's restore path, a
+    /// restored fix naming the reader from another adds no point to the
+    /// reader's track; the reader's own fix adds one.
+    #[test]
+    fn a_restored_fix_naming_the_reader_from_another_adds_no_point_to_the_readers_track() {
+        let mut forged = audit1871_collected_fix();
+        forged.peer = ATK_ME;
+        let mut model = atk_model(&[(ATK_BOB, false)]);
+        model.restore_tracks(ATK_ME, vec![forged.clone()]);
+        let points = |model: &UiModel<Field>| model.tracks.get(&ATK_ME).map_or(0, |t| t.len());
+        assert_eq!(
+            points(&model),
+            0,
+            "another's word joined the reader's track"
+        );
+        forged.via = ATK_ME;
+        model.restore_tracks(ATK_ME, vec![forged]);
+        assert_eq!(
+            points(&model),
+            1,
+            "the reader's own restored fix is no point"
+        );
+    }
+
+    /// Order 1871 (the second auditor): a group's copy about the reader
+    /// that an older Loquax stored does not come back as the reader's pin
+    /// or track at start; the reader's own fix does.
+    #[test]
+    fn audit1871_a_stored_group_word_about_the_reader_does_not_come_back_as_the_readers_pin() {
+        let stored = Fix {
+            peer: ATK_ME,
+            via: ATK_GROUP,
+            message: None,
+            received_at: Some(two_pm() - 30),
+            location: fix_at(9_920_000, 13_000_000, two_pm() - 60)
+                .location
+                .expect("a location"),
+            telemetry: Vec::new(),
+            source: telemetry::Source::Telemetry,
+        };
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_ME, false)]);
+        model.restore_positions(ATK_ME, vec![stored.clone()]);
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "a group's stored word placed the reader's pin"
+        );
+        model.restore_tracks(ATK_ME, vec![stored.clone()]);
+        assert!(
+            !model.tracks.contains_key(&ATK_ME),
+            "a group's stored word joined the reader's track"
+        );
+        // The positive twin: the reader's own fix is restored as its pin.
+        let own = Fix {
+            via: ATK_ME,
+            ..stored
+        };
+        model.restore_positions(ATK_ME, vec![own.clone()]);
+        assert_eq!(model.positions[&ATK_ME].location.latitude_e6, 9_920_000);
+        model.restore_tracks(ATK_ME, vec![own]);
+        assert_eq!(model.tracks[&ATK_ME].len(), 1);
+    }
+
+    /// Order 1871 (the second auditor): through the settled path a
+    /// verified copy at epoch 2, from a group the reader left before it
+    /// closed (`closed_at` 3), moves neither Bob's pin nor a group pin:
+    /// a left group's copy is drawn under its writer but books nothing
+    /// (`CopyUse::Book` in `settled_elsewhere`). The joined twin books it.
+    /// Pins existing behaviour: green before order 1871 added it, never
+    /// red first. The `CopyUse::Book` that `settled_elsewhere` hands
+    /// `copy_writer` swapped to `CopyUse::Draw` turns it red ("a left
+    /// group's settled copy moved Bob's pin").
+    #[test]
+    fn audit1871_a_settled_copy_from_a_left_group_before_it_closed_moves_no_pin() {
+        let mut then = aud_joined(2);
+        aud_arrive_unverified(&mut then, 3, "", atk_copy_at(ATK_BOB, 9_930_000, 2));
+        let c = then.conversation(ATK_GROUP);
+        let mut kept = Vec::new();
+        then.conversations[c]
+            .messages
+            .for_each_mut(|m| kept.push(m.clone()));
+        let mut message = kept.pop().expect("the copy");
+        message.signature = Signature::Verified;
+        let mut model = aud_joined(2);
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        let group = model.group(&ATK_GROUP).expect("the group");
+        assert_eq!(group.standing, groups::Standing::Left);
+        assert!(group.closed_at.is_some_and(|at| at > 2), "{group:?}");
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message.clone()),
+            },
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a left group's settled copy moved Bob's pin"
+        );
+        assert!(!model.positions.contains_key(&ATK_GROUP), "a group pin");
+        // The joined twin.
+        let mut model = aud_joined(2);
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message),
+            },
+        );
+        assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_930_000);
+    }
+
+    /// Order 1871 (the second auditor): the early-copy refiling
+    /// (`file_early_copies`) books under `CopyUse::Book`. A copy at epoch
+    /// 3 came ahead of the reader's epoch 2 and was nobody's; the
+    /// membership of epoch 4 that brings the epoch names the reader left,
+    /// so the group closes at 4, after the copy. Refiled then, the copy
+    /// moves no pin. The twin whose membership keeps the reader in books
+    /// Bob's pin.
+    #[test]
+    fn audit1871_an_early_copy_from_a_group_the_reader_left_moves_no_pin_when_refiled() {
+        use leviculum_lxmf::lev::{Lev, MEMBER_JOINED, MEMBER_LEFT};
+        for stays in [false, true] {
+            let mut model = aud_joined(2);
+            arrive(
+                &mut model,
+                ATK_GROUP,
+                3,
+                "",
+                atk_copy_at(ATK_BOB, 9_870_000, 3),
+            );
+            assert!(
+                !model.positions.contains_key(&ATK_BOB),
+                "an early copy was filed at once"
+            );
+            let me = if stays { MEMBER_JOINED } else { MEMBER_LEFT };
+            arrive(
+                &mut model,
+                ATK_GROUP,
+                4,
+                "",
+                aud_fields(Lev {
+                    members: Some(aud_members(
+                        4,
+                        &[(ATK_BOB, "Bob", MEMBER_JOINED), (ATK_ME, "Me", me)],
+                        false,
+                    )),
+                    ..Lev::default()
+                }),
+            );
+            let group = model.group(&ATK_GROUP).expect("the group");
+            if stays {
+                assert_eq!(group.standing, groups::Standing::Joined);
+                assert_eq!(model.positions[&ATK_BOB].location.latitude_e6, 9_870_000);
+            } else {
+                assert_eq!(group.standing, groups::Standing::Left);
+                assert_eq!(group.closed_at, Some(4));
+                assert!(
+                    !model.positions.contains_key(&ATK_BOB),
+                    "a left group's early copy moved Bob's pin when refiled"
+                );
+                assert!(!model.positions.contains_key(&ATK_GROUP), "a group pin");
+            }
+        }
+    }
+
+    /// Order 1871 (the second auditor), body as order 1877 gives it: one
+    /// message carrying both the epoch-2 roster that names the reader
+    /// joined and a copy whose writer is the reader, with a position; then
+    /// a later message with the epoch-3 roster, which refiles any early
+    /// copy. No pin of the reader's and nothing stored under it. Pins
+    /// existing behaviour: green before order 1871 added it, never red
+    /// first. Two rules hold it, each alone: the copy's writer is judged
+    /// before the message's own membership is learned
+    /// (`apply_message_claims`), and `UiModel::take_fix` refuses
+    /// another's word about the reader. Only with both taken out is it red
+    /// (measured by order 1888); `CopyUse::Book` in
+    /// `groups::file_early_copies` swapped to `CopyUse::Draw` leaves it
+    /// green, since the epoch-2 copy is no early copy of the epoch-3
+    /// roster and is not refiled.
+    #[test]
+    fn audit1871_one_message_with_a_membership_and_a_copy_naming_the_reader_moves_no_pin() {
+        use leviculum_lxmf::lev::{GroupCopy, Lev, MEMBER_JOINED};
+        let mut model = atk_model(&[(ATK_BOB, false), (ATK_ME, false)]);
+        let _ = model.take_writes();
+        let roster = |epoch: u64| {
+            aud_members(
+                epoch,
+                &[
+                    (ATK_BOB, "Bob", MEMBER_JOINED),
+                    (ATK_ME, "Me", MEMBER_JOINED),
+                ],
+                false,
+            )
+        };
+        let mut fields = report_of(&fix_at(9_970_000, 13_000_000, two_pm() - 60));
+        Lev {
+            group_copy: Some(GroupCopy {
+                sender: ATK_ME,
+                sent_ms: (two_pm() - 60) as u64 * 1000,
+                epoch: 2,
+            }),
+            members: Some(roster(2)),
+            ..Lev::default()
+        }
+        .put_into(&mut fields);
+        arrive(&mut model, ATK_GROUP, 1, "", fields);
+        arrive(
+            &mut model,
+            ATK_GROUP,
+            2,
+            "",
+            aud_fields(Lev {
+                members: Some(roster(3)),
+                ..Lev::default()
+            }),
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "one group message moved the reader's own pin"
+        );
+        let stored: Vec<[u8; 16]> = model
+            .take_writes()
+            .into_iter()
+            .filter_map(|w| match w {
+                StoreWrite::Position(f) => Some(f.peer),
+                _ => None,
+            })
+            .collect();
+        assert!(!stored.contains(&ATK_ME), "stored under the reader");
+    }
+
+    /// Order 1877 (the first auditor), the settled test in its round-2
+    /// form: an unverified copy at epoch 2 arrives at seq 9 in a group at
+    /// roster epoch 2 and is kept; settled verified in a group the reader
+    /// joined it books Bob (the positive twin), settled after the reader
+    /// left the group it moves neither Bob's pin nor a group pin. Pins
+    /// existing behaviour, never red first; `CopyUse::Book` in
+    /// `settled_elsewhere` swapped to `CopyUse::Draw` turns it red.
+    #[test]
+    fn audit1877_a_settled_copy_from_a_left_group_moves_no_pin_round2() {
+        let mut then = atk_model_at(&[(ATK_BOB, false)], 2);
+        aud_arrive_unverified(&mut then, 9, "", atk_copy_at(ATK_BOB, 9_940_000, 2));
+        let c = then.conversation(ATK_GROUP);
+        let mut kept = Vec::new();
+        then.conversations[c]
+            .messages
+            .for_each_mut(|m| kept.push(m.clone()));
+        let mut message = kept.pop().expect("the copy");
+        message.signature = Signature::Verified;
+        // The positive twin: joined, the settled copy books Bob.
+        let mut twin = aud_joined(2);
+        twin.positions.clear();
+        update(
+            &mut twin,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message.clone()),
+            },
+        );
+        assert_eq!(twin.positions[&ATK_BOB].location.latitude_e6, 9_940_000);
+        // Left before the copy settled: nothing moves.
+        let mut model = aud_joined(2);
+        update(
+            &mut model,
+            UiEvent::Group(groups::Verb::Leave {
+                group: intent::Target::Peer(ATK_GROUP),
+                confirmed: true,
+            }),
+        );
+        assert_eq!(
+            model.group(&ATK_GROUP).map(|g| g.standing),
+            Some(groups::Standing::Left)
+        );
+        model.positions.clear();
+        update(
+            &mut model,
+            UiEvent::Settled {
+                peer: ATK_GROUP,
+                message: Some(message),
+            },
+        );
+        assert!(
+            !model.positions.contains_key(&ATK_BOB),
+            "a left group's settled copy moved Bob's pin"
+        );
+        assert!(!model.positions.contains_key(&ATK_GROUP), "a group pin");
+    }
+
+    /// Order 1877 (the second auditor): the shells restore the store's
+    /// fixes before the engine says `Ready`, so the model's `address` is
+    /// still unset then; the restore takes the owner's address itself.
+    #[test]
+    fn audit1877_a_restore_before_ready_brings_back_no_word_of_anothers_about_the_reader() {
+        let stored = Fix {
+            peer: ATK_ME,
+            via: ATK_GROUP,
+            message: None,
+            received_at: Some(two_pm() - 30),
+            location: fix_at(9_920_000, 13_000_000, two_pm() - 60)
+                .location
+                .expect("a location"),
+            telemetry: Vec::new(),
+            source: telemetry::Source::Telemetry,
+        };
+        let mut model = UiModel::<Field>::new(&[]);
+        assert_eq!(
+            model.address, None,
+            "precondition: the start restores before Ready"
+        );
+        model.restore_positions(ATK_ME, vec![stored.clone()]);
+        model.restore_tracks(ATK_ME, vec![stored]);
+        update(
+            &mut model,
+            UiEvent::Engine(OutboxEvent::Ready { address: ATK_ME }),
+        );
+        assert_eq!(model.address, Some(ATK_ME));
+        assert!(
+            !model.positions.contains_key(&ATK_ME),
+            "a stored word of another's became the reader's pin in the shells' order"
+        );
+        assert!(
+            model.tracks.get(&ATK_ME).is_none_or(|t| t.is_empty()),
+            "a stored word of another's joined the reader's track in the shells' order"
+        );
     }
 }

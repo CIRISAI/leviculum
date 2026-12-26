@@ -65,13 +65,17 @@ run   leviculum-std   doc_build_paths            # reads .cargo/config.toml and 
 run   leviculum-std   doc_radio_policy           # reads docs/src/**/*.md; no page may describe a radio-regulatory refusal
 run   leviculum-std   doc_security_policy        # reads SECURITY.md and the commit-trailer baseline the addresses come from
 run   leviculum-std   doc_self_hosted_infra      # reads the design record against the artifacts of it that now exist in the tree
+run   leviculum-std   audit1876_merge_kept_both_sides # reads the four concept pages the 1876 merges took whole; lane4's rows 48/49 and passages must stay
 run   leviculum-std   lnode_debug_log_format     # reads the firmware sources for the debug-line shapes and the RX-defer sites
+run   leviculum-std   driver_loop_deadline_fold  # reads src/driver/mod.rs; the event loop folds the core's deadline once, at its head, and sleeps on it in one place
+run   leviculum-std   driver_api_wakes_the_loop  # reads src/driver/mod.rs and leviculum-core's sources; a public node method that changes the core unwoken is listed with why no deadline moves earlier
 run   leviculum-std   msgpack_single_decoder     # reads leviculum-core's sources; exactly one hand-rolled msgpack reader may exist
 run   leviculum-std   nrf_boot_no_spin           # reads leviculum-nrf/src/bin/*.rs; no nop spin above 10 000 may hold the executor at boot
 run   leviculum-std   order_index_guard          # reads leviculum-core's and leviculum-std's sources; an order index outside bounded_map needs a reason (leviculum#124)
 run   leviculum-std   rak4631_gnss_pulse_pin     # reads the RAK firmware sources; the GNSS task claims no pulse pin and nothing claims P0.17
 run   leviculum-std   t114_boot_lines            # reads the T114 binary, the shared node loop and the board file; the boot lines are the pre-move ones plus D2 and D7
 run   leviculum-std   rak4631_boot_lines         # reads the RAK4631 binary, the shared node loop and the board file; the boot lines are the pre-move ones with D1, D2, D5 to D8 applied
+run   leviculum-std   board_instrument_mirrors_firmware # reads the nRF node setup and the heap instrument; every firmware register_*/set_interface_* call has its counterpart in make_capped_board
 skip  leviculum-ui-iced desktop_theme              # its subject is the code (the desktop tone stream), and it opens a D-Bus connection
 run   lnflash         doc_board_catalogue        # reads catalogue.toml against the board facts the book repeats
 run   lnflash         bootloader_update          # reads memory.x and the RAK4631 pages against the vendored bootloader UF2: a moved page fails on push
@@ -100,10 +104,12 @@ skip  lblogd          web_plain                  # binds a TCP socket under a to
 skip  leviculum-cli   client_tools               # spawns lnsd and the client tools
 skip  leviculum-cli   lnsd_instance_conflict     # spawns two daemons and waits for one to refuse
 skip  leviculum-cli   find_or_start              # spawns lnsd through find_or_start and dials its socket
+skip  leviculum-cli   lnstatus_data_channel      # spawns lnstatus and binds the data-channel socket it records
 skip  leviculum-cli   lnsd_without_interface_features # spawns lnsd built without ble or serial (just lnsd-minimal)
 skip  leviculum-cli   selftest_ratchet_message_count # spawns lnsd and runs the selftest binary twice against it
 skip  leviculum-cli   storage_path_from_config   # spawns lnsd against a temp-dir config
 skip  leviculum-core  ble_reassembly_budget      # reassembly allocation under a refusing Llff heap; subject is the code
+skip  leviculum-core  board_call_transient       # measures one core call under a tracking allocator; subject is the code
 skip  leviculum-core  board_link_budget          # measures a real transfer under a tracking allocator; subject is the code
 skip  leviculum-core  compression_vectors        # reads a vector corpus, but the subject is the compressor
 skip  leviculum-core  embedded_eviction_alloc    # allocation behaviour under an embedded budget; subject is the code
@@ -130,6 +136,7 @@ skip  leviculum-heap-lab pools                 # the per-core pools' routing wit
 skip  leviculum-heap-lab rebuild               # the M9 rebuild's largest heap block under TLSF; subject is the code, and over a second
 skip  leviculum-lxmf  announce_name_airtime      # airtime arithmetic; subject is the code
 skip  leviculum-lxmf  control_vectors            # vector corpus; subject is the codec
+skip  leviculum-lxmf  decoder_reservation        # measures the decoders in process; subject is the code
 skip  leviculum-lxmf  delivery_promise           # delivery state machine; subject is the code
 skip  leviculum-lxmf  direct_delivery_attempts   # delivery state machine; subject is the code
 skip  leviculum-lxmf  foreign_payload_encodings  # decodes foreign payloads; subject is the decoder
@@ -177,18 +184,24 @@ skip  leviculum-map labels                    # the pin label rule in cells and 
 skip  leviculum-map buildings                 # the building section format and its reader; subject is the code
 skip  leviculum-map lmr2                      # reads the committed region for its names, but the subject is the label format and the reader
 skip  leviculum-map pois                      # the poi section format and its reader; subject is the code
+skip  leviculum-map region_header_refusals    # reads the committed region, but the subject is the header checks of the reader (1919)
 skip  leviculum-map projection                # in-process projection and viewport arithmetic; subject is the code
 skip  leviculum-map blend                   # the blended world projection in-process: ramps, areas, inverses; subject is the code
+skip  leviculum-map ground                  # the ground pack format, its reader and painter; reads the committed fixtures, but the subject is the code
 skip  leviculum-map globe                   # the globe's horizon cut, ground, names and turn in-process; subject is the code
 skip  leviculum-map region                    # reads the committed region, but the subject is the reader and the draw (golden counts)
 skip  leviculum-map timezones                 # the zone lookup, TZif and POSIX readers and the board table; reads host tzdata, takes seconds; subject is the code
 skip  leviculum-map view                      # the outline table and the region drawn at pinned counts; subject is the draw, choice and pin order
 skip  leviculum-map elevation               # reads the committed Erg Chebbi height pack, but the subject is the height format and its reader
 skip  leviculum-map elevation_alloc         # the height reader against hostile lengths under a counting allocator; subject is the code
+skip  leviculum-map relief                  # the relief kernels on synthetic ground and the committed Erg Chebbi pack; subject is the code
 skip  leviculum-map-tool heights            # the GLO-30 height cut over synthetic cells written to a temp dir; subject is the code
+skip  leviculum-map-tool ground             # the ground cut over synthetic inputs written to a temp dir, on worker threads; subject is the code
 skip  leviculum-mapcut cut                    # synthetic tiles through the cut; subject is the code
 skip  leviculum-mapcut geometry               # cuts the fixture and holds joins, buffers and goldens; subject is the code
 skip  leviculum-mapcut http                   # a loopback server and threads; subject is the HTTP reader and the load
+skip  leviculum-mapcut loading                # a load paused between rounds and resumed, in memory; subject is the code
+skip  leviculum-mapcut heights                # the catalogue and the device pack over the GLO-30 fixtures; subject is the code
 skip  leviculum-mapcut partial                # cuts in memory and reads every round back; subject is the writer and the reader
 skip  leviculum-mapcut pmtiles                # writes a temp archive and reads it back; subject is the reader
 skip  leviculum-mapcut simplify               # in-process geometry arithmetic; subject is the code
@@ -217,6 +230,7 @@ skip  leviculum-std   event_log_callsite_filter  # in-process event-log filterin
 skip  leviculum-std   event_log_line_hook        # in-process line hook and its target filter; subject is the code
 skip  leviculum-std   event_log_multiprocess     # spawns a second process to share the log
 skip  leviculum-std   event_log_rotation         # spawns processes, sleeps, rotates real files
+skip  leviculum-std   event_log_hot_aggregation  # spawns event-log-helper to drive the real file sink
 skip  leviculum-std   event_log_subscriber       # long in-process subscriber suite; seconds, and needs --test-threads=1
 skip  leviculum-std   identity_listing_rpc       # tokio runtime with an RPC endpoint
 skip  leviculum-std   jl_filter                  # spawns the jl binary
@@ -226,6 +240,27 @@ skip  leviculum-std   jl_jldiff_fixtures         # spawns the jl and jldiff bina
 skip  leviculum-std   jl_jldiff_workflow         # spawns binaries and sleeps
 skip  leviculum-std   jldiff_compare             # spawns the jldiff binary
 skip  leviculum-std   link_establishment_timeout_parity # in-process timeout formula pin (#479); subject is the code
+skip  leviculum-std   local_path_python_rule     # in-process transport: a local path follows Python's rule, no exemption (reviewer decision 2026-11-16); subject is the code
+skip  leviculum-std   audit_1939_self_repair_policy # in-process daemon and client over IPC: the self-repair beat never announces a suppressed or never-announced destination (audit of 1939); subject is the code
+skip  leviculum-std   audit_1950_self_repair_events # in-process daemon and client over IPC: the self-repair beat's events keep single-token fields (audit of 1950); subject is the code
+skip  leviculum-std   audit_citation_guard_swap           # spawns python3 and git: the citation guard refuses a line citation swapped in for an old one (audit of 1928)
+skip  leviculum-std   audit_citation_guard_member_owner   # spawns python3 and git: the citation guard refuses a member cited without its owner (audit of 1928)
+skip  leviculum-std   audit_citation_guard_unreadable     # spawns python3 and git: the citation guard refuses a name into a file it cannot read (audit of 1928)
+skip  leviculum-std   audit_citation_guard_merged_branch  # spawns python3 and git: a merged pre-guard branch's stale number is refused (audit of 1935, order 1940)
+skip  leviculum-std   audit_moved_transport_citations     # spawns python3: the transport citations 4d29e575 moved land on their items (audit of 1935, order 1940)
+skip  leviculum-std   audit_citation_guard_sibling        # spawns python3 and git: an untouched sibling citation does not excuse a touched one (audit of 1940, order 1955)
+skip  leviculum-std   audit_citation_guard_add_beside     # spawns python3 and git: a drift added beside one the base keeps is refused (audit of 1940, order 1955)
+skip  leviculum-std   audit_citation_guard_nolabel_pool   # spawns python3 and git: label-less citations answer to the one each replaced, no pool (audit of 1955, order 1959)
+skip  leviculum-std   audit_1959_nolabel_no_item          # spawns python3 and git: a label-less citation moved between two no-item lines is refused (audit of 1959, order 1965)
+skip  leviculum-std   audit_1959_drift_past_end           # spawns python3 and git: a drift moved between two past-end lines is refused (audit of 1959, order 1965)
+skip  leviculum-std   audit_1959_r_drift_follows_item     # spawns python3 and git: a drift renumbered with its item passes, onto a third item it is refused (audit text of 1955, order 1965)
+skip  leviculum-std   audit_1959_r_drift_third_item       # spawns python3 and git: a drift whose file moves a third item under it is refused (audit text of 1955, order 1965)
+skip  leviculum-std   audit_1959_r_nolabel_moved          # spawns python3 and git: a label-less citation renumbered onto another item is refused (audit text of 1955, order 1965)
+skip  leviculum-std   audit_1959_r_sibling_agree          # spawns python3 and git: an agreeing citation moved beside a drifting sibling is refused (audit text of 1940, order 1965)
+skip  leviculum-std   audit_1959_r_sibling_drift          # spawns python3 and git: a new drift beside an untouched drift is refused (audit text of 1940, order 1965)
+skip  leviculum-std   audit_1959_r_sibling_nolabel        # spawns python3 and git: a new label-less citation beside an untouched one is refused (audit text of 1940, order 1965)
+skip  leviculum-std   audit_1959_r_add_beside             # spawns python3 and git: a citation added beside a standing drift is judged as new (audit text of 1940, order 1965)
+skip  leviculum-std   audit_1959_r_nolabel_pool           # spawns python3 and git: a removed label-less citation excuses none added elsewhere (audit text of 1955, order 1965)
 skip  leviculum-std   log_stream_split           # spawns a process to split its streams
 skip  leviculum-std   lxmd_messagestore_takeover # spawns lxmd against a temp-dir store
 skip  leviculum-std   lxmf_rapid_identical_messages # in-process dedup behaviour; subject is the code
@@ -242,6 +277,7 @@ skip  leviculum-std   public_node_config_acceptance # builds node configs in tem
 skip  leviculum-std   remote_dfu_sender          # two in-process nodes over TCP loopback; subject is the /dfu sender
 skip  leviculum-std   rnsd_interop               # drives Python rnsd over sockets; Tier 1
 skip  leviculum-std   shared_instance_client_count # tokio runtime with a shared instance
+skip  leviculum-std   host_driver_load           # the CODE: a real node and its poll loop on loopback UDP, a measurement; about 0.5 s
 skip  leviculum-std   shared_instance_conflict   # tokio runtime with two competing instances
 skip  leviculum-std   supervised_spawn           # already run by the `supervised-spawn` step of `just fast`
 skip  leviculum-std   tcp_accept_backoff         # opens sockets and lowers the process descriptor limit; subject is the TCP accept loop
@@ -257,6 +293,7 @@ skip  loquax           mailbox_census             # spawns `loquax mailbox run` 
 skip  loquax           mailbox_growth_soak        # a two-hour soak: spawns `loquax mailbox run` under announce load on a shared instance
 skip  loquax           rooms_hub                  # nodes, a daemon and a fake hub over sockets; subject is the hub link
 skip  loquax           mailbox_setup              # spawns the loquax binary over a temporary home; subject is the code; loquax-tui
+skip  loquax           store_newer                # spawns loquax tui over a temporary home; subject is the code; loquax-tui
 skip  loquax           python_interop             # drives Python over sockets; Tier 1
 skip  loquax           send_cli                   # spawns the loquax binary
 skip  loquax           stamp_timing               # tokio runtime around the stamp solver
@@ -275,8 +312,10 @@ skip  loquax-android   browse_first_link          # the first fetch behind a rel
 skip  loquax-android   device_walk_script         # starts python3 on the device walk's parser tests; subject is the script's code
 skip  loquax-android   explore                    # the Explore tab's verbs, order under a finger and server sheet through the facade in Java's bytes (1618); subject is the code
 skip  loquax-android   facade                     # the facade against an in-process home node and transport over a loopback TCP socket; subject is the code
+skip  loquax-android   first_start                # starts sessions with the phone's own mailbox daemon over loopback TCP (1798); subject is the code
 skip  loquax-android   fling                      # starts javac and java on Fling.java and its host test; subject is the code
 skip  loquax-android   glyph                      # Glyph.java against the core's mark shapes, and the shapes rasterised; subject is the code
+skip  loquax-android   held_port                  # the test helper that holds a loopback port between two listeners (2055), on real sockets; subject is the code
 skip  loquax-android   home_reach                 # phone and mailbox through in-process relays over loopback TCP sockets (1196); subject is the code
 skip  loquax-android   java_requests              # decodes every request the app's Java builds, in Java's bytes, with the facade schema; subject is the code
 skip  loquax-android   m9_scene_census            # counts the M9 screens' scene heap with a global allocator (1343); subject is the code
@@ -293,11 +332,16 @@ skip  loquax-android   map                        # a golden render of the map s
 skip  loquax-android   map_fills                  # the map frame drawn into a Bitmap of the size Java asks, and the world at its smallest, through the facade (1796); subject is the code
 skip  loquax-android   map_heap                   # the live heap of the map facade across zoom-outs to the world and back at 1224 x 2197 (1797), counted by the allocator shim; subject is the code, and it takes about a minute
 skip  loquax-android   render_walk                # the render walk's rules on a Florence frame drawn through the facade into a Java-sized Bitmap (1801); subject is the code
+skip  loquax-android   render_walk_blank          # the map_content rule on four full-size walk frames kept as PNG fixtures (LV-1009); subject is the code
+skip  loquax-android   render_walk_map_area       # the map_content rule on synthetic globe-disk, name-box and one-colour frames and the walk's empty scenes (audit of 2207); subject is the code
+skip  loquax-android   render_walk_no_region_data # the map_content rule over a temporary store of fixture regions and the world outline (LV-1009); subject is the code
+skip  loquax-android   render_walk_over_data      # the walk's moving scenes stay over the fixture regions' boxes at each step's drawn zoom, and the ladders leave out exactly the pinned rungs, each with a region a speck, judged from the scene table without drawing (LV-1009); subject is the code
 skip  loquax-android   rooms                      # the Rooms tab's verbs and answer through the facade in Java's bytes, and its golden (1384); subject is the code
 skip  loquax-android   profile                    # the profile's words through the facade in Java's bytes, and its golden (1443); subject is the code
 skip  loquax-android   rooms_hub                  # the phone's session, its mailbox, a transport and a fake hub over loopback TCP (1384); subject is the hub link
 skip  loquax-android   schema_props               # property tests of the facade schema's codec; subject is the code
 skip  loquax-android   viewer                     # the photo viewer's zoom through the JNI query in Java's bytes (1269); subject is the code
+skip  loquax-android   view_owner                 # the phone's map view moves only by input (1819): frames through the facade, one against a loopback tile server; subject is the code
 run   loquax-android   strings                    # reads the app's res/values*/strings.xml and asserts the words of walk findings 27 to 30 (1283)
 run   loquax-android   icon                       # reads the icon PNGs, the adaptive icon, the manifest and the deb's desktop entry and asserts their sizes and names (1336)
 run   loquax-android   ui_thread                  # reads the app's Java sources, the manifest and Core.java's builders and asserts no command is called outside the engine's thread (1446)
@@ -343,3 +387,11 @@ skip  lnpnd           store_index_at_start       # spawns the daemon three times
 skip  lnpnd           store_index_census         # its subject is the code: a store built in a temp dir against a counting allocator, 2 s
 skip  nmea0183        parsing                    # sentence corpus in-process; subject is the parser
 skip  vectors-verify  corpus                     # reads the vector corpus, but the subject is the codecs under it
+skip  leviculum-alloc   start   # subject is the code: spawns the release thread and reads /proc; cargo test runs it
+skip  leviculum-std   flush_release_memory   # starts a child process and a node, about 4.5 s; cargo test --workspace runs it
+skip  leviculum-alloc   thp_belt   # subject is the code: start()'s own PR_SET_THP_DISABLE after mimalloc's init; cargo test runs it
+skip  leviculum-map-tool   main_help   # spawns the binary with --help; subject is its main and the allocator start
+skip  leviculum-map-tool   strip_pois   # spawns the binary to cut and strip a region (1714); subject is the code
+skip  leviculum-proxy   main_help   # spawns the binary with --help; subject is its main and the allocator start
+skip  lnmapd          main_help                  # spawns the binary with --help; subject is its main and the allocator start
+skip  lnomad          main_help                  # spawns the binary with --help; subject is its main and the allocator start

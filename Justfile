@@ -94,6 +94,13 @@ lint-nrf:
     cd leviculum-nrf && cargo clippy --features bsp-t114,subslot-offset -- -D warnings
     cd leviculum-nrf && cargo clippy --features bsp-solarnode,subslot-offset -- -D warnings
     cd leviculum-nrf && cargo clippy --features bsp-t1000e,subslot-offset -- -D warnings
+    # The test board's hooks (LV-1006, `test-hooks`: the heap ballast) ride
+    # a bundle the same way (`just lnflash-bundle test-hooks`), so they too
+    # build on every BSP.
+    cd leviculum-nrf && cargo clippy --features bsp-rak4631,rak-baseboard,test-hooks -- -D warnings
+    cd leviculum-nrf && cargo clippy --features bsp-t114,test-hooks -- -D warnings
+    cd leviculum-nrf && cargo clippy --features bsp-solarnode,test-hooks -- -D warnings
+    cd leviculum-nrf && cargo clippy --features bsp-t1000e,test-hooks -- -D warnings
     # Every other member of the leviculum-nrf workspace is a pure,
     # host-testable crate: clippy + tests run on the host triple, because the
     # workspace's own `.cargo/config.toml` defaults `build.target` to
@@ -250,7 +257,7 @@ nrf-evt-max-size:
 # address); carries its own positive control.
 [doc('Check the GAP device name is a flash pointer, not a RAM one')]
 nrf-gap-device-name:
-    bash scripts/check-nrf-gap-device-name.sh
+    bash scripts/check-nrf-gap-device-name.sh && bash scripts/test-sd-ram-probe-source.sh
 
 # Board pin-map gate. The two pin greps that existed before it were both
 # internal-consistency checks, and `e5d62b95` passed them with the T114's QSPI
@@ -343,7 +350,7 @@ nrf-shellcheck:
         scripts/lnode-bootloader.sh \
         scripts/debug-witness.sh scripts/test-debug-witness.sh \
         scripts/rig-cell.sh scripts/test-rig-cell.sh \
-        scripts/device-watchdog.sh scripts/test-device-watchdog.sh \
+        scripts/device-watchdog.sh scripts/test-device-watchdog.sh scripts/test-lfrc-probe-source.sh scripts/test-sd-ram-probe-source.sh \
         scripts/run-tier3-hw.sh scripts/tier3-hw-selftest.sh \
         scripts/run-tier2.sh scripts/run-tier3.sh \
         scripts/lock-contention.sh scripts/test-lock-contention.sh \
@@ -410,7 +417,7 @@ nrf-shellcheck:
 hw-witness:
     bash scripts/test-debug-witness.sh
     bash scripts/test-rig-cell.sh
-    bash scripts/test-device-watchdog.sh
+    bash scripts/test-device-watchdog.sh && bash scripts/test-lfrc-probe-source.sh
     bash scripts/tier3-hw-selftest.sh
 
 # Run the checked-in cargo-fuzz targets over the parsers that eat untrusted
@@ -580,9 +587,9 @@ core-no-tracing:
 # recipe is what keeps the set compiling and green, the way `core-no-tracing`
 # keeps core's. `compression` stays on: it is the bz2 codec a Python peer's
 # compressed resources need, so a daemon without it is not a smaller lnsd but
-# a broken one. leviculum-cli's default `alloc-mimalloc` goes, because the set
-# is the minimal one, and the libc allocator is what `--no-default-features`
-# always meant for it.
+# a broken one. The allocator is not a feature (1805): the minimal lnsd runs
+# leviculum-alloc's mimalloc like every other build, so the set tests the
+# allocator the field runs.
 #
 # Clippy over every target compiles the integration suites in this set too,
 # which is what catches a test that reaches for a gated item; the test lines
@@ -812,9 +819,25 @@ check-processor-seam:
 # nearly free here. No tier ran this suite before — `fast` runs `--lib` only
 # and `standard` names leviculum-std suites one by one — which is the
 # Guarantee-B-masking-C shape the concept page warns about.
-[doc('Check that path:line citations still point at what they claim')]
+#
+# First, about 5 s: the positive controls of the citation tools, then the
+# guard that a new citation names its item and every name citation resolves
+# to exactly one (docs/src/concepts/checks-and-citations.md, section 9).
+[doc('Check that citations resolve and that no new one is a line number')]
 citation-guard:
+    python3 -I scripts/citations-selftest.py
+    python3 -I scripts/check-citations-by-name.py
     {{manifest}} citation-guard -- cargo test -p leviculum-std --test doc_citations -- --nocapture
+
+# The drift census of the existing path:line citations (about 10 s): one
+# CITE line per citation with the label its text gives it, the item at the
+# cited line and a verdict (agree, drift, nolabel, foreign), then the counts
+# and the 20 files with the most drift. It changes nothing; it is what the
+# conversion waves are picked from. ARGS go to scripts/citation-census.py
+# (`--quiet`, `--table N`, `--rev REV`, `--only FILE...`).
+[doc('Print the drift census of the existing path:line citations')]
+citation-census *ARGS:
+    python3 -I scripts/citation-census.py --table 20 {{ARGS}}
 
 # Codeberg #205: no commit since the pinned baseline may carry a machine-
 # authorship trailer. ~20 ms — one `git log` over the range and one `awk`.
@@ -1021,6 +1044,14 @@ version-guard:
     @python3 -I scripts/bump-touched.py --selftest
     @python3 -I scripts/bump-touched.py --check
 
+# LV-1073 slice 2: the version step (rule:strands), as a dry run. The fixtures
+# are a scripted git repository with a workspace and two units, one changed
+# since the tag: only it is raised, the tree loses its development suffix, the
+# notes list the commits, and the fixture's tree is as it was. ~0.5 s.
+[doc('Run the version step script against a fixture repository')]
+version-step-selftest:
+    @python3 -I scripts/version-step-selftest.py
+
 # Codeberg #309: what the tier runners make of periculum's lock-contention
 # marker. The marker stopped being an empty flag file in periculum #30/#31 --
 # it carries the holder's verdict, pid and age -- and all three runners still
@@ -1165,17 +1196,23 @@ no-printf-grep-pipes:
 # What it buys: on 2026-09-23 commit 82425837 added an #[ignore]d reference arm
 # to rnsd_interop behind a `just fast` gate, which ran no census at all; the
 # land gate found it an hour in, with 30 commits queued behind it, and the
-# author had had no way to see it. The two counts agree unit for unit today,
-# 48 across 9 units.
+# author had had no way to see it. The figures both censuses check are the
+# ones pinned in scripts/ignored-counts.txt.
 #
 # One way it can differ from the binary count, stated here and in the script's
 # header: a cfg-gated test. `#[cfg(feature = "x")] #[test] #[ignore]` is a line
 # of source either way, so this counts it always and the binary census counts
-# it only when that cfg is on. Where they disagree the binary one is right and
-# the pin follows it. Accepted: the case this gate is for is the ordinary one.
+# it only when that cfg is on. No pin resolves that: a pin set to the binary
+# census leaves this recipe red. The remedy for a default-off feature is a file
+# with its own inner `#![cfg(feature = "...")]`, which both censuses leave out.
+# The exception it does follow (order 2500, LV-1517): a FILE whose own inner
+# `#![cfg(feature = "...")]` names a feature the default workspace build
+# leaves off is not counted, since the binary census never sees it either.
+# `--selftest` runs that rule over fixtures first.
 [doc('Count #[ignore] in the sources against the pinned census')]
 check-ignored-source:
-    @python3 scripts/check-ignored-counts-source.py
+    @python3 scripts/check-ignored-counts-source.py --selftest
+    @python3 scripts/check-ignored-counts-source.py && python3 -I scripts/check-ignored-counts.py --selftest
 
 # Codeberg #301: `just --list` is the first thing a stranger reads, and until
 # this gate most of its lines were the tail of a comment block rather than a
@@ -1461,9 +1498,8 @@ tree-clean-selftest:
 #
 # not-in-guards: check-processor-seam -- 8.2 s, under the ten, but it drives a
 #   compile-fail test target of its own (clause c)
-# not-in-guards: mvr -- 209 s (#316), the mvr suite itself
-# not-in-guards: build-integ-bins -- the integ binaries mvr runs against; the
-#   push path reaches it through mvr, nothing else does
+# not-in-guards: build-integ-bins -- the release binaries the mvr tests in
+#   tmp-leftovers' workspace run spawn; a release build of ten binaries
 # not-in-guards: supervised-spawn -- a cargo test target (clause c), ~10 s; its
 #   census half check-supervised-spawns is in `guards`
 # not-in-guards: lint-nrf -- cargo clippy over three firmware feature sets,
@@ -1547,7 +1583,8 @@ tree-clean-selftest:
 #   anchor rule in a script, and finder and fixer are one implementation here
 #   on purpose (docs/src/concepts/checks-and-citations.md:428)
 # not-in-guards: tmp-leftovers -- the whole `cargo test --workspace`, about
-#   ten minutes (730). Its subject is every test binary, so it has no subset.
+#   25 minutes on the land gate (730; 07aea402, 2026-11-29). Its subject is
+#   every test binary, so it has no subset.
 # not-in-guards: source-invariant-tests -- 18.8 s and a test runner of its
 #   own; its census half check-source-invariant-census is in `guards`.
 #   RUN IT BY HAND INSTEAD, before committing, whenever a pass edits a file
@@ -1575,15 +1612,16 @@ tree-clean-selftest:
 #   run all still ahead of it. The `~3.5 min` in the recipe's own doc
 #   string is older than half the dependency list.
 [doc('The coder-pass gate: every guard in `fast` that costs under 10 s')]
-guards: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach check-fuzz-lock changelog-links loquax-name m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui-static ui-no-terminal-static check-source-invariant-census
+guards: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard version-step-selftest lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach check-fuzz-lock changelog-links loquax-name m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui-static ui-no-terminal-static check-source-invariant-census nessa-check nessa-check-selftest walk-ratchet-selftest ux-walk-cli-selftest just-timed-selftest doc-touched-selftest
 
-# Tier 0 (~3.5 min, runs on every git push): submodule pins + commit-message
+# Tier 0 (over 25 min warm, most of it the one workspace run in
+# tmp-leftovers; runs on every git push): submodule pins + commit-message
 # trailers + the single-integ-bin-list guard (#310)
 # + fmt + clippy (host + nrf) + rustdoc gate + tracing-shim + M0
 # gates + a compile check of every workspace target (#220) + a RUN of the
 # `tests/` targets whose subject is a file in this tree (the other half of
-# #220) + workspace lib
-# tests + the core suite on a 32-bit `usize` (#303) + a check of leviculum-std
+# #220) + the whole `cargo test --workspace`, once, in tmp-leftovers (LV-1125)
+# + the core suite on a 32-bit `usize` (#303) + a check of leviculum-std
 # on a target with no 64-bit atomic (#415 — a separate property from pointer
 # width: i686 is 32-bit and has one) + the citation guard +
 # the third-party notice guard (#288) + the process-supervision pair (census
@@ -1606,12 +1644,14 @@ guards: tree-snapshot tree-clean-selftest check-submodules check-third-party che
 # while every per-batch and pre-push run of this recipe stayed green. The
 # `check-all-targets` dependency compiles those targets but does not lint
 # them, which is exactly the gap.
-[doc('Tier 0 (~3.5 min): the gate every git push runs')]
-fast: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard check-processor-seam mvr supervised-spawn lint-nrf lint-lr11xx nrf-stack-frames nrf-store-gap nrf-flash-budget m9-reproducible nrf-reproducible nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach hw-witness check-fuzz-lock fuzz-selftest fuzz-regress notices-guard doc-touched doc-gate changelog-links loquax-name core-no-tracing lnsd-minimal event-catalog m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui ui-no-terminal i686-usize-gate no-atomic64-gate check-all-targets deb-features-check deb-floor-check citation-guard source-invariant-tests tmp-leftovers
+[doc('Tier 0 (over 25 min): the gate every git push runs')]
+fast: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard version-step-selftest lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard check-processor-seam build-integ-bins supervised-spawn lint-nrf lint-lr11xx nrf-stack-frames nrf-store-gap nrf-flash-budget m9-reproducible nrf-reproducible nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach hw-witness check-fuzz-lock fuzz-selftest fuzz-regress notices-guard doc-touched doc-gate changelog-links loquax-name core-no-tracing lnsd-minimal event-catalog m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui ui-no-terminal i686-usize-gate no-atomic64-gate check-all-targets deb-features-check deb-floor-check citation-guard source-invariant-tests tmp-leftovers nessa-check nessa-check-selftest walk-ratchet-selftest ux-walk-cli-selftest just-timed-selftest doc-touched-selftest
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    {{manifest}} workspace-lib -- cargo test --workspace --lib
-    @# LAST, and after the three lines above rather than among the dependencies:
+    @# No `cargo test --workspace --lib` line (LV-1125): tmp-leftovers, a
+    @# dependency above, runs the whole `cargo test --workspace` under the
+    @# manifest gate `workspace-tmp`, every lib test among it.
+    @# LAST, and after the two lines above rather than among the dependencies:
     @# the subject is everything this tier did, and `cargo test` writing a file
     @# into the tree would refuse the next gate exactly as the fuzz build did.
     @# (`@#`, because just echoes a bare comment line into the gate log as if it
@@ -1725,49 +1765,54 @@ ci-gate:
 # after every commit until 2026-08-07 — a commit is not a unit anyone wants
 # tested, and forty minutes is not a wait a commit can absorb. See
 # docs/src/concepts/checks-and-citations.md.
-# Tier 1 (~15 min): Tier 0 + core/tests + ffi (incl. C-program + Python interop)
-# + proxy + rnsd_interop + the TCP-hub endurance smoke soak.
+# Tier 1 (about 90 min on the land gate before LV-1125: 07aea402 on
+# 2026-11-29 ran from before 08:28:55 to 09:58 UTC; the reviewer measures the
+# after): fast, which runs the whole workspace suite once (tmp-leftovers,
+# manifest gate `workspace-tmp`), plus what that one run cannot: the C API
+# against glibc (test-ffi), the Loquax suites that need the `tui` feature
+# (loquax-tui), the packaging check, standard-integ's per-package runs, the
+# TCP-hub endurance smoke soak, the #[ignore]d two-daemon status-parity suite
+# and the ignored-test census.
 #
-# Note on `--tests` targets: Tier 0 runs `--lib` only, so a crate's
-# tests/ directory is covered here or nowhere. Until #408 this recipe named
-# its suites one at a time and 94 of 139 targets were in no line of it;
-# loquax's python_interop was red on master for eight commits while two land
-# gates passed it (401). The lines below are the suites that need a flag, a
-# `-p` feature set or a manifest of their own; scripts/standard-integ.sh runs
-# every other target in the tree, computed rather than named, and
-# scripts/standard-integ-elsewhere.txt is the list of what it leaves to these
-# lines. check-standard-integ (in `guards`) keeps that list honest.
-[doc('Tier 1 (~15 min): fast plus the integration suites')]
-standard: fast test-ffi verify-packaging loquax-tui
-    {{manifest}} core-tests -- cargo test -p leviculum-core --tests
-    # ~4 s: node_integ builds an in-process daemon + IPC + blog node, which
-    # is too slow for the Tier 0 push gate but trivial here.
-    {{manifest}} lblogd-tests -- cargo test -p lblogd --tests
-    {{manifest}} proxy -- cargo test -p leviculum-proxy
-    # 7200, not the wrapper's 1800 (698): 207 s and 396 s are the honest runs
-    # the manifests recorded, but under a quarter of a CPU the suite's 393
-    # tests summed to 2131 s of shard wall (689's survey on c4d29b71, against
-    # 355 s unconstrained), so a slow coder host exited 124 on a green suite.
-    # 7200 is 3.4x that, the wrapper default's own headroom over an honest run,
-    # and the ceiling workspace-all-targets already has. The forge does not run
-    # this suite (38ec9635).
-    {{manifest}} rnsd-interop --timeout 7200 -- cargo test -p leviculum-std --test rnsd_interop
-    {{manifest}} event-log-subscriber -- cargo test -p leviculum-std --test event_log_subscriber -- --test-threads=1
-    {{manifest}} event-log-multiprocess -- cargo test -p leviculum-std --test event_log_multiprocess
-    # The LNode debug-log format contract (Codeberg #65): pins the [HEAP] and
-    # [PANIC_COUNT] line shapes that catch-reboot.sh and the by-hand heap
-    # analysis grep, against the firmware source that emits them.
-    {{manifest}} lnode-debug-log-format -- cargo test -p leviculum-std --test lnode_debug_log_format
-    # The LXMF helper end to end (#196): two `lxmf-node` processors over TCP
-    # loopback exchange messages in both directions, plus the partitioned
-    # negative control. ~11 s, no docker — this is the part of the helper's
-    # evidence that does not need the rig, and Tier 0 runs `--lib` only, so a
-    # crate's tests/ directory is covered here or nowhere.
-    {{manifest}} lxmf-node -- cargo test -p leviculum-lxmf-node --test two_node_loopback
-    # #408: every integration target no line above or in `fast` runs, the
-    # reference/-bound suites included on a host that has the submodules
-    # (scripts/integ-prerequisites.txt). Measured cost is in the script's
-    # header.
+# Until LV-1125 this recipe also named core-tests, lblogd-tests, proxy,
+# rnsd-interop, event-log-subscriber, event-log-multiprocess,
+# lnode-debug-log-format, lxmf-node and a computed standard-integ run, and
+# `fast` named workspace-lib and mvr: 12582 test executions and 1651 s on the
+# land gate above, every one a test the workspace run had already executed
+# (checked by name against the `complete` manifest of b8b12eaaf: only two
+# core tests that exist without the `compression` feature were absent, and
+# core-no-tracing in `fast` runs both). What those lines gave beyond the run:
+#   * `--test-threads=1` for mvr and event_log_subscriber. Not kept: the
+#     host-wide port allocator removed the port contention and the subscriber
+#     suite takes its own lock (see `complete`), and the workspace run has
+#     executed both at default parallelism on every land gate since 730.
+#     `just mvr` keeps the flag for a pass that runs that suite alone.
+#   * rnsd_interop's 7200 s timeout for a starved host (698): the workspace
+#     run's ceiling is 14400 s (scripts/tmp-leftovers.sh), from the
+#     under-quota survey: about 25 min warm, at most 6.8x under a quarter
+#     CPU (ee9541afe73f; the whole-workspace survey cc6aa9b58b1c measured
+#     833 s against 3287 s), so up to 10200 s on a starved host.
+#   * `--no-fail-fast` on the computed standard-integ run, so a red run
+#     reports every binary: the workspace run carries it too, and its
+#     `workspace-tmp` manifest covers the whole workspace on a red run.
+#   * the manifests: the workspace run writes one, `workspace-tmp`.
+# scripts/standard-integ-elsewhere.txt claims what a recipe with its own
+# flags or features runs; check-standard-integ (in `guards`) holds those
+# claims to this file and requires `standard` to reach the workspace run.
+[doc('Tier 1: standard-tier, every recipe timed in the gate log')]
+standard:
+    @# LV-1127: just has no per-recipe hook, so the tier runs through a walk
+    @# of its own graph that ends each recipe with `RECIPE name= secs= rc=`.
+    python3 scripts/just-timed.py standard-tier
+
+# The tier itself; `standard` runs it recipe by recipe, timed.
+[doc('Tier 1: fast plus what one workspace run cannot cover')]
+standard-tier: fast test-ffi verify-packaging loquax-tui
+    # #408: the integration targets whose name another package's target
+    # shares run from their own package, and the targets whose run-time
+    # prerequisite is absent on this host are named (scripts/
+    # integ-prerequisites.txt). Everything else in the tree ran in the
+    # workspace run.
     bash scripts/standard-integ.sh
     # Endurance gate (#101): builds lnsd, boots it as a hub, asserts 100%
     # delivery + RSS plateau + no fd leak. ~15 s smoke; `--full` is on demand.
@@ -2106,7 +2151,7 @@ nightly-publish:
 # Deliberately not part of any test tier: it presupposes a build-deb run,
 # which does a `cargo clean` on three crates and cross-builds for three
 # targets. That is minutes of rebuild plus a zig toolchain, which does
-# not belong in the 15-minute Tier 1 budget. Run it by hand whenever
+# not belong in Tier 1. Run it by hand whenever
 # packaging changes, together with a real install test in a systemd
 # container — the structural checks here cannot see a service that
 # installs cleanly and then fails to start.
@@ -2119,13 +2164,13 @@ _require-cargo-deb:
 
 # Best-effort, idempotent install of the cross-build toolchain the
 # build-deb* recipes need: the musl and glibc rustup targets, cargo-deb, and
-# cargo-zigbuild + ziglang for the cross-links and loquax's glibc build. Safe to re-run.
+# cargo-zigbuild + ziglang, at the versions scripts/build-deb.sh pins (1805). Safe to re-run.
 _deb-prereqs:
     rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
     cargo install --locked cargo-deb
-    cargo install --locked cargo-zigbuild
-    @echo "[_deb-prereqs] also ensure ziglang is available for arm64:"
-    @echo "    pip install ziglang   (or install a full Zig distribution on PATH)"
+    cargo install --locked cargo-zigbuild --version 0.23.4
+    @echo "[_deb-prereqs] also ensure ziglang 0.16.0 (the arm C compiler, loquax's glibc linker):"
+    @echo "    pip install ziglang==0.16.0"
 
 [doc('Status of last runs across all tiers')]
 status:
@@ -2505,19 +2550,19 @@ mailbox-growth-soak secs="7200" sample="600" rate="2" limit="20":
 # /tmp: the soak directory is the target dir's tmp unless LNPND_SOAK_DIR says
 # otherwise (lnpnd/tests/pn_growth_soak.rs).
 #
-# `alloc` picks the daemon's allocator (1592): `mimalloc`, lnpnd's default,
-# or `system`, the libc allocator the field ran before, built with the
-# interface families and without `alloc-mimalloc`. Positional, as just 1.40
-# hands `alloc=system` over as a literal: `just pn-growth-soak 1200 300000 14
-# system`.
+# `alloc` once picked the daemon's allocator (1592); since 1805 every build
+# runs leviculum-alloc's mimalloc and `mimalloc` is the only value left. The
+# parameter stays so a scheduled call with four positional arguments keeps
+# working, and anything else is refused with the reason (the libc build it
+# chose is gone with `alloc-mimalloc`).
 [doc('lnpnd growth soak: does a table grow once the store is full (20 min)')]
 pn-growth-soak secs="1200" messages="300000" peers="14" alloc="mimalloc":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{alloc}}" in
     mimalloc) features=() ;;
-    system) features=(--no-default-features --features "ble serial i2p") ;;
-    *) echo "pn-growth-soak: alloc={{alloc}}; want mimalloc or system" >&2; exit 2 ;;
+    # `system` built lnpnd without `alloc-mimalloc`, which no longer exists.
+    *) echo "pn-growth-soak: alloc={{alloc}}; one allocator since 1805, want mimalloc" >&2; exit 2 ;;
     esac
     LNPND_SOAK_SECS={{secs}} LNPND_SOAK_MESSAGES={{messages}} LNPND_SOAK_PEERS={{peers}} \
         cargo test --release -p lnpnd "${features[@]}" --test pn_growth_soak -- --ignored --nocapture
@@ -2573,10 +2618,19 @@ test-under-quota quota="25%" only="":
 # the suite in the ordinary way with TMPDIR pointed at a fresh directory of its
 # own and fails, naming them, on anything left in it once the suite exits;
 # another lane's run cannot write there, which is what keeps the verdict
-# deterministic where a diff of /tmp itself is not. About ten minutes, the
-# length of the suite it runs.
+# deterministic where a diff of /tmp itself is not. About 25 minutes, the
+# length of the suite it runs: the land gate on 07aea402 (2026-11-29) spent
+# 26 min between the end of source-invariant-tests and the start of the next
+# manifest gate, this recipe and four selftests, fmt and clippy together.
+#
+# It is also the one run of the whole workspace `fast` and `standard` make
+# (LV-1125): the suite runs under the manifest gate `workspace-tmp`, so the
+# census sees every test in it, and the named lines that only repeated its
+# tests (workspace-lib, mvr, core-tests, rnsd-interop and the rest, 12582
+# executions and 1651 s on that gate) are gone. The mvr tests in it spawn the
+# release binaries, hence the dependency.
 [doc('Fail if cargo test --workspace leaves entries in its TMPDIR')]
-tmp-leftovers:
+tmp-leftovers: build-integ-bins
     @bash scripts/tmp-leftovers.sh
 
 # 987: the recipe above must start the sccache server before it points TMPDIR
@@ -2737,10 +2791,14 @@ m9-render-no-std:
 # 1167); where the reference is checked out they run.
 # build-integ-bins: tui_snapshot starts the checkout's release lnsd as the
 # messenger's daemon (1570), and refuses one older than its sources.
+# The library's tests under `screenmap` alone come last: the tui feature
+# leaves it out and `loquax-gui`, which has it, is in no gate, so the pins'
+# hue rules in `loquax/src/screenmap.rs` ran nowhere (1956).
 [doc('Lint and test loquax with its tui feature (#232)')]
 loquax-tui: build-integ-bins
     cargo clippy -p loquax --features tui --all-targets -- -D warnings
-    {{manifest}} loquax-tui -- bash scripts/with-prerequisites.sh loquax/tui_snapshot loquax/home_node loquax/import loquax/wire_props loquax/scene_golden loquax/mailbox_receipts loquax/mailbox_setup loquax/mailbox_mesh loquax/device_receipts loquax/relay_group loquax/operation_counts loquax/mailbox_census loquax/mailbox_growth_soak -- cargo test -p loquax --features tui --bins --test tui_snapshot --test home_node --test import --test wire_props --test scene_golden --test mailbox_receipts --test mailbox_setup --test mailbox_mesh --test device_receipts --test relay_group --test operation_counts --test mailbox_census --test mailbox_growth_soak
+    {{manifest}} loquax-tui -- bash scripts/with-prerequisites.sh loquax/tui_snapshot loquax/home_node loquax/import loquax/wire_props loquax/scene_golden loquax/mailbox_receipts loquax/mailbox_setup loquax/mailbox_mesh loquax/device_receipts loquax/relay_group loquax/operation_counts loquax/mailbox_census loquax/mailbox_growth_soak loquax/store_newer -- cargo test -p loquax --features tui --bins --test tui_snapshot --test home_node --test import --test wire_props --test scene_golden --test mailbox_receipts --test mailbox_setup --test mailbox_mesh --test device_receipts --test relay_group --test operation_counts --test mailbox_census --test mailbox_growth_soak --test store_newer
+    {{manifest}} loquax-screenmap -- cargo test -p loquax --features screenmap --lib
 
 # 1084, #474: loquax's `gui` feature (the iced window) is off by default and
 # in no other feature, so neither the workspace runs nor `loquax-tui` compile
@@ -2953,7 +3011,7 @@ nrf-reproducible:
 
 # 1801, #232: every visual change rendered, measured and looked at. The
 # phone's map drawn headless through the facade's own call into a Bitmap
-# sized as MapView.java sizes it, for Equal Earth and the globe build: a
+# sized as MapView.java sizes it, on the globe (the only world view, 1809): a
 # zoom ladder at fixed centres (Germany, Morocco, the poles, the
 # antimeridian, Berlin and Florence over their fixture regions) and frame
 # sizes (1224x2197, 1080x2400, 1600x2560, 900x560, 2197x1224), five
@@ -2961,7 +3019,10 @@ nrf-reproducible:
 # screens at the same sizes; every frame checked by named rules
 # (loquax-android/src/render_walk.rs, docs/src/developer/render-walk.md).
 # Writes OUT/index.html (the contact sheet) and OUT/summary.tsv, default
-# target/render-walk; red on any failed rule. `--quick` is the per-batch
+# target/render-walk; red on a NEW failed rule, on a listed one that now
+# passes and on a listed one no longer walked, against the known-failures
+# ratchet (scripts/walk-known-failures.tsv, order 1994; a known failure is
+# counted, not red). `--quick` is the per-batch
 # walk (70 to 94 s warm, measured 2026-11-13), `--selftest` the positive
 # controls (each injected fault red where the clean walk is green, 103 to
 # 139 s),
@@ -2969,6 +3030,115 @@ nrf-reproducible:
 [doc('Render map zooms, gestures and screens; check every frame (1801)')]
 render-walk *ARGS:
     python3 -I scripts/render-walk.py {{ARGS}}
+
+# 1811, #232: the map's loading walked as a user does, on the window's
+# real path (the same App, scheduler, loader and painter, headless)
+# against a local range server with a configurable rate and injectable
+# faults. Scripted sessions (a zoom ladder rested and rushed, in-out-in,
+# pans slow and fast, pan while zooming, a jump away and back, the same
+# against a 200 kB/s source, a 503 window, a dropped link, a stalled
+# request, a cache at its cap) checked by named rules
+# (view_filled_at_rest, screen_first, nothing_lost, no_regress,
+# same_view_same_picture, no_spin, fault_recovers, frame_never_blank, and
+# since 1812 the map's loading treatment: loading_is_visible,
+# progress_moves_with_bytes, no_treatment_when_complete,
+# idle_draws_nothing; loquax/tests/support/load_walk.rs). The phone's path walks too (1821):
+# two sessions drive the facade's render() with frames asked only as
+# MapView asks them (the fill at rest and the 503 fault that heals hands
+# off; loquax-android/tests/map.rs, the_phone_load_walk_holds_its_rules),
+# their rows and pictures in the same sheet. Writes OUT/index.html,
+# summary.tsv and a per-frame trace per session, default
+# target/load-walk; red on a NEW failed rule, a listed one that passes or
+# one no longer walked, against the known-failures ratchet (order 1994). `--quick` walks the ladder,
+# in-out-in and the pans (28 s warm, measured 2026-11-13); the full set
+# takes about 6 min; `--selftest` injects each fault class into the walk
+# itself and each rule must fire (2 min). The short per-batch set runs
+# in `cargo test` by itself. A measuring tool, never in `guards`.
+[doc('Load the map as a user does; check every session by rules (1811)')]
+load-walk *ARGS:
+    python3 -I scripts/load-walk.py {{ARGS}}
+
+# Stage 0a (1989): a way is a file, and the walk plays it. A way is one
+# recorded or scripted user session as a `.uxt` text file (format:
+# docs/src/developer/ux-walk.md; committed ways: loquax/tests/ways/).
+# `--play WAY [--store DIR] [--out DIR]` plays it on the window's real
+# path and writes frames.tsv, inputs.tsv, the rest pictures, every
+# presented frame small (the film strip's food) and the verdict rows,
+# judged against the known-failures ratchet (1994). `--selftest` runs
+# the format's controls: a malformed way refused with its line number,
+# a way played twice gives the same walk, a shifted input time fails
+# the equivalence. The load walk's quick and full sets play the
+# committed ways (patchwork, settle-ladder), so they run there too.
+# Stage 0c (1991): with no mode it walks the matrix, every way on the
+# stores it declares, and a declared store that is absent fails by name;
+# `--grow SEED --minutes N --out DIR` leaves a seeded lived-in store.
+# Parser, player, recorder: loquax/tests/support/ux_way.rs. A measuring
+# tool, never in `guards`.
+[doc('Play a way (.uxt) on the window real path and judge it (1989)')]
+ux-walk *ARGS:
+    python3 -I scripts/ux-walk.py {{ARGS}}
+
+# Order 1994: the walks' known-failures ratchet. The render walk failed 1145
+# verdicts at 4fa1fe818, all older than any pass, so a new one was invisible.
+# scripts/walk-known-failures.tsv lists the known ones (walk and set, rule,
+# picture or session, first seen, the issue or order that owns the repair);
+# `render-walk`, `load-walk` and `ux-walk` count a listed
+# failure and fail on a new one, on a listed one that passes (the list only
+# shrinks) and on a listed one no longer walked. This selftest is the
+# positive and negative controls over synthetic rows (a new failure fails, a
+# healed entry fails, an entry without a number is refused, a known one
+# alone passes) and parses the list on disk, which refuses a line without an
+# owner. Pure Python, under a second: in `guards` and `fast`.
+[doc('Check the walks known-failures ratchet and its list (1994)')]
+walk-ratchet-selftest:
+    python3 -I scripts/walk_ratchet.py --selftest
+
+# Order 2094: the ux walk's command line and matrix judgement, without
+# cargo. A fake run writes chosen cells and rows; `--store` outside
+# `--play` must be refused with 2, a played cell with missing rows and a
+# filter name that selects nothing must fail, an `--out` over
+# `LOQUAX_UX_STORES` must be refused before anything is removed, and an
+# unfiltered matrix must be complete for the ratchet. Pure Python, under
+# a second: in `guards` and `fast`.
+[doc('Check the ux walk refuses what it cannot judge (2094)')]
+ux-walk-cli-selftest:
+    python3 -I scripts/ux_walk_cli_selftest.py
+
+# LV-1127: the timed walk `standard` runs names every recipe once, in just's
+# order, with its seconds and exit code. Under five seconds: in `guards`.
+[doc('Check the timed recipe walk on a fixture justfile (LV-1127)')]
+just-timed-selftest:
+    bash scripts/test-just-timed.sh
+
+# LV-1541: the memory guard of `doc-touched` waits up to ten minutes for
+# MemAvailable (DOC_TOUCHED_MEM_WAIT_S) before it refuses; the land gate of
+# d1cc1e4a went red when it refused after one second beside a pass. Fakes for
+# cargo, /proc and the clock, well under a second: in `guards` and `fast`.
+[doc('Check the doc-touched memory guard waits before it refuses (LV-1541)')]
+doc-touched-selftest:
+    python3 -I scripts/doc-touched-selftest.py
+
+# Order 1994: a way's frames as a film strip a person can read (film.html,
+# film.png): the frames in order, the input on each, the frames a rule
+# failed on framed red with the rule's line, and with a second run the two
+# strips above each other over a difference strip that marks a move or a
+# change. Thinned to one screen (failures, inputs and their neighbours kept,
+# the rest sampled). Stage 0a (1989) writes a way's frames.tsv (`just
+# ux-walk --play`); until the film reads it, `--load-walk OUT --session
+# NAME` reads the load walk's pause pictures and trace. Needs
+# Pillow (python3-pil). A looking tool, never in `guards`.
+[doc('Draw a way as a film strip, before and after with a diff (1994)')]
+ux-film *ARGS:
+    python3 -I scripts/ux-film.py {{ARGS}}
+
+# The film's selftest: synthetic ways, a 20 px jump between the before and
+# the after run must be marked in the difference strip (and nothing else),
+# a failed frame framed red, a 1200-frame way thinned to one screen keeping
+# its failure and inputs. About 1.5 s; needs Pillow, which the forge's
+# install does not promise, so it stays off the push path.
+[doc('Check the film strip marks a 20 px jump and thins a long way (1994)')]
+ux-film-selftest:
+    python3 -I scripts/ux-film.py --selftest
 
 # 1422, #474: the map's frame budget measured (the eye candy study of
 # 2026-11-04, section 4). `REGION` is the Frankfurt region the study cut
@@ -3236,3 +3406,103 @@ window-bench-baseline:
         if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "loquax" and m["profile"]["test"]:
             print(m["executable"])')"
     LOQUAX_WINDOW_BENCH="$(realpath loquax/tests/window_bench.baseline)" "$bench" --exact gui::bench::window_bench --nocapture
+
+# 1805: one allocator for every Leviculum program, leviculum-alloc's mimalloc
+# v3 (docs/src/architecture.md "Memory allocator"). The source half (no
+# build, well under a second) finds every binary target by cargo's rules and
+# wants the global allocator and `leviculum_alloc::start()` first in `main`,
+# no mimalloc, jemalloc or snmalloc dependency outside leviculum-alloc, the
+# three release() sites in leviculum-std, the THP define, and no musl link
+# through cargo zigbuild in build-deb.sh; the selftest injects each defect
+# into a copy of the files the check reads, plus synthetic binaries for the
+# bytes half, and wants each refused. In `guards` and `fast`; at the end of
+# this file so no cited Justfile line moves.
+[doc('Check every program runs on leviculum-alloc (1805)')]
+check-allocator:
+    @python3 -I scripts/check-allocator.py
+    @python3 -I scripts/check-allocator.py --selftest
+# 1690: Nessa is the suite's logo (Lew, 2026-11-11), and every picture of her
+# is rendered from one SVG. This holds the tree to it: the script re-renders
+# every product into target/tmp and compares bytes, so a hand-edited PNG or a
+# forgotten re-run is red. On a host without resvg it cannot render, so it
+# compares every committed product against `assets/nessa/products.sha256`,
+# the digests the last render wrote, and is red if the source or the script
+# moved since then: a guard that cannot compare must fail, and with the list
+# it can compare (orders 1698 and 1871, the audit of order 1824). The first
+# line of its output says which mode ran. Install resvg to re-render
+# (scripts/install-ci.sh names it). ~2 s with resvg, no build. In `guards`
+# and `fast`, with `nessa-check-selftest` holding the no-resvg branch;
+# written at the end of this file so no cited Justfile line moves.
+[doc('Check every icon and the splash match the Nessa SVG (1690)')]
+nessa-check:
+    @python3 -I scripts/nessa-render.py --check
+
+# Orders 1871 and 1698: `nessa-check` on a host without resvg must compare,
+# never pass silently. This copies the script, `products.sha256` and every
+# file it names into a scratch tree and runs the check there with a PATH
+# that holds python3 and nothing else, so resvg is not found whatever the
+# host has. Red unless: the untouched copy passes in the sha256-list mode
+# and says so; one byte appended to `head-256.png` fails; one byte appended
+# to the source SVG fails (the list no longer speaks for it); and, where the
+# host has resvg, the tampered PNG fails in the render mode too. Under a
+# few seconds, no build. In `guards` and `fast` beside `nessa-check`.
+[doc('Check nessa-check without resvg compares and fails on tampering')]
+nessa-check-selftest script="scripts/nessa-render.py":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    scratch="$(mktemp -d)"
+    trap 'rm -rf "$scratch"' EXIT
+    mkdir -p "$scratch/bin" "$scratch/tree/scripts"
+    ln -s "$(command -v python3)" "$scratch/bin/python3"
+    cp {{script}} "$scratch/tree/scripts/nessa-render.py"
+    list=assets/nessa/products.sha256
+    while read -r _ name; do
+        mkdir -p "$scratch/tree/$(dirname "$name")"
+        [ "$name" = scripts/nessa-render.py ] || cp "$name" "$scratch/tree/$name"
+    done < "$list"
+    cp "$list" "$scratch/tree/$list"
+    run() {
+        status=0
+        out="$(PATH="$1" python3 -I "$scratch/tree/scripts/nessa-render.py" --check 2>&1)" || status=$?
+    }
+    fail() { echo "nessa-check-selftest: FAIL $1" >&2; echo "$out" >&2; exit 1; }
+    run "$scratch/bin"
+    [ "$status" -eq 0 ] || fail "the untouched copy without resvg exited $status"
+    grep -qF "mode sha256 list" <<< "$out" || fail "the untouched copy without resvg did not name the sha256-list mode"
+    cp "$scratch/tree/assets/nessa/head-256.png" "$scratch/head.png"
+    printf 'x' >> "$scratch/tree/assets/nessa/head-256.png"
+    run "$scratch/bin"
+    [ "$status" -ne 0 ] || fail "head-256.png with one byte appended passed without resvg"
+    grep -qF "head-256.png differs" <<< "$out" || fail "the tampered head-256.png was not named without resvg"
+    if command -v resvg > /dev/null; then
+        run "$PATH"
+        [ "$status" -ne 0 ] || fail "head-256.png with one byte appended passed with resvg"
+        grep -qF "mode render" <<< "$out" || fail "the run with resvg did not name the render mode"
+        withresvg="and with resvg"
+    else
+        withresvg="(this host has no resvg, so the render mode was not exercised)"
+    fi
+    cp "$scratch/head.png" "$scratch/tree/assets/nessa/head-256.png"
+    printf ' ' >> "$scratch/tree/assets/nessa/nessa-R3-b.svg"
+    run "$scratch/bin"
+    [ "$status" -ne 0 ] || fail "a source moved since the last render passed without resvg"
+    echo "nessa-check-selftest: ok, without resvg the untouched copy passes in the sha256-list mode, a tampered head-256.png fails without resvg $withresvg, and a moved source fails"
+
+# A measurement instrument for #359, not firmware: one T114, by port, gets
+# the LFRC reset probe (leviculum-nrf/src/bin/lfrc-reset-probe.rs, whose
+# header names its commands and lines). In no bundle and no nightly. It
+# keeps the firmware's USB ports and 1200-baud touch, so the runner confirms
+# it as usual and `just flash-one <port>` puts the firmware back.
+[doc('Measurement tool: one T114 resets during LFRC calibration (#359)')]
+flash-t114-lfrc-reset-probe PORT:
+    LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh lfrc-reset-probe bsp-t114
+
+# Flash the SD RAM probe (leviculum-nrf/src/bin/sd-ram-probe.rs, whose header
+# names its lines) onto one T114: the RAM requirement of candidate BLE configs,
+# and sd_ble_enable with the shipped config at __sretained and below the
+# requirement (#359). In no bundle and no nightly. It keeps the firmware's USB
+# ports, so the runner confirms it as usual and `just flash-one <port>` puts
+# the firmware back.
+[doc('Measurement tool: SoftDevice RAM requirement on one T114 (#359)')]
+flash-t114-sd-ram-probe PORT:
+    LEVICULUM_FLASH_ONLY={{PORT}} bash scripts/nrf-flash.sh sd-ram-probe bsp-t114

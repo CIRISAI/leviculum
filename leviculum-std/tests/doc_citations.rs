@@ -127,6 +127,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Identifier search window in lines around the cited span.
 ///
@@ -138,42 +139,31 @@ use std::path::{Path, PathBuf};
 /// both sides.
 const WINDOW: usize = 8;
 
+/// The one definition of what is not a file of this tree, shared with
+/// `scripts/citations.py` (the name guard and the drift census):
+/// `non-file-extension <ext>` and `external-prefix <prefix>` lines, with the
+/// reason for each entry beside it. `scripts/check-citation-foreign.py`
+/// refuses a tree where either guard holds a set of its own.
+const FOREIGN: &str = include_str!("../../scripts/citation-foreign.txt");
+
+/// The values of `FOREIGN`'s lines of one kind, in file order.
+fn foreign(kind: &str) -> Vec<&'static str> {
+    FOREIGN
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or_default().trim())
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(k, _)| *k == kind)
+        .map(|(_, v)| v.trim())
+        .collect()
+}
+
 /// Path prefixes that refer to sibling repositories. These citations are
 /// counted and reported but cannot be existence-checked from this
 /// workspace.
-///
-/// `columba/` is the phone app whose BLE behaviour we interoperate with,
-/// checked out read-only beside this one (`schneckenschreck:/home/lew/
-/// coding/columba`, branch `main`). It joined the list when the duplicate
-/// rule started porting Columba functions line by line: a citation that
-/// names the Kotlin file and line is what lets the next reader check the
-/// port against the real thing instead of against a transcription.
-const EXTERNAL_PREFIXES: &[&str] = &[
-    "periculum/",
-    "ble-reticulum/",
-    "columba/",
-    // Sideband, the other LXMF messenger whose voice messages we play
-    // (1222): cited from a clone of github.com/markqvist/Sideband at
-    // ef572b5 (2026-10-01), which no host keeps beside this tree.
-    "Sideband/",
-    // SebastianObi's LXMF-Tools, whose distribution-group bot the relayed
-    // posts of 1482 are read after: cited from a clone of
-    // github.com/SebastianObi/LXMF-Tools at 6ec9528 (2025-03-19), which no
-    // host keeps beside this tree.
-    "LXMF-Tools/",
-    // A crates.io dependency, cited by the nRF gate scripts. Its source is
-    // under `~/.cargo`, never in this tree, so it can only be counted.
-    "nrf-softdevice/",
-    // The Adafruit nRF52 bootloader the boards carry (1601, OTA stage 1):
-    // cited from a clone of github.com/adafruit/Adafruit_nRF52_Bootloader at
-    // tag 0.9.0 (a73fe207), which no host keeps beside this tree.
-    "Adafruit_nRF52_Bootloader/",
-    // i2pd, the I2P router the I2P interface talks SAM to (1654, its
-    // five-second session linger): cited from a clone of
-    // github.com/PurpleI2P/i2pd at tag 2.56.0 (fb90b01f), the version
-    // Debian ships, which no host keeps beside this tree.
-    "i2pd/",
-];
+fn external_prefixes() -> &'static [&'static str] {
+    static SET: OnceLock<Vec<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| foreign("external-prefix"))
+}
 
 /// The vendored references. A citation into one of these that is not
 /// checked out is skipped and counted rather than checked.
@@ -211,17 +201,11 @@ const SOURCE_CRATES: &[&str] = &[
 /// Extensions that make a `name.ext:number` look like a citation while being
 /// a `host:port`. Only reachable in `Corpus::Source`, where citations are not
 /// backticked and a config example like `peer.example.com:5000` sits in an
-/// ordinary string literal. A blocklist rather than an extension allowlist on
-/// purpose: an allowlist silently drops a citation into a file type nobody
-/// thought of, this can only produce visible noise.
-///
-/// `network` is our own server's top-level domain, the shipped server list's
-/// first entry (`auto_servers.rs`, #471 step 3); `example` and `invalid` are
-/// the RFC 2606 and RFC 6761 names tests and cells dial.
-const NON_FILE_EXTENSIONS: &[&str] = &[
-    "com", "net", "org", "io", "dev", "local", "onion", "i2p", "de", "network", "example",
-    "invalid",
-];
+/// ordinary string literal.
+fn non_file_extensions() -> &'static [&'static str] {
+    static SET: OnceLock<Vec<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| foreign("non-file-extension"))
+}
 
 /// Directories never walked, for either the corpus or the resolution index.
 /// `docs/book` would shadow the doc sources; `target` holds build output and
@@ -305,7 +289,7 @@ struct Citation {
 /// Admitting them by directory keeps the pattern as tight as it was —
 /// `.githooks/` matches nothing else in the corpus, where a bare
 /// extensionless token would match ordinary prose. It fails closed like
-/// `NON_FILE_EXTENSIONS` beside it: a new extensionless file outside these
+/// `non_file_extensions` beside it: a new extensionless file outside these
 /// directories is uncovered rather than falsely flagged.
 const EXTENSIONLESS_DIRS: &[&str] = &[".githooks"];
 
@@ -368,7 +352,7 @@ fn ident_regexes() -> [Regex; 4] {
 }
 
 /// A backticked token that is itself a citation: `Destination.py:322`,
-/// `Justfile:1823`. Tables list these next to each other, so without this
+/// `Justfile:1868`. Tables list these next to each other, so without this
 /// the second citation of a row would take the first as its subject.
 fn citation_shaped() -> Regex {
     Regex::new(r"(?:\.[A-Za-z]+|^Justfile):\d").unwrap()
@@ -539,7 +523,7 @@ fn scan(root: &Path, files: &[PathBuf], corpus: Corpus) -> Vec<Citation> {
                     continue;
                 }
                 let ext = m[1].rsplit('.').next().unwrap_or_default();
-                if NON_FILE_EXTENSIONS.contains(&ext) {
+                if non_file_extensions().contains(&ext) {
                     continue;
                 }
             }
@@ -966,7 +950,7 @@ fn check<'a>(root: &Path, citations: &'a [Citation]) -> (Counts, Vec<Failure>, V
                 .into_owned()
         })
         .collect();
-    // Bare filenames like `transport.rs:599` resolve by suffix.
+    // Bare filenames like `transport.rs:<line>` resolve by suffix.
     let resolve = |cited: &str| -> Vec<&str> {
         let suffix = format!("/{cited}");
         rel_files
@@ -1001,7 +985,7 @@ fn check<'a>(root: &Path, citations: &'a [Citation]) -> (Counts, Vec<Failure>, V
     let mut drifted = Vec::new();
 
     for c in citations {
-        if EXTERNAL_PREFIXES.iter().any(|p| c.path.starts_with(p)) {
+        if external_prefixes().iter().any(|p| c.path.starts_with(p)) {
             counts.external += 1;
             continue;
         }
@@ -2001,7 +1985,7 @@ fn a_citation_names_its_subject_in_either_spelling_and_in_nothing_else() {
         "`Transport.outbound()` is the loop, and (",
         // A citation next to a citation, the shape a comparison table has.
         "| Self-announce one-shot | `Destination.py:322`, ",
-        "the recipe moved (`Justfile:1823`, ",
+        "the recipe moved (`Justfile:1868`, ",
         // A token with no letter in its last segment cannot be searched
         // for as an identifier.
         "the VID:PID `1209:0001` (",
@@ -2970,7 +2954,7 @@ fn anchor_citations<'a>(
         if !class.takes(c) {
             continue;
         }
-        if EXTERNAL_PREFIXES.iter().any(|p| c.path.starts_with(p)) {
+        if external_prefixes().iter().any(|p| c.path.starts_with(p)) {
             counts.external += 1;
             continue;
         }
@@ -4565,5 +4549,214 @@ fn an_identifier_citation_is_renumbered_only_on_proof() {
     assert_eq!(
         ident_unproved(&range, &both, &[12, 40]),
         Some("the identifier is not inside the span the anchor places")
+    );
+}
+
+// --- pages whose every citation is checked against its own line ----------
+//
+// The anchor check above baselines a bare citation on the citing line's own
+// last edit. A merge that rewrites a table row therefore re-baselines every
+// citation in it, and a row written after its target file moved passes with
+// whatever now sits on the cited line. That is how row 41 of
+// `docs/src/concepts/loquax-targets.md` reached master at dddbed74457e
+// pointing the window's Help at `Intent::SendFile` and at a closing brace,
+// under a merge message that said this guard had checked it (audit of
+// 1847). The same table had 58 more rows of the kind, most of them drifted.
+//
+// The identifier check does not help either: it accepts the name within
+// `WINDOW` lines, so a named citation can slide eight lines and stay green.
+//
+// A page listed here is held to the strict form instead. Every citation on
+// it names what it points at, and that name stands on a cited line itself,
+// not near it. A bare citation is refused outright, because nothing could
+// tell it from one that moved. A page that is a table of `file:line` cells
+// read by people deciding where a feature lives is the kind that belongs
+// here: its rows are rewritten in merges, which is exactly when the
+// baseline goes blind.
+
+/// Pages every citation of which must name its subject on the cited line.
+const EXACT_PAGES: &[&str] = &["docs/src/concepts/loquax-targets.md"];
+
+/// The refusals of the strict check over `citations`, and how many it read.
+///
+/// Only citations whose page is in `pages` are looked at. Each must carry an
+/// attached identifier (see [`attached_ident`]) and the identifier's last
+/// segment must occur on a line inside the cited span, in the one file the
+/// path resolves to.
+fn exact_line_failures(
+    root: &Path,
+    citations: &[Citation],
+    pages: &[&str],
+) -> (usize, Vec<String>) {
+    let mut files = Vec::new();
+    walk(root, SKIP_DIRS, &mut files);
+    let rel: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let mut read = 0;
+    let mut failures = Vec::new();
+    for c in citations
+        .iter()
+        .filter(|c| pages.iter().any(|p| c.doc == Path::new(p)))
+    {
+        read += 1;
+        let where_ = format!("{}:{}: {}", c.doc.display(), c.doc_line, c.raw);
+        let Some(ident) = &c.ident else {
+            failures.push(format!(
+                "{where_}\n    names nothing. On this page every citation names what its \
+                 line holds, ``name` (`path:line`)`, because a bare line number cannot be \
+                 told from one that moved."
+            ));
+            continue;
+        };
+        let suffix = format!("/{}", c.path);
+        let hits: Vec<&String> = rel
+            .iter()
+            .filter(|f| **f == c.path || f.ends_with(&suffix))
+            .collect();
+        let [file] = hits.as_slice() else {
+            failures.push(format!(
+                "{where_}\n    `{}` resolves to {} files, not one: {hits:?}",
+                c.path,
+                hits.len()
+            ));
+            continue;
+        };
+        let text = fs::read_to_string(root.join(file)).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let needle = ident_needle(ident);
+        let on_line = c.spans.iter().any(|&(a, b)| {
+            (a..=b).any(|n| n >= 1 && lines.get(n - 1).is_some_and(|l| l.contains(needle)))
+        });
+        if !on_line {
+            let nearest = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.contains(needle))
+                .map(|(i, _)| i + 1)
+                .min_by_key(|&n| n.abs_diff(c.spans[0].0));
+            failures.push(format!(
+                "{where_}\n    `{needle}` is not on the cited line of {file}{}",
+                match nearest {
+                    Some(n) => format!("; the nearest occurrence is line {n}"),
+                    None => " nor anywhere in it".to_string(),
+                }
+            ));
+        }
+    }
+    (read, failures)
+}
+
+#[test]
+fn exact_pages_name_what_each_cited_line_holds() {
+    let root = repo_root();
+    let citations = book_citations(&root);
+    let (read, failures) = exact_line_failures(&root, &citations, EXACT_PAGES);
+    println!(
+        "exact-line pages ({}): {read} citations read, {} refused",
+        EXACT_PAGES.join(", "),
+        failures.len()
+    );
+    // Tripwire: the table alone carries over 150.
+    assert!(
+        read >= 150,
+        "only {read} citations on the exact-line pages -- parser rot?"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} citation(s) on an exact-line page do not hold:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Two lines of `gui.rs` as the window's Help sits in it, with the arm five
+/// lines below an unrelated one, as at dddbed74457e.
+const EXACT_FIXTURE_GUI: &str = "\
+fn intent(&mut self, intent: Intent) {
+    match intent {
+        Intent::SendFile { peer, .. } => {
+            self.tell(UiEvent::Attach { peer });
+        }
+        Intent::Help => self.help = Some(0),
+        _ => {}
+    }
+}
+";
+
+/// Runs the strict check over `doc` against [`EXACT_FIXTURE_GUI`].
+fn exact_fixture(doc: &str) -> Vec<String> {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("loquax/src")).unwrap();
+    fs::create_dir_all(root.join("docs/src/concepts")).unwrap();
+    fs::write(root.join("loquax/src/gui.rs"), EXACT_FIXTURE_GUI).unwrap();
+    let page = root.join("docs/src/concepts/loquax-targets.md");
+    fs::write(&page, doc).unwrap();
+    let citations = scan(root, &[page], Corpus::Book);
+    assert_eq!(citations.len(), 1, "FIXTURE: one citation expected");
+    exact_line_failures(root, &citations, EXACT_PAGES).1
+}
+
+#[test]
+fn an_exact_page_refuses_a_bare_citation_written_after_its_target_moved() {
+    // Row 41 as the merge dddbed74457e wrote it: bare, and pointing at the
+    // arm above the one its row is about. The anchor check baselines it on
+    // the merge itself, so it passed there.
+    let failures =
+        exact_fixture("| 41 | Help | x | `loquax/src/gui.rs:3` (the shared overlay) | y |\n");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("names nothing"), "{failures:?}");
+}
+
+#[test]
+fn an_exact_page_refuses_a_named_citation_five_lines_off() {
+    // On line 6 the name holds; shifted by five lines it is still inside
+    // `WINDOW`, which is why the ordinary check stays green there.
+    assert!(exact_fixture("| 41 | `Intent::Help` (`loquax/src/gui.rs:6`) |\n").is_empty());
+    let failures = exact_fixture("| 41 | `Intent::Help` (`loquax/src/gui.rs:1`) |\n");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("nearest occurrence is line 6"),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn audit2_1847_row_41_gui_help_citations_land_on_help() {
+    let root = repo_root();
+    let page = fs::read_to_string(root.join("docs/src/concepts/loquax-targets.md")).unwrap();
+    let row = page
+        .lines()
+        .find(|l| l.starts_with("| 41 | Help |"))
+        .expect("row 41 is the Help row");
+    let window = row.split('|').nth(4).expect("row 41 has a Window cell");
+    let gui = fs::read_to_string(root.join("loquax/src/gui.rs")).unwrap();
+    let gui: Vec<&str> = gui.lines().collect();
+    let cited: Vec<&str> = Regex::new(r"`loquax/src/gui\.rs:(\d+)`")
+        .unwrap()
+        .captures_iter(window)
+        .map(|c| gui[c[1].parse::<usize>().unwrap() - 1])
+        .collect();
+    assert_eq!(
+        cited.len(),
+        2,
+        "row 41's Window cell cites two lines: {window}"
+    );
+    assert!(
+        cited[0].contains("Intent::Help"),
+        "first cites {:?}",
+        cited[0]
+    );
+    assert!(
+        cited[1].contains("fn help_layer"),
+        "second cites {:?}",
+        cited[1]
     );
 }

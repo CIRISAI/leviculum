@@ -18,13 +18,13 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use leviculum_map::blend::{world_floor_milli, Shape};
+use leviculum_map::blend::world_floor_milli;
 use leviculum_map::choice::fit_ceiling;
 use leviculum_map::labels::{self as names, Candidate, LabelKind, ViewLabel};
 use leviculum_map::mercator::{project, unproject, LatLon, World};
 use leviculum_map::pins::{self, Mark, Metrics, Pin, Side};
 use leviculum_map::region::{Bounds, Header};
-use leviculum_map::viewport::{Viewport, MILLI};
+use leviculum_map::viewport::{ExactView, Viewport, MILLI};
 use leviculum_ui::Rect;
 
 use crate::telemetry;
@@ -46,6 +46,10 @@ pub struct MapSetup {
     pub drawings: Vec<Drawing>,
     /// Which of [`MapSetup::drawings`] draws the map now.
     pub drawing: usize,
+    /// Whether the footer offers a finer drawing (1880): the shell started
+    /// safe, over ssh with nothing remembered, and the reader has not
+    /// stepped yet.
+    pub finer_hint: bool,
 }
 
 /// One way the shell can draw the map, as a key and the palette offer it.
@@ -68,6 +72,7 @@ impl Default for MapSetup {
             regions: Vec::new(),
             drawings: Vec::new(),
             drawing: 0,
+            finer_hint: false,
         }
     }
 }
@@ -170,18 +175,45 @@ pub fn want_pins(pins: &[MapPin], regions: &[Header]) -> Vec<MapWant> {
     wants
 }
 
-/// The region to load for `view`: its box, from [`VIEW_BELOW`] zooms above
-/// its zoom to [`DEEPEST_LOAD`], the deepest lowered no further than the
-/// view's own. `None` when `regions` hold the box at the view's zoom.
+/// The zooms a frontend offers while the autoload may fetch what is not
+/// installed (1933): at least as deep as an installed region to
+/// [`DEEPEST_LOAD`] would offer, so the reader can zoom toward detail
+/// the source has before any region holds it — the view overzooms what
+/// is there until finer tiles arrive. Without the autoload the offer
+/// stays the regions' and the outline's: past them is plain colour that
+/// nothing will fill (1074). Before 1933 the loads themselves carried
+/// [`DEEPEST_LOAD`], so the first landing deepened the offer; a load now
+/// carries only its view's levels, which would have pinned a fresh start
+/// at the outline's depth for good.
+pub fn autoload_zooms((shallowest, deepest): (u8, u8)) -> (u8, u8) {
+    use leviculum_map::viewport::{MAX_OVERZOOM, MAX_VIEW_ZOOM};
+    (
+        shallowest,
+        deepest.max((DEEPEST_LOAD + MAX_OVERZOOM).min(MAX_VIEW_ZOOM)),
+    )
+}
+
+/// The region to load for `view`: its box, the view's levels alone —
+/// from [`VIEW_BELOW`] zooms above its zoom to the view's own (1933) —
+/// less every level a region already holds over the whole box (the
+/// audit of 1933: a zoom-in step over ground held at the coarser zoom
+/// fetches only the levels not yet held). Deeper detail is loaded by
+/// deeper views over their smaller boxes, so no box bundles the coarse
+/// levels of a wide box with street detail. `None` when `regions` hold
+/// the box at the view's zoom.
 pub fn want_view(view: &Viewport, regions: &[Header]) -> Option<MapWant> {
     let zoom = view.zoom().min(DEEPEST_LOAD);
     let bounds = view.bounds();
     if covered(regions, &bounds, (zoom, zoom)) {
         return None;
     }
+    let mut shallow = zoom.saturating_sub(VIEW_BELOW);
+    while shallow < zoom && covered(regions, &bounds, (shallow, shallow)) {
+        shallow += 1;
+    }
     Some(MapWant {
         bounds,
-        zooms: (zoom.saturating_sub(VIEW_BELOW), DEEPEST_LOAD),
+        zooms: (shallow, zoom),
         floor: zoom,
         reason: LoadReason::View,
         centre: view.centre,
@@ -226,7 +258,7 @@ pub const LOW_BATTERY: u8 = 20;
 
 /// The low battery's glyph after a pin's name in the terminal, a battery
 /// on its side's outline; `!` in ASCII. A pixel screen draws a battery
-/// ([`crate::screenmap::draw_pins`]).
+/// (`crate::screenmap::draw_pins`).
 pub const BATTERY_GLYPH: char = '▯';
 
 impl MapPin {
@@ -538,25 +570,15 @@ pub fn picture_area(pane: Rect) -> Rect {
     )
 }
 
-/// The world projection the product ships (1710): Equal Earth, Lew's
-/// first decision; the orthographic globe behind the `globe-world` build
-/// switch until he has seen both on pictures.
-pub fn world_shape() -> Shape {
-    match cfg!(feature = "globe-world") {
-        true => Shape::Globe,
-        false => Shape::EqualEarth,
-    }
-}
-
 /// The view of `state` over `area` at `setup`'s cell size, as every
 /// frontend shows it: one world at most ([`Viewport::one_world`]), however
 /// far the state was zoomed out or panned north or south, and the world
 /// never smaller than the picture: the whole zoom at or past the
-/// [`world_floor_milli`] of the product's [`world_shape`] (1796), the
+/// globe's [`world_floor_milli`] (1796), the
 /// window's and the phone's floor rounded up to the terminal's steps.
 pub fn viewport(state: &MapState, area: Rect, setup: &MapSetup) -> Viewport {
     let (w, h) = pixels(area, setup);
-    let floor = world_floor_milli(world_shape(), w, h).div_ceil(MILLI);
+    let floor = world_floor_milli(w, h).div_ceil(MILLI);
     let floor = u8::try_from(floor).unwrap_or(u8::MAX);
     Viewport::new(state.centre, state.zoom.max(floor), w, h).one_world()
 }
@@ -659,8 +681,47 @@ fn fit_points(points: &[World], area: Rect, setup: &MapSetup) -> (World, u8) {
             floor,
         ),
     };
+    if let Some(turned) = whole_world_fit(points, w, h, zoom) {
+        return turned;
+    }
     let view = Viewport::new(centre, zoom, w, h).one_world();
     (view.centre, view.zoom())
+}
+
+/// The fit of `points` when it needs the whole world (order 1809): the
+/// world view is the globe, which shows one hemisphere, and the Mercator
+/// box's middle can leave people on two continents behind its limb. A
+/// fit at or below the globe's floor over a `w` x `h` view (the whole
+/// disk) turns the globe to the points' centroid on the sphere, the
+/// mean of their unit vectors, at that floor; `one_world` is not asked,
+/// it would pin a turned globe's centre to the equator. `None` where the
+/// box's middle stands: one point, a fit deeper than the floor, or a
+/// centroid that is no direction (points that cancel, as two at
+/// antipodes). Points more than a quarter turn from the centroid stay
+/// on the far side; a drag turns to them.
+fn whole_world_fit(points: &[World], w: u32, h: u32, zoom: u8) -> Option<(World, u8)> {
+    let floor = world_floor_milli(w, h).div_ceil(MILLI);
+    if points.len() < 2 || u32::from(zoom) > floor {
+        return None;
+    }
+    let rad = core::f64::consts::PI / 180.0;
+    let mut sum = [0.0f64; 3];
+    for p in points {
+        let at = unproject(*p);
+        let lat = f64::from(at.lat_e7) * 1e-7 * rad;
+        let lon = f64::from(at.lon_e7) * 1e-7 * rad;
+        sum[0] += libm::cos(lat) * libm::cos(lon);
+        sum[1] += libm::cos(lat) * libm::sin(lon);
+        sum[2] += libm::sin(lat);
+    }
+    let norm = libm::sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+    if norm < 1e-6 {
+        return None;
+    }
+    let lat = libm::asin((sum[2] / norm).clamp(-1.0, 1.0)) / rad;
+    let lon = libm::atan2(sum[1], sum[0]) / rad;
+    let zoom = u8::try_from(floor).unwrap_or(u8::MAX);
+    Some((project(LatLon::from_degrees(lat, lon)), zoom))
 }
 
 /// The pins of `pins` that land in `view` drawn over `area`, as cells,
@@ -805,16 +866,31 @@ impl MapPress {
     /// moved the other way by the pointer's distance in the backend's
     /// pixels, so the point under the pointer when the button went down is
     /// under it again. The press's own centre while it is not a drag.
-    pub fn centre_at(&self, col: u16, row: u16, state: &MapState, setup: &MapSetup) -> World {
+    pub fn centre_at(
+        &self,
+        col: u16,
+        row: u16,
+        state: &MapState,
+        setup: &MapSetup,
+        area: Rect,
+    ) -> World {
         if !self.dragging {
             return self.centre;
         }
         let cells = |to: u16, from: u16| i32::from(to) - i32::from(from);
-        let mut view = Viewport::new(self.centre, state.zoom, 1, 1);
-        view.pan(
+        let (dx, dy) = (
             -cells(col, self.from.0) * i32::from(setup.cell_px.0.max(1)),
             -cells(row, self.from.1) * i32::from(setup.cell_px.1.max(1)),
         );
+        // Through the blend the terminal draws (audit of 1818, condition
+        // 2): the ground under the cell the button went down on follows
+        // the pointer, as on the phone and in the window. At `t = 1` this
+        // is Mercator's whole-pixel pan.
+        let mut press = *state;
+        press.centre = self.centre;
+        let mut view = ExactView::from(viewport(&press, area, setup));
+        let (x, y) = cell_centre(area, setup, col, row);
+        crate::mapgesture::drag_about(&mut view, f64::from(dx), f64::from(dy), x, y);
         view.centre
     }
 }
@@ -831,19 +907,32 @@ pub fn zoom_at(state: &mut MapState, area: Rect, setup: &MapSetup, col: u16, row
         settle(state, area, setup);
         return;
     }
+    let (x, y) = cell_centre(area, setup, col, row);
+    // Through the blend the terminal draws (audit of 1818, condition 8):
+    // the GEOGRAPHIC point drawn at the cell stays under it. Mercator's
+    // `zoom_about` kept the Mercator point, which in a blended view is
+    // not the drawn one (99 px off at 32 N 6 W z4 on a sixel screen). At
+    // `t = 1` both ends this is Mercator's rule, unchanged.
+    let mut view = ExactView::from(viewport(state, area, setup));
+    crate::mapgesture::zoom_about(&mut view, u32::from(zoom) * MILLI, x, y);
+    let view = view.one_world();
+    state.centre = view.centre;
+    state.zoom = zoom;
+    // Past the world's floor (1796) the zoom stops there, about the centre.
+    settle(state, area, setup);
+}
+
+/// The backend pixel at the middle of the cell `(col, row)` of `area`,
+/// in the picture's own pixels: what the wheel and the drag hold.
+fn cell_centre(area: Rect, setup: &MapSetup, col: u16, row: u16) -> (f64, f64) {
     let (cw, ch) = (
         i32::from(setup.cell_px.0.max(1)),
         i32::from(setup.cell_px.1.max(1)),
     );
-    let x = i32::from(col - area.x) * cw + cw / 2;
-    let y = i32::from(row - area.y) * ch + ch / 2;
-    let mut view = viewport(state, area, setup);
-    view.zoom_about(zoom, x, y);
-    let view = view.one_world();
-    state.centre = view.centre;
-    state.zoom = view.zoom();
-    // Past the world's floor (1796) the zoom stops there, about the centre.
-    settle(state, area, setup);
+    (
+        f64::from(i32::from(col.saturating_sub(area.x)) * cw + cw / 2),
+        f64::from(i32::from(row.saturating_sub(area.y)) * ch + ch / 2),
+    )
 }
 
 /// The pin drawn at a cell, its marker or its name, the topmost where
@@ -883,6 +972,49 @@ mod tests {
             anchor: (col * 2 * sub + sub, row * 4 * sub + sub),
             line: Vec::new(),
         }
+    }
+
+    /// The audit of 1933: the view's cut skips the levels a region
+    /// already holds over the whole box, so a zoom-in step fetches only
+    /// what is new, never z10-z12 a second time.
+    #[test]
+    fn a_views_want_skips_the_levels_already_held() {
+        let held = Header {
+            bounds: Bounds {
+                west: 100_000_000,
+                south: 510_000_000,
+                east: 160_000_000,
+                north: 540_000_000,
+            },
+            min_zoom: 10,
+            max_zoom: 12,
+            profile: leviculum_map::profile::CUT_2,
+            attribution: (0, 0),
+            notice: (0, 0),
+            tiles: 0,
+            index: 0,
+            len: 4096,
+            labels: None,
+            buildings: None,
+            pois: None,
+            streamed: false,
+        };
+        let view = Viewport::new(project(LatLon::from_degrees(52.47, 13.3)), 13, 480, 320);
+        let plain = want_view(&view, &[]).expect("nothing held");
+        assert_eq!(plain.zooms, (10, 13));
+        let clipped = want_view(&view, &[held]).expect("z13 is not held");
+        assert_eq!(clipped.zooms, (13, 13));
+        // Held at the view's own zoom too: nothing to load at all.
+        assert_eq!(
+            want_view(
+                &view,
+                &[Header {
+                    max_zoom: 13,
+                    ..held
+                }]
+            ),
+            None
+        );
     }
 
     /// The density rule in cells: one place a 20 x 6 block, the larger
@@ -1221,14 +1353,131 @@ mod tests {
         assert_eq!(zoom_floor(phone, &bare), 3);
     }
 
+    /// Fit all over people on two continents (order 1809): the world
+    /// view is the globe, which shows one hemisphere, and the Mercator
+    /// box's middle put Anchorage behind the limb with Cape Town, and Lima
+    /// with Berlin and Tokyo. A fit that needs the whole world turns the
+    /// globe to the people's centroid on the sphere, where every one of
+    /// them faces the viewer, on the phone and in the terminal; on the
+    /// phone each lies inside the picture too. The terminal's whole-zoom
+    /// floor draws the disk larger than its picture's short side (326 px
+    /// across 240 here, 1796), so a pin near the limb can lie past the
+    /// picture's edge there, in front of the viewer. The fallbacks: where the centroid is no
+    /// direction at all (two people at antipodes, whose unit vectors
+    /// cancel) the fit keeps the Mercator box's middle, and a fit that
+    /// does not need the whole world (Berlin and Paris) is the box's
+    /// middle as before.
+    #[test]
+    fn a_fit_over_two_continents_turns_the_globe_to_their_centroid() {
+        use leviculum_map::blend::Blend;
+        let pin = |lat: f64, lon: f64| MapPin {
+            peer: [1; 16],
+            at: project(LatLon::from_degrees(lat, lon)),
+            label: "bob".to_string(),
+            age: None,
+            stale: false,
+            nearby: false,
+            own: false,
+            fix_at: None,
+            battery: None,
+        };
+        let groups: [&[(f64, f64)]; 2] = [
+            &[(-33.92, 18.42), (61.2, -149.9)],
+            &[(52.52, 13.40), (35.68, 139.69), (-12.05, -77.04)],
+        ];
+        let screens = [
+            (Rect::new(0, 0, 1224, 2197), (1u16, 1u16)),
+            (Rect::new(0, 0, 200, 60), (2, 4)),
+        ];
+        for group in groups {
+            let pins: Vec<MapPin> = group.iter().map(|&(lat, lon)| pin(lat, lon)).collect();
+            // The centroid: the mean of the unit vectors, on the sphere.
+            let mut sum = [0.0f64; 3];
+            for &(lat, lon) in group {
+                let (la, lo) = (lat.to_radians(), lon.to_radians());
+                sum[0] += la.cos() * lo.cos();
+                sum[1] += la.cos() * lo.sin();
+                sum[2] += la.sin();
+            }
+            let norm = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+            let centroid = [sum[0] / norm, sum[1] / norm, sum[2] / norm];
+            for (area, cell_px) in screens {
+                let setup = MapSetup {
+                    cell_px,
+                    zooms: (0, 20),
+                    ..MapSetup::default()
+                };
+                let (centre, zoom) = fit(&pins, area, &setup);
+                // The phone and the window take the fit as it is and hold
+                // a turned globe's latitude (`mapframe::hold`, 1762); the
+                // terminal shows it through `viewport`.
+                let view = match cell_px {
+                    (1, 1) => {
+                        let (w, h) = pixels(area, &setup);
+                        Viewport::new(centre, zoom, w, h)
+                    }
+                    _ => {
+                        let state = MapState {
+                            centre,
+                            zoom,
+                            selected: None,
+                        };
+                        viewport(&state, area, &setup)
+                    }
+                };
+                let (w, h) = view.size();
+                let blend = Blend::new(view.centre, f64::from(view.zoom()), w, h);
+                assert_eq!(blend.t(), 0.0, "{w}x{h}: the whole globe");
+                let at = unproject(view.centre);
+                let (la, lo) = (
+                    (f64::from(at.lat_e7) * 1e-7).to_radians(),
+                    (f64::from(at.lon_e7) * 1e-7).to_radians(),
+                );
+                let c = [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()];
+                let dot = c[0] * centroid[0] + c[1] * centroid[1] + c[2] * centroid[2];
+                assert!(
+                    dot.clamp(-1.0, 1.0).acos().to_degrees() < 0.5,
+                    "{group:?} {w}x{h}: the view is turned {:.1} degrees off the centroid",
+                    dot.clamp(-1.0, 1.0).acos().to_degrees()
+                );
+                for p in &pins {
+                    assert!(
+                        blend.facing(p.at),
+                        "{group:?} {w}x{h}: a pin behind the limb"
+                    );
+                    if cell_px != (1, 1) {
+                        continue;
+                    }
+                    let (x, y) = blend.to_screen(p.at);
+                    assert!(
+                        (0.0..=f64::from(w)).contains(&x) && (0.0..=f64::from(h)).contains(&y),
+                        "{group:?} {w}x{h}: a pin off the picture at ({x:.0}, {y:.0})"
+                    );
+                }
+            }
+        }
+        let setup = MapSetup {
+            cell_px: (1, 1),
+            zooms: (0, 20),
+            ..MapSetup::default()
+        };
+        let area = Rect::new(0, 0, 1224, 2197);
+        for group in [[(0.0, 0.0), (0.0, 180.0)], [(52.52, 13.40), (48.86, 2.35)]] {
+            let pins: Vec<MapPin> = group.iter().map(|&(lat, lon)| pin(lat, lon)).collect();
+            let points: Vec<World> = pins.iter().map(|p| p.at).collect();
+            let boxed = Viewport::fit(&points, 1224, 2197, 0, 0..=20).expect("a box");
+            let (centre, _) = fit(&pins, area, &setup);
+            assert_eq!(centre, boxed.centre, "{group:?}: the box's middle");
+        }
+    }
+
     /// The terminal's world at its smallest is as wide as its picture
-    /// (1796): settled from z0 the product's world (Equal Earth, the globe
-    /// in the globe build) spans at least the picture's width, the globe
-    /// its shorter side; a step further out settles to the same zoom.
+    /// (1796): settled from z0 the globe's disk spans at least the
+    /// picture's shorter side; a step further out settles to the same
+    /// zoom.
     #[test]
     fn settle_keeps_the_smallest_world_as_wide_as_the_picture() {
         use leviculum_map::blend::Blend;
-        let shape = world_shape();
         let setup = MapSetup {
             cell_px: (2, 4),
             zooms: (0, 20),
@@ -1244,15 +1493,8 @@ mod tests {
             };
             settle(&mut state, area, &setup);
             let view = viewport(&state, area, &setup);
-            let blend = Blend::new(shape, view.centre, f64::from(view.zoom()), w, h);
-            let pi = core::f64::consts::PI;
-            let (across, side) = match shape {
-                Shape::Globe => (2.0 * blend.radius(), w.min(h)),
-                Shape::EqualEarth => (
-                    blend.to_screen_angles(pi, 0.0).0 - blend.to_screen_angles(-pi, 0.0).0,
-                    w,
-                ),
-            };
+            let blend = Blend::new(view.centre, f64::from(view.zoom()), w, h);
+            let (across, side) = (2.0 * blend.radius(), w.min(h));
             assert!(
                 across >= f64::from(side) - 0.5,
                 "{w}x{h}: the world {across:.1} across, the picture {side}"
@@ -1280,13 +1522,9 @@ mod tests {
             selected: None,
         };
         settle(&mut state, phone, &setup);
-        // Mercator's and Equal Earth's floor is z3 on 1080 pixels; the
-        // globe's disk needs z3.73 to be 1080 across (1796), z4 in whole
-        // steps.
-        let floor = match world_shape() {
-            Shape::Globe => 4,
-            Shape::EqualEarth => 3,
-        };
+        // Mercator's floor is z3 on 1080 pixels; the globe's disk needs
+        // z3.73 to be 1080 across (1796), z4 in whole steps.
+        let floor = 4;
         assert_eq!(state.zoom, floor);
         match 256u32 << floor <= 2400 {
             true => assert_eq!(state.centre.y, 1 << 31, "shorter than the view: centred"),
@@ -1302,5 +1540,102 @@ mod tests {
         let view = viewport(&state, phone, &setup);
         assert_eq!(view.top_left_sub().1, 0, "stopped at the north edge");
         assert_eq!(view.centre, state.centre);
+    }
+
+    /// The ground under the backend pixel `(x, y)` of the picture the
+    /// terminal draws for `state` over `area`: through the view's blend,
+    /// the mapping the tui paints a world view with
+    /// (`Painter::world_blend`).
+    fn ground_at(state: &MapState, area: Rect, setup: &MapSetup, x: f64, y: f64) -> Option<World> {
+        let v = viewport(state, area, setup);
+        let (w, h) = v.size();
+        leviculum_map::blend::Blend::new(v.centre, f64::from(v.zoom()), w, h).to_world(x, y)
+    }
+
+    fn drawn_at(state: &MapState, area: Rect, setup: &MapSetup, g: World) -> (f64, f64) {
+        let v = viewport(state, area, setup);
+        let (w, h) = v.size();
+        leviculum_map::blend::Blend::new(v.centre, f64::from(v.zoom()), w, h).to_screen(g)
+    }
+
+    /// Audit of 1818 condition 8 and the terminal's half of condition 2
+    /// (1833's wording): in a view the terminal draws blended — the
+    /// globe and the handover band — a wheel step at an off-centre cell
+    /// keeps that cell's geographic point under it within one cell, and
+    /// a pointer drag keeps the ground under the pointer within 2 px.
+    /// Mercator's `zoom_about` and pixel pan kept the Mercator point,
+    /// which is not the one drawn there.
+    #[test]
+    fn the_terminals_wheel_and_drag_keep_the_ground_under_the_pointer_in_the_blend() {
+        let setup = MapSetup {
+            cell_px: (9, 19),
+            zooms: (0, 20),
+            ..MapSetup::default()
+        };
+        let area = Rect::new(0, 0, 120, 40);
+        let (cw, ch) = (9.0f64, 19.0f64);
+        let centre_of = |col: u16, row: u16| {
+            (
+                f64::from(col) * cw + (cw / 2.0).floor(),
+                f64::from(row) * ch + (ch / 2.0).floor(),
+            )
+        };
+        let (mut wheels, mut drags) = (0usize, 0usize);
+        for (lat, lon) in [(32.0, -6.0), (51.0, 10.0), (-30.0, 140.0)] {
+            for zoom in 0u8..=12 {
+                let mut state = MapState {
+                    centre: project(LatLon::from_degrees(lat, lon)),
+                    zoom,
+                    selected: None,
+                };
+                settle(&mut state, area, &setup);
+                let v = viewport(&state, area, &setup);
+                let (w, h) = v.size();
+                let blended = |z: u8| {
+                    leviculum_map::blend::Blend::new(v.centre, f64::from(z), w, h).t() < 1.0
+                };
+                if !blended(state.zoom) && !blended(state.zoom.saturating_add(1)) {
+                    continue;
+                }
+                // The wheel, one step in at the cell (30, 10).
+                let (col, row) = (30u16, 10u16);
+                let (x, y) = centre_of(col, row);
+                if let Some(g) = ground_at(&state, area, &setup, x, y) {
+                    let mut s = state;
+                    zoom_at(&mut s, area, &setup, col, row, state.zoom + 1);
+                    let (px, py) = drawn_at(&s, area, &setup, g);
+                    assert!(
+                        (px - x).abs() <= cw && (py - y).abs() <= ch,
+                        "{lat},{lon} z{}: the wheel left the cell's ground at ({px:.1}, {py:.1}), the cell at ({x}, {y})",
+                        state.zoom
+                    );
+                    wheels += 1;
+                }
+                // The drag, from the cell (30, 10) to (36, 13).
+                let (to_col, to_row) = (36u16, 13u16);
+                if blended(state.zoom) {
+                    if let Some(g) = ground_at(&state, area, &setup, x, y) {
+                        let mut s = state;
+                        let mut press = MapPress::new((col, row), s.centre, None);
+                        press.reach(to_col, to_row);
+                        s.centre = press.centre_at(to_col, to_row, &s, &setup, area);
+                        settle(&mut s, area, &setup);
+                        let (tx, ty) = centre_of(to_col, to_row);
+                        let (px, py) = drawn_at(&s, area, &setup, g);
+                        let off = (px - tx).hypot(py - ty);
+                        assert!(
+                            off <= 2.0,
+                            "{lat},{lon} z{}: the drag left the pointer {off:.1} px off its ground",
+                            state.zoom
+                        );
+                        drags += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            wheels >= 6 && drags >= 6,
+            "{wheels} wheel steps, {drags} drags judged"
+        );
     }
 }

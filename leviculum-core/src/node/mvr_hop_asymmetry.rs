@@ -1327,3 +1327,78 @@ fn initiator_refuses_to_adopt_the_hop_count_of_a_forged_proof() {
         o.logs
     );
 }
+
+/// Order 2034 (the kept half of order 2002 step 6): a client that connects
+/// without a path entry guesses one hop, and the validated proof of a
+/// farther responder corrects the guess at the terminus. That correction is
+/// the expected case (2634 of 2645 terminus occurrences on miauhaus were
+/// `path_rebalance=NoEntry`, order 2002) and nothing was rebalanced — there
+/// is no path entry to rebalance — so the line must not WARN about an
+/// asymmetry the network sprang on us, and must not claim a rebalance. The
+/// adoption stays visible in the journal at debug.
+#[test]
+fn a_pathless_initiator_adopts_the_proof_hop_count_without_a_warning() {
+    let mut established = false;
+    let mut hops_before = None;
+    let mut proof_hops_at_initiator = None;
+    let mut link_hops_after = None;
+    let ((), logs) = with_captured_logs(|| {
+        let (mut responder, dest_r, signing_key, announce, _short, _heal) = make_responder();
+        let mut relay = make_transport_node();
+        let mut initiator = make_initiator();
+        let i_iface = add_iface(&mut initiator, "I_to_A", false);
+        // The initiator hangs on the relay as a local client, as in
+        // `run_scenario`: that is the path on which a relay carries a
+        // broadcast link request for a destination the client has no
+        // route to.
+        let a_to_i = add_iface(&mut relay, "A_local_initiator", true);
+        let a_to_r = add_iface(&mut relay, "A_to_R", false);
+        let r_iface = add_iface(&mut responder, "R_to_A", false);
+
+        // The relay learns the responder's route; the initiator never hears
+        // the rebroadcast, so it connects without a path entry.
+        let _ = forward_announce(&mut relay, a_to_r, &announce);
+
+        let (link, routed, out) = initiator.connect(dest_r, &signing_key).expect("connect");
+        assert!(!routed, "precondition: the initiator holds no path entry");
+        hops_before = initiator.link(&link).map(|l| l.hops());
+        let request = one_packet(&out);
+        let out = relay.handle_packet(InterfaceId(a_to_i), &request);
+        let forwarded_request = one_packet(&out);
+        let out = responder.handle_packet(InterfaceId(r_iface), &forwarded_request);
+        let proof = one_packet(&out);
+        let out = relay.handle_packet(InterfaceId(a_to_r), &proof);
+        let forwarded_proof = one_packet(&out);
+        let out = initiator.handle_packet(InterfaceId(i_iface), &forwarded_proof);
+        established = has_link_established(&out);
+        // The receiving node counts the incoming hop itself: the proof's
+        // count at the initiator is the forwarded wire byte plus one.
+        proof_hops_at_initiator = Some(forwarded_proof[1] + 1);
+        link_hops_after = initiator.link(&link).map(|l| l.hops());
+    });
+    assert!(
+        established,
+        "the pathless link must establish through the relay.\n--- logs ---\n{logs}"
+    );
+    assert_eq!(
+        hops_before,
+        Some(1),
+        "a pathless connect guesses one hop.\n--- logs ---\n{logs}"
+    );
+    assert_ne!(
+        proof_hops_at_initiator, hops_before,
+        "precondition: the proof's count differs from the guess.\n--- logs ---\n{logs}"
+    );
+    assert_eq!(
+        link_hops_after, proof_hops_at_initiator,
+        "the link must adopt the validated proof's hop count.\n--- logs ---\n{logs}"
+    );
+    assert!(
+        !logs.contains("LRPROOF hop asymmetry at link terminus"),
+        "correcting the pathless guess is expected and must not WARN.\n--- logs ---\n{logs}"
+    );
+    assert!(
+        logs.contains("no path entry to rebalance"),
+        "the adoption stays visible in the journal at debug.\n--- logs ---\n{logs}"
+    );
+}

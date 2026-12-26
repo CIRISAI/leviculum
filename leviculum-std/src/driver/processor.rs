@@ -253,7 +253,7 @@ pub const PROCESSOR_TICK_BUDGET: Duration = Duration::from_millis(5);
 ///
 /// # The one call on `core` that must not be made
 ///
-/// `NodeCore::send_resource` (`leviculum-core/src/node/mod.rs:2047`) is `pub`
+/// `NodeCore::send_resource` (`leviculum-core/src/node/mod.rs:1897`) is `pub`
 /// and reachable on the handle. It is the composed single call that
 /// `docs/src/concepts/core-lock-budget.md` was written about: 141 ms under the
 /// lock for a 1 MiB payload, a 32 % inbound-throughput stall (Codeberg #152).
@@ -325,7 +325,19 @@ impl ProcessorSlot {
 }
 
 /// Feed one tick's raw events to the processor and return its merged
-/// `TickOutput`, or `None` when there is nothing to dispatch.
+/// `TickOutput`, or `None` when there is nothing to dispatch, and the core's
+/// next deadline as the hook left it.
+///
+/// # The core's deadline
+///
+/// A hook runs with `&mut StdNodeCore` and may change it: a send, a link,
+/// a keepalive. The deadline that change leaves is in the core, and in the
+/// hook's output only if the hook merged the output of a core call and kept
+/// its `next_deadline_ms`, which no contract makes it do (LV-1480). So the
+/// core's deadline is read here, under the lock the hook ran in, whenever a
+/// hook ran, and returned beside the output for `dispatch_output` to fold.
+/// It is returned apart so that a deadline alone does not make an output to
+/// dispatch.
 ///
 /// Called from `dispatch_output` with the raw `output.events` plus the
 /// driver's own `FramesDropped` notices, before the event sink classifies
@@ -360,15 +372,17 @@ pub(crate) fn run_event_tap(
     slot: &mut ProcessorSlot,
     inner: &Arc<Mutex<StdNodeCore>>,
     events: &[&NodeEvent],
-) -> Option<TickOutput> {
+) -> (Option<TickOutput>, Option<u64>) {
     if events.is_empty() {
-        return None;
+        return (None, None);
     }
-    let processor = slot.processor.as_deref_mut()?;
+    let Some(processor) = slot.processor.as_deref_mut() else {
+        return (None, None);
+    };
 
     let mut merged = TickOutput::empty();
     let mut panicked = false;
-    {
+    let core_deadline_ms = {
         // One acquisition for the whole tick, like the `/status` responder:
         // re-taking it per event would multiply the contention this seam is
         // supposed to be careful with.
@@ -388,7 +402,8 @@ pub(crate) fn run_event_tap(
             }
         }
         report_budget(started, "on_event", events.len());
-    }
+        core.next_deadline()
+    };
 
     if panicked {
         slot.processor = None;
@@ -397,7 +412,7 @@ pub(crate) fn run_event_tap(
             .push(NodeEvent::CoreProcessorPanicked { hook: "on_event" });
     }
 
-    (!merged.is_empty()).then_some(merged)
+    ((!merged.is_empty()).then_some(merged), core_deadline_ms)
 }
 
 /// Run the processor's periodic slot. The caller already holds the core lock.
@@ -405,6 +420,11 @@ pub(crate) fn run_event_tap(
 /// The output is returned rather than merged into the core's: it is dispatched
 /// on its own, detached, exactly like the tap's. See `run_event_loop`'s timer
 /// branch for why.
+///
+/// Its `next_deadline_ms` is the hook's own, folded with `min()` against the
+/// core's next deadline as the hook left it, for the reason
+/// [`run_event_tap`] gives (LV-1480): the timer arm computed the core's
+/// deadline before the hook ran.
 pub(crate) fn run_tick(
     slot: &mut ProcessorSlot,
     core: &mut StdNodeCore,
@@ -416,7 +436,7 @@ pub(crate) fn run_tick(
     let started = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(|| processor.on_tick(core, now_ms)));
     report_budget(started, "on_tick", 0);
-    match result {
+    let mut output = match result {
         Ok(output) => output,
         Err(payload) => {
             report_panic("on_tick", payload.as_ref());
@@ -427,7 +447,10 @@ pub(crate) fn run_tick(
                 .push(NodeEvent::CoreProcessorPanicked { hook: "on_tick" });
             output
         }
-    }
+    };
+    output.next_deadline_ms =
+        super::merged_next_deadline(output.next_deadline_ms, core.next_deadline());
+    output
 }
 
 /// Emit `CORE_PROCESSOR_OVER_BUDGET` when a hook ran longer than

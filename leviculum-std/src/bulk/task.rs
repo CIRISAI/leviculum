@@ -306,7 +306,7 @@ impl Worker {
             .chain(self.leaving.drain(..))
             .map(|packet| packet.to_vec())
             .collect();
-        let sent = dispatch_committed(&self.actions, || {
+        let sent = dispatch_committed(&self.actions, &self.hub.core, || {
             let mut core = self.hub.core.lock_recover();
             Ok(((), core.send_bulk_packets(&self.lane.wire_id, &packets)))
         });
@@ -332,7 +332,7 @@ impl Worker {
         let sent = std::mem::take(&mut self.sent);
         self.reported_at = Instant::now();
         // Without a node there is no link to keep alive.
-        let _ = dispatch_committed(&self.actions, || {
+        let _ = dispatch_committed(&self.actions, &self.hub.core, || {
             let mut core = self.hub.core.lock_recover();
             Ok(((), core.note_bulk_traffic(&self.lane.wire_id, sent, &heard)))
         })

@@ -750,15 +750,15 @@ pub async fn run(options: DaemonOptions) -> Result<(), String> {
                 };
                 // Busy while anything came or is in flight; quiet after a
                 // second of nothing (1585).
-                let busy = !events.is_empty()
-                    || fetch.is_some()
-                    || !pn_asks.is_empty()
-                    || census_ask.is_owed();
+                let busy = pump_busy(&events, fetch.is_some(), !pn_asks.is_empty(), &census_ask);
                 quiet_pumps = if busy { 0 } else { quiet_pumps.saturating_add(1) };
                 next_pump = tokio::time::Instant::now()
                     + if quiet_pumps >= QUIET_PUMPS { PUMP_QUIET } else { PUMP };
                 let mut unstarted = None;
                 for event in events {
+                    let Some(event) = home_census(&census_ask, &mut census, event) else {
+                        continue;
+                    };
                     match event {
                         OutboxEvent::Ready { .. } => {
                             engine_ready = true;
@@ -766,9 +766,14 @@ pub async fn run(options: DaemonOptions) -> Result<(), String> {
                                 schedule.on(SyncEvent::Start, now_ms());
                             }
                         }
-                        OutboxEvent::Packed { message_id, packed, arrived } => {
-                            let Ok(new) = archive(&mut store, &message_id, &packed, archive_cap_bytes)
-                            else {
+                        OutboxEvent::Packed { message_id, packed, arrived, verified } => {
+                            let Ok(new) = archive_received(
+                                &mut store,
+                                &message_id,
+                                &packed,
+                                verified,
+                                archive_cap_bytes,
+                            ) else {
                                 // Not archived, so not proven: the sender
                                 // tries again, or propagates.
                                 continue;
@@ -801,6 +806,11 @@ pub async fn run(options: DaemonOptions) -> Result<(), String> {
                                 learn_invited_key(&node, &packed);
                             }
                         }
+                        // A sender's key came after its message (1744):
+                        // the archive keeps the verdict for the boards.
+                        OutboxEvent::Verified { message_id, valid: true, .. } => {
+                            vouch(&mut store, &message_id);
+                        }
                         OutboxEvent::PnSelected { destination, .. } => {
                             selected_pn = Some(destination);
                             // The round began before the engine had said
@@ -811,7 +821,6 @@ pub async fn run(options: DaemonOptions) -> Result<(), String> {
                                 collect_groups(&collector, &mut groups, destination);
                             }
                         }
-                        OutboxEvent::Census(answer) => census_ask.keep(&mut census, answer),
                         // A node proved an upload (1409): asked about at the
                         // end of the next sync rounds.
                         OutboxEvent::Uploaded { message_id, transient_id, node: proved_by } => {
@@ -1697,6 +1706,31 @@ impl CensusAsk {
     }
 }
 
+/// Whether a turn of the home's pump was busy (1585): events came, a
+/// collection or a status question is in flight, or a census is owed,
+/// whose answers come through this pump and must not wait out the quiet
+/// interval (1732).
+fn pump_busy(events: &[OutboxEvent], fetching: bool, asking: bool, census: &CensusAsk) -> bool {
+    !events.is_empty() || fetching || asking || census.is_owed()
+}
+
+/// The home engine's census answer (1732): kept in `slot` only when it
+/// answers the census `ask` owes, as [`pump_group`] does for a group's.
+/// Every other event is handed back to the loop.
+fn home_census(
+    ask: &CensusAsk,
+    slot: &mut Option<crate::outbox::EngineCensus>,
+    event: OutboxEvent,
+) -> Option<OutboxEvent> {
+    match event {
+        OutboxEvent::Census(answer) => {
+            ask.keep(slot, answer);
+            None
+        }
+        other => Some(other),
+    }
+}
+
 /// Ask every engine for its census under `seq` (order 1585); the answers
 /// come back as [`OutboxEvent::Census`] through the pumps. An engine that
 /// went away is said by its pump.
@@ -1798,7 +1832,7 @@ fn census_dump(
         leviculum_std::census::compose_multi_node_dump(&nodes, &own, census.tables() as u64);
     #[cfg(feature = "heap-accounting")]
     dump.push_str(&leviculum_std::heap_accounting::measured_live_line(
-        "system",
+        leviculum_alloc::NAME,
     ));
     dump
 }
@@ -2019,6 +2053,36 @@ fn archive_name(store: &mut Store, peer: [u8; 16], name: &str, cap: u64) -> Opti
             tracing::warn!("HOME archive: {error}");
             None
         }
+    }
+}
+
+/// Keep one received message in the archive ([`archive`]) with the home's
+/// verdict on its signature (1744): one that verified as it came is
+/// vouched for, so the home's boards draw it as verified.
+fn archive_received(
+    store: &mut Store,
+    message_id: &[u8; 32],
+    packed: &[u8],
+    verified: bool,
+    cap: u64,
+) -> Result<Option<u64>, ()> {
+    let new = archive(store, message_id, packed, cap)?;
+    if verified {
+        vouch(store, message_id);
+    }
+    Ok(new)
+}
+
+/// The home verified the signature of an archived message (1744): its
+/// boards are served it as [`crate::home::KIND_VOUCHED`]. A store that
+/// fails is said, and the board draws the message as unverified.
+fn vouch(store: &mut Store, message_id: &[u8; 32]) {
+    match store.archive_vouch(message_id) {
+        Ok(()) => tracing::info!(
+            "HOME vouched message={}",
+            crate::address::to_hex(message_id)
+        ),
+        Err(error) => tracing::warn!("HOME archive: {error}"),
     }
 }
 
@@ -3114,6 +3178,47 @@ mod tests {
         );
     }
 
+    /// 1744: a message whose signature verified as it came is archived with
+    /// the home's word for it; one whose key came later gets it with its
+    /// verdict ([`vouch`]); a board that asks is served each by that word,
+    /// any other device as it came.
+    #[test]
+    fn the_archive_keeps_the_homes_verdict_for_its_boards() {
+        use crate::home::wire::Fold;
+        use crate::home::{KIND_RECEIVED, KIND_VOUCHED};
+        let home = tempfile::tempdir().expect("home");
+        let mut store = Store::open_in(home.path(), US).expect("open");
+        let kinds = |store: &Store, fold| -> Vec<u8> {
+            store
+                .archive_since_folded(0, usize::MAX, fold)
+                .expect("page")
+                .entries
+                .iter()
+                .map(|entry| entry.kind)
+                .collect()
+        };
+        archive_received(&mut store, &[1; 32], &[1; 120], true, u64::MAX).expect("verified");
+        archive_received(&mut store, &[2; 32], &[2; 120], false, u64::MAX).expect("unheard");
+        assert_eq!(
+            kinds(&store, Fold::BoardVouched),
+            [KIND_VOUCHED, KIND_RECEIVED]
+        );
+        vouch(&mut store, &[2; 32]);
+        assert_eq!(
+            kinds(&store, Fold::BoardVouched),
+            [KIND_VOUCHED, KIND_VOUCHED]
+        );
+        assert_eq!(kinds(&store, Fold::Board), [KIND_RECEIVED, KIND_RECEIVED]);
+        assert_eq!(kinds(&store, Fold::All), [KIND_RECEIVED, KIND_RECEIVED]);
+        // Archived again (a second copy of the same message): one entry,
+        // still vouched for.
+        archive_received(&mut store, &[1; 32], &[1; 120], false, u64::MAX).expect("again");
+        assert_eq!(
+            kinds(&store, Fold::BoardVouched),
+            [KIND_VOUCHED, KIND_VOUCHED]
+        );
+    }
+
     /// A peer's names are capped to its newest: a rename replaces the entry
     /// before it, and the relations at start come from the archive.
     #[test]
@@ -3235,6 +3340,7 @@ mod tests {
             message_id: original.message_id,
             packed: packed.clone(),
             arrived: crate::outbox::Arrived::Direct,
+            verified: true,
         };
         let mut engine = GroupEngine {
             hosted: hosted.clone(),
@@ -3378,6 +3484,7 @@ mod tests {
                 message_id: original.message_id,
                 packed: original.pack(),
                 arrived: crate::outbox::Arrived::Direct,
+                verified: true,
             }]),
             outgoing: Outgoing::new(Policy::default()),
             selected_pn: None,
@@ -3526,6 +3633,7 @@ mod tests {
                 message_id: original.message_id,
                 packed: original.pack(),
                 arrived: crate::outbox::Arrived::Direct,
+                verified: true,
             }]),
             outgoing: Outgoing::new(Policy::default()),
             selected_pn: Some(PN),
@@ -3679,6 +3787,7 @@ mod tests {
                 message_id: original.message_id,
                 packed: original.pack(),
                 arrived: crate::outbox::Arrived::Direct,
+                verified: true,
             }]),
             outgoing: Outgoing::new(Policy::default()),
             selected_pn: Some(PN),
@@ -3861,6 +3970,7 @@ mod tests {
                 message_id: original.message_id,
                 packed: original.pack(),
                 arrived: crate::outbox::Arrived::Direct,
+                verified: true,
             }]),
             outgoing: Outgoing::new(Policy::default()),
             selected_pn: None,
@@ -4078,6 +4188,7 @@ mod tests {
                 message_id: original.message_id,
                 packed: original.pack(),
                 arrived: crate::outbox::Arrived::Direct,
+                verified: true,
             }]),
             outgoing: Outgoing::new(Policy::default()),
             selected_pn: None,
@@ -4237,6 +4348,7 @@ mod tests {
                 message_id: original.message_id,
                 packed: original.pack(),
                 arrived: crate::outbox::Arrived::Direct,
+                verified: true,
             }]),
             outgoing: Outgoing::new(Policy::default()),
             selected_pn: Some(PN),
@@ -4538,5 +4650,202 @@ mod tests {
             .push_back(OutboxEvent::Census(answer(owed, 11)));
         pump_group(&mut store, &mut sender, &mut engine, None, &ask);
         assert_eq!(engine.census, Some(answer(owed, 11)));
+    }
+
+    /// 1746: the home engine's census answer goes through `home_census`,
+    /// the function `run` hands every home event to first. An answer of a
+    /// census that printed without it, arriving after the next one was
+    /// asked, leaves the home's slot empty.
+    #[test]
+    fn the_homes_late_census_answer_leaves_its_slot_empty() {
+        let now = tokio::time::Instant::now();
+        let mut ask = CensusAsk::default();
+        let first = ask.periodic(now).expect("nothing owed, so it asks");
+        assert_eq!(
+            ask.ready(false, now + super::super::census::ANSWER_WAIT),
+            Some(false),
+            "printed without answers"
+        );
+        let second = ask
+            .signal(now + Duration::from_secs(5))
+            .expect("asks again");
+        assert_ne!(first, second);
+        let mut home = None;
+        let handed_back = home_census(&ask, &mut home, OutboxEvent::Census(answer(first, 40)));
+        assert_eq!(
+            handed_back, None,
+            "a census answer is the census's, not the loop's"
+        );
+        assert_eq!(home, None, "the first census's late answer is not kept");
+    }
+
+    /// The twin: the answer carrying the number of the census owed fills
+    /// the home's slot, and any other event goes back to the loop
+    /// untouched.
+    #[test]
+    fn the_homes_answer_to_the_census_owed_fills_its_slot() {
+        let now = tokio::time::Instant::now();
+        let mut ask = CensusAsk::default();
+        let first = ask.periodic(now).expect("asks");
+        assert_eq!(
+            ask.ready(false, now + super::super::census::ANSWER_WAIT),
+            Some(false)
+        );
+        let second = ask
+            .signal(now + Duration::from_secs(5))
+            .expect("asks again");
+        assert_ne!(first, second);
+        let mut home = None;
+        let handed_back = home_census(&ask, &mut home, OutboxEvent::Census(answer(second, 40)));
+        assert_eq!(handed_back, None);
+        assert_eq!(home, Some(answer(second, 40)));
+        let other = OutboxEvent::Refused {
+            detail: "full".into(),
+        };
+        assert_eq!(home_census(&ask, &mut home, other.clone()), Some(other));
+        assert_eq!(home, Some(answer(second, 40)), "the slot is left as it was");
+    }
+
+    /// 1746: an owed census keeps the home's pump at its busy pace until
+    /// it prints, as events, a collection or a status question do; with
+    /// none of them the pump is quiet.
+    #[test]
+    fn an_owed_census_keeps_the_pump_busy_until_it_prints() {
+        let now = tokio::time::Instant::now();
+        let mut ask = CensusAsk::default();
+        assert!(!ask.is_owed(), "nothing asked yet");
+        assert!(
+            !pump_busy(&[], false, false, &ask),
+            "nothing at all is quiet"
+        );
+        let event = OutboxEvent::Refused {
+            detail: "full".into(),
+        };
+        assert!(pump_busy(&[event], false, false, &ask));
+        assert!(pump_busy(&[], true, false, &ask));
+        assert!(pump_busy(&[], false, true, &ask));
+        ask.periodic(now).expect("asks");
+        assert!(ask.is_owed());
+        assert!(
+            pump_busy(&[], false, false, &ask),
+            "the owed census is busy"
+        );
+        assert_eq!(ask.ready(true, now), Some(false), "printed");
+        assert!(!ask.is_owed());
+        assert!(!pump_busy(&[], false, false, &ask), "printed, quiet again");
+    }
+
+    /// A hosted group on a fake engine with `events`, for the pump tests.
+    fn fake_group(
+        hosted: Hosted,
+        events: Vec<OutboxEvent>,
+    ) -> GroupEngine<crate::outbox::fake::FakeOutbox> {
+        GroupEngine {
+            hosted,
+            engine: crate::outbox::fake::FakeOutbox::new(events),
+            outgoing: Outgoing::new(Policy::default()),
+            selected_pn: None,
+            ended: false,
+            census: None,
+            fanout: Fanout::default(),
+            collecting: None,
+        }
+    }
+
+    fn quiet_sender() -> Sender {
+        Sender {
+            cap_bytes: u64::MAX,
+            preferred_pn: None,
+            collecting: false,
+            told: std::collections::HashSet::new(),
+            newest: 0,
+            nodes: std::collections::HashMap::new(),
+            proven: Vec::new(),
+            lines: Default::default(),
+        }
+    }
+
+    /// A store with `names.len()` hosted groups of Lew's.
+    fn hosted_groups(home: &std::path::Path, names: &[&str]) -> (Store, Vec<Hosted>) {
+        let identity = leviculum_std::generate_identity();
+        let lew = crate::home::lxmf_address(&identity.public_key_bytes()).expect("address");
+        let mut store = Store::open_in(home, lew).expect("store");
+        let hosted = names
+            .iter()
+            .map(|name| {
+                group::create(home, &mut store, name, (lew, "Lew"), &[], 100).expect("create")
+            })
+            .collect();
+        (store, hosted)
+    }
+
+    /// 1746: the word that a group's collection ended frees the group for
+    /// the next round, whether it brought mail or failed.
+    #[tokio::test]
+    async fn a_groups_collection_ends_on_its_engines_word() {
+        let home = tempfile::tempdir().expect("home");
+        let (mut store, hosted) = hosted_groups(home.path(), &["Familie", "Verein"]);
+        let mut sender = quiet_sender();
+        let words = [
+            OutboxEvent::SyncDone {
+                received: 2,
+                duplicates: 0,
+            },
+            OutboxEvent::SyncFailed {
+                detail: "no path".into(),
+                path: None,
+            },
+        ];
+        for (hosted, word) in hosted.into_iter().zip(words) {
+            let mut engine = fake_group(hosted, vec![word.clone()]);
+            let running = tokio::spawn(std::future::pending::<Option<usize>>());
+            engine.collecting = Some(running);
+            pump_group(
+                &mut store,
+                &mut sender,
+                &mut engine,
+                None,
+                &CensusAsk::default(),
+            );
+            assert!(engine.collecting.is_none(), "{word:?} frees the group");
+        }
+    }
+
+    /// 1746: a round collects for every group that neither ended nor is
+    /// still collecting, and counts what it started.
+    #[tokio::test]
+    async fn a_round_collects_for_the_live_idle_groups_only() {
+        let home = tempfile::tempdir().expect("home");
+        let (_store, hosted) = hosted_groups(home.path(), &["Ended", "Busy", "Idle"]);
+        let mut groups: Vec<_> = hosted
+            .into_iter()
+            .map(|h| fake_group(h, Vec::new()))
+            .collect();
+        groups[0].ended = true;
+        groups[1].collecting = Some(tokio::spawn(std::future::pending::<Option<usize>>()));
+        let collector = Collector {
+            home: home.path().to_path_buf(),
+            instance: "lev-test-no-such-instance".into(),
+            budget: Duration::from_millis(10),
+            preferred: None,
+            source: "test",
+            mailbox: Box::new(|| Box::pin(async { crate::mailbox_state::MailboxRun::default() })),
+        };
+        assert_eq!(collect_groups(&collector, &mut groups, [7; 16]), 1);
+        assert!(
+            groups[0].collecting.is_none(),
+            "an ended group collects nothing"
+        );
+        assert!(groups[2].collecting.is_some(), "the idle group collects");
+        assert_eq!(
+            collect_groups(&collector, &mut groups, [7; 16]),
+            0,
+            "all live groups still collecting"
+        );
+        for group in &mut groups {
+            if let Some(task) = group.collecting.take() {
+                task.abort();
+            }
+        }
     }
 }

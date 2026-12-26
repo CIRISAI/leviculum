@@ -56,7 +56,7 @@ The **recipient** acknowledges, inside the `lev` namespace
 - messages that **arrived by propagation**: our router hands them on as
   `DeliveryMethod::Propagated` (`leviculum-lxmf/src/message.rs:25-30`,
   set where a collected message is unpacked,
-  `leviculum-lxmf/src/router/propagation_runtime.rs:1717`), as the
+  `leviculum-lxmf/src/router/propagation_runtime.rs#deliver_unstamped`), as the
   reference does with `method=LXMessage.PROPAGATED`
   (`LXMRouter.py:2508`); and
 - whose sender set **capability bit 2**.
@@ -136,10 +136,10 @@ fields[0xFC] = map {
 
 - **Bit 2 on every send**: `groups::client_caps`
   (`loquax/src/ui/groups.rs:77`), which `mark_sends` puts on every
-  message (`loquax/src/ui.rs:3885-3889`); not switchable.
+  message (`loquax/src/ui.rs:3941-3945`); not switchable.
 - **The arrival**: the router hands a collected message on as
   `DeliveryMethod::Propagated`; the engine says so after the message
-  with `OutboxEvent::Propagated` (`loquax/src/engine.rs:636`).
+  with `OutboxEvent::Propagated` (`loquax/src/engine.rs:649`).
 - **The rule**: `arrival::acknowledges` (`loquax/src/ui/arrival.rs:182`):
   bit 2 in the message's own mark (since 1462 however it came), and not a
   bare receipt of either kind; an answer a receipt rides on is a message
@@ -306,7 +306,7 @@ refusal       uint error code                     0xf4 malformed or over 64 ids,
 - **Open to any link, never identified.** The node never asks who is on
   the link. A home asks over a link of its own that it does not identify,
   not over its sync link, which identifies before `/get`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:575`), or the node
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::begin_list_request`), or the node
   could tie its identity to the ids and through them to the recipients.
 - **Spaced per link**: a second request within one second on the same
   link is answered `0xf6`. A home asks once per sync round.
@@ -358,7 +358,7 @@ other key in either map (`lev_status::announced_version`).
   reached `collected`, `delivered` or a receipt is never asked again.
   Built as `pn_status::Asker` (`loquax/src/pn_status.rs`): a node is
   asked only after its announce said `{"lev": {"status": _}}`
-  (`OutboxEvent::NodeAnnounced.status`, read at `loquax/src/engine.rs:2031`);
+  (`OutboxEvent::NodeAnnounced.status`, read at `loquax/src/engine.rs:2102`);
   the ids come from the upload's proof (`RouterEvent::PropagationUploaded`
   → `OutboxEvent::Uploaded`); at most 64 ids a request, oldest first;
   `collected`, `delivered`, `expired` and `evicted` close an id, `held`

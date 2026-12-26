@@ -44,8 +44,10 @@ pub mod error;
 #[cfg(test)]
 mod event_catalog_completeness;
 pub mod event_log;
+pub mod fd_limit;
 pub mod file_identity_store;
 pub(crate) mod file_known_destinations_store;
+pub mod file_lock;
 pub mod file_lxmf_store;
 pub(crate) mod file_packet_hash_store;
 pub mod file_peer_store;
@@ -65,6 +67,7 @@ pub mod interfaces;
 pub(crate) mod known_destinations;
 pub mod local_time;
 pub(crate) mod packet_hashlist;
+pub(crate) mod path_self_repair;
 pub mod peer_tag;
 /// The process's own memory view for the SIGUSR1 census: allocator totals,
 /// the anonymous-mapping histogram and the gap arithmetic (Codeberg #437).
@@ -87,6 +90,7 @@ pub mod test_support;
 pub mod user;
 
 // Re-export commonly used core types for the high-level API
+// ANCHOR: root-reexports
 pub use leviculum_core::node::{DeliveryError, EventClass, LinkStats, NodeEvent};
 pub use leviculum_core::transport::{InterfaceId, PathTableExport};
 pub use leviculum_core::{
@@ -116,12 +120,17 @@ pub use file_peer_store::FilePeerStore;
 pub use file_propagation_store::{FilePropagationStore, StoreHeapCensus};
 pub use file_ratchet_store::dest_ratchet_keys_path;
 pub use reticulum::Reticulum;
+// ANCHOR_END: root-reexports
 /// Client for the shared-instance RPC socket (`rnstatus`/`rnpath` protocol).
 /// Used by `lnstest diag` to query a running `lnsd`/`rnsd`.
 pub use rpc::{
-    rpc_authenticates, rpc_drop_path, rpc_query, rpc_query_hash_param, rpc_query_transport_tables,
-    TRANSPORT_TABLE_NAMES,
+    first_hop_timeout_ms_from_answer, rpc_authenticates, rpc_drop_path, rpc_query,
+    rpc_query_hash_param, rpc_query_transport_tables, TRANSPORT_TABLE_NAMES,
 };
+/// Durable atomic write of a file that is no secret (order 1972).
+pub use storage::atomic_write_durable;
+/// Would a build fail on this storage directory? Asked without writing.
+pub use storage::check_storage_usable;
 /// Writers for private key material: owner-only from creation (L-0039).
 pub use storage::{
     atomic_write_secret, create_secret_dir_all, create_secret_file, narrow_secret_mode,

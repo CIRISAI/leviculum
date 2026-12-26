@@ -1,6 +1,10 @@
 # Loquax: the home node
 
-Status: slices 1 and 2 built (orders 1101 and 1106, Refs #232). The research and the
+Status: slices 1, 2, 4 and 5 built (from orders 1101 and 1106 on, Refs
+#232), the QR code in the GUI (`loquax/src/gui.rs#QrCanvas`) and the move
+to another device (`loquax/src/home/handover.rs`) with them; of slice 3
+the wake is built (`loquax/src/home/wake.rs`), the rest waits ("Slices"
+below). The research and the
 critique behind it are the draft `docs/drafts/home-node-2026-10.md` (order
 1096); this page keeps what is decided and what is built.
 
@@ -103,6 +107,14 @@ enough when unique). Every request checks membership again, as lxmd's
 control handlers check their allow list on every call
 (`reference/LXMF/LXMF/LXMRouter.py:838-845`), so a device revoked while its
 link is up is refused on its next request.
+
+**Forget this mailbox**, on a device, is not built yet: no frontend
+offers it. As planned it keeps the device's local history, so its
+conversations stay readable on it. Whether it sends a revocation request
+from the device to the mailbox, or clears the device side only, is open:
+neither the code nor these pages decide it. Pairing a phone by QR code
+and revoking a device remotely, from another device, are later work too;
+until then a device is withdrawn by `loquax home revoke` on the mailbox.
 
 ## The home destination
 
@@ -839,9 +851,10 @@ and the answer as a sent bubble.
 4. Multi-client state: `/mark`, read and sent state on every client.
    Built, without a retry for a mark the home node did not take.
 5. Pairing UX: the address in the code, the QR code in the terminal,
-   `revoke-token`, the combined code on the phone's join screen. Built;
-   the QR code in the GUI and the hand-over from a one-device setup are
-   open.
+   `revoke-token`, the combined code on the phone's join screen. Built,
+   and since then the QR code in the GUI (`loquax/src/gui.rs#QrCanvas`)
+   and the move to another device (`loquax/src/home/handover.rs`, 1281)
+   too.
 
 The rest of the plan (the M9 as a client, board sleep, Android) is in the
 draft's section 5.

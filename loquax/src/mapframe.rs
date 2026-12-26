@@ -10,8 +10,9 @@
 //! map comes from [`TileCache`]: the tiles of the step nearest the zoom,
 //! scaled to it, and while the view moves the step the last frame was
 //! composed from as long as the zoom is within a step of it, with at most
-//! [`MOVING_TILES_PER_WORKER`] missing tiles drawn a worker, the rest
-//! shown from cached steps and owed ([`Shot::missing`]: ask again).
+//! the machine's frame budget of missing tiles drawn
+//! ([`crate::budget::Budgets::frame_tiles`], rule 6), the rest shown from
+//! cached steps and owed ([`Shot::missing`]: ask again).
 //!
 //! The names are placed at rest, over the frame after the pins, and kept
 //! as sprites; a pan at the zoom at rest draws them where the view moved
@@ -45,7 +46,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use leviculum_map::blend::{Blend, Shape};
 use leviculum_map::labels::{LabelKind, Rect, ViewLabel, SUBPIXEL};
 use leviculum_map::ladder::{Ladder, Layers, Pass};
 use leviculum_map::viewport::{ExactView, Viewport, MILLI};
@@ -54,13 +54,11 @@ use leviculum_mapfill::style::{MapTheme, Style};
 use crate::mapnames::{self, Mask, Mip, PlacedName, Sprite, Typesetter, MIP_BELOW};
 use crate::picture::{Maps, Painter};
 use crate::screenmap::{self, Placed};
-use crate::tiles::{self, Frame as TileFrame, Motion, Plan, Stats, TileCache, BUDGET_MB};
+use crate::tiles::{self, Frame as TileFrame, Motion, Plan, Stats, TileCache};
 use crate::ui::map::MapPin;
-
-/// Missing tiles a frame draws while the view moves, per worker thread:
-/// the rest are shown from the step before and drawn in the frames that
-/// follow.
-pub const MOVING_TILES_PER_WORKER: usize = 2;
+// The gesture maths every frontend shares, the terminal's too, which
+// carries no `screenmap` (audit of 1818, condition 8).
+pub use crate::mapgesture::{blends, drag, drag_about, ground_under, turns, zoom_about};
 
 /// One frame asked of [`Frames::frame`].
 #[derive(Clone, Copy)]
@@ -238,6 +236,9 @@ pub struct Prefetched {
 /// cache, the painter the names are looked up in, the typesetter, the
 /// names the last frame at rest placed, the motion, the prefetch's plan.
 pub struct Frames {
+    /// The tile cache's bytes, the tiles a moving frame draws and those a
+    /// view at rest prefetches (rule 6, [`crate::budget`]).
+    budgets: crate::budget::Budgets,
     painter: Painter,
     type_: Typesetter,
     /// The map without names and pins, in tiles (1134).
@@ -246,6 +247,10 @@ pub struct Frames {
     last_zoom: Option<u8>,
     /// The names the last placement set, as sprites.
     names: Vec<Sprite>,
+    /// The frame view the last draw's sprites were offset against
+    /// ([`Frames::drawn_names`]): the screen itself unless the frontend
+    /// scales the frame.
+    last_drawn: Option<ExactView>,
     /// The frame the sprites are drawn in.
     names_view: Option<ExactView>,
     /// The same names as placed, at screen size.
@@ -471,22 +476,31 @@ pub struct DrawnName {
 }
 
 impl Frames {
-    /// The frames over `maps`, the cache within [`BUDGET_MB`].
+    /// The frames over `maps`, within the budgets of the machine this
+    /// runs on ([`crate::budget::here`], rule 6).
     pub fn new(maps: Maps) -> Self {
+        Self::with_budgets(maps, crate::budget::here())
+    }
+
+    /// The frames over `maps` within `budgets`: a measuring tool's or a
+    /// test's machine, the same on every host.
+    pub fn with_budgets(maps: Maps, budgets: crate::budget::Budgets) -> Self {
         let mut painter = Painter::new(maps.clone());
         // The frames draw whole views: their world views blend into
-        // Equal Earth or the globe (1710), in the picture (the cache
+        // the globe (1710, 1809), in the picture (the cache
         // draws a blended frame whole) and in the names the painter
         // anchors; the cache's own tile painters stay Mercator-linear.
-        painter.set_world_shape(Some(crate::picture::world_shape()));
-        let mut tiles = TileCache::new(maps, BUDGET_MB << 20);
-        tiles.set_world_shape(Some(crate::picture::world_shape()));
+        painter.set_world_blend(true);
+        let mut tiles = TileCache::new(maps, budgets.tile_cache_bytes);
+        tiles.set_world_blend(true);
         Self {
+            budgets,
             painter,
             type_: Typesetter::new(),
             tiles,
             last_zoom: None,
             names: Vec::new(),
+            last_drawn: None,
             names_view: None,
             set: Vec::new(),
             set_view: None,
@@ -553,6 +567,13 @@ impl Frames {
     /// the frame being drawn (the window's worker holds the frames).
     pub fn set_motion(&mut self, motion: Motion) {
         self.motion = motion;
+    }
+
+    /// Whether the view's data is still on its way, which the frontend
+    /// knows from its loads: a held picture then stays on the bare ground
+    /// (order 1995, [`TileCache::set_awaiting`]).
+    pub fn set_awaiting(&mut self, on: bool) {
+        self.tiles.set_awaiting(on);
     }
 
     /// One frame for `ask`.
@@ -646,9 +667,7 @@ impl Frames {
             zoom: tile_zoom,
             style: ask.style,
             scale: ask.scale,
-            render_limit: ask
-                .moving
-                .then(|| self.tiles.workers() * MOVING_TILES_PER_WORKER),
+            render_limit: ask.moving.then_some(self.budgets.frame_tiles),
             fallback: self.last_zoom,
             moving: ask.moving,
             asked: shown,
@@ -714,21 +733,26 @@ impl Frames {
             );
             at = self.passed(Pass::Radar, at);
         }
-        let names_off = self.names_off || ask.radar.is_some();
+        let names_off = self.names_off_for(ask);
         // The time zone view (1684): its borders over the composed ground,
         // under the names, which are then the zones' clocks.
         self.painter.set_time_zones(ask.time_zones);
         if ask.time_zones.is_some() && ask.radar.is_none() {
             screenmap::draw_time_zones(rgba, w, h, &drawn, wblend.as_ref(), scale, theme);
         }
-        // Placed anew only where the rung or the view at rest has them;
-        // otherwise the names ride along as the sprites they were.
-        let place = layers.has(Pass::Labels);
         // The screen's view and its margins: where a frame at rest at this
         // zoom places its names, and the frame drawn unless the frontend
         // scales it.
         let mut exact = view.on_whole_pixel();
         exact.resize(fw, fh);
+        // Placed anew only where the rung or the view at rest has them;
+        // otherwise the names ride along as the sprites they were. A
+        // gesture that holds the last frame's view places them whatever
+        // its rung (the audit of 2111): at the lowest rung a pinch that
+        // stopped at a new zoom kept the old zoom's names, and its first
+        // frame at rest drew those where a host at the full rung drew the
+        // pinch's own. It costs one frame: placed at this zoom, they ride.
+        let place = layers.has(Pass::Labels) || (ask.moving && self.last_view == Some(exact));
         if !names_off && !ask.moving && place {
             // At rest the names are placed anew over the frame, at the
             // exact scale, after the pins, and kept in world terms; asked
@@ -743,7 +767,15 @@ impl Frames {
             };
             if !(self.fading && self.rest_key.as_ref() == Some(&key)) {
                 let base = drawn.at_zoom(rest_zoom);
-                let labels = self.painter.labels(&base, true);
+                // Anchored with the frame's own `t` (the screen's,
+                // `blend_of`), not the painter's frame-size `t` (the
+                // audit of 1982): the carried names invert through the
+                // frame's blend, so a label placed under another warp
+                // than its picture stepped sideways when the mouse let
+                // go — 9 px at z10 on the 1440p pane after a 300 px
+                // drag, a finger's width deeper in the window.
+                let t = wblend.as_ref().map_or(1.0, |b| b.t());
+                let labels = self.painter.labels_blended(&base, Some(t), true);
                 let (bw, bh) = base.size();
                 let s = drawn.scale_at(rest_zoom);
                 let sub = SUBPIXEL as f64;
@@ -753,7 +785,17 @@ impl Frames {
                         (v.1 as f64 / sub - f64::from(bh) / 2.0) * s + f64::from(h) / 2.0,
                     )
                 };
-                let names = mapnames::place(w, h, &labels, px, &key.taken, scale, &mut self.type_);
+                let pane = pane_in((w, h), view.size());
+                let names = mapnames::place_in_pane(
+                    w,
+                    h,
+                    pane,
+                    &labels,
+                    px,
+                    &key.taken,
+                    scale,
+                    &mut self.type_,
+                );
                 let sprites = self.sprites_of(&names);
                 self.carry_over(names, sprites, (drawn, drawn), now);
                 self.rest_key = Some(key);
@@ -769,20 +811,94 @@ impl Frames {
                 self.place_zooming(ask, (&exact, &drawn), rest_zoom, now);
                 self.rest_key = None;
             }
+        } else if !names_off && !ask.moving {
+            // A frame at rest whose names pass waits (the budget held it
+            // back, 1422): names placed at another zoom are another
+            // view's, a jump's street names over Europe (2050). They
+            // leave as on a host that placed anew, through `leaving`, and
+            // the frame draws the same names on any host; a pan at their
+            // zoom keeps riding them.
+            let set_at = self.set_view.map(|v| v.zoom_milli());
+            let drawn_at = self.names_view.map(|v| v.zoom_milli());
+            if set_at != Some(exact.zoom_milli()) {
+                if let Some(views) = self.set_view.zip(self.names_view) {
+                    self.carry_over(Vec::new(), Vec::new(), views, now);
+                    self.rest_key = None;
+                }
+            } else if drawn_at != Some(drawn.zoom_milli()) {
+                // A pinch's names (audit of 2050): placed for this zoom,
+                // drawn into the step's frame the frontend scaled. They
+                // stay, as a host that places anew keeps them, drawn
+                // again at this zoom: a ride moves a sprite, it does not
+                // scale it.
+                if let Some(set_view) = self.set_view {
+                    self.names = self.sprites_of(&self.set);
+                    self.names_view = Some(set_view);
+                    self.rest_key = None;
+                }
+            }
         }
         self.last_view = Some(exact);
+        self.last_drawn = Some(drawn);
         self.drawn_names.clear();
         self.drawn_leaving.clear();
         if ask.radar.is_some() {
             self.leaving.clear();
         }
+        // On a curved frame a flat ride-along slides a name off the
+        // sphere (1799, Lew 13:5x): each carried name's ground, found
+        // through the blend it was placed under, is projected through
+        // the frame's own blend every frame; a ground behind the limb
+        // or off the world drops its name for the frame. The flat
+        // translation stays only where both frames are Mercator, where
+        // it is exact.
+        let from_blend = self
+            .names_view
+            .and_then(|from| self.tiles.world_blend(&from));
+        let curved = wblend.is_some() || from_blend.is_some();
         if let Some(from) = self.names_view.filter(|_| ask.radar.is_none()) {
             for (i, name) in self.names.iter().enumerate() {
                 let alpha = self.fades[i].alpha(now);
                 if alpha == 0 {
                     continue;
                 }
-                let (x, y) = moved(&from, &drawn, name.centre);
+                let (x, y) = match curved {
+                    false => moved(&from, &drawn, name.centre),
+                    true => {
+                        let ground = match &from_blend {
+                            Some(b) => b.to_world(name.centre.0, name.centre.1),
+                            None => Some(from.to_world(name.centre.0, name.centre.1)),
+                        };
+                        let Some(ground) = ground else {
+                            continue;
+                        };
+                        match &wblend {
+                            Some(b) if !b.facing(ground) => continue,
+                            Some(b) => b.to_screen(ground),
+                            None => drawn.to_screen(ground),
+                        }
+                    }
+                };
+                // On the pure sphere a carried name whose box the turn
+                // pushes over the limb goes for the frame (1799): its
+                // anchor still faces, but part of the name would stand
+                // in space.
+                if let Some(b) = wblend.as_ref().filter(|b| b.t() <= 0.0) {
+                    let (bw, bh) = b.size();
+                    let (cx, cy) = (f64::from(bw) / 2.0, f64::from(bh) / 2.0);
+                    let r = b.radius() - 1.0;
+                    let (dx, dy) = (x - name.centre.0, y - name.centre.1);
+                    let out = name.boxes.iter().any(|bx| {
+                        [bx.x0, bx.x1].iter().any(|&px| {
+                            [bx.y0, bx.y1].iter().any(|&py| {
+                                (f64::from(px) + dx - cx).hypot(f64::from(py) + dy - cy) > r
+                            })
+                        })
+                    });
+                    if out {
+                        continue;
+                    }
+                }
                 let by = ((x - name.centre.0).round(), (y - name.centre.1).round());
                 self.drawn_names.push(Carried {
                     i,
@@ -794,8 +910,14 @@ impl Frames {
         }
         // The names the last placement no longer set, fading out where
         // the map moves them, under the others: a pan moves each sprite by
-        // whole pixels, a zoom samples it again at its screen size.
+        // whole pixels, a zoom samples it again at its screen size. On a
+        // curved frame they are not drawn (1799): their flat ride would
+        // slide them off the sphere, so a name a turn stops placing just
+        // goes.
         self.leaving.retain(|l| l.fade.alpha(now) > 0);
+        if curved {
+            self.leaving.clear();
+        }
         let k = drawn.scale_at(0) / exact.scale_at(0);
         for (j, l) in self.leaving.iter_mut().enumerate() {
             let by =
@@ -916,11 +1038,23 @@ impl Frames {
             Pass::Labels => names,
             _ => 0,
         };
+        // Names on screen placed at another zoom than this frame's are
+        // placed anew on it whatever the budget (LV-1011): a pinch at the
+        // lowest rung placed none while it moved, and a first frame at
+        // rest that ran the ground only drew the old zoom's names at the
+        // old size where a quick host drew the new zoom's. The set and
+        // sizes of the names must not depend on the host; how far each
+        // has faded in may.
+        let stale = !self.names_off_for(ask)
+            && self
+                .set_view
+                .is_some_and(|v| v.zoom_milli() != ask.view.zoom_milli());
+        let through = stale.then_some(Pass::Labels);
         // A held rung is a measuring tool's or a test's: its frame at
         // rest is the full one at once.
         let (run, skipped) = match self.ladder.held() {
             Some(_) => self.ladder.rest_all(free, bytes),
-            None => self.ladder.rest_plan(self.rest_done, free, bytes),
+            None => self.ladder.rest_plan(self.rest_done, free, bytes, through),
         };
         self.rest_done = run;
         self.rest_skipped = self.rest_skipped.union(skipped);
@@ -1058,7 +1192,8 @@ impl Frames {
         let labels = near.len();
         let labels_ns = nanos(started);
         let started = Instant::now();
-        let names = mapnames::place(fw, fh, near, px, &taken, scale, &mut self.type_);
+        let pane = pane_in((fw, fh), ask.view.size());
+        let names = mapnames::place_in_pane(fw, fh, pane, near, px, &taken, scale, &mut self.type_);
         let place_ns = nanos(started);
         let started = Instant::now();
         let sprites = match exact == drawn {
@@ -1285,7 +1420,9 @@ impl Frames {
         let mut planned = None;
         if self.plan.is_none() {
             let heading = self.motion.rest_heading(now_ms);
-            self.plan = Some(tiles::plan(&frame, heading, self.motion.zoomed_out, zooms));
+            let mut plan = tiles::plan(&frame, heading, self.motion.zoomed_out, zooms);
+            plan.budget = plan.budget.min(self.budgets.prefetch_tiles);
+            self.plan = Some(plan);
             planned = Some(frame);
         }
         let workers = self.tiles.workers();
@@ -1330,7 +1467,15 @@ impl Frames {
                 text: sprite.text.clone(),
                 kind: sprite.kind,
                 min_zoom: sprite.min_zoom,
-                at: moved(set_view, &screen, name.centre),
+                // Where the frame drew it: its placed middle plus the
+                // frame's own offset where the frame is the screen (a
+                // curved frame always is, and its offset is the blend's,
+                // 1799); the flat scaled frame reports in the screen's
+                // pixels as before.
+                at: match self.last_drawn == Some(screen) {
+                    true => (name.centre.0 + c.by.0 as f64, name.centre.1 + c.by.1 as f64),
+                    false => moved(set_view, &screen, name.centre),
+                },
                 angle: name.angle,
                 boxes: sprite.boxes.iter().map(|b| shifted(b, c.by)).collect(),
                 alpha: c.alpha,
@@ -1350,6 +1495,14 @@ impl Frames {
         self.names_off = off;
     }
 
+    /// `ask` places and draws no names: a measuring tool's ground, or
+    /// the radar, which shows no names. The drawing and the rest plan
+    /// both ask this, so names set at another zoom owe the names pass
+    /// nothing where no name is drawn (audit of 2117).
+    fn names_off_for(&self, ask: &Ask<'_>) -> bool {
+        self.names_off || ask.radar.is_some()
+    }
+
     /// What the last frame that placed its names while it moved spent.
     pub fn place_cost(&self) -> PlaceCost {
         self.cost
@@ -1358,6 +1511,13 @@ impl Frames {
     /// What the tile cache did.
     pub fn tile_stats(&self) -> Stats {
         self.tiles.stats
+    }
+
+    /// Keep no curved memo (order 1943): the phone's facade turns it
+    /// off, since a world frame there may not allocate a frame of its
+    /// own (1797, `map_heap`'s law).
+    pub fn set_curved_memo(&mut self, on: bool) {
+        self.tiles.set_curved_memo(on);
     }
 
     /// The tile cache's tiles and bytes.
@@ -1417,76 +1577,50 @@ fn nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// The screen's `screen` pixels in the middle of a frame of `frame`,
+/// whose margins lie around them ([`frame_size`]): where a name placed
+/// into the frame is seen, and so must not cross the edge (order 2064).
+fn pane_in(frame: (u32, u32), screen: (u32, u32)) -> Rect {
+    let side = |f: u32, s: u32| {
+        let f = i32::try_from(f).unwrap_or(i32::MAX);
+        let s = i32::try_from(s).unwrap_or(i32::MAX).min(f);
+        let from = (f - s) / 2;
+        (from, from + s)
+    };
+    let ((x0, x1), (y0, y1)) = (side(frame.0, screen.0), side(frame.1, screen.1));
+    Rect { x0, y0, x1, y1 }
+}
+
+/// The shallowest zoom in thousandths a `width` x `height` view may
+/// show: the larger of `floor` (a whole zoom: the regions' shallowest,
+/// the one-world floor) and the globe's
+/// [`world_floor_milli`](leviculum_map::blend::world_floor_milli), so at
+/// the floor the globe's disk is the view's shorter side across (1796).
+pub fn floor_milli(width: u32, height: u32, floor: u8) -> u32 {
+    leviculum_map::blend::world_floor_milli(width, height).max(u32::from(floor) * MILLI)
+}
+
 /// `view` as every frontend shows it: one world at most, the zoom between
 /// `floor` and `ceiling` (the regions' deepest, never above the floor's
-/// clamp) about the centre. Through the product's world projection
-/// ([`hold_as`]).
+/// clamp) about the centre. A view the globe turns ([`turns`]) keeps its
+/// centre's latitude (1762): `one_world` pins a world view on a screen
+/// taller than Mercator's world to its middle row, which on the phone in
+/// portrait kept the globe from ever turning north or south. The flat
+/// map keeps the rule. The zoom is never shallower than [`floor_milli`]:
+/// the world at its smallest fills the view (1796).
 pub fn hold(view: ExactView, floor: u8, ceiling: u8) -> ExactView {
-    hold_as(crate::picture::world_shape(), view, floor, ceiling)
-}
-
-/// The shallowest zoom in thousandths a `width` x `height` view of the
-/// product's world projection may show, `floor` (a whole zoom: the
-/// regions' shallowest, the one-world floor) or deeper where the world
-/// would draw smaller than the view (1796, [`floor_milli_as`]).
-pub fn floor_milli(width: u32, height: u32, floor: u8) -> u32 {
-    floor_milli_as(crate::picture::world_shape(), width, height, floor)
-}
-
-/// [`floor_milli`] for a world projection `shape`: the larger of `floor`
-/// and the shape's
-/// [`world_floor_milli`](leviculum_map::blend::world_floor_milli), so at the floor the globe's disk is the
-/// view's shorter side across and Equal Earth's equator its width.
-pub fn floor_milli_as(shape: Shape, width: u32, height: u32, floor: u8) -> u32 {
-    leviculum_map::blend::world_floor_milli(shape, width, height).max(u32::from(floor) * MILLI)
-}
-
-/// [`hold`] for a world projection `shape`. A view the globe turns
-/// ([`turns_as`]) keeps its centre's latitude (1762): `one_world` pins a
-/// world view on a screen taller than Mercator's world to its middle row,
-/// which on the phone in portrait kept the globe from ever turning north
-/// or south. Equal Earth and the flat map keep the rule. The zoom is never
-/// shallower than [`floor_milli_as`]: the world at its smallest fills the
-/// view (1796).
-pub fn hold_as(shape: Shape, view: ExactView, floor: u8, ceiling: u8) -> ExactView {
     let (w, h) = view.size();
-    let floor = floor_milli_as(shape, w, h, floor);
+    let floor = floor_milli(w, h, floor);
     let ceiling = u32::from(ceiling) * MILLI;
     let mut v = view.one_world();
     let z = v.zoom_milli().clamp(floor, ceiling.max(floor));
     let (cx, cy) = (f64::from(v.size().0) / 2.0, f64::from(v.size().1) / 2.0);
     v.zoom_about(z, cx, cy);
     let mut held = v.one_world();
-    if turns_as(shape, &held).is_some() {
+    if turns(&held).is_some() {
         held.centre.y = view.centre.y;
     }
     held
-}
-
-/// The blend a drag on `view` turns, when the world projection `shape`
-/// is the globe and the view is not yet Mercator (1762); `None` where a
-/// drag pans.
-pub fn turns_as(shape: Shape, view: &ExactView) -> Option<Blend> {
-    let (w, h) = view.size();
-    let b = Blend::new(shape, view.centre, view.zoom(), w, h);
-    (b.is_globe() && b.t() < 1.0).then_some(b)
-}
-
-/// `view` dragged by `(dx, dy)` screen pixels in [`ExactView::pan`]'s
-/// sense, through the product's world projection ([`drag_as`]).
-pub fn drag(view: &mut ExactView, dx: i32, dy: i32) {
-    drag_as(crate::picture::world_shape(), view, dx, dy);
-}
-
-/// [`drag`] for a world projection `shape`: at globe zooms the drag turns
-/// the sphere about its centre, which stays in the middle of the screen
-/// ([`Blend::turned`], the grabbed middle following the finger, north up,
-/// no flip over a pole); elsewhere it pans as it always did.
-pub fn drag_as(shape: Shape, view: &mut ExactView, dx: i32, dy: i32) {
-    match turns_as(shape, view) {
-        Some(b) => view.centre = b.turned(f64::from(dx), f64::from(dy)),
-        None => view.pan(dx, dy),
-    }
 }
 
 /// Where the point `c` of the frame `rest` is in the frame `now`: the
@@ -1514,9 +1648,25 @@ pub fn moved(rest: &ExactView, now: &ExactView, c: (f64, f64)) -> (f64, f64) {
 /// Where the frame `drawn` lands on the screen's view `screen`, which
 /// may have moved since it was asked for: its top left corner in the
 /// screen's pixels, and how many screen pixels one of its pixels is. A
-/// frontend shows the last frame there until the next one lands.
+/// frontend shows the last frame there until the next one lands. At the
+/// zooms a drag turns the globe ([`turns`]) the frame is never translated (1799, the
+/// wobble P0): a drag is a rotation about the disk's fixed centre, so
+/// the frame on screen stays placed centre on centre — scaled about it
+/// while a zoom glides — until the frame drawn for the turned view
+/// replaces it. Translating it by the centres' Mercator offset, the
+/// flat map's placement, moved the disk with the pointer and snapped it
+/// back on the next frame.
 pub fn onto(drawn: &ExactView, screen: &ExactView) -> (f64, f64, f64) {
     let k = screen.scale_at(0) / drawn.scale_at(0);
+    if turns(drawn).is_some() || turns(screen).is_some() {
+        let (w, h) = drawn.size();
+        let (sw, sh) = screen.size();
+        return (
+            (f64::from(sw) - f64::from(w) * k) / 2.0,
+            (f64::from(sh) - f64::from(h) * k) / 2.0,
+            k,
+        );
+    }
     let (cx, cy) = screen.to_screen(drawn.centre);
     let (w, h) = drawn.size();
     (cx - f64::from(w) / 2.0 * k, cy - f64::from(h) / 2.0 * k, k)
@@ -1525,6 +1675,7 @@ pub fn onto(drawn: &ExactView, screen: &ExactView) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapgesture::held_refined;
     use leviculum_map::mercator::{project, LatLon};
     use leviculum_mapfill::style::{MapTheme, Style};
     use std::path::PathBuf;
@@ -1532,34 +1683,30 @@ mod tests {
     /// A globe view is held at the zoom bounds but not pinned to the
     /// equator (1762): `one_world` pins a world view on a screen taller
     /// than Mercator's world to its middle row, so on the phone in
-    /// portrait the globe could never turn north or south; Equal Earth
-    /// and the flat map keep that rule.
+    /// portrait the globe could never turn north or south.
     #[test]
-    fn the_hold_lets_a_globe_turn_north_and_keeps_the_flat_rule() {
-        use leviculum_map::blend::Shape;
+    fn the_hold_lets_a_globe_turn_north() {
         let at = project(LatLon::from_degrees(60.0, 10.0));
         let view = ExactView::new(at, 2300, 1224, 2100);
-        let globe = hold_as(Shape::Globe, view, 0, 18);
+        let globe = hold(view, 0, 18);
         assert_eq!(globe.centre, at, "the globe stays turned to 60 N");
-        let flat = hold_as(Shape::EqualEarth, view, 0, 18);
-        assert_eq!(flat.centre.y, 1 << 31, "Equal Earth keeps the middle row");
-        // From the Mercator end on the globe is held as the flat map.
+        // The control: `one_world` alone pins the same view to the
+        // middle row, which is what the hold must not do on the globe.
+        assert_eq!(view.one_world().centre.y, 1 << 31, "one_world pins");
+        // From the Mercator end on the view is held as the flat map.
         let deep = ExactView::new(at, 6000, 1224, 2100);
-        assert_eq!(
-            hold_as(Shape::Globe, deep, 0, 18),
-            hold_as(Shape::EqualEarth, deep, 0, 18)
-        );
+        assert_eq!(hold(deep, 0, 18), deep.one_world());
     }
 
     /// The world at its smallest fills the view (1796): held from any zoom
     /// out, the globe's disk is the shorter side across (the width in
-    /// portrait, to two pixels) and drawn as the globe itself, `t` zero;
-    /// Equal Earth's equator spans at least the view's width. Phones of
+    /// portrait, to two pixels) and drawn as the globe itself, `t` zero.
+    /// Phones of
     /// 360 x 800 dp at four densities, both orientations, and the window;
     /// one more step out holds to the same view.
     #[test]
     fn the_hold_keeps_the_smallest_world_as_wide_as_the_view() {
-        use leviculum_map::blend::{Blend, Shape};
+        use leviculum_map::blend::Blend;
         let at = project(LatLon::from_degrees(43.77, 11.26));
         let mut screens = vec![(1224, 2197), (2197, 1224), (1280, 800), (990, 2200)];
         for density in [1000u32, 2000, 2750, 3000] {
@@ -1568,32 +1715,96 @@ mod tests {
             screens.push((h, w));
         }
         for (w, h) in screens {
-            for shape in [Shape::Globe, Shape::EqualEarth] {
-                let held = hold_as(shape, ExactView::new(at, 0, w, h), 0, 18);
-                let blend = Blend::new(shape, held.centre, held.zoom(), w, h);
-                let pi = core::f64::consts::PI;
-                match shape {
-                    Shape::Globe => {
-                        let across = 2.0 * blend.radius();
-                        let side = f64::from(w.min(h));
-                        assert_eq!(blend.t(), 0.0, "{w}x{h}: the globe itself");
-                        assert!(across >= side - 0.5, "{w}x{h}: disk {across:.1}");
-                        if w < h {
-                            assert!(across <= side + 2.0, "{w}x{h}: disk {across:.1}");
-                        }
+            let held = hold(ExactView::new(at, 0, w, h), 0, 18);
+            let blend = Blend::new(held.centre, held.zoom(), w, h);
+            let across = 2.0 * blend.radius();
+            let side = f64::from(w.min(h));
+            assert_eq!(blend.t(), 0.0, "{w}x{h}: the globe itself");
+            assert!(across >= side - 0.5, "{w}x{h}: disk {across:.1}");
+            if w < h {
+                assert!(across <= side + 2.0, "{w}x{h}: disk {across:.1}");
+            }
+            let further = ExactView::new(held.centre, held.zoom_milli() - 1000, w, h);
+            assert_eq!(
+                hold(further, 0, 18),
+                held,
+                "{w}x{h}: a step further out changes nothing"
+            );
+        }
+    }
+
+    /// Lew on his phone, APK 057b65e0 (order 1818, P0): "Zooming closer,
+    /// somewhere below country level, the position jumps: suddenly I am
+    /// maybe 1000 km away. I wanted to zoom in on Morocco and was in
+    /// Spain." `ExactView::zoom_about` keeps the MERCATOR point of the
+    /// focus, which in a blended frame is not the point drawn there, and
+    /// a continuous pinch drifted a little every step. [`zoom_about`]
+    /// holds the GEOGRAPHIC point of the blend instead: a pinch ladder
+    /// from the world floor to z12 and back, centred and off-centre, on
+    /// the phone's frame, keeps the ground under the focus within 2 px
+    /// in every frame; a centred
+    /// zoom leaves the centre's ground on the middle pixel; and zooming
+    /// back out returns to the view it started from.
+    #[test]
+    fn a_zoom_through_the_handover_keeps_the_place_under_the_focus() {
+        use leviculum_map::blend::Blend;
+        let (w, h) = (1224u32, 2197u32);
+        let places = [
+            (32.0, -6.0),   // Morocco, as on Lew's phone
+            (51.0, 10.0),   // Germany
+            (0.0, 0.0),     // the equator
+            (-60.0, 0.0),   // 60 S
+            (10.0, 179.95), // near the antimeridian
+        ];
+        for (lat, lon) in places {
+            for focus in [(f64::from(w) / 2.0, f64::from(h) / 2.0), (500.0, 980.0)] {
+                let at = project(LatLon::from_degrees(lat, lon));
+                let start = floor_milli(w, h, 0).max(2_000);
+                let mut view = ExactView::new(at, start, w, h);
+                let b0 = Blend::new(view.centre, view.zoom(), w, h);
+                let held = b0.to_world(focus.0, focus.1).expect("on the world");
+                // The anchor refined to the grid's floor, and
+                // measured against the pixel it is DRAWN at (an
+                // exact forward projection): the inverse's
+                // thirty-second of a pixel, taken as a ground
+                // anchor at the world floor, is itself magnified
+                // by the ladder's whole scale into a false
+                // two-pixel "drift" at z12.
+                let held = held_refined(&b0, focus.0, focus.1, held);
+                let p0 = b0.to_screen(held);
+                let centred = focus.0 == f64::from(w) / 2.0;
+                let mut zooms: Vec<u32> = (1..)
+                    .map(|i| start + i * 55)
+                    .take_while(|&z| z < 12_000)
+                    .chain([12_000])
+                    .collect();
+                let back: Vec<u32> = zooms.iter().rev().skip(1).copied().collect();
+                zooms.extend(back);
+                zooms.push(start);
+                for z in zooms {
+                    zoom_about(&mut view, z, focus.0, focus.1);
+                    let b = Blend::new(view.centre, view.zoom(), w, h);
+                    let (px, py) = b.to_screen(held);
+                    let off = libm::hypot(px - p0.0, py - p0.1);
+                    let cap = if centred { 0.1 } else { 2.0 };
+                    if std::env::var("DRIFT_PROBE").is_ok() {
+                        eprintln!("DRIFT {lat},{lon} {focus:?} z{z} off={off:.4}");
+                        continue;
                     }
-                    Shape::EqualEarth => {
-                        let west = blend.to_screen_angles(-pi, 0.0).0;
-                        let east = blend.to_screen_angles(pi, 0.0).0;
-                        let across = east - west;
-                        assert!(across >= f64::from(w) - 0.5, "{w}x{h}: world {across:.1}");
-                    }
+                    assert!(
+                        off <= cap,
+                        "{lat},{lon} focus {focus:?} z{z}: \
+                         the ground under the focus moved {off:.2} px"
+                    );
                 }
-                let further = ExactView::new(held.centre, held.zoom_milli() - 1000, w, h);
-                assert_eq!(
-                    hold_as(shape, further, 0, 18),
-                    held,
-                    "{w}x{h} {shape:?}: a step further out changes nothing"
+                assert_eq!(view.zoom_milli(), start, "back where it began");
+                let b = Blend::new(view.centre, view.zoom(), w, h);
+                let (cx, cy) = b.to_screen(at);
+                let dist = libm::hypot(cx - f64::from(w) / 2.0, cy - f64::from(h) / 2.0);
+                assert!(
+                    dist <= 2.0,
+                    "{lat},{lon} focus {focus:?}: \
+                     out again, the start centre is {dist:.2} px off the middle"
                 );
             }
         }
@@ -1603,20 +1814,327 @@ mod tests {
     /// flat map pans, both in [`ExactView::pan`]'s sense (1762).
     #[test]
     fn a_drag_turns_a_globe_and_pans_the_flat_map() {
-        use leviculum_map::blend::{Blend, Shape};
+        use leviculum_map::blend::Blend;
         let at = project(LatLon::from_degrees(0.0, 0.0));
         let mut view = ExactView::new(at, 2000, 1224, 2100);
-        let r = Blend::new(Shape::Globe, at, 2.0, 1224, 2100).radius();
-        drag_as(Shape::Globe, &mut view, 0, -(r * 1.2) as i32);
+        let r = Blend::new(at, 2.0, 1224, 2100).radius();
+        drag(&mut view, 0, -(r * 1.2) as i32);
         let lat = f64::from(leviculum_map::mercator::unproject(view.centre).lat_e7) * 1e-7;
         // 1.2 rad of arc north: 68.75 degrees, where a Mercator pan of the
         // same pixels reaches 56.9.
         assert!((lat - 68.75).abs() < 0.2, "turned to {lat}");
-        let mut flat = ExactView::new(at, 2000, 1224, 2100);
+        let mut flat = ExactView::new(at, 12_000, 1224, 2100);
         let mut panned = flat;
-        drag_as(Shape::EqualEarth, &mut flat, 30, -40);
+        drag(&mut flat, 30, -40);
         panned.pan(30, -40);
         assert_eq!(flat, panned);
+    }
+
+    /// 1799 (Lew, 13:5x): while the globe turned, the carried names
+    /// slid flat off the sphere — a screen translation of the last
+    /// frame's positions — and only the lift placed them again. Every
+    /// moving frame of a curved view re-projects each carried name's
+    /// anchor through the frame's own blend: a drawn name sits within
+    /// two pixels of the current projection of its ground.
+    #[test]
+    fn a_moving_curved_frames_names_sit_on_their_ground() {
+        use leviculum_map::blend::Blend;
+        let centre = project(LatLon::from_degrees(30.0, 10.0));
+        let (w, h) = (1000u32, 700u32);
+        let zoom = floor_milli(w, h, 0);
+        let view = ExactView::new(centre, zoom, w, h);
+        let mut frames = florence();
+        frames.frame(&ask(view, false, 1.0, MapTheme::Light));
+        let rest = frames.drawn_names();
+        assert!(rest.len() > 5, "{} names at rest", rest.len());
+        // The frame carries the ask's margins and blends at the
+        // screen's own t: names report in the frame's pixels.
+        let (fw, fh) = (w + 2 * (w / 4), h + 2 * (h / 4));
+        let framed = |v: &ExactView| {
+            let t = Blend::new(v.centre, v.zoom(), w, h).t();
+            Blend::with_t(v.centre, v.zoom(), fw, fh, t)
+        };
+        let before = framed(&view);
+        let mut moved_view = view;
+        drag(&mut moved_view, 300, 100);
+        frames.frame(&ask(moved_view, true, 1.0, MapTheme::Light));
+        let shown = frames.drawn_names();
+        let now = framed(&moved_view);
+        let mut held = 0usize;
+        let mut judged = 0usize;
+        for name in shown.iter().filter(|n| n.shown && n.alpha > 0) {
+            let was = rest.iter().find(|r| r.text == name.text);
+            let Some(was) = was else {
+                continue;
+            };
+            let Some(ground) = before.to_world(was.at.0, was.at.1) else {
+                continue;
+            };
+            judged += 1;
+            let (x, y) = now.to_screen(ground);
+            let off = (name.at.0 - x).hypot(name.at.1 - y);
+            if off < 2.0 {
+                held += 1;
+            } else {
+                println!("{}: off by {off:.1} px", name.text);
+            }
+        }
+        assert!(judged > 5, "only {judged} names judged");
+        assert_eq!(
+            judged - held,
+            0,
+            "{} of {judged} names off their ground",
+            judged - held
+        );
+    }
+
+    /// Audit of 1818 condition 7 (order 1841 item 4): a pinch that
+    /// crosses the handover's edge on a reduced rung carries its names
+    /// without placing them anew, and each must stay on its ground. The
+    /// 1818 pass measured a carried name 40 px off its ground there
+    /// (rest t = 0.59, the moving frame flat). Both directions: from a
+    /// blended rest frame into a flat moving one, and back. The ground
+    /// is the rest frame's own inverse (its blend, or Mercator at
+    /// `t = 1`); the place is the moving screen's.
+    #[test]
+    fn a_carried_name_crosses_the_handovers_edge_on_its_ground() {
+        use leviculum_map::blend::Blend;
+        let centre = project(LatLon::from_degrees(46.0, 9.0));
+        let (w, h) = (1000u32, 700u32);
+        let t_of = |z: u32| Blend::new(centre, f64::from(z) / 1000.0, w, h).t();
+        let flat = (2000..14_000)
+            .step_by(50)
+            .find(|&z| t_of(z) >= 1.0)
+            .expect("a flat zoom");
+        let band = (2000..flat)
+            .step_by(50)
+            .rev()
+            .find(|&z| (0.4..=0.7).contains(&t_of(z)))
+            .expect("a blended zoom");
+        // With a clock, as every frontend asks: without one a frame
+        // runs every pass and places its names anew, and nothing rides.
+        let bare = |view: ExactView, moving: bool, now: u64| Ask {
+            margin: (0, 0),
+            now_ms: Some(now),
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        let ground_of = |v: &ExactView, at: (f64, f64)| {
+            let (w, h) = v.size();
+            let b = Blend::new(v.centre, v.zoom(), w, h);
+            match b.t() < 1.0 {
+                true => b.to_world(at.0, at.1),
+                false => Some(v.to_world(at.0, at.1)),
+            }
+        };
+        let place_of = |v: &ExactView, g| {
+            let (w, h) = v.size();
+            let b = Blend::new(v.centre, v.zoom(), w, h);
+            match b.t() < 1.0 {
+                true => b.to_screen(g),
+                false => v.to_screen(g),
+            }
+        };
+        // From the blend into the flat map just past the edge and further,
+        // both at a fraction (the frame is drawn at its tile step and
+        // scaled to the screen); and from the flat map into the blend.
+        for (from, to) in [(band, flat), (band, flat + 370), (flat, band)] {
+            let rest_view = ExactView::new(centre, from, w, h);
+            let mut frames = florence();
+            frames.frame(&bare(rest_view, false, 0));
+            let rest = frames.drawn_names();
+            assert!(!rest.is_empty(), "z{from}: no names at rest");
+            // The minimal rung: a moving frame places no names anew.
+            frames.hold_rung(Some(2));
+            let moved_view = ExactView::new(centre, to, w, h);
+            frames.frame(&bare(moved_view, true, 16));
+            assert_eq!(
+                frames.set_view.map(|v| v.zoom_milli()),
+                Some(from),
+                "the moving frame placed no name anew: they ride"
+            );
+            let mut judged = 0usize;
+            for name in frames.drawn_names() {
+                if !name.shown || name.alpha == 0 {
+                    continue;
+                }
+                let Some(was) = rest.iter().find(|r| r.text == name.text) else {
+                    continue;
+                };
+                let Some(ground) = ground_of(&rest_view, was.at) else {
+                    continue;
+                };
+                judged += 1;
+                let (x, y) = place_of(&moved_view, ground);
+                let off = (name.at.0 - x).hypot(name.at.1 - y);
+                assert!(
+                    off <= 1.0,
+                    "z{from} (t {:.2}) to z{to} (t {:.2}): {} is {off:.2} px off its ground",
+                    t_of(from),
+                    t_of(to),
+                    name.text
+                );
+            }
+            assert!(
+                judged >= 1,
+                "z{from} to z{to}: only {judged} carried names judged"
+            );
+        }
+    }
+
+    /// Audit of 1818 condition 6: a name carried from a rest frame on
+    /// the sphere (`t <= 0`) into a moving frame in the handover band
+    /// (`0 < t < 1`) whose centre has turned far enough that the name's
+    /// ground went behind the limb is not drawn. In the band the limb-box
+    /// drop does not run (it is the pure sphere's), so the facing guard
+    /// is the only one: without it the blend's place of a far-side
+    /// ground, the sphere's mirror of it mixed with Mercator's, put the
+    /// name on the near side. The control: such a ground occurs, and
+    /// names whose ground still faces are drawn on it.
+    #[test]
+    fn a_carried_name_whose_ground_turned_behind_the_limb_in_the_band_is_not_drawn() {
+        use leviculum_map::blend::Blend;
+        let (w, h) = (1000u32, 700u32);
+        let at = project(LatLon::from_degrees(20.0, 10.0));
+        let rest_view = ExactView::new(at, floor_milli(w, h, 0), w, h);
+        let t_of = |v: &ExactView| Blend::new(v.centre, v.zoom(), w, h).t();
+        assert!(t_of(&rest_view) <= 0.0, "the rest frame is the sphere");
+        let bare = |view: ExactView, moving: bool, now: u64| Ask {
+            margin: (0, 0),
+            now_ms: Some(now),
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        let mut frames = florence();
+        frames.frame(&bare(rest_view, false, 0));
+        let rest = frames.drawn_names();
+        assert!(rest.len() > 5, "{} names at rest", rest.len());
+        let rest_blend = Blend::new(rest_view.centre, rest_view.zoom(), w, h);
+        frames.hold_rung(Some(2));
+        let (mut behind, mut judged) = (0usize, 0usize);
+        for (step, lon) in [(1u64, 70.0), (2, 95.0), (3, 120.0)] {
+            let turned = project(LatLon::from_degrees(20.0, 10.0 + lon));
+            let band = (rest_view.zoom_milli()..12_000)
+                .step_by(50)
+                .map(|z| ExactView::new(turned, z, w, h))
+                .find(|v| (0.2..0.5).contains(&t_of(v)))
+                .expect("a zoom in the band");
+            frames.frame(&bare(band, true, 16 * step));
+            assert_eq!(
+                frames.set_view.map(|v| v.zoom_milli()),
+                Some(rest_view.zoom_milli()),
+                "the names ride"
+            );
+            let b = Blend::new(band.centre, band.zoom(), w, h);
+            let shown = frames.drawn_names();
+            for was in &rest {
+                let Some(ground) = rest_blend.to_world(was.at.0, was.at.1) else {
+                    continue;
+                };
+                let name = shown
+                    .iter()
+                    .find(|n| n.shown && n.alpha > 0 && n.text == was.text);
+                if !b.facing(ground) {
+                    behind += 1;
+                    assert!(
+                        name.is_none(),
+                        "{lon}° east, t {:.2}: {} drawn at {:?} with its ground behind the limb",
+                        b.t(),
+                        was.text,
+                        name.map(|n| n.at)
+                    );
+                    continue;
+                }
+                if let Some(name) = name {
+                    let (x, y) = b.to_screen(ground);
+                    let off = (name.at.0 - x).hypot(name.at.1 - y);
+                    assert!(off <= 1.0, "{}: {off:.2} px off its ground", was.text);
+                    judged += 1;
+                }
+            }
+        }
+        assert!(behind > 3, "only {behind} grounds went behind the limb");
+        assert!(judged > 0, "no facing name judged");
+    }
+
+    /// Order 1818 condition 1, on the globe: a drag at the
+    /// globe minimum on the phone's frame, 24 steps, and after every
+    /// step each shown name sits within a pixel of its ground projected
+    /// through that frame's blend, its ground faces the viewer, and
+    /// every corner of its boxes is inside the disk. The drag is long
+    /// enough that rest names' grounds go behind the limb, so the
+    /// far-side and limb-box drops both run: the control asserts a
+    /// non-facing ground occurs, and that no name is drawn for one.
+    #[test]
+    fn a_globe_drag_keeps_every_name_on_its_ground_and_inside_the_disk() {
+        use leviculum_map::blend::Blend;
+        let (w, h) = (1224u32, 2197u32);
+        let centre = project(LatLon::from_degrees(32.0, -6.0));
+        let zoom = floor_milli(w, h, 0);
+        let mut view = ExactView::new(centre, zoom, w, h);
+        // A globe the fingers turn is asked with no margins, as the
+        // phone asks it (map.rs, 1796).
+        let bare = |view: ExactView, moving: bool| Ask {
+            margin: (0, 0),
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        let mut frames = florence();
+        frames.frame(&bare(view, false));
+        let rest = frames.drawn_names();
+        assert!(rest.len() > 5, "{} names at rest", rest.len());
+        let rest_blend = Blend::new(view.centre, view.zoom(), w, h);
+        let grounds: HashMap<String, _> = rest
+            .iter()
+            .filter_map(|n| Some((n.text.clone(), rest_blend.to_world(n.at.0, n.at.1)?)))
+            .collect();
+        let mut judged = 0usize;
+        let mut gone_behind = 0usize;
+        for step in 0..24 {
+            drag(&mut view, 37, -23);
+            frames.frame(&bare(view, true));
+            let b = Blend::new(view.centre, view.zoom(), w, h);
+            let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+            let r = b.radius();
+            let shown = frames.drawn_names();
+            for (text, &ground) in &grounds {
+                let name = shown
+                    .iter()
+                    .find(|n| n.shown && n.alpha > 0 && &n.text == text);
+                if !b.facing(ground) {
+                    gone_behind += 1;
+                    assert!(
+                        name.is_none(),
+                        "step {step}: {text} shown with its ground behind the limb"
+                    );
+                    continue;
+                }
+                let Some(name) = name else {
+                    continue;
+                };
+                judged += 1;
+                let (x, y) = b.to_screen(ground);
+                let off = (name.at.0 - x).hypot(name.at.1 - y);
+                assert!(
+                    off <= 1.0,
+                    "step {step}: {text} is {off:.2} px off its ground"
+                );
+                for bx in &name.boxes {
+                    for px in [bx.x0, bx.x1] {
+                        for py in [bx.y0, bx.y1] {
+                            let out = (f64::from(px) - cx).hypot(f64::from(py) - cy);
+                            assert!(
+                                out <= r + 0.5,
+                                "step {step}: {text} has a corner {out:.1} px from \
+                                 the centre, the disk ends at {r:.1}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(judged > 60, "only {judged} names judged over the drag");
+        assert!(
+            gone_behind > 0,
+            "the drag never pushed a rest name's ground behind the limb"
+        );
     }
 
     /// The frames over the committed Florence region, which carries its
@@ -1698,6 +2216,40 @@ mod tests {
         assert!(frames.names().iter().any(|n| n == "14:01"));
     }
 
+    /// The time zone view on the globe (order 1809): it needs the whole
+    /// world at once, and the globe shows one hemisphere. Turned to
+    /// Europe at the globe's floor, the zones there carry their clocks
+    /// (Paris 14:00 and India 17:30 at noon UTC) and Hawaii's UTC-10
+    /// (02:00), behind the limb, carries none; turned to the Pacific,
+    /// Hawaii's clock is there and India's is gone. (14:00 is no witness
+    /// there: the ocean zones run from pole to pole, and UTC+2's polar
+    /// end faces the Pacific view.) Nothing turns the view by itself; a
+    /// drag shows the other side.
+    #[test]
+    fn the_time_zone_view_shows_the_hemisphere_the_globe_is_turned_to() {
+        let (w, h) = (1000u32, 700u32);
+        let zoom = floor_milli(w, h, 0);
+        // 2026-07-01T12:00:00Z.
+        let noon = 1_782_907_200;
+        let clocks_at = |lat: f64, lon: f64| {
+            let view = ExactView::new(project(LatLon::from_degrees(lat, lon)), zoom, w, h);
+            assert!(turns(&view).is_some(), "{lat},{lon}: the globe");
+            let mut frames = florence();
+            frames.frame(&Ask {
+                time_zones: Some(noon),
+                ..ask(view, false, 1.0, MapTheme::Light)
+            });
+            frames.names()
+        };
+        let europe = clocks_at(45.0, 10.0);
+        assert!(europe.iter().any(|n| n == "14:00"), "{europe:?}");
+        assert!(europe.iter().any(|n| n == "17:30"), "{europe:?}");
+        assert!(!europe.iter().any(|n| n == "02:00"), "{europe:?}");
+        let pacific = clocks_at(20.0, -160.0);
+        assert!(pacific.iter().any(|n| n == "02:00"), "{pacific:?}");
+        assert!(!pacific.iter().any(|n| n == "17:30"), "{pacific:?}");
+    }
+
     fn is_clock(name: &str) -> bool {
         let b = name.as_bytes();
         b.len() == 5
@@ -1718,10 +2270,9 @@ mod tests {
     fn the_fast_paths_give_the_frames_of_the_old_ones() {
         let centre = project(LatLon::from_degrees(43.7731, 11.2560));
         for (scale, theme) in [(1.0, MapTheme::Light), (2.75, MapTheme::Dark)] {
-            // Both on the same workers: a moving frame draws
-            // `MOVING_TILES_PER_WORKER` missing tiles a worker, so a side
-            // left on the host's count owes others where it has few cores
-            // (1167).
+            // Both on the same workers and the same machine's frame
+            // budget (`budget::Budgets::frame_tiles`): a side left on the
+            // host's count owes others where it has few cores (1167).
             let mut old = reference();
             old.set_workers(4);
             let mut new = florence();
@@ -2153,5 +2704,842 @@ mod tests {
         assert_ne!(minimal.rgba, rest.rgba, "smoothed edges");
         frames.hold_rung(None);
         assert_eq!(frames.frame(&at(None, true, moved)).layers, Layers::ALL);
+    }
+
+    /// Order 2048: the first frame at rest after a jump from the street to
+    /// z5 must draw the same names whatever the host measured its passes
+    /// at. It does not: that frame is a new view at rest, so `layers` asks
+    /// `Ladder::rest_plan`, which adds passes while their measured
+    /// wall-clock averages fit one budget. On a host where the ground and
+    /// the names together pass `BUDGET_US` the names wait a frame, and the
+    /// street's names ride along onto Europe (the walk's `label_overlap`
+    /// on `globe-jump-street-to-z5-*-f000`); on a quick host they are
+    /// placed anew and fade in from nothing, and the frame shows none. The
+    /// costs are set here, not measured, as in the 1422 test above; the
+    /// render walk measures them, so its f000 depends on the host's load.
+    #[test]
+    fn the_first_frame_after_a_jump_draws_the_same_names_on_any_host() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let street = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            16 * MILLI,
+            w,
+            h,
+        );
+        let europe = ExactView::new(project(LatLon::from_degrees(50.0, 10.0)), 5 * MILLI, w, h);
+        let at = |now: u64, view: ExactView| Ask {
+            now_ms: Some(now),
+            ..ask(view, false, 1.0, MapTheme::Light)
+        };
+        // The names the jump's first frame draws, after the street view
+        // came to rest and its names faded in, on a host whose ground and
+        // names each cost `us`.
+        let first_after_jump = |us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, street));
+                now += 1_000;
+            }
+            assert!(
+                frames.drawn_names().iter().any(|n| n.alpha > 0),
+                "the street view shows names before the jump"
+            );
+            for _ in 0..200 {
+                frames.ladder.observe(Pass::Ground, us);
+                frames.ladder.observe(Pass::Labels, us);
+            }
+            frames.frame(&at(now + 16, europe));
+            // Only what is drawn: the ladder may run other passes on
+            // another host (`ladder.rs`, rule 6), the picture may not
+            // differ.
+            let drawn: Vec<(String, u8)> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| (n.text, n.alpha))
+                .collect();
+            drawn
+        };
+        let quick = first_after_jump(0);
+        let slow = first_after_jump(BUDGET_US);
+        assert_eq!(
+            slow, quick,
+            "the jump's first frame draws other names on a slow host (left) than on a quick \
+             one (right)"
+        );
+    }
+
+    /// Order 2050, the control of the test above: a small pan at rest is
+    /// no jump. On a slow host the frame after it defers the names pass
+    /// too, and the names placed for the view a few pixels away keep being
+    /// drawn, whole, where the map moved them. Kept, not leaving (audit of
+    /// 2050): a name that starts to fade out is still drawn whole on its
+    /// first frame, so the test reads `DrawnName::shown` as well.
+    #[test]
+    fn a_small_pan_at_rest_keeps_its_names_while_the_names_pass_waits() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let street = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            16 * MILLI,
+            w,
+            h,
+        );
+        let at = |now: u64, view: ExactView| Ask {
+            now_ms: Some(now),
+            ..ask(view, false, 1.0, MapTheme::Light)
+        };
+        let mut frames = florence();
+        let mut now = 0u64;
+        for _ in 0..40 {
+            frames.frame(&at(now, street));
+            now += 1_000;
+        }
+        let whole = |frames: &Frames| -> Vec<String> {
+            frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha == 255 && n.shown)
+                .map(|n| n.text)
+                .collect()
+        };
+        let before = whole(&frames);
+        assert!(!before.is_empty(), "the street view shows names");
+        for _ in 0..200 {
+            frames.ladder.observe(Pass::Ground, BUDGET_US);
+            frames.ladder.observe(Pass::Labels, BUDGET_US);
+        }
+        let mut panned = street;
+        panned.pan(12, 0);
+        let shot = frames.frame(&at(now + 16, panned));
+        assert!(
+            !shot.layers.has(Pass::Labels),
+            "the control needs a frame whose names pass waits"
+        );
+        let leaving: Vec<String> = frames
+            .drawn_names()
+            .into_iter()
+            .filter(|n| n.alpha > 0 && !n.shown)
+            .map(|n| n.text)
+            .collect();
+        assert!(
+            leaving.is_empty(),
+            "a pan at rest sends no name away: {leaving:?}"
+        );
+        let after = whole(&frames);
+        assert!(
+            !after.is_empty() && after.iter().all(|t| before.contains(t)),
+            "the pan's frame draws the names it had, whole: before {before:?}, after {after:?}"
+        );
+    }
+
+    /// Audit of 2050, the second clause at rest: a pinch with a frontend
+    /// that scales the frame (`scaled_while_moving`) draws the step's frame
+    /// and places its names there (`place_zooming`), so they were drawn at
+    /// another zoom than the frame at rest draws, though placed for the
+    /// zoom the view comes to rest at. On a host whose ground and names
+    /// each cost `BUDGET_US` the first frame at rest defers the names pass,
+    /// the second runs it. Both frames must show what a quick host shows,
+    /// which places at once: the pinch's names, whole, on the first frame
+    /// at rest, and on the second the names placed at rest, those the pinch
+    /// had kept whole. No name blinks out at the end of a pinch.
+    #[test]
+    fn a_pinch_that_comes_to_rest_draws_the_same_names_on_any_host() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let at = |now: u64, view: ExactView, moving: bool| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        // Text, alpha and the size of each box: a name drawn at the
+        // step's scale on the frame at rest is the wrong size.
+        type Seen = (String, u8, Vec<(i32, i32)>);
+        let drawn = |frames: &Frames| -> Vec<Seen> {
+            let mut drawn: Vec<Seen> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| {
+                    let sizes = n.boxes.iter().map(|b| (b.x1 - b.x0, b.y1 - b.y0)).collect();
+                    (n.text, n.alpha, sizes)
+                })
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        // The two frames at rest after the pinch, on a host whose ground
+        // and names each cost `us`.
+        let at_rest = |us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, start, false));
+                now += 1_000;
+            }
+            // The rung the pinch's moving frames run at is held, the same
+            // for both hosts: left to the ladder it comes from the frame
+            // times this machine's clock measures (`motion_frame`), and a
+            // loaded run that drops one host's pinch to the lowest rung,
+            // which places no names, changed what that host drew on its
+            // first frame at rest (the audit of 2111).
+            frames.hold_rung(Some(0));
+            for z in [15_100, 15_200, 15_300, 15_400] {
+                frames.frame(&at(now, pinched(z), true));
+                now += 16;
+            }
+            // The pinch holds still until its names faded in.
+            for _ in 0..40 {
+                let shot = frames.frame(&at(now, pinched(15_400), true));
+                assert_eq!(shot.shows.zoom_milli(), 15_000, "the pinch draws the step");
+                now += 1_000;
+            }
+            frames.hold_rung(None);
+            let pinch = drawn(&frames);
+            assert!(!pinch.is_empty(), "the pinch draws names");
+            // The host's inputs are the pinch's rung, held above, and its
+            // costs, set here, every pass's, on a ladder that measured
+            // nothing: the passes between the ground and the
+            // names cost nothing here. Topping up only the ground and the
+            // names left the others at what this machine's clock had
+            // measured, and the ground's average settles up to 7 us under
+            // `BUDGET_US`: a pins pass measured at 8 us did not fit the
+            // first frame at rest and the second ran only the pins, not
+            // the names (red once in a loaded workspace run, 2026-11-26).
+            // The fresh ladder also forgets the gesture, so the first frame
+            // at rest ends none: what it plans reads no rung and no gesture
+            // (`rest_plan`), only these costs.
+            frames.ladder = Ladder::default();
+            for pass in Pass::ALL {
+                let cost = match pass {
+                    Pass::Ground | Pass::Labels => us,
+                    _ => 0,
+                };
+                frames.ladder.observe(pass, cost);
+            }
+            let first = frames.frame(&at(now + 16, pinched(15_400), false));
+            assert_eq!(first.shows.zoom_milli(), 15_400, "at rest, the exact zoom");
+            let first_names = drawn(&frames);
+            let second = frames.frame(&at(now + 32, pinched(15_400), false));
+            assert!(second.layers.has(Pass::Labels), "the second frame places");
+            (
+                pinch,
+                first.layers.has(Pass::Labels),
+                first_names,
+                drawn(&frames),
+            )
+        };
+        let (pinch, placed, quick_first, quick_second) = at_rest(0);
+        assert!(placed, "a quick host places on the first frame at rest");
+        let (_, waited, slow_first, slow_second) = at_rest(BUDGET_US);
+        assert!(
+            !waited,
+            "a slow host's first frame at rest defers its names"
+        );
+        let texts = |names: &[Seen]| -> Vec<(String, u8)> {
+            names.iter().map(|(t, a, _)| (t.clone(), *a)).collect()
+        };
+        let pinch_texts = texts(&pinch);
+        assert!(
+            texts(&quick_first).iter().all(|n| pinch_texts.contains(n)),
+            "the quick host's first frame at rest: the pinch's names, whole: \
+             {quick_first:?} of {pinch:?}"
+        );
+        assert_eq!(
+            slow_first, quick_first,
+            "first frame at rest: slow (left), quick (right)"
+        );
+        assert_eq!(
+            slow_second, quick_second,
+            "second frame at rest: slow (left), quick (right)"
+        );
+    }
+
+    /// Audit of 2050: a jump between two flat views, the street at z16 to
+    /// the town at z12, draws the same names on its first frame on any
+    /// host, as the jump onto the curved z5 does above. It pins behaviour
+    /// that is right since order 2050, so it is green without order 2052's
+    /// change. It comes from the audit test
+    /// `audit_2050_a_flat_jump_draws_the_same_names_on_any_host`.
+    #[test]
+    fn a_flat_jump_draws_the_same_names_on_any_host() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let centre = project(LatLon::from_degrees(43.7731, 11.2560));
+        let street = ExactView::new(centre, 16 * MILLI, w, h);
+        let town = ExactView::new(centre, 12 * MILLI, w, h);
+        let at = |now: u64, view: ExactView| Ask {
+            now_ms: Some(now),
+            ..ask(view, false, 1.0, MapTheme::Light)
+        };
+        let first_after_jump = |us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, street));
+                now += 1_000;
+            }
+            assert!(
+                frames.drawn_names().iter().any(|n| n.alpha > 0),
+                "the street view shows names before the jump"
+            );
+            assert!(
+                frames.tiles.world_blend(&town).is_none(),
+                "the jump's target is flat"
+            );
+            for _ in 0..200 {
+                frames.ladder.observe(Pass::Ground, us);
+                frames.ladder.observe(Pass::Labels, us);
+            }
+            frames.frame(&at(now + 16, town));
+            let mut drawn: Vec<(String, u8)> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| (n.text, n.alpha))
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        let quick = first_after_jump(0);
+        let slow = first_after_jump(BUDGET_US);
+        assert_eq!(
+            slow, quick,
+            "a flat jump's first frame: slow (left), quick (right)"
+        );
+    }
+
+    /// A drag in a blended view keeps the DRAWN ground under the finger
+    /// (audit of 1818, condition 2): the finger-less `drag` panned a
+    /// blend in Mercator pixels, which the blend bends, so the ground slid
+    /// against the finger (9.7 px at 32 N 6 W z3.5, measured on Equal
+    /// Earth before 1809 dropped it). The auditors' test, with one change:
+    /// it drives `drag_about`, the entry that knows the finger, where the
+    /// auditors' text drove the finger-less `drag`. As written it cannot pass: a blended picture moves
+    /// rigidly under NO recentring — the centre that holds the middle's
+    /// ground and the centre that holds this test's finger exactly lie
+    /// 13.5 px apart at 32 N z3.5 `t = 0.1` (measured 2026-11-14;
+    /// Mercator pan 8.8/9.7 px off at the finger, middle-held recentring
+    /// 9.0, `turned` 9.5) — so only the entry the real drags call, the
+    /// one with the pointer, can keep this bound.
+    #[test]
+    fn a_drag_in_the_blend_keeps_the_place_under_the_finger() {
+        use leviculum_map::blend::Blend;
+        let (w, h) = (1224u32, 2197u32);
+        let mut judged = 0usize;
+        for (lat, lon) in [(32.0, -6.0), (51.0, 10.0), (-60.0, 0.0)] {
+            let at = project(LatLon::from_degrees(lat, lon));
+            for zm in (2_000u32..=12_000).step_by(250) {
+                let mut view = ExactView::new(at, zm, w, h);
+                let b0 = Blend::new(view.centre, view.zoom(), w, h);
+                if !(b0.t() > 0.0 && b0.t() < 1.0) {
+                    continue;
+                }
+                // A finger off the centre moves (+20, +12); the content
+                // follows it, which is a pan of (-20, -12) in pan's sense.
+                let (fx, fy) = (400.0f64, 700.0f64);
+                let (mx, my) = (20i32, 12i32);
+                let Some(ground) = b0.to_world(fx, fy) else {
+                    continue;
+                };
+                drag_about(
+                    &mut view,
+                    f64::from(-mx),
+                    f64::from(-my),
+                    fx + f64::from(mx),
+                    fy + f64::from(my),
+                );
+                let b1 = Blend::new(view.centre, view.zoom(), w, h);
+                let (px, py) = b1.to_screen(ground);
+                let off = (px - (fx + f64::from(mx))).hypot(py - (fy + f64::from(my)));
+                assert!(
+                    off <= 2.0,
+                    "{lat},{lon} z{zm} t={:.2}: the ground under the finger is {off:.1} px from it",
+                    b0.t()
+                );
+                judged += 1;
+            }
+        }
+        assert!(judged > 10, "only {judged} blended views judged");
+    }
+
+    /// The pane inside the frame's margins, in frame pixels, for an
+    /// [`ask`] of `view`.
+    fn pane_of(view: &ExactView) -> Rect {
+        pane_in(
+            frame_size(&ask(*view, false, 1.0, MapTheme::Light)),
+            view.size(),
+        )
+    }
+
+    /// Order 2064: a frame at rest places a name wholly inside the pane
+    /// or wholly in the margins around it, never across the pane's edge.
+    /// The placer held a name only inside the frame with its margins, so
+    /// a name whose spot lay on the edge was cut by it on the screen —
+    /// "Antiatlas" at bani z10 on both phone sizes once the names
+    /// anchored on their flat picture (451100636), Berlin's quarters and
+    /// Florence's streets at z14 to z19 on every size (the walk's
+    /// `label_inside_view`). The control: names do lie inside the pane.
+    #[test]
+    fn a_name_at_rest_never_crosses_the_panes_edge() {
+        let mut inside = 0usize;
+        let mut crossing: Vec<String> = Vec::new();
+        for (w, h) in [(1000u32, 700u32), (612, 1098)] {
+            for (lat, lon) in [(43.7700, 11.2550), (43.7790, 11.2410), (43.7650, 11.2700)] {
+                let at = project(LatLon::from_degrees(lat, lon));
+                for zm in (12_000u32..=17_000).step_by(1_000) {
+                    let view = ExactView::new(at, zm, w, h);
+                    let pane = pane_of(&view);
+                    let mut frames = florence();
+                    frames.frame(&ask(view, false, 1.0, MapTheme::Light));
+                    for name in frames.drawn_names() {
+                        if !name.shown || name.alpha == 0 {
+                            continue;
+                        }
+                        let meets = name.boxes.iter().any(|b| {
+                            b.x0 < pane.x1 && b.x1 > pane.x0 && b.y0 < pane.y1 && b.y1 > pane.y0
+                        });
+                        let within = name.boxes.iter().all(|b| {
+                            b.x0 >= pane.x0 && b.y0 >= pane.y0 && b.x1 <= pane.x1 && b.y1 <= pane.y1
+                        });
+                        match (meets, within) {
+                            (true, true) => inside += 1,
+                            (true, false) => {
+                                crossing.push(format!("{w}x{h} {lat},{lon} z{zm}: {}", name.text))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(inside > 50, "only {inside} names inside the pane");
+        assert!(
+            crossing.is_empty(),
+            "{} names cross the pane's edge:\n{}",
+            crossing.len(),
+            crossing.join("\n")
+        );
+    }
+
+    /// Order 2064 step 4, the audit of 1982: a frame at rest anchors its
+    /// names with the `t` its picture is drawn with, the screen's
+    /// (`blend_of`), not the frame-with-margins' own. At z10 on the
+    /// phone's 1224 x 2197 the screen's `t` is one, so the picture is
+    /// flat, while the frame's own `t` (1836 x 3295) is about 0.92: names
+    /// anchored with the frame's `t` stand beside their flat ground, and
+    /// stepped sideways when the mouse let go (`mapframe.rs`, the rest
+    /// placement's `labels_blended`). Every point name whose two anchors
+    /// lie apart sits on its flat one, the picture's.
+    #[test]
+    fn a_rest_frame_anchors_its_names_with_its_pictures_t() {
+        use leviculum_map::blend::Blend;
+        let (w, h) = (1224u32, 2197u32);
+        let (fw, fh) = (w + 2 * (w / 4), h + 2 * (h / 4));
+        let mut judged = 0usize;
+        for (lat, lon) in [
+            (43.77, 11.255),
+            (52.52, 13.40),
+            (29.7643, -6.7676),
+            (48.0, 2.0),
+        ] {
+            let at = project(LatLon::from_degrees(lat, lon));
+            let view = ExactView::new(at, 10_000, w, h);
+            assert!(
+                Blend::new(view.centre, view.zoom(), w, h).t() >= 1.0,
+                "the screen's t is flat"
+            );
+            assert!(
+                Blend::new(view.centre, view.zoom(), fw, fh).t() < 0.95,
+                "the frame's own t is curved"
+            );
+            let mut frames = florence();
+            frames.frame(&ask(view, false, 1.0, MapTheme::Light));
+            let mut drawn = view.on_whole_pixel();
+            drawn.resize(fw, fh);
+            let rest_zoom = view.tile_zoom();
+            let base = drawn.at_zoom(rest_zoom);
+            let (bw, bh) = base.size();
+            let s = drawn.scale_at(rest_zoom);
+            let sub = SUBPIXEL as f64;
+            let px = |v: (i64, i64)| {
+                (
+                    (v.0 as f64 / sub - f64::from(bw) / 2.0) * s + f64::from(fw) / 2.0,
+                    (v.1 as f64 / sub - f64::from(bh) / 2.0) * s + f64::from(fh) / 2.0,
+                )
+            };
+            let flat = frames.painter.labels_blended(&base, Some(1.0), true);
+            let own = frames.painter.labels(&base, true);
+            let one = |ls: &[ViewLabel], name: &DrawnName| {
+                let mut same = ls
+                    .iter()
+                    .filter(|l| l.text == name.text && l.kind == name.kind);
+                match (same.next(), same.next()) {
+                    (Some(l), None) => Some(px(l.anchor)),
+                    _ => None,
+                }
+            };
+            for name in frames.drawn_names() {
+                if name.kind.is_line() || !name.shown {
+                    continue;
+                }
+                let (Some(f), Some(o)) = (one(&flat, &name), one(&own, &name)) else {
+                    continue;
+                };
+                if (f.0 - o.0).hypot(f.1 - o.1) <= 8.0 {
+                    continue;
+                }
+                let off = (name.at.0 - f.0).hypot(name.at.1 - f.1);
+                assert!(
+                    off <= 4.0,
+                    "{lat},{lon}: {} sits {off:.2} px off its flat anchor, the picture's \
+                     (the frame's own t puts it at ({:.1}, {:.1}))",
+                    name.text,
+                    o.0,
+                    o.1
+                );
+                judged += 1;
+            }
+        }
+        assert!(
+            judged >= 3,
+            "only {judged} names whose anchors lie apart judged"
+        );
+    }
+
+    /// Audit of 2064: a moving frame that places its names anew
+    /// (`place_zooming`) holds them wholly inside the pane or wholly in
+    /// the margins, as a frame at rest does.
+    #[test]
+    fn zooming_placement_never_crosses_the_panes_edge() {
+        let mut inside = 0usize;
+        let mut crossing: Vec<String> = Vec::new();
+        for (w, h) in [(1000u32, 700u32), (612, 1098)] {
+            for (lat, lon) in [(43.7700, 11.2550), (43.7790, 11.2410), (43.7650, 11.2700)] {
+                let at = project(LatLon::from_degrees(lat, lon));
+                for zm in (12_500u32..=17_500).step_by(1_000) {
+                    let view = ExactView::new(at, zm, w, h);
+                    let (vw, vh) = view.size();
+                    let (mx, my) = (vw / 4, vh / 4);
+                    let pane = Rect {
+                        x0: mx as i32,
+                        y0: my as i32,
+                        x1: (mx + vw) as i32,
+                        y1: (my + vh) as i32,
+                    };
+                    let mut frames = florence();
+                    frames.frame(&ask(view, true, 1.0, MapTheme::Light));
+                    for name in frames.drawn_names() {
+                        if !name.shown || name.alpha == 0 {
+                            continue;
+                        }
+                        let meets = name.boxes.iter().any(|b| {
+                            b.x0 < pane.x1 && b.x1 > pane.x0 && b.y0 < pane.y1 && b.y1 > pane.y0
+                        });
+                        let within = name.boxes.iter().all(|b| {
+                            b.x0 >= pane.x0 && b.y0 >= pane.y0 && b.x1 <= pane.x1 && b.y1 <= pane.y1
+                        });
+                        match (meets, within) {
+                            (true, true) => inside += 1,
+                            (true, false) => {
+                                crossing.push(format!("{w}x{h} {lat},{lon} z{zm}: {}", name.text))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            inside > 10,
+            "only {inside} names inside the pane while zooming"
+        );
+        assert!(
+            crossing.is_empty(),
+            "{} names cross the pane's edge while zooming:\n{}",
+            crossing.len(),
+            crossing.join("\n")
+        );
+    }
+
+    /// Audit of 2111: the rung that the pinch's moving frames run at
+    /// comes from the real clock (`motion_frame` in
+    /// `loquax/src/mapframe.rs#Frames::draw`). On a
+    /// slow host it may be the lowest rung, on a quick host the full one.
+    /// The two frames at rest after the pinch must draw the same names
+    /// whatever rung the pinch ran at. The pinch holds its last view
+    /// before it ends, as the pinch test above does; a gesture that holds
+    /// its view places its names at any rung. Red before that rule: at
+    /// rung 2 the first frame at rest drew 8 of the old zoom's names at
+    /// 16x16 boxes against the quick host's 15 at 15x15.
+    #[test]
+    fn audit_2111_the_pinch_rung_decides_nothing_at_rest() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let at = |now: u64, view: ExactView, moving: bool| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        type Seen = (String, u8, Vec<(i32, i32)>);
+        let drawn = |frames: &Frames| -> Vec<Seen> {
+            let mut drawn: Vec<Seen> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| {
+                    let sizes = n.boxes.iter().map(|b| (b.x1 - b.x0, b.y1 - b.y0)).collect();
+                    (n.text, n.alpha, sizes)
+                })
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        let at_rest = |rung: u8, us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, start, false));
+                now += 1_000;
+            }
+            frames.hold_rung(Some(rung));
+            for z in [15_100, 15_200, 15_300, 15_400] {
+                frames.frame(&at(now, pinched(z), true));
+                now += 16;
+            }
+            for _ in 0..40 {
+                frames.frame(&at(now, pinched(15_400), true));
+                now += 1_000;
+            }
+            frames.ladder = Ladder::default();
+            for pass in Pass::ALL {
+                let cost = match pass {
+                    Pass::Ground | Pass::Labels => us,
+                    _ => 0,
+                };
+                frames.ladder.observe(pass, cost);
+            }
+            frames.frame(&at(now + 16, pinched(15_400), false));
+            let first = drawn(&frames);
+            frames.frame(&at(now + 32, pinched(15_400), false));
+            let second = drawn(&frames);
+            (first, second)
+        };
+        let (quick_first, quick_second) = at_rest(0, 0);
+        assert!(!quick_second.is_empty(), "the view at rest shows names");
+        for rung in [0u8, 1, 2] {
+            let (slow_first, slow_second) = at_rest(rung, BUDGET_US);
+            assert_eq!(
+                slow_first, quick_first,
+                "first frame at rest after a pinch at rung {rung}: slow (left), quick (right)"
+            );
+            assert_eq!(
+                slow_second, quick_second,
+                "second frame at rest after a pinch at rung {rung}: slow (left), quick (right)"
+            );
+        }
+    }
+
+    /// Audit of 2113: 45c684818 places names at any rung only when a
+    /// moving frame repeats the last view. A pinch released straight
+    /// from motion has no such frame. Its first two frames at rest must
+    /// still draw the same names at the same box sizes whatever rung the
+    /// pinch ran at (LV-1011): names on screen placed at another zoom
+    /// than the frame's make the rest plan run the names pass.
+    ///
+    /// The fade alpha is not compared, not even whether it is above 0:
+    /// it is exempt from "the rung decides nothing at rest". A name a
+    /// fast host placed during the motion is further into its fade than
+    /// the same name a slow host placed only at rest; which names are
+    /// drawn, and at what size, must match on every host, how far each
+    /// has faded in need not.
+    #[test]
+    fn audit_2113_a_pinch_released_from_motion_rests_alike_at_any_rung() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let at = |now: u64, view: ExactView, moving: bool| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        type Seen = (String, Vec<(i32, i32)>);
+        // The names the frame holds, placed and leaving, at any alpha:
+        // the frame skips a name at 0, and one a slow host places at
+        // rest starts its fade there where a quick host's is part way in.
+        let drawn = |frames: &Frames| -> Vec<Seen> {
+            let sizes = |s: &mapnames::Sprite| -> Seen {
+                let sizes = s.boxes.iter().map(|b| (b.x1 - b.x0, b.y1 - b.y0)).collect();
+                (s.text.clone(), sizes)
+            };
+            let mut drawn: Vec<Seen> = frames
+                .names
+                .iter()
+                .chain(frames.leaving.iter().map(|l| &l.sprite))
+                .map(sizes)
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        let at_rest = |rung: u8| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, start, false));
+                now += 1_000;
+            }
+            frames.hold_rung(Some(rung));
+            // Every moving frame a new zoom: no frame repeats the last view.
+            for z in [15_100, 15_200, 15_300, 15_400] {
+                frames.frame(&at(now, pinched(z), true));
+                now += 16;
+            }
+            frames.ladder = Ladder::default();
+            for pass in Pass::ALL {
+                let cost = match pass {
+                    Pass::Ground | Pass::Labels => BUDGET_US,
+                    _ => 0,
+                };
+                frames.ladder.observe(pass, cost);
+            }
+            frames.frame(&at(now + 16, pinched(15_400), false));
+            let first = drawn(&frames);
+            // What the first frame at rest placed: the zoom it placed at
+            // and the names, for the positive control below.
+            let set_at = frames.set_view.map(|v| v.zoom_milli());
+            let placed: Vec<String> = frames.names.iter().map(|s| s.text.clone()).collect();
+            frames.frame(&at(now + 32, pinched(15_400), false));
+            let second = drawn(&frames);
+            (first, second, set_at, placed)
+        };
+        let (full_first, full_second, _, _) = at_rest(0);
+        let (low_first, low_second, low_set_at, low_placed) = at_rest(2);
+        // Positive control (audit of 2117): equal lists prove nothing if
+        // both are empty or both the old zoom's. The first frame at rest
+        // at rung 2 holds names, placed at the frame's zoom, among them
+        // one only the new zoom shows.
+        assert!(
+            !low_placed.is_empty(),
+            "the first frame at rest at rung 2 holds no name"
+        );
+        assert_eq!(
+            low_set_at,
+            Some(15_400),
+            "the first frame at rest at rung 2 holds names placed at another zoom"
+        );
+        assert!(
+            low_placed.iter().any(|t| t == "Via Fiesolana"),
+            "the first frame at rest at rung 2 lacks the new zoom's \"Via Fiesolana\": {low_placed:?}"
+        );
+        assert_eq!(
+            low_first, full_first,
+            "first frame at rest after a pinch released from motion: rung 2 (left), rung 0 (right)"
+        );
+        assert_eq!(
+            low_second, full_second,
+            "second frame at rest after a pinch released from motion: rung 2 (left), rung 0 (right)"
+        );
+    }
+
+    /// Audit of 2117: with the radar shown no name is placed nor drawn,
+    /// so names set at another zoom before the radar came up are no
+    /// reason to run the rest plan through the names pass. The first
+    /// frame at rest after a pinch under the radar keeps to the budget:
+    /// with the ground, the buildings and the names a full budget each,
+    /// it runs the ground and not the buildings or the names.
+    #[test]
+    fn audit_2117_the_radar_owes_no_names_at_rest() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let radar = crate::ui::radar::Radar {
+            centre: project(LatLon::from_degrees(43.7731, 11.2560)),
+            on: None,
+            step_m: 100,
+            rings: vec![100, 200, 300],
+            lang: crate::ui::strings::Lang::En,
+        };
+        let at = |now: u64, view: ExactView, moving: bool, radar| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            radar,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        let mut frames = florence();
+        let mut now = 0u64;
+        // Names set at zoom 15 while no radar shows.
+        for _ in 0..40 {
+            frames.frame(&at(now, start, false, None));
+            now += 1_000;
+        }
+        assert_eq!(
+            frames.set_view.map(|v| v.zoom_milli()),
+            Some(15 * MILLI),
+            "the names were set at the start's zoom"
+        );
+        // The radar comes up and the view is pinched to another zoom.
+        for z in [15_100, 15_200, 15_300, 15_400] {
+            frames.frame(&at(now, pinched(z), true, Some(&radar)));
+            now += 16;
+        }
+        frames.ladder = Ladder::default();
+        for pass in Pass::ALL {
+            let cost = match pass {
+                Pass::Ground | Pass::Buildings | Pass::Labels => BUDGET_US,
+                _ => 0,
+            };
+            frames.ladder.observe(pass, cost);
+        }
+        let first = frames.frame(&at(now + 16, pinched(15_400), false, Some(&radar)));
+        assert!(first.layers.has(Pass::Ground), "the ground runs");
+        assert!(
+            !first.layers.has(Pass::Buildings) && !first.layers.has(Pass::Labels),
+            "the first frame at rest under the radar ran over the budget: {:?}",
+            first.layers
+        );
     }
 }

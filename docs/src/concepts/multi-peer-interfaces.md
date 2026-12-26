@@ -31,7 +31,7 @@ child is built from the already-connected stream
 `leviculum-std/src/interfaces/tcp.rs:787`), inherits IFAC, mode and
 ingress control from the listener, and is handed to the event loop,
 which registers it in the routing map like any other interface
-(`registry`, `leviculum-std/src/driver/mod.rs:6763`).
+(`registry`, `leviculum-std/src/driver/mod.rs:5601`).
 
 The listener itself is deliberately **not** in that map. It carries no
 packets, so it would be a send target that cannot send; it is recorded
@@ -44,10 +44,10 @@ routing map and the reporting inventory is the point of that module
 
 Teardown runs through the ordinary disconnect path: the event loop
 notices the channel closed, calls `handle_interface_down`
-(`leviculum-std/src/driver/mod.rs:6216-6217`) to cull the routing entries,
+(`leviculum-std/src/driver/mod.rs:5189-5190`) to cull the routing entries,
 and the child's byte counters are folded into its parent's departed
 totals so the listener's reported traffic does not shrink when a client
-leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5228`).
+leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:4634`).
 
 ### AutoInterface, I2P, shared instance: the same shape
 
@@ -60,7 +60,7 @@ leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5228`).
 - Every accepted I2P stream becomes a handle
   (`new_interface_tx`, `leviculum-std/src/interfaces/i2p/mod.rs:603`).
 - Every accepted shared-instance IPC client becomes a handle
-  (`add_spawned`, `leviculum-std/src/interfaces/local.rs:222`).
+  (`add_spawned`, `leviculum-std/src/interfaces/local.rs:250`).
 
 Four multi-peer carriers, one model: a child interface per peer.
 
@@ -82,7 +82,7 @@ what a broadcast domain owes its peers.
 Since Codeberg #422 there is a third statement, and it is the one that
 makes a board a relay between two of its own links: a broadcast the
 core is re-sending carries the peer it ARRIVED from
-(`exclude_peer`, `leviculum-core/src/transport.rs:640`), and the
+(`exclude_peer`, `leviculum-core/src/transport.rs:688`), and the
 interface serves every link but that one
 (`try_send_excluding_peer`, `leviculum-core/src/traits.rs:443`). The
 default implementation sends nothing, which is exactly what excluding
@@ -90,7 +90,7 @@ the whole interface did, so every single-link carrier is unchanged and
 so is lnsd's BLE interface, whose peripheral role notifies its
 subscribed centrals as one group and cannot address a subset of them.
 The firmware implements it (`try_send_excluding_peer`,
-`leviculum-nrf/firmware/src/ble_link.rs:692`), where the decision is a pure
+`leviculum-nrf/ble-link/src/link.rs:739`), where the decision is a pure
 function of the registry (`TxAim`,
 `leviculum-nrf/ble-tx/src/registry.rs:919`). Without it a path request
 from the phone died at the board: one `InterfaceId` covered both links,
@@ -101,7 +101,7 @@ Since leviculum#854 the same exclusion carries a split horizon. An
 announce that the board sends for a destination (a path response or a
 transit rebroadcast) skips the link of the peer its own route to that
 destination runs through (`split_horizon`,
-`leviculum-core/src/transport.rs:5030`). That neighbour could only learn a
+`leviculum-core/src/transport.rs:5042`). That neighbour could only learn a
 route through itself from it, and after a phone left, one did, and two
 boards handed the phone's packets to each other (#848). The driver
 states which interfaces can serve all of their links but one
@@ -111,8 +111,9 @@ so both still send the announce to the whole interface.
 
 The firmware runs the same shape with fixed ids: serial 0, LoRa 1, BLE
 2, set once at startup (`set_interface_name`,
-`leviculum-nrf/src/node_loop.rs:438`) and hardcoded in the interface
-itself (`BleInterface`, `leviculum-nrf/firmware/src/ble_link.rs:611`), with the
+`leviculum-nrf/src/node_loop.rs:438`) and handed to the interface at
+construction (`BleInterface::new`, `leviculum-nrf/ble-link/src/link.rs:664`,
+called with `InterfaceId(2)` at `leviculum-nrf/src/node_loop.rs:701`), with the
 announce gate naming the same constant (`BLE_IFACE`,
 `leviculum-nrf/src/announce.rs:89`). The fan-out is a task that maps
 the hint onto a per-link queue (`tx_fanout_task`,
@@ -123,12 +124,12 @@ the hint onto a per-link queue (`tx_fanout_task`,
 reports which peer a packet came from and when a peer appears or
 disappears (`handle_packet_from_peer`,
 `leviculum-nrf/src/node_loop.rs:1373`;
-`handle_interface_peer_lost`, `leviculum-nrf/src/node_loop.rs:1414`;
+`handle_interface_peer_lost`, `leviculum-nrf/src/node_loop.rs:1418`;
 `handle_interface_peer_up`, `leviculum-nrf/src/node_loop.rs:1429`; the
 T114 and the RAK4631 run that loop), the core stamps the peer onto
 the path entry it installs, and a peer loss culls exactly the paths
 through it (`drop_paths_via_peer`,
-`leviculum-core/src/transport.rs:6392`). So the identity-shaped
+`leviculum-core/src/transport.rs:6444`). So the identity-shaped
 addressing already exists end to end; the only open question is whether
 the *send* side spends an interface object on it.
 
@@ -145,12 +146,12 @@ restarts the strict scan phase on that event (`CentralGone`,
 `leviculum-std/src/interfaces/ble/mod.rs:1271`, into `note_reset`,
 `leviculum-std/src/interfaces/ble/links.rs:1826`). The firmware restarts
 its strict phase only when a new neighbour links or the strict rule finds
-a target (`note_phase_event`, `leviculum-nrf/src/ble/columba.rs:1902`,
+a target (`note_phase_event`, `leviculum-nrf/ble-link/src/session.rs:512`,
 under the reset rule `PhaseEvent::resets_strict` in
 `leviculum-nrf/ble-tx/src/admission.rs`, narrowed by #504 so a known
 peer's reconnect and a teardown no longer reset it); a dial that timed
 out records at most a dead end and leaves the clock running
-(`note_dead_end`, `leviculum-nrf/src/ble/columba.rs:2010`).
+(`note_dead_end`, `leviculum-nrf/ble-link/src/session.rs:629`).
 
 Same protocol, same shared constant, different behaviour after a failed
 dial: lnsd owes another full 30 s strict bound, the board does not.
@@ -227,9 +228,9 @@ address one peripheral-role link. lnsd, on BlueZ, cannot.
 
 `NodeCore` holds no interface-keyed collection of its own; every
 per-interface field lives in `Transport`, and there are 24 of them
-(`interface_announce_caps`, `leviculum-core/src/transport.rs:3349`
+(`interface_announce_caps`, `leviculum-core/src/transport.rs:3359`
 through `own_tunnel_ids`,
-`leviculum-core/src/transport.rs:3718` — the `IfaceMap` and `IfaceSet`
+`leviculum-core/src/transport.rs:3732` — the `IfaceMap` and `IfaceSet`
 fields in that block). They were `BTreeMap<usize, _>` and
 `BTreeSet<usize>` when the table below was measured; order 1634 made
 them sorted vectors (`leviculum-core/src/iface_map.rs`) to take their
@@ -242,7 +243,7 @@ value types would be the wrong number by a wide margin in both
 directions: a `BTreeMap` allocates in nodes of up to 11 entries, so the
 first interface pays for a whole node in every map and the next ten pay
 nothing, and several of the values are themselves growable
-(`interface_held_announces`, `leviculum-core/src/transport.rs:3602`, is
+(`interface_held_announces`, `leviculum-core/src/transport.rs:3617`, is
 a map of maps). What the 96 KiB firmware pool actually sees is
 allocator traffic, so that is what was measured: a counting
 `GlobalAlloc` around `System` — the harness already in the tree as
@@ -323,7 +324,7 @@ either way.
 Stack is likewise not per-interface: the send loop iterates, it does not
 recurse. What does scale with the interface count is the broadcast
 fan-out — an announce emits one action per entry in the routing map
-(`interface_names`, `leviculum-core/src/transport.rs:14217`), each
+(`interface_names`, `leviculum-core/src/transport.rs#Transport::interface_names`), each
 carrying a cloned packet. With three BLE children an announce would
 allocate three ~500 B action buffers where today it allocates one that
 `tx_fanout_task` clones per link (`leviculum-nrf/src/ble/mod.rs:302`).
@@ -338,9 +339,9 @@ parent to lean on. Measured against the tree, not assumed:
 |---|---|---|
 | Airtime credit bucket (`AirtimeCredit`, `leviculum-std/src/interfaces/airtime.rs:23`) | **medium** — one radio, one duty cycle | parent |
 | Pre-TX jitter / CSMA deference (`compute_jitter_max_ms`, `leviculum-std/src/interfaces/rnode.rs:369`) | **medium** — contention is on the air | parent |
-| Announce cap and egress slot (`interface_announce_caps`, `leviculum-core/src/transport.rs:3349`; `interface_next_slot_ms`, `leviculum-core/src/transport.rs:3639`) | **medium** — it rations a shared resource | parent (splitting it per link multiplies the budget by the link count) |
-| Max-airtime backchannel (`interface_max_airtime_ms`, `leviculum-core/src/transport.rs:3665`) | **medium** | parent |
-| Advertising and scanning (`reconcile_advertising`, `leviculum-std/src/interfaces/ble/mod.rs:1551`; `ScanScheduler`, `leviculum-std/src/interfaces/ble/links.rs:1758`) | **medium** — one adapter | parent |
+| Announce cap and egress slot (`interface_announce_caps`, `leviculum-core/src/transport.rs#Transport::interface_announce_caps`; `interface_next_slot_ms`, `leviculum-core/src/transport.rs:3655`) | **medium** — it rations a shared resource | parent (splitting it per link multiplies the budget by the link count) |
+| Max-airtime backchannel (`interface_max_airtime_ms`, `leviculum-core/src/transport.rs:3681`) | **medium** | parent |
+| Advertising and scanning (`reconcile_advertising`, `leviculum-std/src/interfaces/ble/mod.rs:1547`; `ScanScheduler`, `leviculum-std/src/interfaces/ble/links.rs:1758`) | **medium** — one adapter | parent |
 | IFAC | **medium** — it is a property of the configured section | parent |
 | BLE inter-packet gap (`LinkPacer`, `leviculum-std/src/interfaces/ble/links.rs:1981`) | **link**, except on the shared notify pipe where one pacer serves every subscriber (`leviculum-std/src/interfaces/ble/mod.rs:558`) | child, mostly |
 | Negotiated MTU and fragmentation state | **link** | child |

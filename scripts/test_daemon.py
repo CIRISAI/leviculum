@@ -2217,10 +2217,106 @@ class TestDaemon:
             # RUST side and this daemon is a genuine Python client.
             if self.lxmf_router is None:
                 return {"error": "lxmf not initialized"}
+            self._install_response_recorder()
+            # A clean_links hold set by lxmf_close_propagation_link stays in
+            # place after this call: the caller still reads the transfer
+            # state and the link status, and only
+            # lxmf_release_propagation_link_hold lets the router clean up.
             self.lxmf_router.request_messages_from_propagation_node(
                 self.lxmf_identity
             )
+            if getattr(self, "clean_links_after_next_request", False):
+                # Test-only instrument set by lxmf_close_propagation_link:
+                # the jobs thread's clean_links (every 4 s, LXMRouter.py:31,
+                # :873, :889-890) at the earliest moment it can meet the request,
+                # right as the call returns, so the test never depends on
+                # where in its 4 s period that job happens to fall.
+                self.clean_links_after_next_request = False
+                self.lxmf_router.clean_links()
             return {"result": "ok"}
+
+        elif method == "lxmf_propagation_link_status":
+            # The Link.status (PENDING 0x00 .. CLOSED 0x04, RNS/Link.py:110-114)
+            # of the client's outbound propagation link, None without one.
+            if self.lxmf_router is None:
+                return {"error": "lxmf not initialized"}
+            link = self.lxmf_router.outbound_propagation_link
+            return {"result": None if link is None else link.status}
+
+        elif method == "lxmf_close_propagation_link":
+            # Test-only: tear the client's propagation link down and keep the
+            # router from cleaning it up (LXMRouter.clean_links drops a CLOSED
+            # outbound link, :990-1001) until lxmf_release_propagation_link_hold.
+            # The next lxmf_request_from_propagation_node then meets a link
+            # that exists but is not ACTIVE, the one path on which
+            # request_messages_from_propagation_node only logs and leaves the
+            # transfer state as it was (LXMRouter.py:541-542), and the caller
+            # reads that state and the CLOSED link before anything cleans up.
+            if self.lxmf_router is None:
+                return {"error": "lxmf not initialized"}
+            link = self.lxmf_router.outbound_propagation_link
+            if link is None:
+                return {"error": "no propagation link to close"}
+            self._install_link_clean_hold()
+            self.propagation_link_clean_held = True
+            self.clean_links_after_next_request = True
+            link.teardown()
+            return {"result": link.status}
+
+        elif method == "lxmf_release_propagation_link_hold":
+            # Ends the hold lxmf_close_propagation_link set; the router's next
+            # clean_links drops the closed link again. Returns whether a hold
+            # was in place.
+            held = bool(getattr(self, "propagation_link_clean_held", False))
+            self.propagation_link_clean_held = False
+            return {"result": held}
+
+        elif method == "lxmf_propagation_stranded":
+            # Request ids the client's propagation link holds as SENT although
+            # a response for them was already handled. The reference sends a
+            # request before it registers the receipt (RNS/Link.py:498 sends,
+            # :1389 appends to link.pending_requests), handles a response on a
+            # thread of its own (:1053-1054) and drops one that matches no
+            # pending receipt (:906-925). A packet request's timeout then does
+            # nothing, since request_timed_out acts only on DELIVERED (:1426),
+            # and LXMRouter stays at PR_REQUEST_SENT with no failure
+            # (LXMRouter.py:514-520, 1651-1654). Nothing in the reference
+            # signals the loss; this is the client's own state that shows it.
+            if self.lxmf_router is None:
+                return {"error": "lxmf not initialized"}
+            link = self.lxmf_router.outbound_propagation_link
+            if link is None:
+                return {"result": []}
+            # Only requests that drive a sync are reported: the list and get
+            # requests carry a response callback (LXMRouter.py:514-519,
+            # :1590-1595). The confirm-purge request of a finished sync has
+            # none (:1632-1638) and is sent before PR_COMPLETE, so a dropped
+            # response to it stalls nothing and must not read as a stall.
+            handled = getattr(link, "_lev_handled_response_ids", set())
+            return {"result": [
+                receipt.request_id.hex()
+                for receipt in list(link.pending_requests)
+                if receipt.request_id in handled
+                and receipt.status == RNS.RequestReceipt.SENT
+                and receipt.callbacks.response is not None
+            ]}
+
+        elif method == "lxmf_hold_request_registration":
+            # Test-only: the next `count` packet requests register their
+            # receipt only once the response for them was handled (or after
+            # `max_seconds`), which forces the race lxmf_propagation_stranded
+            # describes. The request leaves on the wire as before; only the
+            # reference's own registration step waits.
+            self._install_response_recorder()
+            self._install_registration_hold()
+            self.registration_hold_count = int(params.get("count", 1))
+            self.registration_hold_max_s = float(params.get("max_seconds", 20))
+            return {"result": self.registration_hold_count}
+
+        elif method == "lxmf_held_registrations":
+            # One entry per held registration: true when the response was
+            # handled before the receipt was registered (the forced race).
+            return {"result": list(self.registration_holds)}
 
         elif method == "lxmf_propagation_transfer_state":
             # PR_IDLE..PR_COMPLETE / PR_*failure constants (LXMRouter.py:65-78)
@@ -2238,6 +2334,67 @@ class TestDaemon:
 
         else:
             return {"error": f"Unknown method: {method}"}
+
+    def _install_response_recorder(self):
+        """Record, per link, every request id whose response the link has
+        handled, matched or not. The record is made AFTER the reference's
+        handle_response returns, which removes a matched receipt from
+        link.pending_requests (RNS/Link.py:923-925), so an id that is both
+        recorded and still pending was dropped. Wire behaviour is unchanged."""
+        if getattr(RNS.Link, "_lev_response_recorder", False):
+            return
+        orig_handle_response = RNS.Link.handle_response
+        def recorded_handle_response(link, request_id, *args, **kwargs):
+            try:
+                return orig_handle_response(link, request_id, *args, **kwargs)
+            finally:
+                if not hasattr(link, "_lev_handled_response_ids"):
+                    link._lev_handled_response_ids = set()
+                link._lev_handled_response_ids.add(request_id)
+        RNS.Link.handle_response = recorded_handle_response
+        RNS.Link._lev_response_recorder = True
+
+    def _install_link_clean_hold(self):
+        """See lxmf_close_propagation_link. Overrides clean_links on this
+        router instance only; the jobs loop calls it as self.clean_links()."""
+        if getattr(self, "_link_clean_hold_installed", False):
+            return
+        self._link_clean_hold_installed = True
+        self.propagation_link_clean_held = False
+        daemon = self
+        router = self.lxmf_router
+        orig_clean_links = router.clean_links
+        def held_clean_links():
+            if daemon.propagation_link_clean_held:
+                return
+            orig_clean_links()
+        router.clean_links = held_clean_links
+
+    def _install_registration_hold(self):
+        """See lxmf_hold_request_registration."""
+        if getattr(self, "_registration_hold_installed", False):
+            return
+        self._registration_hold_installed = True
+        self.registration_hold_count = 0
+        self.registration_hold_max_s = 20.0
+        self.registration_holds = []
+        daemon = self
+        orig_init = RNS.RequestReceipt.__init__
+        def held_init(receipt, link, *args, **kwargs):
+            packet_receipt = kwargs.get("packet_receipt")
+            if packet_receipt is not None and daemon.registration_hold_count > 0:
+                daemon.registration_hold_count -= 1
+                request_id = packet_receipt.truncated_hash
+                deadline = time.time() + daemon.registration_hold_max_s
+                handled = False
+                while time.time() < deadline:
+                    if request_id in getattr(link, "_lev_handled_response_ids", ()):
+                        handled = True
+                        break
+                    time.sleep(0.01)
+                daemon.registration_holds.append(handled)
+            orig_init(receipt, link, *args, **kwargs)
+        RNS.RequestReceipt.__init__ = held_init
 
     def _install_receipt_probe(self):
         """Codeberg #156 latency probe: timestamp PacketReceipt proof

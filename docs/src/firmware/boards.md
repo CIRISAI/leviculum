@@ -47,7 +47,7 @@ A board does not accept compressed resources. The firmware builds
 megabytes of working memory against a 96 KiB heap. A board therefore
 refuses a compressed advertisement at once with a receiver cancel, before
 it requests a single part, and the sender fails that transfer immediately
-(`handle_resource_adv`, `leviculum-core/src/node/link_management.rs:3438`;
+(`handle_resource_adv`, `leviculum-core/src/node/link_management.rs#NodeCore::remove_pending_requests_for_link`;
 the refusal logs `RESOURCE_ADV_REFUSED reason=compressed` where tracing is
 compiled in). A Python sender compresses by default whenever bz2 shrinks
 the data (`auto_compress=True`, `reference/Reticulum/RNS/Resource.py:248`);
@@ -504,7 +504,7 @@ Each binary names the radio driver it links in `required-features`
 (`radio-sx1262` for the first three, `bsp-t1000e` for the last), so a
 feature set compiles the binaries on its own radio and no others.
 
-(`leviculum-nrf/Cargo.toml:483-495`)
+(`leviculum-nrf/Cargo.toml:496-508`)
 
 The board-support-package (BSP) features select the runtime for a given
 board. Exactly one BSP feature must be enabled per build; a
@@ -513,15 +513,15 @@ board. Exactly one BSP feature must be enabled per build; a
 
 | Feature | Effect | Cite |
 |---------|--------|------|
-| `bsp-t114` | T114 BSP (+ SoftDevice BLE + status display + GNSS + battery); forwards `leviculum-firmware/display` for the page its ST7789 shows | `leviculum-nrf/Cargo.toml:399` |
-| `bsp-rak4631` | RAK4631 BSP (+ SoftDevice BLE) | `leviculum-nrf/Cargo.toml:380` |
-| `bsp-solarnode` | SenseCAP Solar Node P1-Pro BSP (+ SoftDevice BLE + battery + GNSS). No display | `leviculum-nrf/Cargo.toml:420` |
-| `bsp-t1000e` | SenseCAP T1000-E BSP (+ SoftDevice BLE, GNSS, battery, motion), on the LR11xx driver. No display | `leviculum-nrf/Cargo.toml:430` |
-| `display` | SSD1306 OLED, probed at run time; forwards to `leviculum-firmware/display`, which compiles the display's signals in `leviculum_firmware::board_state` and the status page with its power policy (`leviculum_firmware::display`) | `leviculum-nrf/Cargo.toml:443` |
-| `gnss` | NMEA0183 GNSS (ZOE-M8Q on the V2 baseboard, L76K on the T114 and the Solar Node, AG3335 on the T1000-E); forwards to `leviculum-firmware/gnss` for the fix, presence and motion watches | `leviculum-nrf/Cargo.toml:444` |
-| `battery` | pack-voltage monitor: the `BATTERY` log line, the panel's voltage and, on the V2, the T114 and the T1000-E, the telemetry field. Unconditional under `bsp-t114` (the divider is on every T114), under `bsp-solarnode` (it is on the XIAO module) and under `bsp-t1000e` (part of the product), opt-in on the V2 via `rak-baseboard`; forwards to `leviculum-firmware/battery` for the battery snapshot | `leviculum-nrf/Cargo.toml:451` |
-| `motion` | the QMA6100P accelerometer as a `MOTION` moving or still line (#457); T1000-E only, unconditional under `bsp-t1000e` | `leviculum-nrf/Cargo.toml:452` |
-| `rak-baseboard` | aggregate of `display` + `gnss` + `battery` | `leviculum-nrf/Cargo.toml:453` |
+| `bsp-t114` | T114 BSP (+ SoftDevice BLE + status display + GNSS + battery); forwards `leviculum-firmware/display` for the page its ST7789 shows | `leviculum-nrf/Cargo.toml:412` |
+| `bsp-rak4631` | RAK4631 BSP (+ SoftDevice BLE) | `leviculum-nrf/Cargo.toml:393` |
+| `bsp-solarnode` | SenseCAP Solar Node P1-Pro BSP (+ SoftDevice BLE + battery + GNSS). No display | `leviculum-nrf/Cargo.toml:433` |
+| `bsp-t1000e` | SenseCAP T1000-E BSP (+ SoftDevice BLE, GNSS, battery, motion), on the LR11xx driver. No display | `leviculum-nrf/Cargo.toml:443` |
+| `display` | SSD1306 OLED, probed at run time; forwards to `leviculum-firmware/display`, which compiles the display's signals in `leviculum_firmware::board_state` and the status page with its power policy (`leviculum_firmware::display`) | `leviculum-nrf/Cargo.toml:456` |
+| `gnss` | NMEA0183 GNSS (ZOE-M8Q on the V2 baseboard, L76K on the T114 and the Solar Node, AG3335 on the T1000-E); forwards to `leviculum-firmware/gnss` for the fix, presence and motion watches | `leviculum-nrf/Cargo.toml:457` |
+| `battery` | pack-voltage monitor: the `BATTERY` log line, the panel's voltage and, on the V2, the T114 and the T1000-E, the telemetry field. Unconditional under `bsp-t114` (the divider is on every T114), under `bsp-solarnode` (it is on the XIAO module) and under `bsp-t1000e` (part of the product), opt-in on the V2 via `rak-baseboard`; forwards to `leviculum-firmware/battery` for the battery snapshot | `leviculum-nrf/Cargo.toml:464` |
+| `motion` | the QMA6100P accelerometer as a `MOTION` moving or still line (#457); T1000-E only, unconditional under `bsp-t1000e` | `leviculum-nrf/Cargo.toml:465` |
+| `rak-baseboard` | aggregate of `display` + `gnss` + `battery` | `leviculum-nrf/Cargo.toml:466` |
 
 > **Note on BLE:** Both firmware entry points register a BLE interface
 > and call `leviculum_nrf::ble::init`
@@ -529,11 +529,11 @@ board. Exactly one BSP feature must be enabled per build; a
 > `leviculum-nrf/src/bin/t114.rs:100`,
 > `leviculum-nrf/src/bin/rak4631.rs:129`). The Cargo `softdevice`
 > feature, and therefore the BLE stack, is pulled in by *both* BSP
-> features (`leviculum-nrf/Cargo.toml:380`,
-> `leviculum-nrf/Cargo.toml:208`).
+> features (`leviculum-nrf/Cargo.toml:393`,
+> `leviculum-nrf/Cargo.toml:212`).
 
 The baseboard peripherals are each gated behind their own Cargo feature
-(`leviculum-nrf/Cargo.toml:443-453`) and spawned only when that feature
+(`leviculum-nrf/Cargo.toml:456-466`) and spawned only when that feature
 is on (`leviculum-nrf/src/bin/rak4631.rs:140-205`). Because each of them
 either probes for its hardware or degrades to nothing when it is absent,
 the aggregate build is what we ship for the whole family rather than a
@@ -548,8 +548,8 @@ The mapping from board to binary and features used by the flash recipes:
 | SenseCAP T1000-E | `t1000e` | `bsp-t1000e` |
 
 (Feature sets as invoked in the `just flash`, `just flash-rak4631`, and
-`just flash-rak4631-pocket` recipes: `Justfile:2220`, `Justfile:2251`,
-`Justfile:2267`.)
+`just flash-rak4631-pocket` recipes: `Justfile#flash`, `Justfile#flash-rak4631`,
+`Justfile#flash-rak4631-pocket`.)
 
 ### What the `lnflash` bundle carries
 

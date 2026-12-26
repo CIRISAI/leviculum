@@ -1,8 +1,14 @@
 # Loquax: N homes under one identity
 
 Status: concept, decided by Lew on 2026-11-01 and 2026-11-02 (study 1296,
-order 1338, Refs #232). Nothing of the N-home model is built yet; the
-experiments E1 to E3 run today as periculum cells, red by design. The
+order 1338, Refs #232). Nothing of the N-home model is built yet. The
+experiments' cells for E1, E2, E3 and E5 are in periculum's
+`regression/`, red by design, each with its row in
+`regression/KNOWN-REDS.toml` naming #232; parking them was taken back on
+2026-11-26 (periculum e347fab, reverting 5556936) until it is ordered
+again. E5's stock
+control `loquax_homes_lost_stock` runs in `regression/` and E4's two
+cells in `hardware/`. The
 study with every claim checked line by line is
 `docs/drafts/mailbox-for-friends-study-2026-11.md`. A single home, as
 it runs today, is [the home node](loquax-home-node.md); how a phone
@@ -58,8 +64,8 @@ Invariants (the study's 2.7):
 What exists today for one home and carries over:
 
 - The move to a new device, with each archive entry's kind, id and time:
-  `archive_moving` (`loquax/src/store.rs:2770`) and `archive_moved_in`
-  (`loquax/src/store.rs:2822`), which adds nothing on a second take-in.
+  `archive_moving` (`loquax/src/store.rs:2972`) and `archive_moved_in`
+  (`loquax/src/store.rs:3024`), which adds nothing on a second take-in.
   The sync generalises it to both directions and to paging from a cursor.
 - The rule that authority lives with the key, not with an admission:
   `may_move` (`loquax/src/home/server.rs:1345`). Two homes recognise each
@@ -93,10 +99,17 @@ What exists today for one home and carries over:
 
 ## The experiments
 
-The study's experiments run on today's code first, as the negative
+The study's experiments ran on today's code first, as the negative
 baseline, in periculum's `regression/` (orders 1304 and 1512) and, for E4,
-its `hardware/` corpus. Every red cell is a registered known red against
-#232, with what clears it and what falsifies it; E5's control is green:
+its `hardware/` corpus. The cells that can only be red until
+home-to-home sync exists are in periculum's `regression/`
+(`loquax_homes_partition.toml`, `loquax_homes_flap.toml`,
+`loquax_homes_flap_own_ratchets.toml`, `loquax_homes_ring.toml`,
+`loquax_homes_lost.toml`), each with its row in
+`regression/KNOWN-REDS.toml` naming #232; parking them was taken back on
+2026-11-26 (periculum e347fab, reverting 5556936) until it is ordered
+again. E5's control `loquax_homes_lost_stock` is in `regression/` too
+and is green:
 
 | Cell | Experiment | Red today at |
 |---|---|---|
@@ -111,7 +124,7 @@ its `hardware/` corpus. Every red cell is a registered known red against
 Measured on 2026-11-02: nothing lost and every message proven, but no
 home holds what reached another. In the own-ratchets arm each mailbox
 restart is followed within 50 ms by one `LXMF_RX_UNDECRYPTABLE` at the
-home that just announced (the event, `loquax/src/engine.rs:1589`): the
+home that just announced (the event, `loquax/src/engine.rs:1628`): the
 sender sealed to the other home's ratchet before the new announce reached
 it. The stock router's retry heals a single packet; a propagated message
 has no such retry, which is where the loss lives.
@@ -173,7 +186,7 @@ fresh random ratchet when it announces after its interval
 every 30 minutes, and keeps 512 (`reference/Reticulum/RNS/Destination.py:85`,
 `:90`). A sender keeps one ratchet per destination, the last it heard
 (`reference/Reticulum/RNS/Identity.py:440`); ours does the same
-(`known_remote_ratchet`, `leviculum-core/src/node/mod.rs:4477`). The
+(`known_remote_ratchet`, `leviculum-core/src/node/mod.rs#NodeCore::known_remote_ratchet`). The
 receiver tries its ring and then the identity key
 (`reference/Reticulum/RNS/Identity.py:910-912`), which cannot open a
 packet sealed to a ratchet. A packet routed to the home without the
@@ -200,7 +213,7 @@ lost phone is no longer a lost identity, since another home still holds
 the key and a new phone takes a copy by code.
 
 What exists: revoking an admitted client device, `revoke`
-(`loquax/src/store.rs:3234`), checked again on every request. What is
+(`loquax/src/store.rs:3436`), checked again on every request. What is
 new: revoking a device that was itself a home, from any other device, and
 the re-seed of (b). The honest limit stays: Reticulum has no revocation
 of an identity key, the key is the address. The finder can no longer read
@@ -231,7 +244,7 @@ interface the request came in on
 path response needs the filter too.
 
 The core can already announce on one interface,
-`announce_destination_on_interface` (`leviculum-core/src/node/mod.rs:1178`).
+`announce_destination_on_interface` (`leviculum-core/src/node/mod.rs:1028`).
 The path response filter and the one-hour fallback are new. Planned
 (slice H3).
 
@@ -261,7 +274,7 @@ path a newer emission still wins
 announcing host's clock in whole seconds inside the random hash
 (`reference/Reticulum/RNS/Destination.py:282`). Ours keeps the same rule
 and lets the same emission over fewer hops win a tie
-(`leviculum-core/src/transport.rs:7763-7766`). Hops only decide between
+(`leviculum-core/src/transport.rs:7812-7815`). Hops only decide between
 copies of the same emission. Two homes on one segment therefore flap by
 recency and by their hosts' clocks, which `loquax_homes_flap` shows.
 Hence decision (d).

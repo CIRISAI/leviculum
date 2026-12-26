@@ -1465,6 +1465,16 @@ impl Storage for MemoryStorage {
     ///   arm only ever protects a destination nothing has asked about, so
     ///   dropping it early costs a path request, not a fact.
     ///
+    /// The file applies the same rule to the entries only it holds, in
+    /// `leviculum_std`'s `disk_only_entry_is_kept`
+    /// (`leviculum-std/src/known_destinations.rs`), sharing
+    /// [`KNOWN_DEST_USED_LINGER_MS`]. It is a second function because its
+    /// inputs differ (order 1767): wall-clock seconds any process on the
+    /// storage may have written instead of this node's monotonic
+    /// milliseconds, no path table (every disk-only entry counts as
+    /// pathless), and an announce time, so its never-used arm can linger
+    /// where this one cannot. A change to the rule changes both.
+    ///
     /// The middle arm is the one #389 was about. Without it a recency stamp
     /// bought an entry nothing at all: a peer this node had used minutes
     /// before lost its cached announce on the first sweep after its path
@@ -1856,6 +1866,41 @@ mod tests {
     use crate::destination::DestinationHash;
     use alloc::vec;
     use proptest::prelude::*;
+
+    /// Audit of 1939: `clear_all` empties what it clears. Six collections of
+    /// different kinds get one entry each, the census sees them, and after
+    /// `clear_all` every collection the census reports is empty.
+    #[test]
+    fn clear_all_empties_every_collection() {
+        let mut s = MemoryStorage::with_defaults();
+        let key = [0x11u8; TRUNCATED_HASHBYTES];
+        s.add_packet_hash([0x22; 32]);
+        s.set_announce_cache(key, vec![1, 2, 3]);
+        s.set_identity(key, Identity::generate(&mut rand_core::OsRng));
+        s.remember_known_ratchet(key, [0x33; RATCHET_SIZE], 1);
+        s.store_dest_ratchet_keys(key, vec![4, 5]);
+        s.retain_known_dest(&key);
+
+        let filled = |s: &MemoryStorage| -> Vec<&'static str> {
+            s.collection_counts()
+                .into_iter()
+                .filter(|c| c.entries > 0)
+                .map(|c| c.name)
+                .collect()
+        };
+        let before = filled(&s);
+        assert!(
+            before.len() >= 6,
+            "positive control: six collections hold an entry, got {before:?}"
+        );
+
+        s.clear_all();
+        assert_eq!(
+            filled(&s),
+            Vec::<&str>::new(),
+            "clear_all left entries behind"
+        );
+    }
 
     /// Codeberg #174: the census and the struct agree, in both directions.
     ///

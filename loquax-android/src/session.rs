@@ -157,6 +157,23 @@ impl StartError {
     }
 }
 
+/// Why the join leg of a start ended without a session.
+enum JoinFail {
+    /// The join itself failed.
+    Join(loquax::home::client::HomeError),
+    /// The mailbox on this phone ended while the screens joined it
+    /// (1798), with the daemon's own words.
+    HereOver(String),
+}
+
+/// The phone's store or its mailbox's, when a later Loquax wrote it
+/// (1760); read only, neither file touched.
+fn newer_store(home: &Path) -> Option<loquax::store::StoreError> {
+    [home.to_path_buf(), home.join(mailbox::DIR)]
+        .iter()
+        .find_map(|dir| loquax::store::written_later(&dir.join(loquax::store::STORE_FILE)))
+}
+
 /// The compose field the model needs a type for. Nobody types into it: the
 /// app's own text field sends with [`UiEvent::Write`].
 #[derive(Debug, Default, Clone)]
@@ -464,6 +481,16 @@ impl Session {
     /// server along; a server given beside it wins.
     pub fn start(start: &schema::Start) -> Result<Self, StartError> {
         let home = PathBuf::from(&start.dir);
+        // A store a later Loquax wrote (1760) is no first start: said in
+        // plain words before anything runs or is written, the join form
+        // not asked for, the file and the schemas under Details.
+        if let Some(error) = newer_store(&home) {
+            return Err(StartError {
+                need: Some("newer"),
+                text: error.brief(Lang::of_tag(start.lang.as_deref().unwrap_or_default())),
+                details: Some(error.to_string()),
+            });
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -491,6 +518,7 @@ impl Session {
         let (lend, lends) = tokio::sync::mpsc::unbounded_channel();
         let (rooms_lend, rooms_lends) = tokio::sync::mpsc::unbounded_channel();
         let (start, here) = if start.here || mailbox::is_here(&home) {
+            crate::events::first_start("mode", true, "here");
             let lending = Vec::from([
                 (Lender::Browse, lend.clone()),
                 (Lender::Rooms, rooms_lend.clone()),
@@ -499,6 +527,7 @@ impl Session {
                 Self::start_here(start, &home, runtime.handle(), &network, lending)?;
             (start, Some(here))
         } else {
+            crate::events::first_start("mode", true, "client");
             (start.clone(), None)
         };
         let start = &start;
@@ -590,7 +619,12 @@ impl Session {
             },
             Role::Client { address },
         ));
-        let attached = attached.map_err(|error| StartError::other(error.to_string()))?;
+        let attached = attached.map_err(|error| {
+            let words = error.to_string();
+            crate::events::first_start("leaf", false, &words);
+            StartError::other(words)
+        })?;
+        crate::events::first_start("leaf", true, &server);
         // The mailbox here lends its own node; the screens' leaf reaches
         // nothing past it. A mailbox elsewhere is reached through a
         // rendezvous, which carries the leaf's links on.
@@ -611,29 +645,69 @@ impl Session {
         };
         if let Some(code) = &code {
             let name = start.name.clone().unwrap_or_else(|| "phone".to_string());
-            let joined = runtime.block_on(loquax::home::client::join(
+            crate::events::first_start("join", true, &server);
+            let join = loquax::home::client::join(
                 &client.node,
                 &code.public_key,
                 &client.device,
                 &code.token,
                 &name,
                 BUDGET,
-            ));
-            if let Err(error) = joined {
+            );
+            // The mailbox on this phone can end while the screens join it
+            // (1798, render walk 2026-11-13 finding 2): its end is the
+            // verdict at once, never the join's whole budget against a
+            // port nothing serves any more.
+            let joined = match &here {
+                Some(here) => runtime.block_on(async {
+                    tokio::select! {
+                        joined = join => joined.map_err(JoinFail::Join),
+                        words = here.ended() => Err(JoinFail::HereOver(words)),
+                    }
+                }),
+                None => runtime.block_on(join).map_err(JoinFail::Join),
+            };
+            if let Err(failed) = joined {
                 drop(client);
                 runtime.block_on(attached.stop());
-                let need = match error {
-                    loquax::home::client::HomeError::NoPath => Some("server"),
-                    loquax::home::client::HomeError::Refused(_) => Some("code"),
-                    _ => None,
-                };
-                return Err(StartError::said(
-                    need,
-                    join_words(&error),
-                    lang,
-                    Some(join_details(&error, &servers.join(", "))),
-                ));
+                return Err(match failed {
+                    JoinFail::HereOver(words) => {
+                        crate::events::first_start("joined", false, &words);
+                        StartError::said(None, StrId::HereNotStarted, lang, Some(words))
+                    }
+                    JoinFail::Join(error) => {
+                        crate::events::first_start("joined", false, &error.to_string());
+                        // The phone's own mailbox has no address to retype
+                        // and no computer to ask about (1798): its words,
+                        // and the daemon under the same roof as what died.
+                        if here.is_some() {
+                            let words = match error {
+                                loquax::home::client::HomeError::NoPath => StrId::HereNoAnswer,
+                                _ => join_words(&error),
+                            };
+                            StartError::said(
+                                None,
+                                words,
+                                lang,
+                                Some(format!("Joining the mailbox on this phone: {error}.")),
+                            )
+                        } else {
+                            let need = match error {
+                                loquax::home::client::HomeError::NoPath => Some("server"),
+                                loquax::home::client::HomeError::Refused(_) => Some("code"),
+                                _ => None,
+                            };
+                            StartError::said(
+                                need,
+                                join_words(&error),
+                                lang,
+                                Some(join_details(&error, &servers.join(", "))),
+                            )
+                        }
+                    }
+                });
             }
+            crate::events::first_start("joined", true, "");
             loquax::home::client::save_client(&home, &code.public_key)
                 .map_err(StartError::other)?;
         }
@@ -848,7 +922,11 @@ impl Session {
                 "This phone already reads a mailbox on a computer.",
             ));
         }
-        let public_key = mailbox::choose_here(home).map_err(StartError::other)?;
+        let public_key = mailbox::choose_here(home).map_err(|words| {
+            crate::events::first_start("choose_here", false, &words);
+            StartError::other(words)
+        })?;
+        crate::events::first_start("choose_here", true, "");
         if joined.is_some_and(|key| key != public_key) {
             return Err(StartError::said(
                 None,
@@ -861,12 +939,20 @@ impl Session {
             Some(_) => None,
             None => Some(
                 mailbox::admission(home)
-                    .map_err(StartError::other)?
+                    .map_err(|words| {
+                        crate::events::first_start("admission", false, &words);
+                        StartError::other(words)
+                    })?
                     .encode(),
             ),
         };
-        let here = mailbox::Here::start(home, runtime, network.clone(), lends)
-            .map_err(StartError::other)?;
+        crate::events::first_start("admission", true, "");
+        let here =
+            mailbox::Here::start(home, runtime, network.clone(), lends).map_err(|words| {
+                crate::events::first_start("here_spawned", false, &words);
+                StartError::other(words)
+            })?;
+        crate::events::first_start("here_spawned", true, &here.server());
         let start = schema::Start {
             server: Some(here.server()),
             code,
@@ -1832,6 +1918,10 @@ impl Session {
                 let home = self.lock().home.clone();
                 return crate::map::fling(&home, set).map(|fling| schema::encode(&fling));
             }
+            schema::Query::MapRelief { set } => {
+                let home = self.lock().home.clone();
+                return crate::map::relief(&home, set).map(|relief| schema::encode(&relief));
+            }
             // The Privacy page's switch (1233): the model's, which the
             // config keeps (`UiEffect::Remember`).
             // The Chats page's photo size (1220), kept as the receipts'
@@ -2144,6 +2234,7 @@ impl Session {
             | schema::Query::MapRegions { .. }
             | schema::Query::MapTheme { .. }
             | schema::Query::MapFling { .. }
+            | schema::Query::MapRelief { .. }
             | schema::Query::Receipts { .. }
             | schema::Query::RoomsHub { .. }
             | schema::Query::PhotoSize { .. }
@@ -2954,7 +3045,7 @@ impl Inner {
         // the mailbox", "no new messages") would only say it twice.
         let pull_words = matches!(
             event,
-            UiEvent::FetchDone(_) | UiEvent::Run(PaletteCommand::Fetch)
+            UiEvent::FetchDone(_) | UiEvent::PullEnded { .. } | UiEvent::Run(PaletteCommand::Fetch)
         );
         let shown = redraws(&event);
         let toasts = self.model.toasts.len();
@@ -3114,6 +3205,10 @@ impl Inner {
                 .store
                 .search(&query, &self.model.loaded_from())
                 .map(|hits| UiEvent::StoredHits { query, hits }),
+            StoreRead::Settled { peer, id } => self
+                .store
+                .settled(peer, id)
+                .map(|message| UiEvent::Settled { peer, message }),
         };
         answer.unwrap_or_else(|error| UiEvent::Notice(format!("history: {error}")))
     }
@@ -3296,8 +3391,16 @@ impl Inner {
             let home = self.home.clone();
             let done = self.finished_tx.clone();
             let wake = Arc::clone(&self.wake);
+            let (told, woken) = (self.finished_tx.clone(), Arc::clone(&self.wake));
             self.runtime.spawn(async move {
-                let end = runner::pull(&mut tap, &client, &home, BUDGET).await;
+                // How far a catch-up came (1697): the mailbox's state
+                // line, folded on the next turn.
+                let mut progress = move |event: UiEvent| {
+                    let _ = told.send(Finished::Event(event));
+                    woken.notify_one();
+                };
+                let end =
+                    runner::pull_watching(&mut tap, &client, &home, BUDGET, &mut progress).await;
                 // The history it imported, read here, off the session's
                 // lock (1464): the store's read was the pull end's turn.
                 let stored = match end.imported {
@@ -3330,14 +3433,16 @@ impl Inner {
     ) {
         self.pulling = false;
         runner::settle_pull(&self.home, end.cursor);
-        // Once a pull settled, what arrives is live mail (1429).
-        if end.cursor.is_some() {
+        // Once a pull settled whole, what arrives is live mail (1429). A
+        // partial pull moved the cursor and stays history (1697).
+        if end.settled {
             self.model.history = false;
         }
         if let Some(stored) = stored {
             self.persist();
-            let shown = stored
-                .and_then(|stored| runner::show_restored(&mut self.model, &self.store, stored));
+            // A side read that missed is done again on the session's own
+            // connection (1894).
+            let shown = runner::show_pulled(&mut self.model, &self.store, stored);
             match shown {
                 Ok(()) => tracing::info!("HOME imported rows={} shown", end.imported),
                 Err(error) => {
@@ -3350,7 +3455,12 @@ impl Inner {
             self.say(say);
         }
         let pulled = end.result.is_ok();
-        self.apply(UiEvent::FetchDone(end.result));
+        // The pull's judgement of the home goes with its end, in the one
+        // event the desktop sends too (#232): the core orders the two.
+        self.apply(UiEvent::PullEnded {
+            reach: Some(end.reach),
+            result: end.result,
+        });
         if pulled {
             self.ask_pages();
         }
@@ -4009,8 +4119,14 @@ pub fn known(home: &Path, store: &Store) -> Result<UiModel<Line>, String> {
     for (peer, link) in links::load(home).links {
         model.names.link(peer, &link.name, &link.lookup);
     }
-    model.restore_positions(store.positions().map_err(|error| error.to_string())?);
+    // The restores run before the engine's `Ready` sets the model's
+    // address; they judge by the store's owner, the address the caller
+    // opened it with (order 1877): the session's own at its start, the
+    // client's home address in `pins_in`.
+    let owner = store.owner();
+    model.restore_positions(owner, store.positions().map_err(|error| error.to_string())?);
     model.restore_tracks(
+        owner,
         store
             .fixes_between(None, i64::MIN, i64::MAX)
             .map_err(|error| error.to_string())?,
@@ -4892,6 +5008,7 @@ fn redraws(event: &UiEvent) -> bool {
             | UiEvent::SendDone(_)
             | UiEvent::SendUnproven(_)
             | UiEvent::FetchDone(_)
+            | UiEvent::PullEnded { .. }
             | UiEvent::Open { .. }
             | UiEvent::Close
             | UiEvent::Write { .. }
@@ -5393,7 +5510,7 @@ mod tests {
         // No name on this phone: the room shows none (1629, walk 3 new 9).
         assert_eq!(
             choice.note,
-            "Auf diesem Server hast du noch keinen Namen: Im Raum erscheinst du ohne Namen."
+            "Noch kein Name auf diesem Server: Im Raum erscheinst du ohne Namen."
         );
         model.profile.name = "Lew".into();
         let named = rooms_hub_choice(&model, Lang::De, String::new());
@@ -5599,5 +5716,57 @@ mod tests {
             "the pull schedule's next pull ends the sleep"
         );
         assert_eq!(idle_wait(Some(Duration::ZERO)), PUMP, "never a busy loop");
+    }
+
+    /// Order 1877 (the second auditor): the map without a session reads the
+    /// store through a read-only open, which runs no cleanup. A row an
+    /// older Loquax stored about the owner from another (`via` not the
+    /// owner), newer than the owner's own, never becomes the owner's pin:
+    /// the pin is the owner's own row.
+    #[test]
+    fn audit1877_the_owners_pin_in_pins_in_is_the_owners_own_row() {
+        use loquax::store::Store;
+        use loquax::telemetry::{Fix, Source};
+        use loquax::ui::history::StoreWrite;
+        let home = tempfile::tempdir().expect("a dir");
+        let key =
+            leviculum_core::identity::Identity::generate(&mut rand_core::OsRng).public_key_bytes();
+        loquax::home::client::save_client(home.path(), &key).expect("client");
+        let owner = loquax::home::lxmf_address(&key).expect("address");
+        let other = [0xb0u8; 16];
+        let row = |via: [u8; 16], at: i64, lat: i32| Fix {
+            peer: owner,
+            via,
+            message: None,
+            received_at: Some(at),
+            location: leviculum_lxmf::telemetry::Location {
+                last_update: at,
+                latitude_e6: lat,
+                longitude_e6: 13_000_000,
+                altitude_e2: 0,
+                speed_e2: 0,
+                bearing_e2: 0,
+                accuracy_e2: 0,
+            },
+            telemetry: Vec::new(),
+            source: Source::Telemetry,
+        };
+        let now = leviculum_std::local_time::unix_now_secs();
+        let mut store = Store::open_in(home.path(), owner).expect("store");
+        store
+            .write(&[
+                StoreWrite::Position(row(owner, now - 600, 52_500_000)),
+                StoreWrite::Position(row(other, now - 60, 9_900_000)),
+            ])
+            .expect("write");
+        drop(store);
+        let pins = super::pins_in(home.path(), super::wall_now(0)).expect("pins");
+        let ours: Vec<_> = pins.iter().filter(|p| p.peer == owner).collect();
+        assert_eq!(ours.len(), 1, "the owner's pin: {pins:?}");
+        assert_eq!(
+            ours[0].fix_at,
+            Some(now - 600),
+            "the owner's pin came from another's row"
+        );
     }
 }

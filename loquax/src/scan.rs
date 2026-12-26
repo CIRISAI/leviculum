@@ -6,7 +6,7 @@
 //! (`lqxh1...@host:port`), a backup line (`lqxb1...`) and a contact code.
 //!
 //! The desktop has no camera, so it reads a picture of a code instead
-//! (1341): a screenshot or a photo of a screen, decoded by [`image_codes`]
+//! (1341): a screenshot or a photo of a screen, decoded by `image_codes`
 //! into the same luminance plane. One decoder for the phone and the PC.
 
 use alloc::string::String;

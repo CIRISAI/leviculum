@@ -76,12 +76,9 @@ impl SharedInstanceTransport {
     /// (loquax's mailbox, 1354). Needs no runtime: on a loopback transport
     /// the connect succeeds or fails at once.
     pub fn answers(&self, instance_name: &str) -> bool {
-        match self.endpoint(&format!("rns/{instance_name}")) {
-            #[cfg(unix)]
-            IpcEndpoint::Unix(name) => connect_unix(&name).is_ok(),
-            IpcEndpoint::Tcp(addr) => std::net::TcpStream::connect(addr).is_ok(),
-            IpcEndpoint::TcpByName(addr, instead) => connect_either(addr, instead).is_ok(),
-        }
+        self.endpoint(&format!("rns/{instance_name}"))
+            .probe()
+            .is_ok()
     }
 
     /// What a failed bind of the channel `abstract_name` means to whoever
@@ -231,6 +228,23 @@ impl IpcEndpoint {
                 *instead,
                 std::net::TcpListener::bind,
             )?),
+        }
+    }
+
+    /// Dial here and hang up at once: is anything accepting on this
+    /// endpoint right now? The same synchronous connect as
+    /// [`connect`](Self::connect), minus the tokio registration, so it has
+    /// no runtime requirement and the stream never carries a byte. The
+    /// kernel answers from the listener's backlog, so the daemon side sees
+    /// at most an accepted connection that closes before it says anything —
+    /// the shape of any client that dies right after connecting, which
+    /// every server here already tolerates.
+    pub(crate) fn probe(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            IpcEndpoint::Unix(name) => connect_unix(name).map(drop),
+            IpcEndpoint::Tcp(addr) => std::net::TcpStream::connect(addr).map(drop),
+            IpcEndpoint::TcpByName(addr, instead) => connect_either(*addr, *instead).map(drop),
         }
     }
 
@@ -511,6 +525,21 @@ mod tests {
         assert!(t.answers(&name));
         drop(listener);
         assert!(!t.answers(&name));
+    }
+
+    /// The probe's TCP arm: a live listener answers, the same port closed
+    /// is refused with the kind `daemon_absent` keys on.
+    #[test]
+    fn audit_probe_tcp_arm_finds_a_listener_and_refuses_without_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = IpcEndpoint::Tcp(addr);
+        endpoint.probe().expect("a live listener answers the probe");
+        drop(listener);
+        let err = endpoint
+            .probe()
+            .expect_err("a closed port must fail the probe");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     /// A TCP endpoint binds and dials, and bytes cross it both ways.

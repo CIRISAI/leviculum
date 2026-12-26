@@ -25,8 +25,10 @@
 #[cfg(target_os = "android")]
 pub mod bitmap;
 pub mod browser;
+pub mod events;
 pub mod explore;
 pub mod friends;
+pub mod gesture;
 pub mod heights;
 pub mod links;
 #[cfg(target_os = "android")]
@@ -40,6 +42,9 @@ pub mod pull_line;
 pub mod render_walk;
 pub mod rooms;
 pub mod schema;
+// The render walk's screens, homes and moving scenes (LV-1009), host only.
+#[cfg(not(target_os = "android"))]
+pub mod walk_scenes;
 /// The scanner's decoder, the one the desktop reads a picture of a code
 /// with too (1341).
 pub use loquax::scan;
@@ -82,6 +87,11 @@ pub fn start(request: &[u8]) -> Vec<u8> {
     // The structured events to logcat, before the session emits any (1655).
     #[cfg(target_os = "android")]
     logcat::install();
+    // The soft descriptor limit is the launcher's default, not a budget
+    // (order 1942 item 3): the phone holds the store, the RPC and the
+    // map's regions open at once. Raised to the hard limit once, logged
+    // as FD_LIMIT.
+    leviculum_std::fd_limit::raise_to_hard();
     let started = match schema::decode::<schema::Start>(request) {
         Err(error) => Started {
             v: VERSION,
@@ -110,6 +120,17 @@ pub fn start(request: &[u8]) -> Vec<u8> {
                 Some(session) => Ok(session),
                 None => Session::start(&start).map(Arc::new),
             };
+            match &running {
+                Ok(_) => events::first_start("ready", true, ""),
+                // The funnel every failed start passes (1798): whatever
+                // step died, its words reach the log here, so no first
+                // start ends silently again.
+                Err(error) => events::first_start(
+                    "failed",
+                    false,
+                    &format!("{} {}", error.text, error.details.as_deref().unwrap_or("-")),
+                ),
+            }
             match running {
                 Ok(session) => {
                     *SESSION

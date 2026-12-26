@@ -1,20 +1,18 @@
 //! File-backed known destinations store (msgpack, Python-compatible).
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use leviculum_core::constants::TRUNCATED_HASHBYTES;
-use leviculum_core::known_destinations::{KnownDestEntry, KnownDestinationsStore};
+use leviculum_core::known_destinations::{KnownDestEntry, KnownDestUseState};
 
 use crate::error::Error;
 use crate::known_destinations::{
-    decode_known_destinations, disk_only_entry_is_kept, encode_known_destinations,
-    for_each_known_destination, write_known_destination, write_known_destinations_header,
-    KNOWN_DESTINATIONS_FILE,
+    disk_only_entry_is_kept, for_each_known_destination, write_known_destination,
+    write_known_destinations_header, KNOWN_DESTINATIONS_FILE,
 };
-use crate::storage::atomic_write;
 
 /// Buffer size of the streaming reader and writer.
 const IO_BUFFER: usize = 64 * 1024;
@@ -52,9 +50,14 @@ impl FileKnownDestinationsStore {
     /// same storage wrote them (Python recombines the same way,
     /// `Identity.py:197-206`), or this node held them once and let go of
     /// them at its memory cap. Such an entry stays if the reference's cull
-    /// would keep it ([`disk_only_entry_is_kept`]), and of those the newest
-    /// `disk_only_cap` by announce time; a dropped one comes back with the
-    /// destination's next announce, as it would on an rnsd that culled it.
+    /// would keep it ([`disk_only_entry_is_kept`]), and of those at most
+    /// `disk_only_cap`: the retained (`-1`) ones first, then the rest, each
+    /// group newest by announce time first ([`Rank`]). The reference never
+    /// culls a pin while a use only buys `DESTINATION_TIMEOUT * 1.25`, so a
+    /// used or never-used entry never takes a pin's place (order 1767);
+    /// pins beyond the ceiling go, the oldest announced first. A dropped
+    /// entry comes back with the destination's next announce, as it would
+    /// on an rnsd that culled it.
     ///
     /// Two passes over one open handle of the old file: the first counts
     /// what stays, because the msgpack map header carries the count, the
@@ -63,6 +66,13 @@ impl FileKnownDestinationsStore {
     /// handle reads untouched. The new file goes to a temp file beside the
     /// old one, synced, then renamed over it, so a kill at any point leaves
     /// one complete file.
+    ///
+    /// The production writers of the file in this workspace are this one
+    /// (every flush of a node's storage) and loquax-android's mailbox
+    /// move-in (`loquax-android/src/mailbox.rs`, `take_over`), which puts
+    /// the file a `/move` delivered in place whole, through
+    /// [`crate::storage::atomic_write_durable`]. Outside it, an rnsd on the
+    /// same storage writes it too (`Identity.py:197-239`).
     pub(crate) fn merge_and_save(
         &self,
         held: &BTreeMap<[u8; TRUNCATED_HASHBYTES], KnownDestEntry>,
@@ -78,13 +88,13 @@ impl FileKnownDestinationsStore {
             !held.contains_key(hash) && disk_only_entry_is_kept(entry, now)
         };
 
-        // Pass 1: the announce times of the newest `disk_only_cap` that stay.
-        let mut newest = NewestStamps::new(disk_only_cap);
+        // Pass 1: the ranks of the highest `disk_only_cap` that stay.
+        let mut newest = NewestRanks::new(disk_only_cap);
         let mut old = old.and_then(|file| {
             let mut reader = BufReader::with_capacity(IO_BUFFER, file);
             let counted = for_each_known_destination(&mut reader, |hash, entry| {
                 if eligible(&hash, &entry) {
-                    newest.offer(entry.timestamp);
+                    newest.offer(Rank::of(&entry));
                 }
                 Ok(())
             });
@@ -94,7 +104,7 @@ impl FileKnownDestinationsStore {
                     // As before: an unreadable file contributes nothing,
                     // and the write replaces it with what this node holds.
                     tracing::warn!("known_destinations unreadable, rewriting it: {e}");
-                    newest = NewestStamps::new(disk_only_cap);
+                    newest = NewestRanks::new(disk_only_cap);
                     None
                 }
             }
@@ -122,7 +132,7 @@ impl FileKnownDestinationsStore {
                 let mut reader = BufReader::with_capacity(IO_BUFFER, file);
                 let mut copied = 0usize;
                 for_each_known_destination(&mut reader, |hash, entry| {
-                    if eligible(&hash, &entry) && selection.take(entry.timestamp) {
+                    if eligible(&hash, &entry) && selection.take(Rank::of(&entry)) {
                         write_known_destination(&mut writer, &hash, &entry)?;
                         copied += 1;
                     }
@@ -153,61 +163,51 @@ impl FileKnownDestinationsStore {
     }
 }
 
-/// The announce times of the newest `cap` entries offered, held in a
-/// min-heap of `cap` stamps: memory in the cap, not in the file.
-struct NewestStamps {
+/// The rule both the load and the flush trim the table by: keep the `cap`
+/// highest ranks offered; at the lowest kept rank (the floor), as many as
+/// fill the cap, the first ones in the order they are offered again.
+///
+/// Pass 1 offers every candidate ([`NewestRanks::offer`]), which holds a
+/// min-heap of `cap` ranks: memory in the cap, not in what is offered.
+/// Pass 2 offers the same candidates in the same order to the resulting
+/// [`Selection::take`]. Both passes order AND compare by `R`'s `Ord`, so
+/// what pass 1 counted is exactly what pass 2 takes (order 1972: a derived
+/// `PartialEq` on an `f64` disagreed with a `total_cmp` order on NaN, and
+/// every flush of a file with NaN announce times at the floor was
+/// abandoned).
+pub(crate) struct NewestRanks<R> {
     cap: usize,
-    heap: BinaryHeap<Reverse<Stamp>>,
+    heap: BinaryHeap<Reverse<R>>,
 }
 
-/// An announce time ordered by `f64::total_cmp`, so a NaN read off disk
-/// orders the same way in both passes.
-#[derive(Clone, Copy, PartialEq)]
-struct Stamp(f64);
-
-impl Eq for Stamp {}
-
-impl PartialOrd for Stamp {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Stamp {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl NewestStamps {
-    fn new(cap: usize) -> Self {
+impl<R: Ord + Copy> NewestRanks<R> {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             cap,
             heap: BinaryHeap::new(),
         }
     }
 
-    fn offer(&mut self, stamp: f64) {
+    pub(crate) fn offer(&mut self, rank: R) {
         if self.cap == 0 {
             return;
         }
-        let stamp = Stamp(stamp);
         if self.heap.len() < self.cap {
-            self.heap.push(Reverse(stamp));
+            self.heap.push(Reverse(rank));
         } else if self
             .heap
             .peek()
-            .is_some_and(|Reverse(oldest)| stamp > *oldest)
+            .is_some_and(|Reverse(lowest)| rank.cmp(lowest) == Ordering::Greater)
         {
             self.heap.pop();
-            self.heap.push(Reverse(stamp));
+            self.heap.push(Reverse(rank));
         }
     }
 
-    /// What pass 2 copies: everything offered while fewer than `cap` were;
-    /// otherwise everything newer than the oldest kept stamp, and as many
-    /// at that stamp as fill the cap, the first ones in file order.
-    fn selection(self) -> Selection {
+    /// What pass 2 takes: everything offered while fewer than `cap` were;
+    /// otherwise everything ranked above the lowest kept rank, and as many
+    /// at that rank as fill the cap.
+    pub(crate) fn selection(self) -> Selection<R> {
         if self.heap.len() < self.cap {
             return Selection {
                 floor: None,
@@ -216,14 +216,18 @@ impl NewestStamps {
             };
         }
         let Some(Reverse(floor)) = self.heap.peek().copied() else {
-            // Only a zero cap leaves a full heap empty.
+            // Only a zero cap leaves a full heap empty: nothing is taken.
             return Selection {
                 floor: None,
                 room_at_floor: 0,
                 count: 0,
             };
         };
-        let above = self.heap.iter().filter(|Reverse(s)| *s > floor).count();
+        let above = self
+            .heap
+            .iter()
+            .filter(|Reverse(r)| r.cmp(&floor) == Ordering::Greater)
+            .count();
         Selection {
             floor: Some(floor),
             room_at_floor: self.cap - above,
@@ -232,48 +236,145 @@ impl NewestStamps {
     }
 }
 
-struct Selection {
-    floor: Option<Stamp>,
+/// Pass 2 of [`NewestRanks`]: takes exactly `count` of the ranks offered in
+/// pass 1, offered again in the same order.
+pub(crate) struct Selection<R> {
+    floor: Option<R>,
     room_at_floor: usize,
-    count: usize,
+    /// How many [`Selection::take`] answers `true` for.
+    pub(crate) count: usize,
 }
 
-impl Selection {
-    /// Whether the next eligible entry, in file order, is copied.
-    fn take(&mut self, stamp: f64) -> bool {
-        let Some(floor) = self.floor else {
-            return true;
+impl<R: Ord> Selection<R> {
+    /// Whether the next candidate, in pass-1 order, is taken.
+    pub(crate) fn take(&mut self, rank: R) -> bool {
+        let Some(floor) = &self.floor else {
+            return self.count > 0;
         };
-        let stamp = Stamp(stamp);
-        if stamp > floor {
-            return true;
+        match rank.cmp(floor) {
+            Ordering::Greater => true,
+            Ordering::Equal if self.room_at_floor > 0 => {
+                self.room_at_floor -= 1;
+                true
+            }
+            _ => false,
         }
-        if stamp == floor && self.room_at_floor > 0 {
-            self.room_at_floor -= 1;
-            return true;
-        }
-        false
     }
 }
 
-impl KnownDestinationsStore for FileKnownDestinationsStore {
-    type Error = Error;
+/// An announce time as a rank: ordered and compared by `f64::total_cmp`,
+/// so a NaN read off disk equals itself and sorts above every number (a
+/// positive NaN) or below (a negative one), the same way in every pass.
+#[derive(Clone, Copy)]
+pub(crate) struct Announced(pub(crate) f64);
 
-    fn load_all(
-        &mut self,
-    ) -> core::result::Result<BTreeMap<[u8; TRUNCATED_HASHBYTES], KnownDestEntry>, Error> {
+impl PartialEq for Announced {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Announced {}
+
+impl PartialOrd for Announced {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Announced {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Where a disk-only entry stands for the `disk_only_cap` places: every
+/// retained one above every other, and within each group the later
+/// announce above the earlier. Ordering and equality both follow `Ord`,
+/// which compares the announce time with `f64::total_cmp`: two NaN
+/// announce times are equal in both passes of [`NewestRanks`].
+#[derive(Clone, Copy)]
+struct Rank {
+    retained: bool,
+    announced: f64,
+}
+
+impl Rank {
+    fn of(entry: &KnownDestEntry) -> Self {
+        Self {
+            retained: matches!(entry.use_state, KnownDestUseState::Retained),
+            announced: entry.timestamp,
+        }
+    }
+}
+
+impl PartialEq for Rank {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Rank {}
+
+impl PartialOrd for Rank {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Rank {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.retained
+            .cmp(&other.retained)
+            .then(self.announced.total_cmp(&other.announced))
+    }
+}
+
+/// The whole file decoded in one piece, for tests that read back what a
+/// flush wrote. Production reads the file one entry at a time
+/// ([`FileKnownDestinationsStore::for_each`]); this holds all of it.
+#[cfg(test)]
+impl FileKnownDestinationsStore {
+    pub(crate) fn load_all(
+        &self,
+    ) -> Result<BTreeMap<[u8; TRUNCATED_HASHBYTES], KnownDestEntry>, Error> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => decode_known_destinations(&bytes),
+            Ok(bytes) => crate::known_destinations::decode_known_destinations(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(Error::Storage(format!("{e}"))),
         }
     }
+}
 
-    fn save_all(
-        &mut self,
-        entries: &BTreeMap<[u8; TRUNCATED_HASHBYTES], KnownDestEntry>,
-    ) -> core::result::Result<(), Error> {
-        let encoded = encode_known_destinations(entries)?;
-        atomic_write(&self.path, &encoded)
+#[cfg(test)]
+mod tests {
+    use super::{Announced, Rank};
+
+    /// Order 1972: equality agrees with `Ord` for every announce time, NaN
+    /// included, so `==` and `cmp` cannot disagree as the derived
+    /// `PartialEq` did (NaN != NaN under `total_cmp`'s Equal).
+    #[test]
+    fn rank_equality_follows_its_order_also_for_nan() {
+        for announced in [f64::NAN, -f64::NAN, 0.0, 1_800_000_000.0] {
+            let rank = Rank {
+                retained: true,
+                announced,
+            };
+            assert!(rank == rank, "{announced} equals itself");
+            assert!(Announced(announced) == Announced(announced));
+        }
+        let pin = Rank {
+            retained: true,
+            announced: f64::NAN,
+        };
+        let other = Rank {
+            retained: false,
+            announced: f64::NAN,
+        };
+        assert!(pin != other, "a pin is not another entry");
+        assert!(
+            Announced(0.0) != Announced(-0.0),
+            "total_cmp tells the zeros apart"
+        );
     }
 }

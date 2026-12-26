@@ -130,6 +130,53 @@ are inside the file. The tiles are zstd frames written by the C library
 at level 19, so the test that reads them is also the interop check of the
 pure-Rust decoder.
 
+The relief goldens and the full-neighbourhood seam test (order 1741's
+audit, `../tests/relief.rs`) read five more packs of the same source, cut
+on 2026-11-14 with `leviculum-map-tool heights -o <file> --bbox=<box>
+--block-zoom <z>`, each one block:
+
+| file | box (W,S,E,N) | block zoom | tiles | bytes | sha256 |
+|---|---|---|---|---|---|
+| `erg-chebbi-z10.lmh` | -3.98,31.155,-3.975,31.16 | 10 | 16 | 232,157 | `700c8a0283c3743628668e0ec67cdce22df6fc90477e4b43006866e6bb7ac92e` |
+| `erg-chegaga-z10.lmh` | -6.30,29.845,-6.295,29.85 | 10 | 16 | 327,407 | `295a8290d3671e9ebd96820e34863d4ee38b25c69f3a3eba8095039832a4718c` |
+| `bani-z11.lmh` | -6.85,29.75,-6.845,29.755 | 11 | 4 | 67,312 | `e8bc4f800b0e477cf0ba0f2f7ca74fd73f5300fd584d517c9257fcb128abf1a2` |
+| `alps-z11.lmh` | 8.45,46.85,8.455,46.855 | 11 | 4 | 115,428 | `12ff4b49502253cbdb746a5d7e0cb1f246f2a078b830a34f50fe92c68b6e6eda` |
+| `uckermark-z11.lmh` | 13.62,53.10,13.625,53.105 | 11 | 4 | 76,033 | `256f0e060be0fe0e43955bf9d2319f3cec31f8bbf75d81c23ffc1afec2b84c51` |
+
+The same attribution as `erg-chebbi.lmh` applies to each, and the texts
+are inside each file.
+
+`morocco/`: two region files over the relief packs' z10 tiles, for the
+render walk's desert centres (order 1851): `merzouga.lmr` (227,751 bytes,
+sha256 `6636e2af97bcec6c90aacaaf687570fdf966834f0926d3b4353cb77f5eab5ffe`)
+over Erg Chebbi and `chegaga.lmr` (121,944 bytes, sha256
+`dc9c55ff3c8b3011c0ec1916cf6e3c1208e958aba2f0109622007ed563a8d2bf`) over
+Erg Chegaga, zooms 10 to 14, cut on 2026-11-14 with
+
+```sh
+leviculum-map-tool cut -o merzouga.lmr https://build.protomaps.com/20261113.pmtiles \
+    --bbox=-4.2188,31.0529,-3.8672,31.3536 --min-zoom 10 --max-zoom 14 \
+    --locale de --buildings false --pois false
+leviculum-map-tool cut -o chegaga.lmr https://build.protomaps.com/20261113.pmtiles \
+    --bbox=-6.3281,29.8406,-5.9766,30.1451 --min-zoom 10 --max-zoom 14 \
+    --locale de --buildings false --pois false
+```
+
+from the Protomaps daily build of 2026-11-13, © OpenStreetMap
+contributors, ODbL 1.0, as above.
+
+`morocco/bani.lmr` (45,621 bytes, sha256
+`1707c25568b6b8e1c949e7101a6a7e259b7a147fc2132acae38916c08a1e82e2`): the
+render walk's Bani centre (order 1868), over the box of the
+`bani-z11.lmh` block (z11 tile 985/846), zooms 10 to 14, cut on
+2026-11-15 from the same build and under the same licence with
+
+```sh
+leviculum-map-tool cut -o bani.lmr https://build.protomaps.com/20261113.pmtiles \
+    --bbox=-6.8555,29.6880,-6.6797,29.8407 --min-zoom 10 --max-zoom 14 \
+    --locale de --buildings false --pois false
+```
+
 ## The world outline
 
 `../data/ne_50m_land.lwo` is not a test fixture but the table the crate
@@ -430,3 +477,34 @@ EntitySchema namespaces is available under the Creative Commons CC0
 License" (<https://www.wikidata.org/wiki/Wikidata:Licensing>, read
 2026-11-11), CC0 1.0, <https://creativecommons.org/publicdomain/zero/1.0/>.
 No attribution is owed; this note names the source anyway.
+
+`ground-chebbi-z9.lmg`, `ground-chegaga-z9.lmg`, `ground-bani-z9.lmg`:
+ground packs (order 1743, `leviculum_map::ground`), one z9 block each
+under the render walk's desert centres, cut on 2026-11-15 with
+
+```sh
+leviculum-map-tool ground -o ground-<name>-z9.lmg --bbox=<box> \
+    --heights pilot.lmh --source <mirror>
+```
+
+from the order 1740 height pack of the Morocco pilot box (`pilot.lmh`,
+`leviculum-map-tool heights --bbox=-7.6,29.3,-3.7,31.5`), Kellndorfer et
+al.'s coherence and backscatter cells N30 to N32, W003 to W009, and the
+GeoMAD 2024 tiles over 28.3 to 32.5 N, 8.6 to 2.7 W (their 40 m
+overviews; `--source` holds them as the buckets lay them out, without it
+the cut reads the buckets):
+
+| file | box (W,S,E,N) | block | bytes | sha256 |
+|---|---|---|---|---|
+| `ground-chebbi-z9.lmg` | -4.2187,30.7514,-3.5157,31.3535 | 250/209 | 48,593 | `d76098cd87622fcebee3ead4f5ec4b8cf7f3a940150f70dcce593644327c5331` |
+| `ground-chegaga-z9.lmg` | -6.3280,29.5353,-5.6251,30.1450 | 247/211 | 46,732 | `db8cb408522ebb6b844b276cf2d3f93d3eb4d3b265e9c7a6c49256197518492d` |
+| `ground-bani-z9.lmg` | -7.0312,29.5353,-6.3282,30.1450 | 246/211 | 44,278 | `5c6379afb0ae282abf11be4c5072eaa7e0a2548c1b54c20c9c9b892b85f8e195` |
+
+Ground classes: Global seasonal Sentinel-1 coherence and backscatter,
+Kellndorfer et al. 2022, CC BY 4.0, modified; GeoMAD © Digital Earth
+Africa, CC BY 4.0, modified; contains modified Copernicus Sentinel data
+2019-2020 and 2024; heights produced using Copernicus WorldDEM-30 as
+above. The attribution and the notice are inside each file. The frames
+are written by the C zstd library at level 19 and read by the pure-Rust
+decoder in `../tests/ground.rs`.
+

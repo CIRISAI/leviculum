@@ -407,11 +407,11 @@ pub struct EmbeddedStorage {
     /// receipts must outlive newer ones submitted just after them.
     ///
     /// **Insert paths:**
-    /// - `transport.rs:1646`: `create_receipt`: fresh-key (truncated
+    /// - `leviculum-core/src/transport.rs#Transport::create_receipt`: `create_receipt`: fresh-key (truncated
     ///   hash of the just-sent packet).
-    /// - `transport.rs:1666`: `create_receipt_with_timeout`: fresh-key
+    /// - `leviculum-core/src/transport.rs#Transport::create_receipt_with_timeout`: fresh-key
     ///   (same shape as `create_receipt`).
-    /// - `transport.rs:1686`: `mark_receipt_delivered`: re-insert
+    /// - `leviculum-core/src/transport.rs#Transport::mark_receipt_delivered`: re-insert
     ///   (read existing receipt, clone, mutate `status` to
     ///   `Delivered`, write back under same hash). This is the only
     ///   re-insert path; it benefits from the refresh because an

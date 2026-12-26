@@ -8,12 +8,22 @@ This walk draws the same code the frontends draw with, headless, over many
 views, and checks each picture by named rules:
 
 * the map, through the Android facade's own call into a Bitmap sized as
-  `MapView.java` sizes it (`loquax-android/examples/render_walk.rs`), for
-  both world projections (Equal Earth, and the globe of the
-  `loquax/globe-world` feature): a zoom ladder at fixed centres and frame
+  `MapView.java` sizes it (`loquax-android/examples/render_walk.rs`), on
+  the globe, the only world view since 1809 (Equal Earth and its
+  `loquax/globe-world` switch are gone): a zoom ladder at fixed centres and frame
   sizes, and five gestures (a pan across tile seams, a pinch out to the
   world and back, a drag toward the pole and around, a jump from the street
   to Europe, a device rotation) with their frame times and heap;
+* the window's own map (`window` variant, audit of 1943): the App and
+  its tile cache with the curved memo on, headless and released, over a
+  store of overlapping regions at the desktop pane and 1440p, a pan, a
+  wheel step out and in and a pan while regions land, inside the blend
+  window (`loquax/tests/support/load_walk.rs`'s
+  `the_window_map_walks_inside_the_blend`), with frame times;
+* the autoload scenes (the audit of 1933), full walk only: the same
+  window path with the autoload on over a 200 kB/s source — a zoom out
+  from a detailed visit and a z6 view filling whole, coarse first
+  (`the_autoload_scenes_walk_for_the_render_walk`);
 * the window's screens (iced's software renderer, `loquax/src/gui.rs`'s
   `every_window_screen_draws_at_every_walk_size`) and the terminal's
   (`loquax/src/tui.rs`'s `every_terminal_screen_draws_at_every_walk_size`)
@@ -25,8 +35,15 @@ The rules and their thresholds are documented in
 (`docs/src/developer/render-walk.md`).
 
 Writes `OUT/index.html` (the contact sheet: every picture with its rule
-results, the gestures' frame times and heap) and `OUT/summary.tsv`; exits 1
-on any failed rule. `--quick` walks a reduced ladder (two frame sizes, three
+results, the gestures' frame times and heap) and `OUT/summary.tsv`. A failed
+rule is judged against the known-failures ratchet
+(`scripts/walk-known-failures.tsv`, `scripts/walk_ratchet.py`, order 1994):
+exits 1 on a NEW failure, on a listed failure that now passes (the list
+only shrinks, but a moved scene is a new subject whose rows are added with
+the commit that moved it, order 2239), and on a listed one no longer
+walked; a known
+failure is counted and printed and does not fail the run. Exits 2 when the
+walk could not run or the list is refused. `--quick` walks a reduced ladder (two frame sizes, three
 centres, eight zooms) and the gestures on Lew's phone's frame; `--selftest`
 runs the positive controls instead: each fault injected into a small walk
 must turn its rule red on a frame or gesture the clean walk has green.
@@ -46,6 +63,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import walk_ratchet  # noqa: E402
 
 COLUMNS = [
     "variant", "kind", "sequence", "size", "centre", "zoom", "image",
@@ -65,10 +84,17 @@ CONTROLS = {
     "slow-frame": ["frame_p95"],
     "heap-kept": ["heap_returns", "heap_peak"],
     "view-lost": ["view_kept"],
+    "disk-shift": ["globe_disk_fixed"],
+    "zoom-drift": ["zoom_keeps_the_place"],
+    "bare-frame": ["bare_paper"],
+    "blank-frame": ["map_content"],
+    "stray-view": ["view_only_by_input"],
 }
 STEP = {"frame_p95": 15.0}
-
-VARIANTS = [("equal", []), ("globe", ["--features", "loquax/globe-world"])]
+# The walk's one variant, the globe (1809), and the cargo features its
+# binary is built with: none, the globe is the product's only world view.
+# The variant name stays in the rows and the pictures' names.
+VARIANTS = [("globe", [])]
 
 
 def host():
@@ -80,7 +106,7 @@ def host():
 
 
 def build_walk(out, log):
-    """Both variants' walk binaries, copied out: cargo writes both to one path."""
+    """The variants' walk binaries, copied out: cargo writes each to one path."""
     bins = {}
     for variant, features in VARIANTS:
         cmd = ["cargo", "build", "--release", "-p", "loquax-android",
@@ -140,6 +166,43 @@ def screens(out, log):
             raise RuntimeError(f"{' '.join(cmd)} did not run")
 
 
+def window_map(out, log):
+    """The window's own map path (audit of 1943): the desktop `window`
+    variant, the App and its tile cache with the curved memo on, over a
+    store of overlapping regions at the desktop pane and at 1440p, pan,
+    wheel and moving frames inside the blend window; released, since
+    its rows judge frame times. Rows in rows-window-map.tsv, pictures
+    in full/."""
+    env = dict(os.environ, LOQUAX_RENDER_WALK=os.path.abspath(out))
+    cmd = ["cargo", "test", "--release", "-p", "loquax", "--features", "gui", "--bins",
+           "--target", host(), "the_window_map_walks_inside_the_blend", "--", "--nocapture"]
+    done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    log.write(done.stdout + done.stderr)
+    # A red rule fails the test after writing its rows: the rows say
+    # which. Anything else that stops it is the walk's failure.
+    if done.returncode != 0 and not os.path.exists(os.path.join(out, "rows-window-map.tsv")):
+        sys.stderr.write(done.stderr[-4000:])
+        raise RuntimeError(f"{' '.join(cmd)} did not run")
+
+
+def autoload_map(out, log):
+    """The autoload scenes (the audit of 1933): the window's map path
+    with map_autoload on over a source throttled to 200 kB/s — a zoom
+    out from a detailed visit, and a z6 view filling whole, coarse
+    first. Full walk only; rows in rows-autoload.tsv, pictures in
+    full/."""
+    env = dict(os.environ, LOQUAX_RENDER_WALK=os.path.abspath(out))
+    cmd = ["cargo", "test", "--release", "-p", "loquax", "--features", "gui", "--bins",
+           "--target", host(), "the_autoload_scenes_walk_for_the_render_walk", "--", "--nocapture"]
+    done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    log.write(done.stdout + done.stderr)
+    # A red rule fails the test after writing its rows: the rows say
+    # which. Anything else that stops it is the walk's failure.
+    if done.returncode != 0 and not os.path.exists(os.path.join(out, "rows-autoload.tsv")):
+        sys.stderr.write(done.stderr[-4000:])
+        raise RuntimeError(f"{' '.join(cmd)} did not run")
+
+
 def m9(out, log):
     """The M9 host sim's walks: their dumps, and a row for their verdict."""
     done = subprocess.run(["just", "m9-sim-walk"], cwd=ROOT, capture_output=True, text=True)
@@ -178,10 +241,11 @@ def read_rows(out):
 
 
 def write_summary(out, rows):
+    """The rows, and the ratchet's cell for each (known, NEW, healed or empty)."""
     with open(os.path.join(out, "summary.tsv"), "w") as f:
-        f.write("\t".join(COLUMNS) + "\n")
+        f.write("\t".join(COLUMNS + ["ratchet"]) + "\n")
         for r in rows:
-            f.write("\t".join(r[c] for c in COLUMNS) + "\n")
+            f.write("\t".join([r[c] for c in COLUMNS] + [r.get("ratchet", "")]) + "\n")
 
 
 def image_link(out, image):
@@ -191,7 +255,7 @@ def image_link(out, image):
     return None
 
 
-def write_sheet(out, rows, title, seconds):
+def write_sheet(out, rows, title, seconds, ratchet=()):
     by_image = {}
     for r in rows:
         by_image.setdefault((r["variant"], r["sequence"], r["size"], r["image"]), []).append(r)
@@ -213,8 +277,10 @@ def write_sheet(out, rows, title, seconds):
         f"<p>{len(rows)} verdicts, {sum(f for _, f in rules.values())} failed, "
         f"in {seconds:.0f} s. Rules: loquax-android/src/render_walk.rs, "
         "docs/src/developer/render-walk.md. Magenta is screen no frame drew.</p>",
-        "<h2>Rules</h2><table><tr><th>rule</th><th>pass</th><th>fail</th></tr>",
     ]
+    if ratchet:
+        parts.append("<h2>Ratchet</h2><pre>" + e("\n".join(ratchet)) + "</pre>")
+    parts.append("<h2>Rules</h2><table><tr><th>rule</th><th>pass</th><th>fail</th></tr>")
     for rule, (p, f) in sorted(rules.items()):
         parts.append(f"<tr><td>{e(rule)}</td><td class=pass>{p}</td>"
                      f"<td class={'FAIL' if f else 'pass'}>{f}</td></tr>")
@@ -253,7 +319,7 @@ def write_sheet(out, rows, title, seconds):
                 parts.append(f"<a href='{e(link)}'><img loading=lazy src='{e(src)}'></a>")
             parts.append(f"<br>{e(image)}<br>{e(centre)} z{e(zoom)}")
             for r in bad:
-                parts.append(f"<br><span class=FAIL>{e(r['rule'])} = {e(r['value'])} "
+                parts.append(f"<br><span class=FAIL>{e(r.get('ratchet', ''))} {e(r['rule'])} = {e(r['value'])} "
                              f"(limit {e(r['limit'])})</span> {e(r['note'][:200])}")
             if not bad:
                 parts.append(f"<br><span class=pass>{len(rs)} rules pass</span>")
@@ -264,44 +330,56 @@ def write_sheet(out, rows, title, seconds):
 
 def selftest(bins, out):
     """Each fault red on a row the clean walk has green; the verdict lines."""
-    exe = bins["equal"]
-    clean_dir = os.path.join(out, "clean")
-    os.makedirs(clean_dir, exist_ok=True)
-    # Each walk under its own name, so its pictures keep theirs; a row is
-    # matched to the clean one by the picture's name after that.
-    walk(exe, clean_dir, "clean", "--selftest")
 
     def bare(r):
         return r["image"][len(r["variant"]) + 1:]
 
-    clean = {(bare(r), r["rule"]): r for r in read_rows(clean_dir)}
+    # Each walk under its own name, so its pictures keep theirs; a row is
+    # matched to the clean one by the picture's name after that. Every
+    # fault runs on every variant's binary, against a clean walk of the
+    # same variant.
+    cleans = {}
+    dirs = []
+
+    def clean_for(variant):
+        if variant not in cleans:
+            d = os.path.join(out, f"clean-{variant}")
+            os.makedirs(d, exist_ok=True)
+            dirs.append(d)
+            walk(bins[variant], d, "clean", "--selftest")
+            cleans[variant] = {(bare(r), r["rule"]): r for r in read_rows(d)}
+        return cleans[variant]
+
     lines = []
     ok = True
     for fault, rules in CONTROLS.items():
-        d = os.path.join(out, fault)
-        os.makedirs(d, exist_ok=True)
-        walk(exe, d, fault, "--selftest", fault)
-        injected = read_rows(d)
-        for rule in rules:
-            fired = 0
-            stepped = 0
-            for r in injected:
-                if r["rule"] != rule:
-                    continue
-                c = clean.get((bare(r), rule))
-                if c is None:
-                    continue
-                if r["verdict"] == "FAIL" and c["verdict"] == "pass":
-                    fired += 1
-                elif rule in STEP and float(r["value"]) - float(c["value"]) >= STEP[rule]:
-                    stepped += 1
-            green = sum(1 for (_, ru), c in clean.items() if ru == rule and c["verdict"] == "pass")
-            held = fired > 0 or (rule in STEP and stepped > 0)
-            ok &= held
-            lines.append(f"{'PASS' if held else 'FAIL'} {fault} -> {rule}: red on {fired} rows "
-                         f"the clean walk has green ({green} green there)"
-                         + (f", {stepped} rows {STEP[rule]:.0f}+ higher" if rule in STEP else ""))
-    rows = [r for name in ["clean", *CONTROLS] for r in read_rows(os.path.join(out, name))]
+        for variant, _ in VARIANTS:
+            clean = clean_for(variant)
+            d = os.path.join(out, f"{fault}-{variant}")
+            os.makedirs(d, exist_ok=True)
+            dirs.append(d)
+            walk(bins[variant], d, fault, "--selftest", fault)
+            injected = read_rows(d)
+            for rule in rules:
+                fired = 0
+                stepped = 0
+                for r in injected:
+                    if r["rule"] != rule:
+                        continue
+                    c = clean.get((bare(r), rule))
+                    if c is None:
+                        continue
+                    if r["verdict"] == "FAIL" and c["verdict"] == "pass":
+                        fired += 1
+                    elif rule in STEP and float(r["value"]) - float(c["value"]) >= STEP[rule]:
+                        stepped += 1
+                green = sum(1 for (_, ru), c in clean.items() if ru == rule and c["verdict"] == "pass")
+                held = fired > 0 or (rule in STEP and stepped > 0)
+                ok &= held
+                lines.append(f"{'PASS' if held else 'FAIL'} {fault} ({variant}) -> {rule}: "
+                             f"red on {fired} rows the clean walk has green ({green} green there)"
+                             + (f", {stepped} rows {STEP[rule]:.0f}+ higher" if rule in STEP else ""))
+    rows = [r for d in dirs for r in read_rows(d)]
     return ok, lines, rows
 
 
@@ -324,7 +402,11 @@ def main():
             ok, lines, rows = selftest(bins, out)
             for line in lines:
                 print(f"render-walk selftest: {line}")
-            for name in ["clean", *CONTROLS]:
+            names = [f"clean-{variant}" for variant, _ in VARIANTS]
+            for fault in CONTROLS:
+                for variant, _ in VARIANTS:
+                    names.append(f"{fault}-{variant}")
+            for name in names:
                 for sub in ("thumb", "full"):
                     src = os.path.join(out, name, sub)
                     if os.path.isdir(src):
@@ -339,24 +421,42 @@ def main():
         mode = "--quick" if args.quick else None
         for variant, _ in VARIANTS:
             walk(bins[variant], out, variant, mode)
+        window_map(out, log)
+        if not args.quick:
+            autoload_map(out, log)
         if not args.no_screens:
             screens(out, log)
         if args.m9:
             m9(out, log)
     rows = read_rows(out)
+    # The quick set has its own entries (one picture name can hold another
+    # picture in each set); a run without the screens walks a part of its
+    # set, so an entry it did not walk is counted, not judged.
+    try:
+        ok, lines = walk_ratchet.apply("render-walk", "render-walk-quick" if args.quick else "render-walk",
+                                       rows, complete=not args.no_screens)
+    except walk_ratchet.ListError as err:
+        ok, lines = False, [f"render-walk: the known-failures list is refused:\n{err}"]
+        refused = True
+    else:
+        refused = False
     write_summary(out, rows)
     seconds = time.monotonic() - started
     title = f"render walk{' (quick)' if args.quick else ''}"
-    write_sheet(out, rows, title, seconds)
+    write_sheet(out, rows, title, seconds, lines)
     failed = [r for r in rows if r["verdict"] != "pass"]
     by_rule = {}
     for r in failed:
         by_rule[r["rule"]] = by_rule.get(r["rule"], 0) + 1
     for rule, n in sorted(by_rule.items()):
-        print(f"render-walk: FAIL {rule}: {n} verdicts")
-    print(f"render-walk: {'FAIL' if failed else 'PASS'} {len(rows)} verdicts, {len(failed)} failed, "
+        print(f"render-walk: failed {rule}: {n} verdicts")
+    for line in lines:
+        print(line)
+    print(f"render-walk: {'PASS' if ok else 'FAIL'} {len(rows)} verdicts, {len(failed)} failed, "
           f"{seconds:.0f} s, sheet {out}/index.html, summary {out}/summary.tsv")
-    return 1 if failed else 0
+    if refused:
+        return 2
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

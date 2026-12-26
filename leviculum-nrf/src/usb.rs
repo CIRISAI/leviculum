@@ -88,6 +88,10 @@ pub const ACCEPTED_CONTROL_TYPES: &[u8] = &[
     envelope::TYPE_CHANNEL_STATS_QUERY,
     envelope::TYPE_PN_LIST,
     envelope::TYPE_POSITION_SHARE,
+    // The test board's heap ballast (LV-1006): advertised, so a cell can
+    // tell a `test-hooks` image from a release one by its report.
+    #[cfg(feature = "test-hooks")]
+    envelope::TYPE_HEAP_BALLAST,
 ];
 
 /// nRF52840 FICR base address
@@ -352,7 +356,7 @@ async fn debug_writer_task(mut cdc: cdc_acm::Sender<'static, UsbDriver>) {
 ///   long-running board does not wait for it ([`crate::banner`]).
 ///
 /// All other bytes are ignored, so terminal line endings and stray input
-/// are harmless.
+/// are harmless; a binary's tap ([`set_debug_rx_tap`]) sees every packet.
 #[embassy_executor::task]
 async fn debug_reader_task(mut cdc: cdc_acm::Receiver<'static, UsbDriver>) {
     let mut buf = [0u8; 64];
@@ -361,14 +365,14 @@ async fn debug_reader_task(mut cdc: cdc_acm::Receiver<'static, UsbDriver>) {
         // On read error (USB disconnect) fall back to the outer re-wait.
         while let Ok(n) = cdc.read_packet(&mut buf).await {
             let asked = leviculum_usb_policy::debug_commands(&buf[..n]);
+            tap_debug_rx(&buf[..n]);
             if asked.postmortem {
                 crate::postmortem_query();
             }
             if asked.stack_reset {
-                // SAFETY: this task's frame is the deepest live one (the
-                // executor polls task futures on this single stack), and
-                // everything below it is dead. See the fn docs for the
-                // interrupt-nesting caveat the margin covers.
+                // SAFETY: this task's frame is the deepest live one (the executor polls task
+                // futures on this single stack), and everything below it is dead. See the fn docs
+                // for the interrupt-nesting caveat the margin covers.
                 unsafe { crate::reset_stack_watermark() };
             }
             #[cfg(feature = "softdevice")]
@@ -861,6 +865,21 @@ async fn retic_serial_task(
                     };
                     for r in results {
                         if let DeframeResult::Frame(ref data) = r {
+                            // The test board's heap ballast (LV-1006) is
+                            // answered before the shared classifier, which
+                            // a release image keeps free of it.
+                            #[cfg(feature = "test-hooks")]
+                            if let Ok(frame) = envelope::decode_frame(data) {
+                                if frame.frame_type == envelope::TYPE_HEAP_BALLAST {
+                                    let answer = leviculum_firmware::ballast::answer(frame.payload);
+                                    if !write_framed(&mut tx, &control, &answer, &mut frame_buf)
+                                        .await
+                                    {
+                                        log_write_failed("heap-ballast answer");
+                                    }
+                                    continue;
+                                }
+                            }
                             match envelope::classify_control_frame(data, ACCEPTED_CONTROL_TYPES) {
                                 ControlAction::NotControl => {
                                     log_u32("SER: frame complete", data.len() as u32);
@@ -1582,5 +1601,28 @@ async fn retic_serial_task(
                 }
             }
         }
+    }
+}
+
+/// The debug port's second reader, for a measurement binary that drives
+/// itself by bytes of its own on this port (the LFRC reset probe, #359).
+/// `None` in the firmware, whose reader then does what it always did.
+static DEBUG_RX_TAP: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::Cell<Option<DebugRxTap>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+
+/// What [`set_debug_rx_tap`] takes: one packet as the host wrote it.
+pub type DebugRxTap = fn(&[u8]);
+
+/// Hand every packet the host writes to the debug port to `tap` as well,
+/// after [`init`]. It runs in the reader task, so it must not block.
+pub fn set_debug_rx_tap(tap: DebugRxTap) {
+    DEBUG_RX_TAP.lock(|t| t.set(Some(tap)));
+}
+
+fn tap_debug_rx(bytes: &[u8]) {
+    if let Some(tap) = DEBUG_RX_TAP.lock(|t| t.get()) {
+        tap(bytes);
     }
 }

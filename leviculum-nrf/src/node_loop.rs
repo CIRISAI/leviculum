@@ -40,7 +40,7 @@ use embassy_time::{Duration, Instant, Timer};
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::envelope::MediaProfileWire;
 use leviculum_core::ifac::IfacConfig;
-use leviculum_core::node::{NodeCore, NodeCoreBuilder, NodeEvent};
+use leviculum_core::node::{NodeCore, NodeCoreBuilder};
 use leviculum_core::traits::Interface;
 use leviculum_core::transport::dispatch_actions;
 use leviculum_core::InterfaceId;
@@ -698,7 +698,7 @@ pub async fn run(
     let serial_ctl_tx = serial.outgoing_tx;
     let mut serial_iface = EmbeddedInterface::new(serial.outgoing_tx);
     let mut lora_iface = LoRaInterface::new(lora_channels.outgoing_tx);
-    let mut ble_iface = BleInterface::new(ble_channels.outgoing_tx);
+    let mut ble_iface = BleInterface::new(InterfaceId(2), ble_channels.outgoing_tx);
     let ifac_configs: BTreeMap<usize, IfacConfig> = BTreeMap::new();
 
     // Telemetry (Codeberg #236). The delivery destination is registered
@@ -1411,14 +1411,14 @@ pub async fn run(
                         leviculum_firmware::thread_watch::set_phase(
                             leviculum_firmware::thread_watch::Phase::BlePeerCore,
                         );
+                        // The table shrink, not the PathLost events: one call
+                        // reports at most PATH_LOST_CHUNK losses and owes the
+                        // rest to the timer arm (LV-1006).
+                        let paths_before = node.path_count();
                         let output = node.handle_interface_peer_lost(InterfaceId(2), peer);
                         info!(
                             "BLE peer lost, {} paths culled",
-                            output
-                                .events
-                                .iter()
-                                .filter(|e| matches!(e, NodeEvent::PathLost { .. }))
-                                .count()
+                            paths_before.saturating_sub(node.path_count())
                         );
                         ("ble-peer-lost", output)
                     }

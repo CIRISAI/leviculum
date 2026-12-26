@@ -45,6 +45,12 @@
 // stub so the workspace still compiles (CIRIS fork: the Windows lane).
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+/// The one allocator of every Leviculum program (1805,
+/// docs/src/architecture.md "Memory allocator"); `leviculum_alloc::start()`
+/// runs first in `main`.
+#[global_allocator]
+static ALLOC: leviculum_alloc::Global = leviculum_alloc::GLOBAL;
+
 use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, IntoRawFd};
@@ -176,6 +182,7 @@ fn main() {
 
 #[cfg(unix)]
 fn main() {
+    leviculum_alloc::start();
     let mut args = std::env::args().skip(1);
     let rounds: usize = args
         .next()

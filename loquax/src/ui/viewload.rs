@@ -21,7 +21,10 @@
 //!   [`GAP_SHARE`] asks for the cells under the uncovered part at once,
 //!   during the pan too: one decision every [`DECIDE_MS`] while it moves,
 //!   counted from the last decision, so motion never restarts the wait;
-//!   every frame at rest decides.
+//!   every frame at rest decides, and so does the first frame at a new
+//!   zoom that a wheel notch or a zoom step brought (order 2096; order
+//!   2098: [`ViewLoads::stepped`], one such decision per step told, so a
+//!   pinch that flips the zoom back and forth keeps the throttle).
 //! - The cells next to the screen, those in the pan's direction first, and
 //!   while the view moves only those, come after the cells on screen.
 //! - A region cut under an old layer profile holds nothing (1707); a
@@ -38,7 +41,7 @@ use leviculum_map::mercator::{lat_of_y, lon_of_x, project, unproject, LatLon, Wo
 use leviculum_map::region::{Bounds, Header};
 use leviculum_map::viewport::Viewport;
 
-use super::map::{LoadReason, MapWant, DEEPEST_LOAD, PLACE_ZOOMS, VIEW_BELOW};
+use super::map::{LoadReason, MapWant, DEEPEST_LOAD, VIEW_BELOW};
 
 /// A cell is a tile this many zooms above the view's: eight tiles of the
 /// view across, about a phone screen and a half. No deeper than
@@ -52,9 +55,16 @@ pub const CELL_DEEPEST: u8 = DEEPEST_LOAD + 1 - CELL_ABOVE;
 pub const GAP_SHARE: f64 = 0.10;
 /// While the view moves, one decision this often.
 pub const DECIDE_MS: u64 = 250;
-/// Below this zoom nothing is asked for by itself: a box there is a
-/// country, and the world outline draws.
-pub const MIN_ZOOM: u8 = PLACE_ZOOMS.0;
+/// The most zoom steps [`ViewLoads::stepped`] keeps: a wheel turned
+/// against the zoom's floor or ceiling tells steps that move nothing.
+const MAX_STEPS: u32 = 4;
+/// Below this zoom nothing is asked for by itself: the view is the
+/// globe, drawn from the world outline. From here up every view loads
+/// its own levels, coarse and tiny at the world zooms (1933: the whole
+/// view fills at any zoom, no patchwork of visited boxes over the
+/// outline). Until 1933 this was z10, so a zoomed-out view showed only
+/// the boxes the reader had visited.
+pub const MIN_ZOOM: u8 = 3;
 /// Below this zoom only the cells on screen are asked for, none next to
 /// them.
 pub const AHEAD_MIN_ZOOM: u8 = 12;
@@ -224,6 +234,33 @@ pub fn uncovered(view: &Viewport, regions: &[Header]) -> f64 {
     gaps as f64 / f64::from(SAMPLES * SAMPLES)
 }
 
+/// The boxes of the regions that hold a view at `view_zoom` with their
+/// data (1812): the loads' treatment leaves them alone, whatever box
+/// loads over them.
+pub fn holding(regions: &[Header], view_zoom: u8) -> Vec<Bounds> {
+    let zoom = view_zoom.min(DEEPEST_LOAD);
+    regions
+        .iter()
+        .filter(|h| {
+            h.profile >= leviculum_map::profile::CUT_2
+                && !arriving(h)
+                && h.min_zoom <= zoom
+                && h.max_zoom >= zoom
+        })
+        .map(|h| h.bounds)
+        .collect()
+}
+
+/// The points of `view`'s screen [`uncovered`] counts as lacking their
+/// zoom's data: where the map must show it is still to come (1812's
+/// `loading_is_visible`).
+pub fn gaps(view: &Viewport, regions: &[Header]) -> Vec<World> {
+    let zoom = need_zoom(view);
+    samples(view, SAMPLES)
+        .filter(|&at| !held(regions, at, zoom))
+        .collect()
+}
+
 /// The cells under the uncovered points of `view`, nearest its centre
 /// first.
 fn gap_cells(view: &Viewport, regions: &[Header], n: u32) -> Vec<Cell> {
@@ -256,13 +293,48 @@ fn along(from: World, to: World, heading: (f64, f64)) -> (f64, f64) {
     (dx * heading.0 + dy * heading.1, dx * dx + dy * dy)
 }
 
-/// The load asked for `cell` for a view at `zoom`: the cell's box, from
-/// [`VIEW_BELOW`] zooms above the view's to [`DEEPEST_LOAD`], the deepest
-/// lowered no further than the view's own (as [`super::map::want_view`]).
-fn want(cell: &Cell, zoom: u8) -> MapWant {
+/// The deepest zoom of the contiguous run up from `from` whose every
+/// level some one complete region of `regions` holds the whole of `b`
+/// at, to `to` at most (the audit of 1933): the levels a cut over `b`
+/// need not fetch again. `None` when even `from` is not held whole.
+/// Joint coverage by several regions none of which holds the whole box
+/// does not count: the cut then fetches a level partly on disk, which
+/// costs bytes but never correctness.
+fn held_through(regions: &[Header], b: &Bounds, from: u8, to: u8) -> Option<u8> {
+    let whole = |z: u8| {
+        regions.iter().any(|h| {
+            h.profile >= leviculum_map::profile::CUT_2
+                && !arriving(h)
+                && h.bounds.holds(b)
+                && h.min_zoom <= z
+                && h.max_zoom >= z
+        })
+    };
+    (from..=to).take_while(|&z| whole(z)).last()
+}
+
+/// The load asked for `cell` for a view at `zoom`: the cell's box, the
+/// view's levels alone — from [`VIEW_BELOW`] zooms above the view's to
+/// the view's own (1933, as [`super::map::want_view`]) — less every
+/// level `regions` already hold over the whole cell (the audit of 1933:
+/// a wheel step in over ground held at the coarser zoom fetches only
+/// the levels not yet held, never z9-z12 a second time). The deep
+/// detail is cut only by deeper views, whose cells are small; no box
+/// bundles the coarse levels of a wide box with street detail, and a
+/// zoom out finds its levels already present. Before 1933 a cell
+/// reached to [`DEEPEST_LOAD`], which bundled z15 with z7 over degrees
+/// of land: one such box took 7 min 37 s at the source's rate (Lew,
+/// 2026-11-16).
+fn want(cell: &Cell, zoom: u8, regions: &[Header]) -> MapWant {
+    let bounds = cell.bounds();
+    let from = zoom.saturating_sub(VIEW_BELOW);
+    let shallow = match held_through(regions, &bounds, from, zoom.saturating_sub(1)) {
+        Some(held) => (held + 1).min(zoom),
+        None => from,
+    };
     MapWant {
-        bounds: cell.bounds(),
-        zooms: (zoom.saturating_sub(VIEW_BELOW), DEEPEST_LOAD),
+        bounds,
+        zooms: (shallow, zoom),
         floor: zoom,
         reason: LoadReason::View,
         centre: cell.centre(),
@@ -310,14 +382,23 @@ pub fn screen_want(view: &Viewport, regions: &[Header]) -> Option<MapWant> {
     let ((west, _), (north, _)) = nw.span();
     let ((_, east), (_, south)) = se.span();
     let at = |v: u64| v.min(u64::from(u32::MAX)) as u32;
+    let bounds = Bounds {
+        west: lon_of_x(at(west)),
+        south: lat_of_y(at(south)),
+        east: lon_of_x(at(east)),
+        north: lat_of_y(at(north)),
+    };
+    // The zoom above the view's rides along for a zoom out — unless a
+    // region holds it over the whole box already (the audit of 1933):
+    // then only the view's own level is fetched.
+    let from = zoom.saturating_sub(1);
+    let shallow = match held_through(regions, &bounds, from, from) {
+        Some(held) => (held + 1).min(zoom),
+        None => from,
+    };
     Some(MapWant {
-        bounds: Bounds {
-            west: lon_of_x(at(west)),
-            south: lat_of_y(at(south)),
-            east: lon_of_x(at(east)),
-            north: lat_of_y(at(north)),
-        },
-        zooms: (zoom.saturating_sub(1), zoom),
+        bounds,
+        zooms: (shallow, zoom),
         floor: zoom,
         reason: LoadReason::Screen,
         centre: view.centre,
@@ -389,9 +470,9 @@ pub fn wants(
         here: screen
             .into_iter()
             .chain(renew)
-            .chain(here_cells.iter().map(|c| want(c, zoom)))
+            .chain(here_cells.iter().map(|c| want(c, zoom, regions)))
             .collect(),
-        ahead: ahead_cells.iter().map(|c| want(c, zoom)).collect(),
+        ahead: ahead_cells.iter().map(|c| want(c, zoom, regions)).collect(),
         share,
     }
 }
@@ -405,6 +486,9 @@ pub struct ViewLoads {
     /// The regions of the last decision, and how many of them were
     /// complete: a region that finished arriving decides again (1527).
     regions: (usize, usize),
+    /// Zoom steps told ([`ViewLoads::stepped`]) that no decision at a
+    /// new zoom has used yet (order 2098).
+    steps: u32,
 }
 
 impl ViewLoads {
@@ -412,9 +496,21 @@ impl ViewLoads {
         Self::default()
     }
 
+    /// A wheel notch or a zoom step (a key, a button) moved the view's
+    /// zoom by `steps` whole steps: that many frames that reach a new
+    /// zoom while the view moves decide at once, without waiting out
+    /// [`DECIDE_MS`] (order 2098). A pinch tells nothing, so a pinch
+    /// that flips the zoom back and forth decides no more often than a
+    /// pan. Steps a moving frame did not use are dropped by the next
+    /// frame at rest.
+    pub fn stepped(&mut self, steps: u32) {
+        self.steps = self.steps.saturating_add(steps).min(MAX_STEPS);
+    }
+
     /// The decision for the frame of `view` at `now_ms`, or none: the
-    /// view moves and the last decision is younger than [`DECIDE_MS`], or
-    /// the view and the regions are those of the last decision.
+    /// view moves, the last decision is younger than [`DECIDE_MS`], and
+    /// no zoom step told ([`ViewLoads::stepped`]) brought it to a new
+    /// zoom; or the view and the regions are those of the last decision.
     pub fn decide(
         &mut self,
         view: &Viewport,
@@ -423,6 +519,11 @@ impl ViewLoads {
         moving: bool,
         heading: Option<(f64, f64)>,
     ) -> Option<ViewWants> {
+        // A frame at rest ends the steps: one a moving frame did not use
+        // lifts nothing later.
+        if !moving {
+            self.steps = 0;
+        }
         let key = (view.centre, view.zoom(), view.size());
         let count = (
             regions.len(),
@@ -431,12 +532,24 @@ impl ViewLoads {
         if self.decided == Some(key) && self.regions == count {
             return None;
         }
+        // A new zoom a wheel notch or a zoom step brought is a new
+        // screen: its boxes are none of the last decision's, so it
+        // decides at once (order 2096). Only a step told counts (order
+        // 2098): a pinch resting at a half step flips the zoom on every
+        // frame, and each flip deciding would re-plan the loader at the
+        // frame rate. The wait is for a pan's or a pinch's stream of
+        // small moves.
+        let stepped = self.steps > 0 && self.decided.is_some_and(|d| d.1 != key.1);
         if moving
+            && !stepped
             && self
                 .decided_ms
                 .is_some_and(|at| now_ms.saturating_sub(at) < DECIDE_MS)
         {
             return None;
+        }
+        if stepped {
+            self.steps -= 1;
         }
         self.decided_ms = Some(now_ms);
         self.decided = Some(key);
@@ -489,6 +602,26 @@ mod tests {
         let w = wants(&view, &[r], false, None);
         assert_eq!(w.share, 0.0);
         assert!(w.here.is_empty() && w.ahead.is_empty(), "{w:?}");
+    }
+
+    /// 1812: the gap points are the share `uncovered` counts, each one a
+    /// point no region holds.
+    #[test]
+    fn the_gaps_are_the_uncovered_points() {
+        let (r, at) = florence();
+        let mut view = Viewport::new(Cell::of(at, 13).centre(), 16, 480, 320);
+        assert!(gaps(&view, &[r]).is_empty());
+        // Half a screen past the cell's east edge (2048 px wide at z16).
+        view.pan(1024, 0);
+        let g = gaps(&view, &[r]);
+        let share = uncovered(&view, &[r]);
+        assert!(share > 0.0 && share < 1.0, "{share}");
+        assert_eq!(g.len() as f64, share * f64::from(SAMPLES * SAMPLES));
+        assert!(g.iter().all(|&p| !held(&[r], p, need_zoom(&view))));
+        // The region that holds the rest is the one box the treatment
+        // leaves alone; at a zoom it does not reach, none.
+        assert_eq!(holding(&[r], 16), [r.bounds]);
+        assert!(holding(&[r], 9).is_empty());
     }
 
     /// 1707: a region cut under the old profile 1 no longer holds the
@@ -709,12 +842,20 @@ mod tests {
         assert_eq!(Cell::of(north.ahead[0].centre, 13), n);
     }
 
+    /// Below [`MIN_ZOOM`] the globe draws from the outline and nothing
+    /// is asked; from it up every view loads its own levels (1933).
     #[test]
     fn below_the_least_zoom_nothing_is_asked() {
-        let view = Viewport::new(project(LatLon::from_degrees(43.0, 11.0)), 9, 480, 320);
+        let view = Viewport::new(project(LatLon::from_degrees(43.0, 11.0)), 2, 480, 320);
         let w = wants(&view, &[], false, None);
         assert_eq!(w.share, 1.0);
         assert!(w.here.is_empty() && w.ahead.is_empty());
+        let world = Viewport::new(project(LatLon::from_degrees(43.0, 11.0)), 6, 480, 320);
+        let w = wants(&world, &[], false, None);
+        assert!(!w.here.is_empty(), "a z6 view loads its coarse levels");
+        for want in &w.here {
+            assert!(want.zooms.1 <= 6, "{:?}", want.zooms);
+        }
     }
 
     /// One decision every 250 ms while moving, counted from the last one,
@@ -742,6 +883,109 @@ mod tests {
         );
     }
 
+    /// The audit of 1933: a cut for a deeper view over ground a region
+    /// holds at the coarser levels fetches only the levels not yet
+    /// held — never z10-z12 a second time.
+    #[test]
+    fn a_cut_over_held_ground_skips_the_levels_held() {
+        let at = project(LatLon::from_degrees(43.7756, 11.2600));
+        let cell = Cell::of(at, 10);
+        let ground = Cell::of(at, 9).bounds();
+        // Nothing held: the full three levels above the view's.
+        assert_eq!(want(&cell, 13, &[]).zooms, (10, 13));
+        // z10 to z12 held whole: only z13 is fetched.
+        let held = region(ground, (9, 12));
+        assert_eq!(want(&cell, 13, &[held]).zooms, (13, 13));
+        // The run counts only from the shallow end: a region holding
+        // z12 alone clips nothing, the cut still needs z10 and z11.
+        let deep_only = region(ground, (12, 12));
+        assert_eq!(want(&cell, 13, &[deep_only]).zooms, (10, 13));
+        // A region still arriving holds nothing yet.
+        let arriving = Header {
+            streamed: true,
+            len: 0,
+            ..region(ground, (9, 12))
+        };
+        assert_eq!(want(&cell, 13, &[arriving]).zooms, (10, 13));
+        // An old-profile region holds nothing either.
+        let old = Header {
+            profile: leviculum_map::profile::CUT_1,
+            ..region(ground, (9, 12))
+        };
+        assert_eq!(want(&cell, 13, &[old]).zooms, (10, 13));
+    }
+
+    /// The audit of 1933: the screen's own box too skips the zoom above
+    /// the view's when a region holds it whole.
+    #[test]
+    fn the_screens_box_skips_the_level_above_when_held() {
+        let world = Bounds {
+            west: -1_799_000_000,
+            south: -849_000_000,
+            east: 1_799_000_000,
+            north: 849_000_000,
+        };
+        let view = Viewport::new(project(LatLon::from_degrees(43.0, 11.0)), 13, 480, 320);
+        let plain = screen_want(&view, &[]).expect("uncovered");
+        assert_eq!(plain.zooms, (12, 13));
+        let clipped = screen_want(&view, &[region(world, (0, 12))]).expect("z13 is not held");
+        assert_eq!(clipped.zooms, (13, 13));
+    }
+
+    /// Audit of 1933: MIN_ZOOM fell to z3, so world-wide views now ask
+    /// for loads. Every box asked must be well formed (west <= east,
+    /// inside the world), or `reaches` can never hold it and it is
+    /// asked forever.
+    #[test]
+    fn a_z3_view_over_the_antimeridian_asks_well_formed_boxes() {
+        for lon in [179.0, -179.0, 0.0] {
+            let view = Viewport::new(project(LatLon::from_degrees(0.0, lon)), 3, 1224, 2197);
+            let w = wants(&view, &[], false, None);
+            assert!(!w.here.is_empty(), "a z3 view asks for its coarse levels");
+            for want in w.here.iter().chain(w.ahead.iter()) {
+                let b = want.bounds;
+                assert!(b.west <= b.east, "lon {lon}: {b:?}");
+                assert!(b.south <= b.north, "lon {lon}: {b:?}");
+                assert!(
+                    b.west >= -1_800_000_000 && b.east <= 1_800_000_000,
+                    "lon {lon}: {b:?}"
+                );
+                assert!(want.zooms.1 <= 3, "lon {lon}: {:?}", want.zooms);
+            }
+        }
+    }
+
+    /// Order 2096: a wheel that crosses into a zoom the regions do not
+    /// hold decides at once, however young the last decision. Until then
+    /// the moving view waited out [`DECIDE_MS`] behind a decision a
+    /// landing had made just before the wheel, and the loader started
+    /// the old plan's boxes for elsewhere while the screen lacked
+    /// (`screen_first` in the load walk's `wheel-rested`).
+    #[test]
+    fn a_wheel_into_a_new_zoom_decides_at_once() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));
+        let mut loads = ViewLoads::new();
+        let z13 = Viewport::new(at, 13, 480, 320);
+        let first = loads.decide(&z13, &[held], 1000, false, None);
+        assert_eq!(first.map(|w| w.share), Some(0.0), "z13 is held");
+        // The wheel's notch, and its glide a frame later at the next zoom.
+        loads.stepped(1);
+        let z14 = Viewport::new(at, 14, 480, 320);
+        let next = loads
+            .decide(&z14, &[held], 1030, true, None)
+            .expect("a new zoom decides while the wheel moves");
+        assert_eq!(next.share, 1.0);
+        assert_eq!(
+            next.here.first().map(|w| w.reason),
+            Some(LoadReason::Screen)
+        );
+        // The same zoom, panned under the glide, still waits its turn.
+        let mut panned = z14;
+        panned.pan(40, 0);
+        assert!(loads.decide(&panned, &[held], 1060, true, None).is_none());
+    }
+
     #[test]
     fn a_cells_box_is_its_tile() {
         let cell = Cell { z: 1, x: 1, y: 0 };
@@ -755,5 +999,152 @@ mod tests {
             y: 8191,
         };
         assert!(last.bounds().east >= 1_799_000_000);
+    }
+
+    /// Audit of order 2096 (attack): a pinch whose fingers rest at a half
+    /// step flips the tile zoom 12/13 on every frame. The moving throttle
+    /// must still bound the decisions: the first one, one per DECIDE_MS,
+    /// and one for each of the two levels.
+    #[test]
+    fn audit_a_zoom_flipping_at_a_half_step_keeps_the_moving_throttle() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let at = cell.centre();
+        let held = region(cell.bounds(), (10, 13));
+        let mut loads = ViewLoads::new();
+        let frames: u64 = 60;
+        let frame_ms: u64 = 16;
+        let mut decided: u64 = 0;
+        for i in 0..frames {
+            let z = if i % 2 == 0 { 12 } else { 13 };
+            let view = Viewport::new(at, z, 480, 320);
+            if loads
+                .decide(&view, &[held], 1000 + i * frame_ms, true, None)
+                .is_some()
+            {
+                decided += 1;
+            }
+        }
+        let bound = 1 + (frames * frame_ms) / DECIDE_MS + 2;
+        assert!(
+            decided <= bound,
+            "{decided} decisions in {} ms of a held pinch, bound {bound}",
+            frames * frame_ms
+        );
+    }
+
+    /// Audit of order 2096 (attack, slower jitter): the zoom flips every
+    /// third frame for two seconds, as a hand trembling at z12.5 does.
+    /// The decisions stay within one per DECIDE_MS plus the first and
+    /// one per level.
+    #[test]
+    fn audit_a_pinch_back_and_forth_across_one_boundary_is_throttled() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let at = cell.centre();
+        let held = region(cell.bounds(), (10, 13));
+        let mut loads = ViewLoads::new();
+        let frames: u64 = 125;
+        let frame_ms: u64 = 16;
+        let mut decided: u64 = 0;
+        for i in 0..frames {
+            let z = if (i / 3) % 2 == 0 { 12 } else { 13 };
+            let view = Viewport::new(at, z, 480, 320);
+            if loads
+                .decide(&view, &[held], 5000 + i * frame_ms, true, None)
+                .is_some()
+            {
+                decided += 1;
+            }
+        }
+        let bound = 1 + (frames * frame_ms) / DECIDE_MS + 2;
+        assert!(decided <= bound, "{decided} decisions, bound {bound}");
+    }
+
+    /// Audit of order 2096, positive control for the bound: a wheel
+    /// z12 -> z13 -> z14 -> z15, one frame per notch while moving, decides
+    /// on the first frame at each new zoom; a pan at that zoom inside
+    /// DECIDE_MS decides nothing. Order 2098: each notch is told to the
+    /// scheduler, as the window's wheel does.
+    #[test]
+    fn audit_a_monotone_wheel_decides_once_per_new_zoom() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let at = cell.centre();
+        let held = region(cell.bounds(), (10, 13));
+        let mut loads = ViewLoads::new();
+        assert!(loads
+            .decide(&Viewport::new(at, 12, 480, 320), &[held], 1000, false, None)
+            .is_some());
+        let mut now = 1000;
+        for z in 13..=15u8 {
+            now += 16;
+            loads.stepped(1);
+            let view = Viewport::new(at, z, 480, 320);
+            assert!(
+                loads.decide(&view, &[held], now, true, None).is_some(),
+                "z{z} decides on its first frame"
+            );
+            let mut panned = Viewport::new(at, z, 480, 320);
+            panned.pan(10, 0);
+            now += 16;
+            assert!(
+                loads.decide(&panned, &[held], now, true, None).is_none(),
+                "z{z} panned inside DECIDE_MS waits"
+            );
+        }
+    }
+
+    /// Order 2098: a step told is used once. After a notch's new zoom
+    /// decided, the zoom flipping back and forth under a pinch waits out
+    /// [`DECIDE_MS`] again; and a decision at rest drops the steps no
+    /// moving frame used, so a notch against the zoom's floor does not
+    /// lift the throttle for a later pinch.
+    #[test]
+    fn a_step_lifts_the_throttle_once() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));
+        let (z12, z13) = (
+            Viewport::new(at, 12, 480, 320),
+            Viewport::new(at, 13, 480, 320),
+        );
+        let mut loads = ViewLoads::new();
+        assert!(loads.decide(&z12, &[held], 1000, false, None).is_some());
+        loads.stepped(1);
+        assert!(loads.decide(&z13, &[held], 1016, true, None).is_some());
+        assert!(
+            loads.decide(&z12, &[held], 1032, true, None).is_none(),
+            "the step was used"
+        );
+        // A notch that moved nothing, then a frame at rest, then a pinch.
+        loads.stepped(1);
+        let mut rested = z13;
+        rested.pan(10, 0);
+        assert!(loads.decide(&rested, &[held], 2000, false, None).is_some());
+        assert!(
+            loads.decide(&z12, &[held], 2016, true, None).is_none(),
+            "the rest dropped the unused step"
+        );
+    }
+
+    /// Order 2098 (reviewer's rule): a pinch that moves on into the next
+    /// zoom, with no wheel notch or zoom step behind it, keeps the moving
+    /// throttle. Only a discrete step decides at once at its new zoom; a
+    /// pinch's crossing waits out [`DECIDE_MS`] like a pan.
+    #[test]
+    fn a_pinch_into_a_new_zoom_keeps_the_moving_throttle() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));
+        let mut loads = ViewLoads::new();
+        let z12 = Viewport::new(at, 12, 480, 320);
+        assert!(loads.decide(&z12, &[held], 1000, true, None).is_some());
+        let z13 = Viewport::new(at, 13, 480, 320);
+        assert!(
+            loads.decide(&z13, &[held], 1016, true, None).is_none(),
+            "a pinch's crossing inside DECIDE_MS waits"
+        );
+        assert!(
+            loads
+                .decide(&z13, &[held], 1000 + DECIDE_MS, true, None)
+                .is_some(),
+            "and decides once DECIDE_MS has passed"
+        );
     }
 }

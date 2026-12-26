@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 
 use leviculum_lxmf::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use leviculum_lxmf::lev::{
-    DigestLine, GroupStatus, Lev, Member, MemberRung, Members, StandIn, CAP_GROUPS,
+    DigestLine, GroupCopy, GroupStatus, Lev, Member, MemberRung, Members, StandIn, CAP_GROUPS,
     CAP_PROPAGATION_RECEIPTS, CAP_READ_RECEIPTS, LEFT_OUT_FILE, LEFT_OUT_GONE, LEFT_OUT_PHOTO,
     LEFT_OUT_VOICE, MEMBER_ADMIN, MEMBER_JOINED, MEMBER_LEFT,
 };
@@ -112,6 +112,37 @@ pub struct GroupMember {
     pub admin: bool,
     pub joined: bool,
     pub left: bool,
+    /// The epoch from which the reader's memberships list it (Lew
+    /// 2026-11-13, rule 4) — the first epoch the reader SAW it listed
+    /// under, which is all the reader can vouch for. A member relisted
+    /// after it left starts over at the relisting epoch (the audits of
+    /// 1816, the second audit of 1823): the gap in which it was out
+    /// stays vouched for by nobody. The store keeps one interval per
+    /// member, so its copies from before it left are refused from then
+    /// on rather than vouched for across the gap, the safe side of rule
+    /// 4. `None` when the store cannot say (a row written before this
+    /// rule): then no copy is vouched for until the next membership
+    /// comes.
+    pub since: Option<u64>,
+    /// The epoch from which the memberships mark it left; `None` while
+    /// it is in, or when the store cannot say since when it is not.
+    pub left_from: Option<u64>,
+}
+
+impl GroupMember {
+    /// Whether this member vouches for a copy `writer` wrote under
+    /// `epoch`: listed from an epoch at or before the copy's, and not
+    /// left by then. A member whose epochs the store could not say
+    /// vouches for nothing (Lew 2026-11-13, rule 4: "if the store cannot
+    /// say, the copy is refused").
+    pub fn vouches_at(&self, epoch: u64, writer: &[u8; 16]) -> bool {
+        self.address == *writer
+            && self.since.is_some_and(|s| s <= epoch)
+            && match self.left_from {
+                Some(l) => epoch < l,
+                None => !self.left,
+            }
+    }
 }
 
 /// A group the reader is in, was invited to or left.
@@ -130,6 +161,14 @@ pub struct GroupInfo {
     pub epoch: u64,
     pub members: Vec<GroupMember>,
     pub standing: Standing,
+    /// The first membership epoch at which the reader was out of a group
+    /// it had joined (1728): its own Leave (the epoch this device held,
+    /// plus one: the home moves it once for the leave), or the home's
+    /// membership that names it left or the group ended. A copy made at
+    /// an earlier epoch is history from the reader's time in it and keeps
+    /// its writer; a later one speaks for nobody. `None` while the reader
+    /// is in, and for a group it never joined.
+    pub closed_at: Option<u64>,
 }
 
 impl GroupInfo {
@@ -159,7 +198,8 @@ impl GroupInfo {
     }
 
     /// [`GroupInfo::members_bytes`] read back: the epoch and the members;
-    /// `None` for bytes that are no membership.
+    /// `None` for bytes that are no membership. The members' epochs are
+    /// unknown until [`GroupInfo::epochs_from`] fills them.
     pub fn members_from(bytes: &[u8]) -> Option<(u64, Vec<GroupMember>)> {
         let [kind, _] = Lev::default().fields();
         let members = Lev::from_fields(&[kind, (FIELD_CUSTOM_DATA, bytes.to_vec())])?.members?;
@@ -167,6 +207,71 @@ impl GroupInfo {
             members.epoch,
             members.members.iter().map(member_of).collect(),
         ))
+    }
+
+    /// The members' epochs as the store keeps them (schema 23, Lew
+    /// 2026-11-13 rule 4): per member a msgpack array of its address and
+    /// the two epochs, each shifted up one so `0` says "the store cannot
+    /// say" (`since`) or "not left" (`left_from`).
+    pub fn epochs_bytes(&self) -> Vec<u8> {
+        use leviculum_lxmf::msgpack;
+        let shifted = |e: Option<u64>| e.map_or(0, |e| e.saturating_add(1));
+        let mut out = Vec::new();
+        msgpack::array(&mut out, self.members.len());
+        for m in &self.members {
+            msgpack::array(&mut out, 3);
+            msgpack::bin(&mut out, &m.address);
+            msgpack::uint(&mut out, shifted(m.since));
+            msgpack::uint(&mut out, shifted(m.left_from));
+        }
+        out
+    }
+
+    /// [`GroupInfo::epochs_bytes`] read back onto `members`, matched by
+    /// address. `None` bytes — a row from before schema 23 — leave every
+    /// epoch unknown, which vouches for no copy until the next
+    /// membership comes.
+    pub fn epochs_from(members: &mut [GroupMember], bytes: Option<&[u8]>) {
+        use leviculum_lxmf::msgpack;
+        let Some(d) = bytes else { return };
+        let unshifted = |e: u64| e.checked_sub(1);
+        let mut p = 0;
+        let Ok(count) = msgpack::array_len(d, &mut p) else {
+            return;
+        };
+        for _ in 0..count {
+            let Ok(len) = msgpack::array_len(d, &mut p) else {
+                return;
+            };
+            if len < 3 {
+                return;
+            }
+            let Ok(address) = msgpack::raw(d, &mut p) else {
+                return;
+            };
+            let address = {
+                let mut q = 0;
+                msgpack::read_bin(address, &mut q)
+                    .ok()
+                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            };
+            let (Ok(since), Ok(left_from)) =
+                (msgpack::read_uint(d, &mut p), msgpack::read_uint(d, &mut p))
+            else {
+                return;
+            };
+            // A longer array from a later version: skip what it added.
+            for _ in 3..len {
+                if msgpack::raw(d, &mut p).is_err() {
+                    return;
+                }
+            }
+            if let Some(member) = address.and_then(|a| members.iter_mut().find(|m| m.address == a))
+            {
+                member.since = unshifted(since);
+                member.left_from = unshifted(left_from);
+            }
+        }
     }
 
     /// The group at `address` with nothing known of it yet.
@@ -180,7 +285,20 @@ impl GroupInfo {
             epoch: 0,
             members: Vec::new(),
             standing: Standing::Invited,
+            closed_at: None,
         }
+    }
+
+    /// The reader is out of it from membership epoch `from` on (1728):
+    /// `standing` is [`Standing::Left`] or [`Standing::Ended`]. Only a
+    /// group the reader was in gets a [`GroupInfo::closed_at`], the
+    /// earliest one said winning; one it was only invited to keeps none,
+    /// so none of its copies is anybody's.
+    fn close(&mut self, standing: Standing, from: u64) {
+        if self.standing == Standing::Joined || self.closed_at.is_some() {
+            self.closed_at = Some(self.closed_at.map_or(from, |at| at.min(from)));
+        }
+        self.standing = standing;
     }
 
     /// The members present now, the avatar's count; the reader and the
@@ -276,7 +394,8 @@ pub enum Verb {
     Close,
 }
 
-/// A member as a membership (`0x05`) lists it.
+/// A member as a membership (`0x05`) lists it, its epochs unknown until
+/// the caller merges them ([`merged_members`]) or the store says them.
 fn member_of(m: &Member) -> GroupMember {
     GroupMember {
         address: m.address,
@@ -284,7 +403,41 @@ fn member_of(m: &Member) -> GroupMember {
         admin: m.flags & MEMBER_ADMIN != 0,
         joined: m.flags & (MEMBER_JOINED | MEMBER_ADMIN) != 0,
         left: m.flags & MEMBER_LEFT != 0,
+        since: None,
+        left_from: None,
     }
+}
+
+/// The membership at `epoch` over what the reader held (Lew 2026-11-13,
+/// rule 4): each listed member carries the first epoch the reader saw it
+/// listed under — kept from `old` where it was known, this `epoch` for a
+/// member new to the reader or one whose epoch the store could not say —
+/// and the epoch its leaving was first listed under. A member relisted
+/// after it left starts over at the relisting `epoch`
+/// ([`GroupMember::since`]; the audits of 1816 and 1823): nobody vouches
+/// for the gap in which it was out.
+fn merged_members(old: &[GroupMember], members: &Members) -> Vec<GroupMember> {
+    members
+        .members
+        .iter()
+        .map(|m| {
+            let mut member = member_of(m);
+            let before = old.iter().find(|o| o.address == m.address);
+            let rejoined = !member.left && before.is_some_and(|o| o.left);
+            member.since = match rejoined {
+                true => Some(members.epoch),
+                false => before.and_then(|o| o.since).or(Some(members.epoch)),
+            };
+            member.left_from = match member.left {
+                true => before
+                    .filter(|o| o.left)
+                    .and_then(|o| o.left_from)
+                    .or(Some(members.epoch)),
+                false => None,
+            };
+            member
+        })
+        .collect()
 }
 
 /// Whether a message of `body` and `fields` is only a group's state: no
@@ -299,6 +452,104 @@ pub fn is_state(body: &str, fields: &[Field]) -> bool {
         && Lev::from_fields(fields).is_some_and(|lev| {
             lev.receipt.is_none() && (lev.members.is_some() || lev.supports_groups())
         })
+}
+
+/// What a group's copy is judged for, the one difference between the
+/// chat and the map (the reviewer's decision D2 of order 1824).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyUse {
+    /// A position booked under the copy's writer ([`super::copy_writer`],
+    /// order 1816): only a group the reader has joined speaks.
+    Book,
+    /// The writer a copy is drawn under in the chat ([`copy_writer`]): a
+    /// group the reader left or that ended also speaks for the copies the
+    /// home made before ([`GroupInfo::closed_at`]), so its history stays
+    /// drawn under its writers, as the chat drew every group's before
+    /// 1728. Such a copy moves no pin.
+    Draw,
+}
+
+/// Whether `info` may speak for a copy of `epoch` (`None` for a message
+/// that names none) at all, before its membership is asked (1702, 1728):
+/// the group does not name its own address as its inviter (a home
+/// invites from its admin, so that is a person's own word; the one place
+/// of this refusal), and the reader joined it by its own Join or made it
+/// ([`Standing::Joined`]: nothing else takes a group there); for
+/// [`CopyUse::Draw`] also a left or ended group, for a copy from before
+/// it closed. Never an invited group.
+fn speaks_for(info: &GroupInfo, epoch: Option<u64>, used: CopyUse) -> bool {
+    if info.inviter == Some(info.address) {
+        return false;
+    }
+    match info.standing {
+        Standing::Joined => true,
+        Standing::Invited => false,
+        Standing::Left | Standing::Ended => {
+            used == CopyUse::Draw
+                && info
+                    .closed_at
+                    .zip(epoch)
+                    .is_some_and(|(until, epoch)| epoch < until)
+        }
+    }
+}
+
+/// Whether the reader's group `source` vouches for `copy`'s writer, the
+/// one membership test of a group's copy (1728, 1816, the audit of
+/// 1824), which [`super::copy_writer`] hands the writer rule for the map
+/// and the chat alike: the group speaks for the copy (`speaks_for`),
+/// the copy's epoch is one the reader knows (at most the group's
+/// newest), and the membership at that epoch lists the writer
+/// ([`GroupMember::vouches_at`]).
+pub fn vouches_for(groups: &Groups, source: &[u8; 16], copy: &GroupCopy, used: CopyUse) -> bool {
+    groups.get(source).is_some_and(|info| {
+        speaks_for(info, Some(copy.epoch), used)
+            && copy.epoch <= info.epoch
+            && info
+                .members
+                .iter()
+                .any(|m| m.vouches_at(copy.epoch, &copy.sender))
+    })
+}
+
+/// The group a received `message` of `peer`'s conversation is a copy
+/// from, when that group may speak for the copy in the chat
+/// (`speaks_for` with [`CopyUse::Draw`]): the message came in with a
+/// verified signature. Never for one of ours or a person's message.
+pub fn copies_from<'a>(
+    groups: &'a Groups,
+    peer: &[u8; 16],
+    message: &Message,
+) -> Option<&'a GroupInfo> {
+    let info = groups.get(peer)?;
+    if message.outbound || message.signature != super::Signature::Verified {
+        return None;
+    }
+    let epoch = Lev::from_fields(&message.fields)
+        .and_then(|lev| lev.group_copy)
+        .map(|copy| copy.epoch);
+    speaks_for(info, epoch, CopyUse::Draw).then_some(info)
+}
+
+/// The writer a group's copy is drawn under, its name and its text
+/// without the home's prefix ([`copy_of`]): a verified copy that came in,
+/// whose writer the one writer rule credits ([`super::copy_writer`] with
+/// [`CopyUse::Draw`], 1728, 1816). A copy naming anybody else is drawn
+/// as the group's own text, under no writer, whatever its `"Name: "`
+/// prefix says.
+pub fn copy_writer<'a>(
+    groups: &'a Groups,
+    peer: &[u8; 16],
+    message: &'a Message,
+) -> Option<([u8; 16], &'a str, &'a str)> {
+    if message.outbound || message.signature != super::Signature::Verified {
+        return None;
+    }
+    let owner = super::copy_writer(groups, *peer, &message.fields, true, CopyUse::Draw);
+    let leviculum_lxmf::lev::ReadingOwner::Writer(_) = owner else {
+        return None;
+    };
+    copy_of(&message.body, &message.fields, groups.get(peer))
 }
 
 /// The writer of a group's copy and the text the home put after its
@@ -478,6 +729,22 @@ impl<B> UiModel<B> {
         self.groups.get(peer)
     }
 
+    /// The group `message` of `peer`'s conversation is a copy from, by the
+    /// one rule ([`copies_from`]).
+    pub fn copies_from(&self, peer: &[u8; 16], message: &Message) -> Option<&GroupInfo> {
+        copies_from(&self.groups, peer, message)
+    }
+
+    /// The writer `message` of `peer`'s conversation is drawn under, by the
+    /// rule positions follow ([`copy_writer`]).
+    pub fn copy_writer<'a>(
+        &'a self,
+        peer: &[u8; 16],
+        message: &'a Message,
+    ) -> Option<([u8; 16], &'a str, &'a str)> {
+        copy_writer(&self.groups, peer, message)
+    }
+
     /// The people a new conversation lists (1448, walk finding 17), as a
     /// messenger's contact list: every conversation with a person, the
     /// list's and the archived ones, by the name every screen gives them,
@@ -589,8 +856,24 @@ impl<B> UiModel<B> {
     /// Learn what a message in `peer`'s conversation says of a group:
     /// `outbound` when the reader (or another of its devices) sent it. A
     /// group that changed is written to the store with the next writes
-    /// (1307 G2), so a restart lists it as it stood.
-    pub(super) fn learn_group(&mut self, peer: [u8; 16], outbound: bool, fields: &[Field]) {
+    /// (1307 G2), so a restart lists it as it stood. Nothing here knows
+    /// about verification (order 1834): the caller applies claims only
+    /// for an outbound message, a VERIFIED inbound one, or a held one
+    /// whose verdict said valid — the gate sits at the entries
+    /// ([`super::apply_message_claims`], [`Self::learn_groups`]).
+    /// `carrier` is the carrying message's key where that message is
+    /// already placed (the verdict path, the restore): the early-copy
+    /// refiling skips it, so no message vouches for its own copy — the
+    /// concept page's rule that a copy is judged by the group state from
+    /// before its own message holds on every path (the second auditor's
+    /// audit of 1828).
+    pub(super) fn learn_group(
+        &mut self,
+        peer: [u8; 16],
+        outbound: bool,
+        fields: &[Field],
+        carrier: Option<u64>,
+    ) {
         let Some(lev) = Lev::from_fields(fields) else {
             return;
         };
@@ -612,40 +895,66 @@ impl<B> UiModel<B> {
                 self.groups_changed.insert(address);
             }
         }
-        // A copy that came before the membership of its epoch was filed
-        // under the group (`copy_writer`); with that membership here it is
-        // judged again (the second audit of 1787, decided in
-        // loquax-expedition-map.md).
+        // A copy that came before the membership of its epoch was
+        // nobody's reading (`copy_writer`, Lew 2026-11-13); with that
+        // membership here it is judged again (the second audit of 1787,
+        // decided in loquax-expedition-map.md).
         if let (false, Some(was)) = (outbound, epoch_before) {
             if self.groups.get(&peer).is_some_and(|g| g.epoch > was) {
-                self.file_early_copies(peer, was);
+                self.file_early_copies(peer, was, carrier);
             }
         }
     }
 
     /// File the positions of `group`'s copies that name an epoch newer
     /// than `was`, the epoch the reader knew when they came, under the
-    /// writer the group's membership now vouches for.
-    fn file_early_copies(&mut self, group: [u8; 16], was: u64) {
+    /// writer the group's membership now vouches for. Such a copy was
+    /// NOBODY's reading when it came (Lew 2026-11-13, rule 2), so this
+    /// is its first filing, and one whose signature is still unverified
+    /// stays held: its verdict files it ([`super::apply_verdict`],
+    /// rule 3). The one writer rule judges here as everywhere
+    /// ([`super::copy_writer`], rule 5). The message that carried the
+    /// membership itself (`carrier`) is skipped: a copy is judged by the
+    /// group state from before its own message, so no message vouches
+    /// for its own copy (the second auditor's audit of 1828).
+    fn file_early_copies(&mut self, group: [u8; 16], was: u64, carrier: Option<u64>) {
         let Some(c) = self.conversations.iter().position(|c| c.peer == group) else {
             return;
         };
         let writers = self.writers();
-        let rows = writers.rows(&group);
         let mut fixes = Vec::new();
         for message in &self.conversations[c].messages {
-            let late = !message.outbound
-                && crate::telemetry::claimed_writer(&message.fields)
-                    .is_some_and(|copy| copy.epoch > was);
-            if !late || !crate::telemetry::has_telemetry(&message.fields) {
+            if message.outbound || !crate::telemetry::has_telemetry(&message.fields) {
                 continue;
             }
-            let writer = super::copy_writer(writers.groups, group, &message.fields);
-            if writer == group {
+            if Some(message.activity) == carrier {
+                continue;
+            }
+            let verified = message.signature == super::Signature::Verified;
+            let owner = super::copy_writer(
+                writers.groups,
+                group,
+                &message.fields,
+                verified,
+                CopyUse::Book,
+            );
+            let leviculum_lxmf::lev::ReadingOwner::Writer(copy) = owner else {
+                continue;
+            };
+            if copy.epoch <= was {
+                // Judged and filed when it arrived.
                 continue;
             }
             let received = message.at.map(|at| at.unix_secs);
-            let read = super::read_with(writer, rows, group, &message.fields, received);
+            // Only the message's own readings: its stream rows were
+            // filed at arrival, whatever the copy's standing.
+            let read = crate::telemetry::read_judged(
+                crate::telemetry::Own::Under(copy.sender),
+                group,
+                &message.fields,
+                received,
+                crate::telemetry::Rows::Dropped,
+            );
             fixes.extend(read.fixes.into_iter().map(|mut fix| {
                 fix.message = Some(message.activity);
                 fix
@@ -662,10 +971,22 @@ impl<B> UiModel<B> {
             self.learn_status(peer, status);
         }
         // An invitation to the sender's own address is no group (the audit
-        // of 1787): a group's address is never its admin's, so it could
-        // only be a stranger making itself a group whose lists and copies
-        // the reader would then believe.
-        if let Some(invite) = lev.invite.as_ref().filter(|invite| invite.group != peer) {
+        // of 1787, 1702): a group's address is never its admin's, and a
+        // home sends an invitation from the admin naming the group's own
+        // address (`home::group::invitation`), so one naming its sender
+        // could only be a stranger making itself a group whose lists and
+        // copies the reader would then believe. And an invitation naming a
+        // group the reader is in, left or saw end is anybody's word: it
+        // renames nothing and names no other admin or inviter (1728).
+        let invite = lev.invite.as_ref().filter(|invite| {
+            outbound
+                || (invite.group != peer
+                    && self
+                        .groups
+                        .get(&invite.group)
+                        .is_none_or(|g| g.standing == Standing::Invited))
+        });
+        if let Some(invite) = invite {
             let group = self
                 .groups
                 .entry(invite.group)
@@ -698,7 +1019,8 @@ impl<B> UiModel<B> {
                         return;
                     };
                     if only.address == own && only.flags & MEMBER_LEFT != 0 {
-                        group.standing = Standing::Left;
+                        let from = group.epoch.saturating_add(1);
+                        group.close(Standing::Left, from);
                     }
                 }
                 return;
@@ -710,24 +1032,31 @@ impl<B> UiModel<B> {
             };
             if members.epoch >= group.epoch {
                 group.epoch = members.epoch;
-                group.members = members.members.iter().map(member_of).collect();
-                if members.ended {
+                group.members = merged_members(&group.members, members);
+                // A list never joins the reader (the audit of 1787; 1702,
+                // 1728): only the reader's own Join (from any of its
+                // devices, outbound here) or a group it made does. A group
+                // it was only invited to says who is in it and nothing of
+                // the reader: its word that the reader left, or that it
+                // ended, would make it a group whose history speaks for its
+                // members. A group the reader is in may say the admin
+                // removed it or ended the group; one it left does not take
+                // it back. A list naming the reader admin is anyone's word
+                // and makes it no admin (1787).
+                let me = own.and_then(|own| group.member(&own)).cloned();
+                match (group.standing, members.ended, me) {
+                    (Standing::Invited, false, Some(me)) if group.ours && !me.left => {
+                        group.standing = Standing::Joined;
+                    }
+                    (Standing::Invited, _, _) => {}
                     // Deleted by its admin (1307 pass four): nothing more
                     // is written to it; the admin's own devices forget it
                     // once the message is in ([`UiModel::forget_deleted_groups`]).
-                    group.standing = Standing::Ended;
-                } else if let Some(me) = own.and_then(|own| group.member(&own)).cloned() {
-                    // A list says the reader left, never that it is in:
-                    // only the reader's own Join (from any of its devices,
-                    // outbound here) or a group it made joins it (the
-                    // audit of 1787). A list naming the reader as joined
-                    // or as admin of a group it never joined is anyone's
-                    // word, and would let the group vouch for copies.
-                    group.standing = match (me.left, group.ours) {
-                        (true, _) => Standing::Left,
-                        (false, true) => Standing::Joined,
-                        (false, false) => group.standing,
-                    };
+                    (_, true, _) => group.close(Standing::Ended, members.epoch),
+                    (Standing::Joined, false, Some(me)) if me.left => {
+                        group.close(Standing::Left, members.epoch);
+                    }
+                    _ => {}
                 }
             }
         } else if outbound && lev.supports_groups() {
@@ -890,20 +1219,24 @@ impl<B> UiModel<B> {
         self.delete_conversation(group, false);
     }
 
-    /// Learn every group the restored conversations speak of.
+    /// Learn every group the restored conversations speak of. The
+    /// restore entry's gate (order 1834): an inbound message whose
+    /// verdict is still owed, or INVALID, teaches nothing — its verdict
+    /// applies it on this run exactly as live ([`super::apply_verdict`]).
     pub(super) fn learn_groups(&mut self) {
-        let seen: Vec<([u8; 16], bool, Vec<Field>)> = self
+        let seen: Vec<([u8; 16], bool, Vec<Field>, u64)> = self
             .conversations
             .iter()
             .flat_map(|c| {
                 c.messages
                     .iter()
                     .filter(|m| Lev::from_fields(&m.fields).is_some())
-                    .map(|m| (c.peer, m.outbound, m.fields.clone()))
+                    .filter(|m| m.outbound || m.signature == super::Signature::Verified)
+                    .map(|m| (c.peer, m.outbound, m.fields.clone(), m.activity))
             })
             .collect();
-        for (peer, outbound, fields) in seen {
-            self.learn_group(peer, outbound, &fields);
+        for (peer, outbound, fields, key) in seen {
+            self.learn_group(peer, outbound, &fields, Some(key));
         }
         self.forget_deleted_groups();
     }
@@ -1613,6 +1946,10 @@ impl<B: Default> UiModel<B> {
                     admin: true,
                     joined: true,
                     left: false,
+                    // Provisional until the home's first membership: a
+                    // member without epochs vouches for no copy.
+                    since: None,
+                    left_from: None,
                 })
                 .chain(draft.picked.iter().map(|peer| GroupMember {
                     address: *peer,
@@ -1622,6 +1959,8 @@ impl<B: Default> UiModel<B> {
                     admin: false,
                     joined: false,
                     left: false,
+                    since: None,
+                    left_from: None,
                 }))
                 .collect();
         }
@@ -1670,6 +2009,9 @@ impl<B: Default> UiModel<B> {
         if let Some(info) = self.groups.get_mut(&group) {
             info.standing = Standing::Joined;
         }
+        // The store lists it joined from now on (1728): a restart that read
+        // "invited" waited for a group's word to move it.
+        self.groups_changed.insert(group);
         let index = self.conversation(group);
         self.select(index);
         effects
@@ -1696,7 +2038,9 @@ impl<B: Default> UiModel<B> {
         if let (Some(own), Some(Members { members, .. })) = (self.address, &members) {
             if members[0].address == own {
                 if let Some(info) = self.groups.get_mut(&group) {
-                    info.standing = Standing::Left;
+                    let from = info.epoch.saturating_add(1);
+                    info.close(Standing::Left, from);
+                    self.groups_changed.insert(group);
                 }
             }
         }
@@ -1847,6 +2191,19 @@ mod tests {
 
     fn verb(model: &mut UiModel<Line>, verb: Verb) -> Vec<UiEffect> {
         update(model, UiEvent::Group(verb))
+    }
+
+    /// The reader's Join on the invitation to [`GROUP`]: only that takes
+    /// an invitation to joined, never the group's own word (1702).
+    fn join_by_verb(model: &mut UiModel<Line>) {
+        verb(
+            model,
+            Verb::Join {
+                group: Target::Peer(GROUP),
+            },
+        );
+        // The shell sent it; its send is over.
+        update(model, UiEvent::SendDone(Ok(())));
     }
 
     /// The study's create flow (4.1), counted: the new-chat button, "New
@@ -2055,12 +2412,21 @@ mod tests {
 
     /// The group chat (study 3.1, 6): a copy's bubble carries its writer's
     /// name and the text without the home's prefix, and two writers in a
-    /// row are two groups of bubbles. Control: the same copy from an
-    /// address that is no group keeps its words as they came.
+    /// row are two groups of bubbles. The membership names both (1728: a
+    /// writer it does not name is drawn under no name). Control: the same
+    /// copy from an address that is no group keeps its words as they came.
     #[test]
     fn a_copy_names_its_writer_above_the_text() {
         let mut model = reader(&[LEW]);
         arrive(&mut model, LEW, 1, "invite", invite("Lew"));
+        join_by_verb(&mut model);
+        arrive(
+            &mut model,
+            GROUP,
+            9,
+            "",
+            members(1, &[(LEW, "Lew", 2 | 4), (ME, "Me", 4), (ANNA, "Anna", 4)]),
+        );
         arrive(&mut model, GROUP, 2, "Lew: Brot ist da", copy(LEW));
         arrive(&mut model, GROUP, 3, "Anna: Danke", copy(ANNA));
         let c = model
@@ -2247,6 +2613,8 @@ mod tests {
                     admin: false,
                     joined: true,
                     left: false,
+                    since: Some(0),
+                    left_from: None,
                 }],
                 ..GroupInfo::new(GROUP)
             },
@@ -2600,7 +2968,12 @@ mod tests {
     }
 
     /// A restart learns the groups again from the stored messages: the
-    /// state messages are kept, not drawn, and no list line.
+    /// state messages are kept, not drawn, and no list line. The reader's
+    /// Join is among them, as it is in the archive a second device pulls
+    /// (the home puts every sent message's entry there,
+    /// `Store::outbox_accept`); only it joins the reader (1702). Control:
+    /// the same messages without the Join leave the reader invited, the
+    /// group's word that names the reader joined notwithstanding.
     #[test]
     fn a_restart_learns_the_groups_from_the_messages() {
         let mut first = reader(&[LEW]);
@@ -2852,12 +3225,14 @@ mod tests {
         const EVA: [u8; 16] = [0x07; 16];
         const OLA: [u8; 16] = [0x08; 16];
         let mut model = reader(&[ANNA, BOB, KIM, UWE, EVA, OLA]);
-        let member = |address, name: &str, joined, left| GroupMember {
+        let member = |address, name: &str, joined, left: bool| GroupMember {
             address,
             name: name.into(),
             admin: false,
             joined,
             left,
+            since: Some(0),
+            left_from: left.then_some(0),
         };
         model.groups.insert(
             GROUP,
@@ -3472,13 +3847,70 @@ mod tests {
         assert_eq!(bodies, ["Anna: Brot\nBob: Danke"]);
     }
 
+    /// 1696, 1702: a copy's writer stands only where a group the reader
+    /// joined vouches for it, the one rule [`copies_from`] says and the
+    /// membership's [`GroupMember::vouches_at`] checks: the message's
+    /// signed source is the group, the message came in, and the
+    /// membership named the sender when the home made the copy. A copy
+    /// field in a person's message, in an invited group's, or naming
+    /// someone the membership does not list, names nobody.
+    #[test]
+    fn only_a_joined_groups_membership_vouches_for_a_copy_writer() {
+        const CAROL: [u8; 16] = [0x05; 16];
+        const MALLORY: [u8; 16] = [0x3a; 16];
+        let mut model = in_familie(false);
+        arrive(&mut model, GROUP, 13, "Anna: hi", copy_at(ANNA, 10));
+        let c = model.conversation(GROUP);
+        let copy = model.conversations[c]
+            .messages
+            .iter()
+            .last()
+            .cloned()
+            .expect("the copy");
+        let info = model.copies_from(&GROUP, &copy).expect("a joined group");
+        let vouches = |info: &GroupInfo, who: &[u8; 16], epoch: u64| {
+            info.members.iter().any(|m| m.vouches_at(epoch, who))
+        };
+        assert!(vouches(info, &ANNA, info.epoch), "a member");
+        assert!(!vouches(info, &CAROL, info.epoch), "no member of it");
+        let mut ours = copy.clone();
+        ours.outbound = true;
+        assert!(model.copies_from(&GROUP, &ours).is_none(), "ours");
+        // Invited, the same group speaks for nobody.
+        if let Some(info) = model.groups.get_mut(&GROUP) {
+            info.standing = Standing::Invited;
+        }
+        assert!(model.copies_from(&GROUP, &copy).is_none(), "invited");
+        // A person's message, whatever it says of somebody else.
+        let mut person = reader(&[MALLORY]);
+        arrive(&mut person, MALLORY, 12, "hi", copy_at(ANNA, 10));
+        assert!(person.copies_from(&MALLORY, &copy).is_none());
+        // A member the membership marks as left: no longer present, but a
+        // copy the home made before the membership that says so is his.
+        let mut gone = GroupInfo::new(GROUP);
+        gone.epoch = 3;
+        gone.members = alloc::vec![GroupMember {
+            address: ANNA,
+            name: "Anna".into(),
+            admin: false,
+            joined: true,
+            left: true,
+            since: Some(1),
+            left_from: Some(3),
+        }];
+        assert!(gone.member(&ANNA).is_some_and(|m| m.left), "not in it now");
+        assert!(!vouches(&gone, &ANNA, 3));
+        assert!(vouches(&gone, &ANNA, 2));
+    }
+
     /// 1388: the bubble takes the writer from `0x02` and strips exactly
     /// the name the membership gives them, so a name with a colon and a
     /// line that starts with one stay whole; a photo without words, whose
     /// copy says "Photo from a:b", is the photo alone under its writer.
-    /// Controls: a writer the membership does not name falls back to the
-    /// split at the first colon, and a stock reader (no `0x02`) keeps the
-    /// text as it came.
+    /// Controls: a writer the membership does not name is drawn under no
+    /// name, its text whole (1728: the chat follows the roster, as
+    /// positions do), and a stock reader (no `0x02`) keeps the text as it
+    /// came.
     #[test]
     fn a_copy_loses_exactly_its_writers_name_and_a_photo_its_sentence() {
         const CAROL: [u8; 16] = [0x05; 16];
@@ -3515,7 +3947,7 @@ mod tests {
                 verified: true,
             }),
         );
-        // A writer the membership does not name: the split.
+        // A writer the membership does not name: no writer, the text whole.
         arrive(
             &mut model,
             GROUP,
@@ -3541,7 +3973,7 @@ mod tests {
                 ("a:b", "hello", false),
                 ("Bob", ": smile", false),
                 ("a:b", "", true),
-                ("Carol", "hi: there", false),
+                ("", "Carol: hi: there", false),
             ]
             .map(|(w, b, p)| (w.to_string(), b.to_string(), p))
         );
@@ -3573,6 +4005,44 @@ mod tests {
             .map(|b| b.body)
             .collect();
         assert_eq!(bodies, ["Photo from a:b"]);
+    }
+
+    /// 1696: a person's message that carries a copy field and the home's
+    /// sentence for a photo draws no writer over it. The terminal names a
+    /// writer over media only in a chat whose source is a group this
+    /// device knows (1388), as the chat draws a copy under its writer only
+    /// there: the sentence is the sender's text, and that is all it is.
+    #[test]
+    fn a_strangers_sentence_draws_no_writer_over_its_photo() {
+        const MALLORY: [u8; 16] = [0x3a; 16];
+        let mut model = reader(&[MALLORY]);
+        let mut fields = lev_fields(copy_at(ANNA, 12));
+        fields.extend(crate::ui::photos::photo_fields("webp", vec![1, 2, 3]));
+        update(
+            &mut model,
+            UiEvent::Engine(OutboxEvent::Received {
+                sent_at: 0,
+                message_id: [31; 32],
+                source: MALLORY,
+                title: Vec::new(),
+                body: b"Photo from Anna".to_vec(),
+                fields,
+                verified: true,
+            }),
+        );
+        let rows: Vec<String> = super::super::view(&model)
+            .messages
+            .iter()
+            .map(|row| row.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("Photo from Anna")),
+            "the sender's own words: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.trim_start().starts_with("Anna:")),
+            "a writer nobody vouched for: {rows:#?}"
+        );
     }
 
     fn ended(epoch: u64, list: &[([u8; 16], &str, u64)]) -> Lev {
@@ -3871,5 +4341,116 @@ mod tests {
         };
         assert_eq!(name, "Familie");
         assert_eq!(members.iter().map(|m| m.0).collect::<Vec<_>>(), [LEW, ANNA]);
+    }
+
+    /// A member listed at epoch 1, marked left at epoch 3 and listed
+    /// again at epoch 5 (the second audit of 1823): no copy from the gap,
+    /// epochs 3 and 4, is its word; copies from epoch 5 on are. Copies
+    /// from before it left, epochs 1 and 2, are refused too: the store
+    /// keeps one interval per member, so `since` restarts at the rejoin
+    /// epoch, the safe side of Lew 2026-11-13 rule 4 ("if the store cannot
+    /// say, the copy is refused"). The store reads the restarted epochs
+    /// back as written.
+    ///
+    /// Pins existing behaviour (audit of 1823), green on the base by
+    /// design: the relisting rule it pins was on master before the merge
+    /// dddbed74457e (the audits of 1816), which brought this test and only
+    /// doc comments of the group code, so taking that range's non-test
+    /// changes out leaves it green, as the mutation check found (1850).
+    #[test]
+    fn audit_second_1823_a_member_who_left_and_came_back_vouches_for_no_copy_from_the_gap() {
+        let listed = |epoch, flags| Members {
+            epoch,
+            members: vec![Member {
+                address: ANNA,
+                name: "Anna".into(),
+                flags,
+            }],
+            ended: false,
+        };
+        let first = merged_members(&[], &listed(1, MEMBER_JOINED));
+        let left = merged_members(&first, &listed(3, MEMBER_LEFT));
+        let back = merged_members(&left, &listed(5, MEMBER_JOINED));
+        let [anna] = back.as_slice() else {
+            panic!("one member: {back:?}");
+        };
+        assert!(!anna.vouches_at(3, &ANNA), "its leaving epoch");
+        assert!(!anna.vouches_at(4, &ANNA), "inside the gap");
+        assert!(anna.vouches_at(5, &ANNA), "the epoch that lists it again");
+        assert!(anna.vouches_at(6, &ANNA), "after it came back");
+        // Rule 4: one interval per member, so the time before the gap is
+        // given up rather than vouched for across it.
+        assert!(
+            !anna.vouches_at(1, &ANNA),
+            "before the gap: refused, rule 4"
+        );
+        assert!(
+            !anna.vouches_at(2, &ANNA),
+            "before the gap: refused, rule 4"
+        );
+        // Control: before the rejoin it vouched for epochs 1 and 2.
+        assert!(left[0].vouches_at(2, &ANNA) && !left[0].vouches_at(3, &ANNA));
+        // The store keeps what the merge said.
+        let info = GroupInfo {
+            members: back.clone(),
+            ..GroupInfo::new(GROUP)
+        };
+        let mut read = vec![GroupMember {
+            since: None,
+            left_from: None,
+            ..anna.clone()
+        }];
+        GroupInfo::epochs_from(&mut read, Some(&info.epochs_bytes()));
+        assert_eq!(read, back);
+    }
+
+    /// The same gap through the reader's model and the writer rule: a
+    /// verified copy from Anna at an epoch while she was out is nobody's
+    /// reading, one from after she came back is hers.
+    ///
+    /// Pins existing behaviour (audit of 1823), green on the base by
+    /// design, for the same reason as the test above (1850).
+    #[test]
+    fn audit_second_1823_a_copy_from_a_rejoined_members_gap_is_nobodys_reading() {
+        use leviculum_lxmf::lev::ReadingOwner;
+        let mut model = in_familie(false);
+        let list = |anna: u64| {
+            [
+                (LEW, "Lew", MEMBER_ADMIN | MEMBER_JOINED),
+                (ME, "Me", MEMBER_JOINED),
+                (ANNA, "Anna", anna),
+                (BOB, "Bob", MEMBER_JOINED),
+            ]
+        };
+        arrive(&mut model, GROUP, 3, "", members(3, &list(MEMBER_LEFT)));
+        arrive(&mut model, GROUP, 4, "", members(5, &list(MEMBER_JOINED)));
+        assert_eq!(model.group(&GROUP).map(|g| g.epoch), Some(5));
+        let owner = |epoch| {
+            let fields = lev_fields(Lev {
+                group_copy: Some(GroupCopy {
+                    sender: ANNA,
+                    sent_ms: 1,
+                    epoch,
+                }),
+                ..Lev::default()
+            });
+            super::super::copy_writer(&model.groups, GROUP, &fields, true, CopyUse::Book)
+        };
+        // The gap first, then (rule 4, one interval) the epochs before it.
+        for epoch in [3, 4, 1, 2] {
+            assert!(
+                matches!(owner(epoch), ReadingOwner::Refused(_)),
+                "epoch {epoch}: {:?}",
+                owner(epoch)
+            );
+        }
+        assert!(
+            matches!(owner(5), ReadingOwner::Writer(c) if c.sender == ANNA),
+            "{:?}",
+            owner(5)
+        );
+        // Control: Bob, never out, vouches for every epoch.
+        let bob = model.group(&GROUP).and_then(|g| g.member(&BOB)).cloned();
+        assert!(bob.is_some_and(|b| (1..=5).all(|e| b.vouches_at(e, &BOB))));
     }
 }

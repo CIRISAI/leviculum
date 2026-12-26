@@ -118,7 +118,7 @@ grounds: an application pinned it, it was used within
 `UNUSED_DESTINATION_LINGER` — 6 minutes
 (`reference/Reticulum/RNS/Identity.py:349-352`, the two timeouts at
 `Transport.py:91-92`). We implement the first two and not the third
-(`leviculum-core/src/memory_storage.rs:1475`): our announce cache stores
+(`leviculum-core/src/memory_storage.rs:1452`): our announce cache stores
 the raw announce, not the moment we heard it, so there is no age to
 compare against. The third arm only ever protects a destination nothing
 has asked about, so dropping it a few minutes early costs a path request
@@ -126,6 +126,35 @@ rather than a fact, and clause 3 of the rule is satisfied by the smaller
 resident set. `EmbeddedStorage` goes one further and implements only the
 first (`leviculum-core/src/embedded_storage.rs:1113`), because a board
 tracks no use-state at all.
+
+### Pinned deviation: the file keeps at most `identity_cap` entries it alone holds
+
+The reference never culls a pinned known destination: an entry whose
+fifth element is `-1` is retained (`reference/Reticulum/RNS/Identity.py:344-346`),
+and the cull only touches an entry that is neither retained nor has a
+path (`reference/Reticulum/RNS/Identity.py:350`). Our `known_destinations`
+file keeps, beside what this node holds in memory, at most
+`identity_cap` entries that only the file holds
+(`FileKnownDestinationsStore::merge_and_save`,
+`leviculum-std/src/file_known_destinations_store.rs:76`). Of those it
+ranks every retained (`-1`) entry ahead of all others, the newest
+announced first in each group (`Rank`,
+`leviculum-std/src/file_known_destinations_store.rs:297`); pins beyond the
+cap are dropped, the oldest announced first. Before order 1749 the file
+kept every destination ever heard, 52 825 entries and 9 MB in the
+Loquax Mailbox's home node, and every flush and load grew with it.
+
+The deviation rule, clause by clause:
+
+1. Wire format: the file stays the reference's msgpack map; every kept
+   entry is copied field for field, its fifth element included.
+2. Semantics: a pin within the cap survives every flush, so a
+   destination an application retained on rnsd stays retained. A pin
+   beyond the cap is gone from the file as from a culled rnsd: the
+   destination's next announce brings it back.
+3. Measured gain: the file, and with it the memory one flush or load
+   needs, is bounded by the caps instead of by the node's uptime
+   (`leviculum-std/tests/known_destinations_flush_memory.rs`).
 
 ### Pinned deviation: ingress-control default on dial-out links
 
@@ -290,6 +319,20 @@ particular has a Priority-1 argument for keeping the link inside one
 508-byte frame that the UDP case has no counterpart to, so each wants
 its own measurement.
 
+### Not a deviation: an answer faster than a Python client listens
+
+A Python client sends a link request before it starts listening for
+the answer: `Link.request` sends the packet
+(`reference/Reticulum/RNS/Link.py:498`) and only then builds the
+`RequestReceipt`, whose constructor appends it to `pending_requests`
+last (`reference/Reticulum/RNS/Link.py:1389`). `handle_response`
+(`reference/Reticulum/RNS/Link.py:906-925`) matches an arriving response
+against that list and drops one it does not find. A node that answers
+in under a millisecond, as ours can over a local link, can therefore
+answer into the gap, and the Python client times out on an answer it
+was sent. The fault is the client's ordering, and our node is not
+slowed down to fit it.
+
 ## Same-interface relay on shared media
 
 Path-directed transport forwarding transmits on the next-hop
@@ -318,13 +361,13 @@ The reference behaves this way on every forwarding path:
 Loop-freedom never came from interface suppression. It comes from
 transport_id addressing (only the addressed relay processes a Type2
 transport packet), the hop-count limit, and packet-hash dedup —
-`has_packet_hash` (`leviculum-core/src/transport.rs:4739`) drops a
+`has_packet_hash` (`leviculum-core/src/transport.rs:4744`) drops a
 repeated copy, `add_packet_hash`
-(`leviculum-core/src/transport.rs:4786`) records it.
+(`leviculum-core/src/transport.rs:4798`) records it.
 
 The forwarding decision lives in the media-agnostic core
 (`forward_on_interface_from`,
-`leviculum-core/src/transport.rs:10063`). Whether the relayed echo
+`leviculum-core/src/transport.rs:10021`). Whether the relayed echo
 needs TX spacing on a half-duplex channel is the interface's business
 — see [Interface Isolation](interface-isolation.md).
 

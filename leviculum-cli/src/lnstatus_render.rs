@@ -71,9 +71,20 @@ pub struct StatusOptions {
     /// figure: from the served count (rnstatus.py:432) and from its share of
     /// the outgoing announce and path-request rates (rnstatus.py:582/596).
     ///
-    /// `lnstatus` reaches the daemon over the RPC socket alone
-    /// (`lnstatus.rs`, `rpc_query`) and never attaches, so it has no footprint
-    /// and the discount is 0. Measured 2026-09-18 against one daemon with one
+    /// `lnstatus` in its local modes reaches the daemon over the RPC socket
+    /// alone (`lnstatus.rs`, `rpc_query`) and never attaches, so it has no
+    /// footprint and the discount is 0. That holds for the instance search
+    /// before the query too: it asks the RPC channel
+    /// ([`Probe::Rpc`](leviculum_std::instance::Probe::Rpc)), not the data
+    /// channel, whose bare connect rnsd counts as a program and still counted
+    /// when the stats were read 6 ms later (LV-1166;
+    /// `tests/lnstatus_data_channel.rs` holds that no connect reaches it).
+    /// Two exceptions render nothing of the local daemon: when the RPC find
+    /// misses and a start would follow, the data channel is asked once and a
+    /// holder ends the run with exit 1 (`InstanceError::RpcSilent`); and
+    /// `-R` attaches to the data channel to query another node, whose
+    /// figures do not count this client, so the discount stays 0.
+    /// Measured 2026-09-18 against one daemon with one
     /// attached program: rnstatus printed `Serving   : 1 program`, lnstatus
     /// `Serving   : 0 programs` — the same daemon state, one program short.
     ///

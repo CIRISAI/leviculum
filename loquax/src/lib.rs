@@ -67,6 +67,8 @@ pub mod address;
 pub mod body;
 #[cfg(feature = "browse")]
 pub mod browse_fetch;
+#[cfg(feature = "picture")]
+pub mod budget;
 pub mod clock;
 pub mod code;
 pub mod config;
@@ -82,6 +84,8 @@ pub mod fanout;
 pub mod fetch;
 #[cfg(feature = "std")]
 pub mod file_save;
+#[cfg(feature = "picture")]
+pub mod ground;
 #[cfg(feature = "history")]
 pub mod heard;
 pub mod home;
@@ -97,6 +101,7 @@ pub mod mailbox;
 pub mod mailbox_state;
 #[cfg(feature = "screenmap")]
 pub mod mapframe;
+pub mod mapgesture;
 #[cfg(feature = "mapload")]
 pub mod mapload;
 #[cfg(feature = "mapnames")]
@@ -110,6 +115,8 @@ pub mod photo;
 #[cfg(feature = "picture")]
 pub mod picture;
 pub mod pn_status;
+#[cfg(feature = "picture")]
+pub mod relief;
 #[cfg(feature = "std")]
 pub mod rooms_link;
 #[cfg(feature = "scan")]
@@ -120,6 +127,8 @@ pub mod seen;
 pub mod send;
 #[cfg(feature = "history")]
 pub mod store;
+#[cfg(all(test, feature = "picture"))]
+mod store_bench;
 pub mod sync;
 pub mod telemetry;
 #[cfg(feature = "picture")]

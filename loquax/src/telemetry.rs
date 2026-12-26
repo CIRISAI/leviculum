@@ -9,8 +9,9 @@
 //!   message: the home signs that with the group, and the writer travels in
 //!   `lev.group_copy` (1687). That name is a claim the signature does not
 //!   cover; [`read`] files under the source, and only the caller, who
-//!   knows the reader's groups, may file under the claimed writer
-//!   ([`read_as`], [`claimed_writer`]).
+//!   knows the reader's groups, may file under the claimed writer — or
+//!   refuse the reading entirely ([`read_judged`],
+//!   [`leviculum_lxmf::lev::Lev::reading_writer`], the one rule).
 //! - `FIELD_TELEMETRY_STREAM`, a collector's rows. Each row names who
 //!   measured it, and that name is a claim too: anyone can send a stream
 //!   naming anyone. A row is filed under its measurer only where the
@@ -33,7 +34,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use leviculum_lxmf::constants::{FIELD_TELEMETRY, FIELD_TELEMETRY_STREAM};
-use leviculum_lxmf::lev::Lev;
+
 use leviculum_lxmf::msgpack::{self, Number};
 use leviculum_lxmf::telemetry::{decode_stream_field_value, Location, Telemetry};
 use leviculum_lxmf::Field;
@@ -166,6 +167,10 @@ pub struct Read {
     /// The stream rows with a position that were filed under nobody: the
     /// deliverer is no collector the reader chose ([`Rows::Dropped`]).
     pub dropped_rows: usize,
+    /// The message's own readings the writer rule refused ([`Own::Refused`],
+    /// Lew 2026-11-13): nobody's, only counted so the caller says so in
+    /// one `POSITION_REFUSED` event per reading.
+    pub refused: usize,
 }
 
 /// Whom a `FIELD_TELEMETRY_STREAM` row is filed under.
@@ -194,12 +199,17 @@ pub fn read(source: [u8; 16], fields: &[Field], received_at: Option<i64>) -> Rea
     read_as(source, source, fields, received_at, Rows::Dropped)
 }
 
-/// The writer a group copy names (1687): `lev.group_copy`'s sender. Any
-/// sender can put any address there, so the name is worth what its signed
-/// source is: the caller files a fix under it only through
-/// `ui::copy_writer` (the audits of 1757), else under the source.
-pub fn claimed_writer(fields: &[Field]) -> Option<leviculum_lxmf::lev::GroupCopy> {
-    Lev::from_fields(fields).and_then(|lev| lev.group_copy)
+/// Where a message's own `FIELD_TELEMETRY` readings go ([`read_judged`]):
+/// the caller's verdict from the one writer rule
+/// ([`leviculum_lxmf::lev::Lev::reading_writer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// Under this address: the signed source, or the writer a vouched
+    /// copy names.
+    Under([u8; 16]),
+    /// Nowhere (Lew 2026-11-13, rule 2): the rule refused the reading;
+    /// it is only counted ([`Read::refused`]).
+    Refused,
 }
 
 /// [`read`] with the message's own readings filed under `writer`, which
@@ -209,6 +219,19 @@ pub fn claimed_writer(fields: &[Field]) -> Option<leviculum_lxmf::lev::GroupCopy
 /// `source`.
 pub fn read_as(
     writer: [u8; 16],
+    source: [u8; 16],
+    fields: &[Field],
+    received_at: Option<i64>,
+    rows: Rows,
+) -> Read {
+    read_judged(Own::Under(writer), source, fields, received_at, rows)
+}
+
+/// [`read`] with the message's own readings as `own` says — filed under
+/// an established writer, or refused and only counted — and the stream
+/// rows as `rows` says. `via` stays `source`.
+pub fn read_judged(
+    own: Own,
     source: [u8; 16],
     fields: &[Field],
     received_at: Option<i64>,
@@ -230,7 +253,10 @@ pub fn read_as(
                 Some(blob) => match Telemetry::decode(blob) {
                     Ok(telemetry) => {
                         if let Some(location) = telemetry.location {
-                            out.fixes.push(fix(writer, location, blob));
+                            match own {
+                                Own::Under(writer) => out.fixes.push(fix(writer, location, blob)),
+                                Own::Refused => out.refused += 1,
+                            }
                         }
                     }
                     Err(e) => out.unreadable.push(Unreadable {
@@ -310,6 +336,27 @@ pub fn dropped_rows_line(source: &[u8; 16], message_id: &[u8; 32], rows: usize) 
     )
 }
 
+/// One structured event per reading the writer rule refused (Lew
+/// 2026-11-13, rule 2): nobody's position, said in the log and nowhere
+/// on screen. `t` is milliseconds unix.
+pub fn refused_line(
+    source: &[u8; 16],
+    message_id: &[u8; 32],
+    refusal: &leviculum_lxmf::lev::Refusal,
+    t_ms: i64,
+) -> String {
+    format!(
+        "POSITION_REFUSED source={} message={} writer={} reason={} t={t_ms}",
+        to_hex(source),
+        to_hex(&message_id[..8]),
+        refusal
+            .named()
+            .map(|w| to_hex(&w))
+            .unwrap_or_else(|| "none".to_string()),
+        refusal.reason(),
+    )
+}
+
 fn unwrap_bin(value: &[u8]) -> Option<&[u8]> {
     let mut p = 0;
     msgpack::read_bin(value, &mut p).ok()
@@ -331,7 +378,9 @@ pub fn pack_fields(fields: &[Field]) -> Vec<u8> {
 pub fn unpack_fields(packed: &[u8]) -> Option<Vec<Field>> {
     let mut p = 0;
     let count = msgpack::map_len(packed, &mut p).ok()?;
-    let mut fields = Vec::with_capacity(count);
+    // Bound decoder reservations by the input length (LV-1647): an entry
+    // takes at least two input bytes, a key and a value.
+    let mut fields = Vec::with_capacity(count.min(packed.len().saturating_sub(p) / 2));
     for _ in 0..count {
         let key = msgpack::read_int(packed, &mut p).ok()?;
         fields.push((key, msgpack::raw(packed, &mut p).ok()?.to_vec()));
@@ -526,6 +575,9 @@ pub fn report_line(read: &Read) -> String {
         None if !read.unreadable.is_empty() => {
             format!("{REPORT_MARK} telemetry, unreadable (kept)")
         }
+        // The writer rule refused the reading (Lew 2026-11-13, rule 2):
+        // the bubble says only that it holds one it does not show.
+        None if read.refused > 0 => format!("{REPORT_MARK} telemetry, position withheld"),
         None => format!("{REPORT_MARK} telemetry, no position"),
     }
 }
@@ -863,8 +915,6 @@ mod tests {
             FIELD_TELEMETRY,
             report(location(43_773_100, 11_256_000, 500, NOW - 240)).encode_field_value(),
         ));
-        let claim = claimed_writer(&fields).expect("a claim");
-        assert_eq!((claim.sender, claim.epoch), (BOB, 3));
         let read = read(GROUP, &fields, Some(NOW));
         assert!(read.unreadable.is_empty());
         let who: Vec<_> = read.fixes.iter().map(|f| (f.peer, f.via)).collect();
@@ -876,7 +926,10 @@ mod tests {
             [(BOB, GROUP)],
             "the writer measured it; the group delivered the copy"
         );
-        assert_eq!(claimed_writer(&[]), None);
+        // Refused by the caller's rule: the reading is nobody's, counted.
+        let read = read_judged(Own::Refused, GROUP, &fields, Some(NOW), Rows::Dropped);
+        assert!(read.fixes.is_empty(), "{read:?}");
+        assert_eq!(read.refused, 1);
     }
 
     /// A stranger's message whose `lev` names VICTIM as a group copy's
@@ -931,6 +984,63 @@ mod tests {
         let read = read(STRANGER, &fields, Some(NOW));
         assert!(!read.fixes.is_empty(), "the stranger's reading is read");
         assert!(read.fixes.iter().all(|f| f.peer != VICTIM), "{read:?}");
+    }
+
+    /// 1696 (homenode), under the one rule of 1816: [`read`] files a
+    /// message's own reading under its signed source, whatever writer a
+    /// `lev.group_copy` names. Whether the named writer is credited is the
+    /// writer rule's question above this layer (`ui::copy_writer`), which
+    /// for a person's message refuses it.
+    #[test]
+    fn a_copy_in_a_persons_message_names_nobody_but_its_sender() {
+        use leviculum_lxmf::lev::{GroupCopy, Lev};
+
+        const MALLORY: [u8; 16] = [0x3a; 16];
+        let mut fields: Vec<Field> = Lev {
+            group_copy: Some(GroupCopy {
+                sender: BOB,
+                sent_ms: 1_793_015_000_000,
+                epoch: 3,
+            }),
+            ..Lev::default()
+        }
+        .fields()
+        .to_vec();
+        fields.push((
+            FIELD_TELEMETRY,
+            report(location(43_773_100, 11_256_000, 500, NOW - 240)).encode_field_value(),
+        ));
+        let read = read(MALLORY, &fields, Some(NOW));
+        assert!(read.unreadable.is_empty());
+        assert_eq!(read.fixes.len(), 1);
+        assert_eq!(
+            (read.fixes[0].peer, read.fixes[0].via),
+            (MALLORY, MALLORY),
+            "nobody vouched for the writer; the signed source stands"
+        );
+    }
+
+    /// 1702 (homenode), under the rule of 1792/1816: a stream row naming
+    /// Bob from a deliverer the reader did not choose is a stranger's
+    /// claim and gives Bob no fix. Under 1792 such a deliverer's rows are
+    /// dropped whole, its row about itself included (homenode counted
+    /// that one); only a chosen collector's rows name their measurers.
+    #[test]
+    fn a_stream_row_from_a_stranger_speaks_for_nobody_but_the_stranger() {
+        let rows = stream(&[
+            (BOB, location(43_776_000, 11_266_000, 0, NOW - 180)),
+            (COLLECTOR, location(43_774_000, 11_258_000, 0, NOW - 1)),
+        ]);
+        let fields = vec![(FIELD_TELEMETRY_STREAM, rows)];
+        let who = |read: Read| -> Vec<_> { read.fixes.iter().map(|f| (f.peer, f.via)).collect() };
+        let stranger = read(COLLECTOR, &fields, Some(NOW));
+        assert_eq!(stranger.dropped_rows, 2);
+        assert_eq!(who(stranger), Vec::new(), "no row of a stranger speaks");
+        assert_eq!(
+            who(chosen(COLLECTOR, &fields)),
+            vec![(BOB, COLLECTOR), (COLLECTOR, COLLECTOR)],
+            "a chosen collector's rows name their measurers"
+        );
     }
 
     /// `fields` from `source`, a collector the reader chose: its rows are
@@ -1183,6 +1293,16 @@ mod tests {
         let packed = pack_fields(&fields);
         assert_eq!(unpack_fields(&packed), Some(fields));
         assert_eq!(unpack_fields(&[0x01]), None);
+    }
+
+    // Bound decoder reservations by the input length (LV-1647).
+    #[test]
+    fn unpack_fields_reservation_is_bounded_by_the_input() {
+        assert_eq!(
+            unpack_fields(&[0x81, 0x01, 0xc0]),
+            Some(vec![(1, vec![0xc0])])
+        );
+        assert_eq!(unpack_fields(&[0xdf, 0xff, 0xff, 0xff, 0xff]), None);
     }
 
     #[test]

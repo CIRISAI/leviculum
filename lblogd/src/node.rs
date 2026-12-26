@@ -123,27 +123,25 @@ pub const DAEMON_WAIT: Duration = Duration::from_secs(60);
 
 /// How often the daemon is re-dialled while waiting.
 ///
-/// The dial itself is one failed `connect` syscall, but an attempt is a
-/// whole [`BlogNode::start`]: a fresh `ReticulumNode` built, the identity
-/// read off disk, the destination and one request handler per page
-/// registered. At 250 ms a full wait ran that 238 times — measured, `strace
-/// -e connect` on the real binary against an instance nobody serves, 0.20 s
-/// of CPU for the minute. At one second it runs 60 times, and the latency
-/// the boot race costs once the daemon does appear stays under a second,
-/// which is nothing against the `RestartSec=10` this wait exists to avoid.
+/// Since order 1998 a failed attempt builds no node: it is one refused
+/// `connect` from the probe at the top of [`BlogNode::start`], then a
+/// read-only look at the storage directory. The full build (a fresh
+/// `ReticulumNode`, the identity read off disk, the destination and one
+/// request handler per page registered) runs only once the daemon's socket
+/// accepts. Before that, an attempt was the whole build: at 250 ms a full
+/// wait ran it 238 times — measured, `strace -e connect` on the real binary
+/// against an instance nobody serves, 0.20 s of CPU for the minute. At one
+/// second the probe runs 60 times, and the latency the boot race costs once
+/// the daemon does appear stays under a second, which is nothing against
+/// the `RestartSec=10` this wait exists to avoid.
 ///
 /// One second is also `lnpnd`'s number, but the reason it has there does
-/// not apply here, and was checked rather than inherited: each attempt logs
-/// one INFO line from the driver below this crate ("Shared instance client
-/// mode — skipping config interfaces"), which for `lnpnd` is 240 lines per
-/// wait into the journal of a board with a small disk, repeated every
-/// `RestartSec` for as long as the daemon stays gone. `lblogd` installs no
-/// `tracing` subscriber at all, so that line is dropped in this process: a
-/// full wait here puts two lines on stderr and no driver INFO lines, at
-/// 250 ms as at one second, with `RUST_LOG=trace` as without (measured, all
-/// three). The two daemons are aligned on the work an attempt costs, not on
-/// a journal rate `lblogd` does not currently have — and should `lblogd`
-/// ever gain a subscriber, it gains it at 60 lines per wait, not 240.
+/// not apply here. An `lnpnd` attempt builds a node and logs one INFO line
+/// from the driver ("Shared instance client mode — skipping config
+/// interfaces"), 240 lines per wait into the journal of a board with a small
+/// disk. A failed attempt here builds no node and so emits no driver INFO
+/// line, whatever the log level. The two daemons are aligned on the
+/// latency, not on a journal rate `lblogd` does not have.
 const DAEMON_POLL: Duration = Duration::from_secs(1);
 
 /// Whether a failed start failed *only* because no daemon is listening yet.
@@ -155,9 +153,12 @@ const DAEMON_POLL: Duration = Duration::from_secs(1);
 /// failure in: `ConnectionRefused` for Linux's abstract socket, `NotFound`
 /// for the filesystem-socket path the other platforms use.
 ///
-/// Everything else — an unreadable identity file, a storage path that cannot
-/// be created — is permanent, and is returned immediately rather than hidden
-/// behind a minute of waiting.
+/// Everything else is permanent, and is returned immediately rather than
+/// hidden behind a minute of waiting: a storage fault that
+/// `leviculum_std::check_storage_usable` finds, which [`BlogNode::start`]
+/// reports even with no daemon, and the faults that check cannot see (an
+/// unreadable page identity file, a full disk), which it only reaches once
+/// the daemon has answered.
 fn daemon_absent(err: &NodeError) -> bool {
     let NodeError::Node(StdError::Io(io)) = err else {
         return false;
@@ -194,13 +195,39 @@ impl BlogNode {
     /// Connect to the shared instance, load the identity, and register the
     /// destination and one request handler per page in the current snapshot.
     pub async fn start(config: BlogNodeConfig, content: SnapshotRx) -> Result<Self, NodeError> {
+        // The daemon is asked first (order 1998): this start's contract is
+        // an absent daemon reported at once, and the build below mints a
+        // transport identity and fsyncs it before its first connect. Under
+        // a local 1 KB/s io.max throttle that fsync took 4.06 s. The forge's
+        // red was 1.213 s in total; its steps were not measured on the
+        // forge, so that figure names no cause.
+        //
+        // With no daemon, what `check_storage_usable` finds still wins over
+        // the absent daemon, without writing anything. Its doc is the list:
+        // a path or ancestor that is a file, a dangling symlink or a loop; a
+        // working directory that was deleted (Linux); a directory the build
+        // could not write to; a `transport_identity` that cannot be read,
+        // is damaged, or has a wide mode `load` could not narrow. What does
+        // not win: the page identity file, read only after the connect; a
+        // fault only a real write shows (a full disk, a quota, an immutable
+        // file); and a wide key whose chmod a root-squashed NFS export or an
+        // LSM refuses. Those surface once the daemon answers. One case is
+        // refused too eagerly: a process with CAP_FOWNER but not euid 0
+        // could narrow another user's wide key, and the check refuses it.
+        let storage = config.data_dir.join("storage");
+        if let Err(absent) = leviculum_std::interfaces::probe_shared_instance(&config.instance_name)
+        {
+            leviculum_std::check_storage_usable(&storage)?;
+            return Err(NodeError::Node(StdError::Io(absent)));
+        }
+
         let mut node = ReticulumNodeBuilder::new()
             .enable_transport(false)
             .connect_to_shared_instance(&config.instance_name)
             // Safe to share storage with lnsd: a client with
             // enable_transport(false) writes no paths, announces, or packet
             // hashes to storage. Identity is loaded separately.
-            .storage_path(config.data_dir.join("storage"))
+            .storage_path(storage)
             .build_sync()?;
         let events = node
             .take_event_receiver()

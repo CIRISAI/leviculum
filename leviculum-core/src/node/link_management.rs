@@ -1808,14 +1808,63 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             let path_rebalance = self
                 .transport
                 .rebalance_path_hops(dest_hash.as_bytes(), packet.hops);
-            crate::tracing::warn!(
-                link = %HexShort(link_id.as_bytes()),
-                dest = %HexShort(dest_hash.as_bytes()),
-                packet_hops = packet.hops,
-                link_hops_before = hops_before,
-                path_rebalance = ?path_rebalance,
-                "LRPROOF hop asymmetry at link terminus: rebalanced link and path to the validated proof's hop count (#330)"
-            );
+            // The line says what happened, per outcome (order 2022, audit of
+            // 2002 finding 5): only `Adopted` rebalanced the path, so only
+            // it may say "rebalanced", and only it warns of an asymmetry the
+            // network sprang on us. The expected corrections — a pathless
+            // guess, a path learned or evicted between connect and proof —
+            // stay visible at debug; the #332 refusal keeps WARN because the
+            // route disagreement it reports remains.
+            match path_rebalance {
+                crate::transport::PathRebalance::Adopted { .. } => {
+                    crate::tracing::warn!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        path_rebalance = ?path_rebalance,
+                        "LRPROOF hop asymmetry at link terminus: rebalanced link and path to the validated proof's hop count (#330)"
+                    );
+                }
+                crate::transport::PathRebalance::HeldForNextHop { .. } => {
+                    crate::tracing::warn!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        path_rebalance = ?path_rebalance,
+                        "LRPROOF hop asymmetry at link terminus: link adopted the validated proof's hop count, the path entry refused it to keep its relay routable (#332)"
+                    );
+                }
+                crate::transport::PathRebalance::Unchanged { .. } => {
+                    // The entry already carries the proof's count: the path
+                    // was learned between connect and proof, and only the
+                    // link's stale figure moved. Nothing was rebalanced.
+                    crate::tracing::debug!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        "LRPROOF link adopted the validated proof's hop count (the path entry already carried it)"
+                    );
+                }
+                crate::transport::PathRebalance::NoEntry => {
+                    // No path entry at the terminus: the link's frozen count
+                    // was a pathless one-hop guess, or came from a path
+                    // evicted after connect froze it. The validated proof
+                    // correcting that figure is the expected case, 2634 of
+                    // 2645 terminus occurrences on miauhaus (order 2002).
+                    // Nothing was rebalanced — only the link adopted the
+                    // proof's count; there is no entry to rebalance.
+                    crate::tracing::debug!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        "LRPROOF link adopted the validated proof's hop count (no path entry to rebalance)"
+                    );
+                }
+            }
         }
 
         // Proof verified! Calculate RTT and transition to established

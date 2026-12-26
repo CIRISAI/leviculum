@@ -36,7 +36,7 @@ use loquax::home::runner::{self, HomeClient};
 use loquax::home::watch::{self, Fallback, WatchEvent};
 use loquax::mailbox::{Unanswered, UNANSWERED_EXCLUSION_MS, UNANSWERED_LIMIT};
 use loquax::mailbox_state::{self, short, Stored};
-use loquax::mapload::{Loader, Source, Step, CACHE_DEFAULT_MB};
+use loquax::mapload::{Loader, Source, Step, Watch, CACHE_DEFAULT_MB};
 use loquax::outbox::{Command, Outbox, OutboxEvent, OutboxGone, SendRequest, Via};
 use loquax::picture::Maps;
 use loquax::seen::{SeenStore, SeenWrite};
@@ -171,9 +171,16 @@ struct FetchEnd {
     /// On a client of a home node: the cursor to save, once the events the
     /// pull caused are in the store ([`loquax::home::client::Pull::cursor`]).
     cursor: Option<u64>,
+    /// On a client of a home node: whether the engine got through
+    /// everything the pull brought (1697). Only a settled pull ends the
+    /// first sync's history; a partial one still moves the cursor.
+    settled: bool,
     /// On a client of a home node: the imported history rows the pull wrote
     /// to the store ([`runner::PullEnd::imported`]).
     imported: usize,
+    /// On a client of a home node: what the pull found of the home
+    /// ([`runner::PullEnd::reach`]); `None` on a drain.
+    reach: Option<loquax::home::board::Reach>,
 }
 
 /// A runner's tap that notes the first node a selection named.
@@ -256,6 +263,9 @@ pub(crate) struct Shell {
     pub(crate) maps: Maps,
     /// The autoload: regions the model asks for, one load at a time.
     loader: Loader,
+    /// The loader's report as the map shows it (1812): each running
+    /// load's bytes watched for a stall.
+    load_watch: Watch,
     /// The terminal's map pane's scheduler (1527, [`ViewLoads`]): every
     /// frame of the open map is shown to it, and the screen at its zoom
     /// loads first. `None` in the window, whose map keeps its own view and
@@ -716,11 +726,23 @@ impl Shell {
         self.hand_petnames();
         self.hand_peer_states();
         self.hand_bookmarks();
-        // What this device heard (1632): the next start lists it again.
+        // What this device heard (1632): the next start lists it again. A
+        // failure is said on screen like a failed message write below —
+        // once, not one warning per event (order 1942 item 4): what is
+        // heard arrives steadily, and a store that cannot write (out of
+        // descriptors, out of disk) would otherwise only whisper into the
+        // log while the reader loses history.
         let heard = loquax::ui::explore::take_heard(&mut self.model);
         if heard != loquax::ui::explore::HeardOwed::default() {
             if let Err(error) = loquax::heard::keep(&mut self.store, &self.context.home, heard) {
-                tracing::warn!("HEARD not kept: {error}");
+                loquax::events::store_failed(&error);
+                match said_once(&mut self.store_failed, format!("not saved: {error}")) {
+                    Some(line) => {
+                        self.afterwards.push(format!("heard, not kept: {error}"));
+                        update(&mut self.model, UiEvent::Notice(line));
+                    }
+                    None => tracing::warn!("HEARD not kept: {error}"),
+                }
             }
         }
         let writes = self.model.take_writes();
@@ -818,6 +840,10 @@ impl Shell {
                 .store
                 .search(&query, &self.model.loaded_from())
                 .map(|hits| UiEvent::StoredHits { query, hits }),
+            StoreRead::Settled { peer, id } => self
+                .store
+                .settled(peer, id)
+                .map(|message| UiEvent::Settled { peer, message }),
         };
         match answer {
             Ok(event) => Some(event),
@@ -1093,8 +1119,14 @@ impl Shell {
                 let tap = self.fanout.tap();
                 let context = self.job_context();
                 let done = self.done_tx.clone();
+                let told = self.done_tx.clone();
                 let task = tokio::spawn(async move {
-                    let end = fetch(tap, context).await;
+                    // How far a catch-up came (1697), folded as it comes,
+                    // before the fetch's end.
+                    let mut progress = move |event: UiEvent| {
+                        let _ = told.send(Finished::Event(event));
+                    };
+                    let end = fetch(tap, context, &mut progress).await;
                     let _ = done.send(Finished::Fetch(end));
                 });
                 self.fetch_task = Some((task, reason));
@@ -1145,12 +1177,19 @@ impl Shell {
         }
     }
 
-    /// The regions on disk, told to the model's map setup.
+    /// The regions on disk, told to the model's map setup. With the
+    /// autoload on the offer reaches the source's depth (1933,
+    /// [`crate::ui::map::autoload_zooms`]): a load carries only its
+    /// view's levels now, so the regions alone no longer deepen it.
     fn regions_changed(&mut self) {
         let regions = self.maps.headers();
         let zooms = leviculum_map::choice::view_zooms(regions.iter());
+        let mut zooms = (*zooms.start(), *zooms.end());
+        if self.model.map_autoload {
+            zooms = loquax::ui::map::autoload_zooms(zooms);
+        }
         let setup = MapSetup {
-            zooms: (*zooms.start(), *zooms.end()),
+            zooms,
             regions,
             ..self.model.map_setup.clone()
         };
@@ -1208,6 +1247,32 @@ impl Shell {
                 Step::Skipped { want, why } => {
                     tracing::info!("MAPLOAD skipped box={} why={why}", box_words(&want));
                 }
+                Step::Held { want, how } => {
+                    tracing::info!("MAPLOAD {} box={}", how.word(), box_words(&want));
+                }
+                Step::Heights {
+                    want,
+                    landed,
+                    elapsed_ms,
+                } => match landed {
+                    Ok(l) => {
+                        tracing::info!(
+                            "MAPLOAD heights box={} packs={} had={} fetched={} elapsed_ms={elapsed_ms} evicted={}",
+                            box_words(&want),
+                            l.packs.len(),
+                            l.had,
+                            l.fetched,
+                            l.evicted.len()
+                        );
+                        if !l.packs.is_empty() || !l.evicted.is_empty() {
+                            self.regions_changed();
+                        }
+                    }
+                    Err(detail) => tracing::info!(
+                        "MAPLOAD heights-failed box={} detail={detail:?} elapsed_ms={elapsed_ms}",
+                        box_words(&want)
+                    ),
+                },
             }
         }
         // Whether a load runs or waits for the screen (1527): the
@@ -1216,6 +1281,21 @@ impl Shell {
         if here != self.model.map_here {
             self.apply(UiEvent::MapLoad(MapLoad::Here(here)));
         }
+        // What of the view is still to come, area by area (1812): the
+        // map draws it in place, every target says it in one line.
+        let loads = self.load_watch.loads(&self.loader, self.elapsed_ms());
+        if loads != self.model.map_loads {
+            self.apply(UiEvent::MapLoad(MapLoad::Loads(loads)));
+        }
+    }
+
+    /// "Try now" on the map's failed areas (1812): every box for the view
+    /// that waits to retry is due at once. The window's button; the
+    /// terminal has none yet.
+    #[cfg(feature = "gui")]
+    pub(crate) fn map_retry_now(&mut self) {
+        let steps = self.loader.retry_now(self.elapsed_ms());
+        self.map_steps(steps);
     }
 
     /// What the watching link said: a wake past the cursor pulls, and while
@@ -1315,8 +1395,10 @@ impl Shell {
         // poll that handed the runner its fence; only now may the cursor
         // pass it.
         runner::settle_pull(&self.context.home, end.cursor);
-        // Once a pull settled, what arrives is live mail (1429).
-        if end.cursor.is_some() {
+        // Once a pull settled whole, what arrives is live mail (1429). A
+        // partial pull moved the cursor and stays history (1697): the
+        // rest of the archive is still owed and nobody read it here.
+        if end.settled && self.model.history {
             self.model.history = false;
             self.model.changed_outside();
         }
@@ -1339,7 +1421,10 @@ impl Shell {
         }
         let pulled = end.result.is_ok();
         self.judge(&end);
-        self.apply(UiEvent::FetchDone(end.result.map_err(|e| e.to_string())));
+        self.apply(UiEvent::PullEnded {
+            reach: end.reach,
+            result: end.result.map_err(|e| e.to_string()),
+        });
         if pulled {
             self.ask_pages();
             if self.context.client.is_some() {
@@ -1603,27 +1688,43 @@ async fn send(
     }
 }
 
-/// One mailbox drain, exactly as `loquax fetch` runs it.
-async fn fetch(tap: Tap, context: RunContext) -> FetchEnd {
+/// One mailbox drain, exactly as `loquax fetch` runs it. `progress` hears
+/// how far a client's catch-up came (1697), folded as it comes.
+async fn fetch(
+    tap: Tap,
+    context: RunContext,
+    progress: &mut (dyn FnMut(UiEvent) + Send),
+) -> FetchEnd {
     let started = tokio::time::Instant::now();
     let mut watched = Watched { tap, node: None };
-    let (result, cursor, imported) = match &context.client {
+    let (result, cursor, settled, imported, reach) = match &context.client {
         Some(client) => {
-            let end = runner::pull(&mut watched, client, &context.home, context.timeout).await;
+            let end = runner::pull_watching(
+                &mut watched,
+                client,
+                &context.home,
+                context.timeout,
+                progress,
+            )
+            .await;
             (
                 end.result.map_err(FetchError::SyncFailed),
                 end.cursor,
+                end.settled,
                 end.imported,
+                Some(end.reach),
             )
         }
-        None => (drain(&mut watched, context).await, None, 0),
+        None => (drain(&mut watched, context).await, None, false, 0, None),
     };
     FetchEnd {
         result,
         node: watched.node,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         cursor,
+        settled,
         imported,
+        reach,
     }
 }
 
@@ -1742,8 +1843,7 @@ pub(crate) async fn start(
                 .map_err(|error| crate::failure(error, "locked"))?,
         ),
     };
-    let store =
-        Store::open_in(&home, address).map_err(|error| crate::failure(error, "no-store"))?;
+    let store = Store::open_in(&home, address).map_err(|error| crate::no_store(&error))?;
     // The start reads the summaries, not the bodies (1490, schema 17):
     // each conversation's page loads when it opens, through the same
     // store reads the scrollback uses.
@@ -1926,8 +2026,10 @@ pub(crate) async fn start(
     // The peer states likewise (1640): a pin loosened before the end
     // stays loosened.
     model.restore_owed_peer_states(owed_peer_states);
-    model.restore_positions(positions);
-    model.restore_tracks(track_fixes);
+    // The engine says `Ready` only later: the restores judge by the
+    // address the store was opened with (order 1877).
+    model.restore_positions(address, positions);
+    model.restore_tracks(address, track_fixes);
     model.activity = model.activity.max(last_key);
     model.ascii = options.ascii;
     model.mouse = !options.no_mouse;
@@ -2017,8 +2119,16 @@ pub(crate) async fn start(
             Source::Daily(base) => format!("{base}<newest>.pmtiles"),
         }
     );
+    model.map_relief = config.map_relief.unwrap_or(true);
+    model.map_ground = config.map_ground.unwrap_or_default();
     let cache_bytes = config.map_cache_mb.unwrap_or(CACHE_DEFAULT_MB) << 20;
-    let loader = Loader::new(maps.clone(), source, cache_bytes);
+    // The relief's height packs come with every region that lands (1863).
+    let heights = loquax::mapload::heights_url(
+        config.height_source.as_deref(),
+        config.map_source.as_deref(),
+    );
+    tracing::info!("MAPLOAD heights={heights}");
+    let loader = Loader::new(maps.clone(), source, cache_bytes).with_heights(heights);
     let (done_tx, done_rx) = unbounded_channel();
     let watch = match (&client, options.scripted) {
         (Some(client), false) => {
@@ -2075,6 +2185,7 @@ pub(crate) async fn start(
         outputs: Vec::new(),
         maps,
         loader,
+        load_watch: Watch::default(),
         map_drive: Some(ViewLoads::new()),
         origin: tokio::time::Instant::now(),
         watch,
@@ -2121,5 +2232,36 @@ fn home_path(typed: &str) -> std::path::PathBuf {
     match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest),
         _ => std::path::PathBuf::from(typed),
+    }
+}
+
+/// Whether a failed history write still owes its visible line (order 1942
+/// item 4): the first failure gets the notice back — and sets the flag —
+/// every later one gets `None` and belongs in the log alone. One flag
+/// serves the message write and the heard keep: both fail because the
+/// store cannot write, and the reader needs one toast, not a stream.
+fn said_once(already: &mut bool, line: String) -> Option<String> {
+    match *already {
+        true => None,
+        false => {
+            *already = true;
+            Some(line)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Order 1942 item 4: a store that cannot keep what was heard says so
+    /// visibly once; what follows goes to the log alone.
+    #[test]
+    fn a_failed_heard_keep_is_said_once() {
+        let mut said = false;
+        assert_eq!(
+            super::said_once(&mut said, "not saved: no file left".into()),
+            Some("not saved: no file left".into())
+        );
+        assert_eq!(super::said_once(&mut said, "not saved: again".into()), None);
+        assert_eq!(super::said_once(&mut said, "not saved: still".into()), None);
     }
 }

@@ -349,6 +349,34 @@ pub struct Style {
     /// and the window ([`Style::SCREEN`]), off on the M9 and in the
     /// terminal, whose cells would only paint city blocks grey.
     pub buildings: bool,
+    /// The ground relief under the view (leviculum-map 1741), where
+    /// height pieces cover it: on in [`Style::SCREEN`] for the phone, the
+    /// window and the terminal's pictures, and only in the light table
+    /// (the frontends draw no relief in the dark one: R′'s highlight
+    /// lifts toward warm white and its floor is tuned against light
+    /// paper). Off in [`Style::M9`] and in the M9's own style
+    /// (`loquax_m9::map::style`): one shade plane's computation holds
+    /// 16 MB of working planes, twice the board's PSRAM. Part of the
+    /// style, so a tile cache keyed by it drops its tiles when the relief
+    /// is switched.
+    pub relief: bool,
+    /// The ground map (leviculum-map 1743) under the view's areas, where
+    /// ground packs cover it, in one of its two styles; `None` draws no
+    /// ground. Like the relief, only in the light table: the class
+    /// colours are tuned against light paper. Off on the M9, which has
+    /// no loader for the packs yet.
+    pub ground: Option<GroundStyle>,
+}
+
+/// The ground map's two styles (Lew, 2026-11-12: both ship, he compares
+/// them in the field). The colours are `leviculum_map::ground_style`'s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GroundStyle {
+    /// Light colours, stones only on hamada.
+    #[default]
+    Pastel,
+    /// The full colour table with every signature.
+    Strong,
 }
 
 impl Style {
@@ -357,6 +385,8 @@ impl Style {
         theme: MapTheme::Light,
         cased: false,
         buildings: false,
+        relief: false,
+        ground: None,
     };
     /// The PC's finish in the light table: casings and round joins, no
     /// buildings; what the terminal's sixel and kitty pictures draw.
@@ -364,6 +394,8 @@ impl Style {
         theme: MapTheme::Light,
         cased: true,
         buildings: false,
+        relief: true,
+        ground: Some(GroundStyle::Pastel),
     };
     /// The finish of the phone and the window: the PC's with buildings.
     pub const SCREEN: Self = Self {

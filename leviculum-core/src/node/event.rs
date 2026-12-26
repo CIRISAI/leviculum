@@ -47,8 +47,8 @@ pub enum NodeEvent {
     // Path Discovery Events
     /// A new announce was received and validated
     AnnounceReceived {
-        /// Parsed announce data
-        announce: ReceivedAnnounce,
+        /// Parsed announce data, boxed so it does not size every slot
+        announce: alloc::boxed::Box<ReceivedAnnounce>,
         /// Interface it arrived on
         interface_index: usize,
     },

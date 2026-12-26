@@ -40,9 +40,9 @@ map as decided on 2026-10-25, and what is open.
   frontend (`loquax tui` under its old name), slice one ([Loquax: the user interface](loquax-ui.md), "Built
   2026-10-25"): the first frontend on the shared widgets, over a screen
   model that lives in the `no_std` core. Its frontend already
-  talks to the backend only through `Outbox` (`loquax/src/outbox.rs:553`),
+  talks to the backend only through `Outbox` (`loquax/src/outbox.rs:558`),
   but the crate is `std`. It depends on `leviculum-std` and tokio
-  (`loquax/Cargo.toml:294`, `loquax/Cargo.toml:298`), since 2026-10-25 behind its `std` feature,
+  (`loquax/Cargo.toml:297`, `loquax/Cargo.toml:293`), since 2026-10-25 behind its `std` feature,
   and `just loquax-core-no-std` holds the core to `no_std` (green since
   993; the pass order is in [Loquax: architecture](loquax-architecture.md),
   "Plan: the Loquax core without std").
@@ -50,20 +50,26 @@ map as decided on 2026-10-25, and what is open.
   terminal-free, because the next frontend after the TUI is firmware. The
   shape #232 asks for is a `no_std + alloc` core crate, a store behind a
   trait the core owns, effects as data, and a cross-compile gate. That
-  core crate does not exist yet. [Loquax:
+  core exists: it is the `loquax` crate without its `std` feature
+  (`loquax/src/lib.rs`, held by `just loquax-core-no-std`), its effects
+  are data (`loquax/src/ui.rs#UiEffect`), and the M9's frontend
+  `loquax-m9` builds on it with `default-features = false`. [Loquax:
   architecture](loquax-architecture.md), section 4, has the terminal-free
   requirement it extends.
 - **`lnomad`'s core/frontend boundary (#219).** It is the same
   requirement for the browser, cut on 2026-10-25: model, `update` and the
   effects live in `lnomad/src/app/` and import no terminal crate, the
   ratatui frontend in `lnomad/src/tui.rs` behind the `tui` feature, and
-  `just lnomad-core-no-tui` holds the line. That is enough for a desktop
-  GUI as a second frontend. It is not yet enough for the M9: the core is
-  a `std` module of the `lnomad` crate, and the crate without the feature
-  still carries the fetch layer (`leviculum-std`, tokio), so a firmware
-  frontend still needs the core as a `no_std` crate of its own.
+  `just lnomad-core-no-tui` holds the line. That carried the desktop
+  window as a second frontend (`lnomad/src/gui.rs`). Since slice 4a of
+  [lnomad everywhere](lnomad-everywhere.md) the core is also `no_std`
+  plus `alloc`: without its default `std` feature the `lnomad` library
+  is the core alone, the fetch layer (`leviculum-std`, tokio) and the
+  files sit behind that feature, and `just lnomad-core-no-std` builds it
+  for the nRF and the M9's ESP32-S3 triples. What the M9 still lacks is
+  its frontend, the Browse tab (slice 4b, not built).
 - **`leviculum-lxmf`, `no_std + alloc`** (`leviculum-lxmf/src/lib.rs:38`):
-  - delivery (`LxmfRouter`, `leviculum-lxmf/src/router.rs:505`);
+  - delivery (`LxmfRouter`, `leviculum-lxmf/src/router.rs:535`);
   - propagation nodes, both the client and the node
     (`PropagationNode`, `leviculum-lxmf/src/propagation_node.rs:1036`);
   - stamps (`CooperativeStamper`, `leviculum-lxmf/src/stamp.rs:269`).
@@ -264,7 +270,7 @@ renderer can serve. Two findings the spike settles beyond the choice:
   atlas (embedded-graphics-unicodefonts 0.2.0, the 6x10 mapping) covers
   Latin, Greek, Cyrillic and the box/geometric runs, but not U+2713,
   U+2714 or U+25F7 — the tick ladder does not render. The model already
-  carries the switch (`ascii`, `loquax/src/ui.rs:1200`); the M9 frontend
+  carries the switch (`ascii`, `loquax/src/ui.rs:1207`); the M9 frontend
   sets it, which closes gui-toolkit's open glyph question without a
   custom font.
 - **mousefood's own frame is redundant on the M9.** Its `framebuffer`
@@ -303,7 +309,7 @@ measured 2026-10-26").
 **The rule that follows.** Model plus one scene plus renderer plus two
 frames is about 1.1 MB on the 64-bit host, so at most that on the
 board: the UI lives in PSRAM. The 64 KiB placeholder heap
-(`HEAP_SIZE`, `leviculum-esp/src/lib.rs:423`) becomes a measured
+(`HEAP_SIZE`, `leviculum-esp/src/lib.rs:424`) becomes a measured
 two-region allocation — SRAM for the node, the radio and the flush
 path, PSRAM for the UI heap — sized in slice 1 by exactly this census
 run on the board, with the firmware asserting its budget the way the
@@ -316,7 +322,7 @@ stays the separate renderer it is.
 ### The input model
 
 One table. The M9's keyboard feeds the same resolver the terminal uses:
-a key becomes a `keys::Action` (`resolve`, `loquax/src/keys.rs:1069`)
+a key becomes a `keys::Action` (`resolve`, `loquax/src/keys.rs:1070`)
 through the shared rows (`ROWS`, `loquax/src/keys.rs:228`, over
 `leviculum_ui::keymap`'s scroll rows), and the action becomes a scene
 intent (`Intent::from_action`, `loquax/src/ui/intent.rs:519`). Nothing
@@ -344,7 +350,7 @@ a home. What that needs, measured against the code:
   (`loquax/src/home/client.rs:10`). The board port is the same request
   flow over `leviculum-core`'s links and the firmware's clock — a seam
   cut like the store's (`StoreWrite`, `loquax/src/ui/history.rs:130`)
-  and (`StoreRead`, `loquax/src/ui/history.rs:206`): the
+  and (`StoreRead`, `loquax/src/ui/history.rs:209`): the
   retry ladder and budgets move down to `no_std`, the waiting stays
   with the platform. Rendezvous over TCP does not exist here and is not
   needed: over LoRa the client reaches the home destination through the
@@ -487,12 +493,12 @@ halves stay: the store in flash, the scancodes, the send over the mesh.
 - **The chat in cells** (`lines_at`, `loquax-m9/src/chat.rs:57`). The
   scene's chat set as the terminal sets a conversation: a bubble wrapped
   to three quarters of the 53 cells (`block_cap`,
-  `loquax/src/ui/layout.rs:436`), tinted with a margin cell either side,
+  `loquax/src/ui/layout.rs:440`), tinted with a margin cell either side,
   ours flush right, theirs flush left, the time and the mark's ASCII rung
   closing its last row, a blank row between two groups. The day line and
   a group's note line (who joined or left) are the terminal's own
-  (`date_line`, `loquax/src/ui/layout.rs:406`, and `note_line`,
-  `loquax/src/ui/layout.rs:390`, public since this slice). A group's chat
+  (`date_line`, `loquax/src/ui/layout.rs:410`, and `note_line`,
+  `loquax/src/ui/layout.rs:394`, public since this slice). A group's chat
   names the writer above a group of bubbles, which is how a digest's
   lines read (each a bubble under its writer, the model's work), and a
   line that came after newer ones says "arrived late" under it. Quotes,
@@ -518,7 +524,7 @@ halves stay: the store in flash, the scancodes, the send over the mesh.
   screen of one pane shows the pane the keys are in. That builds the Wide
   scene and drops its chat: the list's peak then carries the chat's.
 - **The list's cursor is the reader's** (1546, `list_top`,
-  `loquax/src/ui.rs:2650`). The model keeps the selected peer and the line
+  `loquax/src/ui.rs:2676`). The model keeps the selected peer and the line
   it stands on; while it stays selected, a pull or an arrival that sorts
   rows in above it moves the window, not the cursor. A key moves the line
   by as many rows as the selection moved in the order. Before, the window
@@ -670,6 +676,29 @@ path requests and links; the home's key and the device identity written
 to flash on `Done(Ok)`; then `lnflash --home`, a control fact in the
 envelope and its handler, which ends in the same record.
 
+### A send while the home is away (2062, 2065)
+
+A send on a client goes to the home as one `/send`
+(`loquax/src/home/runner.rs#send_home`, on the terminal, the window and
+Android alike). If the home does not take it within the budget, the
+bubble ends `failed` and the error toast says so; nothing is kept for a
+later try. `a_send_to_a_home_that_does_not_answer_fails_with_a_notice`
+in `loquax-android/tests/facade.rs` pins that.
+
+Builds between 8d6089edc and a43a4087f (2026-11-17 to 2026-11-24)
+instead kept such a send in a `home-pending/` directory under the app's
+or client's home and retried it. Order 2062 took that back, and today's
+builds neither read, send nor remove those files: a message still lying
+there was never delivered and the user is not told. **Decision
+(2026-11-25): the files are left where they are, no code touches
+them.** The kept send will be ordered again with a state-machine oracle,
+and that order decides what becomes of old files. Devices checked:
+
+| device | `home-pending/` |
+|---|---|
+| hamster (desktop) | none (checked 2026-11-25) |
+| Lew's phones | not checked |
+
 ### Slice four, host half (1361)
 
 The first image that boots the renderer on the M9, built and proven on
@@ -683,7 +712,7 @@ draws is the scene the terminal, the window and the phone already draw.
   ESP32-S3 (`xtensa-esp32s3-none-elf`), with a board file of its own
   (`leviculum-esp/src/boards/thinknode_m9.rs`) carrying the nets from
   [The ThinkNode M9](thinknode-m9.md) and the panel's MADCTL 0xB0. The
-  heap is the 8 MB PSRAM (`init_heap_at`, `leviculum-esp/src/lib.rs:458`),
+  heap is the 8 MB PSRAM (`init_heap_at`, `leviculum-esp/src/lib.rs:459`),
   the stack the 312,440 B of internal RAM the linker leaves; the class
   allocator now counts what is live and its peak for the census. Nothing
   goes on the air: the LR1110's chip select is parked high.
@@ -692,7 +721,7 @@ draws is the scene the terminal, the window and the phone already draw.
   it changed as runs (`take_runs`, `loquax-m9/src/frame.rs:141`), and
   since 1507 the board sends each run through its own row window by DMA
   straight out of the frame (`window`,
-  `leviculum-esp/src/bin/thinknode_m9.rs:1260`): the full frame is the
+  `leviculum-esp/src/bin/thinknode_m9.rs:1274`): the full frame is the
   first draw's cost, a moved cursor sends two entries. The redraw test
   drives one renderer through four keys and must equal a fresh draw, its
   runs flushed into a second frame
@@ -704,7 +733,7 @@ draws is the scene the terminal, the window and the phone already draw.
   is a store on disk with signed messages, which the board has neither of
   yet, so the board's two screens have goldens of their own,
   `m9-fw-chats.png` and `m9-fw-chat.png`, walked to with the board's keys
-  (`Screen::model`, `loquax-m9/src/fixture.rs:636`).
+  (`Screen::model`, `loquax-m9/src/fixture.rs:641`).
 - **The keyboard:** the controller's answer is read as the community port
   reads it, register 0x01 of 0x6D, eight bytes a poll. Every answer goes
   out raw, `KBRAW <ms> <hex>`, one a 10 ms poll, and `parse_raw`
@@ -802,15 +831,15 @@ well as into the renderer, and both must be refused for thumbv7em.
 **The page fits a packet.** A link on LoRa keeps the default MTU, 500
 bytes, and its MDU is 431 (`LORA_LINK_MDU`,
 `loquax/src/home/ask.rs:139`). A response longer than that goes as a
-resource (`leviculum-core/src/node/mod.rs:1997`), which is an
+resource (`leviculum-core/src/node/mod.rs:1847`), which is an
 advertisement, its parts and a proof. The home's own page bound is
-64 KiB of messages (`SYNC_PAGE_BYTES`, `loquax/src/home.rs:370`). So
+64 KiB of messages (`SYNC_PAGE_BYTES`, `loquax/src/home.rs:385`). So
 the client asks smaller pages: `/sync [cursor, page]`, a second element
 that a home from before reads past. The board asks `LORA_PAGE_BYTES`
 (`loquax/src/home/ask.rs:146`), 412 B, the longest answer that still fits
 one response packet once the response frame (1 + 18 bytes) is around
 it. The home cuts the page to that, keeping at least one entry, and
-says `more` (`fit_page`, `loquax/src/home/wire.rs:421`; the server's
+says `more` (`fit_page`, `loquax/src/home/wire.rs:448`; the server's
 `sync`, `loquax/src/home/server.rs:1444`). A message larger than a page
 still comes alone, as a resource.
 
@@ -831,7 +860,7 @@ out, because they are the nodes' cost and not the client's.
 | wake | 2 | 115 B | 83 B | channel message 83 (down), its proof 115 |
 | pull one message | 7 | 610 B | 345 B | link 102, 118, 83, 211; `/sync` 115, the page 227 (down); close 99 |
 | mark one read | 7 | 642 B | 217 B | link 102, 118, 83, 211; `/mark` 147, answer 99; close 99 |
-| keepalive | 2 | 20 B | 20 B | flags, hops, link id, context, one byte (`build_keepalive_packet`, `leviculum-core/src/link/mod.rs:2886`), every 230 s |
+| keepalive | 2 | 20 B | 20 B | flags, hops, link id, context, one byte (`build_keepalive_packet`, `leviculum-core/src/link/mod.rs#Link::build_rtt_packet`), every 230 s |
 
 Five entries pulled in LoRa pages came as two pages, answers of 499 and
 467 bytes, each one packet of at most two LoRa frames. The control, the
@@ -916,8 +945,8 @@ host half. Nothing was flashed: the board half is the rig's.
 verbs, the yes/no question, "New group" with its friends, ticks and
 name, the invitation card with its Join. A phone taps a node and runs
 its `Action`. The terminal reaches these verbs through its palette only:
-the rows from `new group` (`loquax/src/keys.rs:940`) to `start again`
-(`loquax/src/keys.rs:972`) have no chord. The M9 has no palette. So its
+the rows from `new group` (`loquax/src/keys.rs:941`) to `start again`
+(`loquax/src/keys.rs:973`) have no chord. The M9 has no palette. So its
 group keys run the node's `Action` the way a tap does (`hit`,
 `loquax-m9/src/group.rs:137`), and nothing new enters the model. The
 cursor over the sheet's and the picker's rows is the M9's own, as a
@@ -971,12 +1000,12 @@ group's row in the list has its member count as the avatar from the
 scene; a group with no line yet says "Invitation" or "3 members" where
 the last line would be. Every word goes through `narrow`.
 
-**The fixture's groups** (`group_model`, `loquax-m9/src/fixture.rs:467`):
+**The fixture's groups** (`group_model`, `loquax-m9/src/fixture.rs:472`):
 Jürgen's "Familie", the reader in it and Ünal gone; the reader's own
 "Kletterhalle", Ivan still invited; Jürgen's "Chor", the reader invited.
 `FRAME_DUMP` names nine screens now, one byte each in `SCREENS`
-(`loquax-m9/src/fixture.rs:512`), walked with the board's keys through
-`press` (`Screen::walk`, `loquax-m9/src/fixture.rs:626`):
+(`loquax-m9/src/fixture.rs:517`), walked with the board's keys through
+`press` (`Screen::walk`, `loquax-m9/src/fixture.rs:631`):
 
 | byte | screen | the walk | dump |
 |---:|---|---|---:|
@@ -1002,7 +1031,7 @@ fresh draw after every key (`a_group_redraw_is_the_frame_a_fresh_draw_gives`).
 
 **The census** (`loquax-android/tests/m9_fixture_census.rs`, 64-bit
 host, debug build), every screen of `SCREENS` with the M9's cursor, held
-to `Screen::budget` (`loquax-m9/src/fixture.rs:538`). The group's
+to `Screen::budget` (`loquax-m9/src/fixture.rs:543`). The group's
 screens have a budget of their own (`SHEET`,
 `loquax-m9/src/census.rs:202`), about double the largest of them; the
 board prints the same lines at boot:
@@ -1028,7 +1057,7 @@ grows by 17,248 B to 944,768 B (`just build-m9`).
 board needs: `Create` (`/group`), `Add` (`/groupadd`), `Delete`
 (`/groupdelete`, its `Ok` the group it deleted), and `State`, the
 member's Join, Leave or the admin's Remove, which the model makes a state
-message to the group (`group_state`, `loquax/src/ui/groups.rs:1679`) and
+message to the group (`group_state`, `loquax/src/ui/groups.rs:2022`) and
 the home sends as any message (`/send`). `ask_of`
 (`loquax-m9/src/group.rs:363`) turns the model's effect into that verb,
 with the board's fresh client id; a plain message is no group's ask.
@@ -1080,7 +1109,7 @@ flashed, the board half is the rig's.
 (release build, the median of 50 runs after a warm-up, two views an
 eighth apart drawn in turn so that a redraw sees what a pan gives it).
 The tile set is a 2 km box of central Florence cut at the phone's zooms
-(`PLACE_ZOOMS`, z10 to z15, `loquax/src/ui/map.rs:120`) from the
+(`PLACE_ZOOMS`, z10 to z15, `loquax/src/ui/map.rs:125`) from the
 Protomaps sample archive the map core's fixture comes from:
 
 ```sh
@@ -1110,7 +1139,7 @@ twenty times slower (`docs/drafts/map-measurement-2026-10.md`).
   feature range-checked. The region's tiles are already geometry; there
   is no other decode.
 - **Pixels** is the map core's filler painting the view straight into
-  the panel's frame (`Painter::picture`, `loquax-m9/src/map.rs:926`); the
+  the panel's frame (`Painter::picture`, `loquax-m9/src/map.rs:938`); the
   whole screen adds the bar's and the legend's cells and the pins
   (`Renderer::show`, `loquax-m9/src/render.rs:260`).
 - **Cells** is the terminal's way (`leviculum_map::cells`): the view
@@ -1129,7 +1158,7 @@ in place:
 | the 2 km region, z10 to z15 | 820,244 B | flash, read in place: none in PSRAM |
 | the fixture region the image carries | 210,647 B (profile 2, 1707; 197,972 B before) | flash |
 | the view's tiles, read out of a card instead | 81,850 to 201,070 B | PSRAM, per view |
-| the painter's storage, made once (`Painter`, `loquax-m9/src/map.rs:878`) | 217,508 B | PSRAM |
+| the painter's storage, made once (`Painter`, `loquax-m9/src/map.rs:890`) | 217,508 B | PSRAM |
 | a map draw's heap peak (census, below) | 75,404 B | PSRAM |
 | the cells' own per view, besides the painter's (source and cells) | 191,436 B braille, 120,204 B quadrants | PSRAM |
 | the panel's frame | 153,600 B | SRAM or PSRAM |
@@ -1151,8 +1180,8 @@ same code the phone, the window and the terminal draw through, so no
 renderer is written twice; the cell renderer keeps the bar and the
 legend.
 
-**The screen** (`lines`, `loquax-m9/src/map.rs:253`; `pins`,
-`loquax-m9/src/map.rs:1032`), as 1531 left it after Lew's evening at
+**The screen** (`lines`, `loquax-m9/src/map.rs:265`; `pins`,
+`loquax-m9/src/map.rs:1044`), as 1531 left it after Lew's evening at
 the board on 2026-11-07: the map is in the light table; the UI around it
 keeps its dark tokens. Since 1565 the picture is the phone's
 (`Style::SCREEN`: casings, round joins, buildings from z16), its edges
@@ -1160,31 +1189,31 @@ smoothed by the panel's frame and the kept picture (`Coverage`), where
 1531 drew the M9's own finish (square caps, no casings, no buildings). There is no title row and no legend: the picture is
 the whole panel, rows 0 to 10 for the model's fit and pins (320 x 220),
 and row 11 is the picture too whenever it has no words. Its words
-(`Chrome`, `loquax-m9/src/map.rs:316`; `bottom`,
-`loquax-m9/src/map.rs:430`): the key hint, "T näher  Y weiter
+(`Chrome`, `loquax-m9/src/map.rs:328`; `bottom`,
+`loquax-m9/src/map.rs:442`): the key hint, "T näher  Y weiter
 Pfeile schieben", for three seconds after the map opens and after a key
 it does not know, the pins' page for three more when there is a pin;
 then the chosen pin's card, its age and the data's credit, "©
 OpenStreetMap", at the right end; and the credit for five seconds in the
 picture's top right corner the first time the map opens after a boot.
-The names (`names`, `loquax-m9/src/map.rs:515`) are set after the
+The names (`names`, `loquax-m9/src/map.rs:527`) are set after the
 picture and before the pins by the phone's label pass
 (`loquax::mapnames`, `no_std` under its `mapnames` feature since 1565):
 one round of the map core's rule (`place_found`,
-`loquax-m9/src/map.rs:640`), places centred on their point, streets and
+`loquax-m9/src/map.rs:652`), places centred on their point, streets and
 rivers along a straight run of their line at its angle, each with a
 halo, in Fira Sans at 1.6 times the phone's logical sizes (a street's
 x-height 9.3 px), kept off the pins. On that pass the board keeps what
 master's orders pinned for its cell pass. Both chip rows stay clear
-(1727, `CHIP_ROWS`, `loquax-m9/src/map.rs:451`): the top row with the
+(1727, `CHIP_ROWS`, `loquax-m9/src/map.rs:463`): the top row with the
 receiver's words and the credit, the bottom row with the hint and the
 card; the rule keeps a name out of their cells and no further
-(`chip_boxes`, `loquax-m9/src/map.rs:729`, which shrinks each row by the
+(`chip_boxes`, `loquax-m9/src/map.rs:741`, which shrinks each row by the
 rule's margin, since the rule grows every box it keeps clear by it). A
 region's names stay on the ground the region is drawn on (1727,
-`outside_of`, `loquax-m9/src/map.rs:557`), except in the world
+`outside_of`, `loquax-m9/src/map.rs:569`), except in the world
 overview, which is drawn over the whole picture. Parks and waters come from
-z15 (1531, `POI_ZOOM`, `loquax-m9/src/map.rs:455`). In the world
+z15 (1531, `POI_ZOOM`, `loquax-m9/src/map.rs:467`). In the world
 overview the world table's names (`outline::NAMES_M9`: countries, seas,
 ranges, deserts and its places) join the overview region's (1683),
 anywhere on the picture and clear of the overview's two rows of words;
@@ -1194,7 +1223,7 @@ reserves the copy's box, so the copy blocks no other name (the second
 audit of 1757; the unit test `a_name_blocked_only_by_a_dropped_copy_is_set`
 goes red without that rule). A place's name that would leave the picture by at
 most one cell is moved in to fit (`NUDGE_PX`,
-`loquax-m9/src/map.rs:721`), as far as the cell pass set a name off its
+`loquax-m9/src/map.rs:733`), as far as the cell pass set a name off its
 point: at 1.6 times "Frankfurt am Main" over Germany at z6 is 7 pixels
 wider than its point leaves it on the left, and without the move the
 overview there named nothing (the audit of 1757). The reviewer decided
@@ -1202,8 +1231,8 @@ on 2026-11-13 that the overview names Germany at z6 again and that the
 scale stays; the one-cell move is how the pass of order 1787 met that,
 and the move itself is that pass's proposal, awaiting Lew's decision. The time
 zone view (1684) sets its clocks through the same pass (`zone_names`,
-`loquax-m9/src/map.rs:602`) and strokes its borders over the picture
-(`Painter::zone_borders`, `loquax-m9/src/map.rs:999`). The board shapes
+`loquax-m9/src/map.rs:614`) and strokes its borders over the picture
+(`Painter::zone_borders`, `loquax-m9/src/map.rs:1011`). The board shapes
 and rasterises the face with ab_glyph (`loquax-m9/src/glyphs.rs`),
 since cosmic-text needs `std`. 1531 set them in the cell atlas,
 horizontal, in three rounds, at most eight; 1565 dropped the rounds and
@@ -1220,7 +1249,7 @@ its cells when the screen leaves the map (`leave_map`,
 its cells are blank.
 
 **The pins are the model's**, as on every target (`map_pins`,
-`loquax/src/ui.rs:6857`): the shares the store kept, a `lev.position`
+`loquax/src/ui.rs#UiModel::map_pins`): the shares the store has kept, a `lev.position`
 announce, and the board's own fix. That last one is new in the core:
 the shell's own fix (`UiEvent::OwnFix`, from the receiver or typed by
 hand) is now our pin where it is newer than our last share, so a board
@@ -1229,14 +1258,14 @@ places them in the picture's cells (`map::place`), the M9 asks for the
 ASCII markers: the atlas has `●` but not the chosen pin's `◉`. Each pin
 is set in the atlas on the bar's colours, the chosen one reversed, an
 old one's and a nearby node's muted. Where the picture is, the M9 tells
-the model (`map_picture`, `loquax/src/ui.rs:1389`): the fit, the pan's
+the model (`loquax/src/ui.rs#UiModel::map_picture`): the fit, the pan's
 step and the pins' cells go by its 53 x 21 cells, not by the terminal's
 conversation pane.
 
-**The keys** (`ROWS`, `loquax-m9/src/map.rs:165`) are the terminal's map
+**The keys** (`ROWS`, `loquax-m9/src/map.rs:177`) are the terminal's map
 keys where the M9 has the key; Space and Backspace stand in for Tab and
 Shift-Tab, which it has not, and T, I, Y, O for `+` and `-`, which sit on
-the controller's Sym layer (`key`, `loquax-m9/src/map.rs:188`). A test
+the controller's Sym layer (`key`, `loquax-m9/src/map.rs:200`). A test
 takes every row through the shared resolver
 (`every_map_key_runs_the_terminals_map_command`).
 
@@ -1337,7 +1366,7 @@ All targets:
   our pin on the map where it is newer than our last share; otherwise
   unchanged.
 - **Android:** the phone's own fix (`Intent::OwnFix`,
-  `loquax-android/src/session.rs:1714`) is our pin the same way;
+  `loquax-android/src/session.rs:1800`) is our pin the same way;
   otherwise unchanged.
 - **The home:** unchanged; it carries no region yet (above).
 
@@ -1405,7 +1434,7 @@ sends as the home's identity. This pass is the first of two; typing the
 code on the board and the bench walk are 1415.
 
 **The node in the image.** `thinknode_m9` now carries a `leviculum-core`
-node (`Handheld`, `leviculum-esp/src/handheld.rs:121`): its identity in a
+node (`Handheld`, `leviculum-esp/src/handheld.rs:135`): its identity in a
 flash sector of its own, saved on the first boot and loaded on every
 later one, said as `[IDENTITY] identity=<hash> ... source=<flash|generated>
 stored=<yes|no>`; one interface, the host's serial line
@@ -1420,14 +1449,14 @@ frames, the log, the keyboard's `KBRAW`/`KB` lines and the frame dump
 share it under the rules of `leviculum-nrf/serial-mux`, which were made
 for this board (1238): text is written in whole lines between frames and
 never carries a raw 0x7E, 0x7D, 0x11 or 0x13; every frame leaves with its
-XON and XOFF escaped (`UartLog::frame`, `leviculum-esp/src/lib.rs:1206`);
+XON and XOFF escaped (`UartLog::frame`, `leviculum-esp/src/lib.rs:1207`);
 the capability report states `serial_mux=1`, so lnsd escapes its own
 flow bytes and strips the line's. A frame that is not the control
 envelope is a packet for the node. The board sends no flow bytes: esp-hal
 1.2 keeps `SwFlowControl` in its config and never programs it. Instead
 an interrupt empties the 128-byte receive FIFO into 8 KiB of memory
 whenever it holds more than 64 bytes (`uart0_rx`,
-`leviculum-esp/src/lib.rs:856`, since 1440), so a frame that arrives
+`leviculum-esp/src/lib.rs:857`, since 1440), so a frame that arrives
 during a 5.7 s dump or while the loop checks an announce is read
 afterwards and not lost. Until 1440 the FIFO was emptied only when the
 loop wrote or read the line; a turn longer than the FIFO's 11 ms let it
@@ -1470,11 +1499,11 @@ the cache those routines switch off.
   `TickOutput`. A link that closes with a request in flight is a lost
   answer, so the ask opens a fresh link and asks again from the last
   entry it took (`ATTEMPTS` = 3).
-- **The session** (`Session`, `loquax/src/home/board.rs:565`): an ask
+- **The session** (`Session`, `loquax/src/home/board.rs:588`): an ask
   that does not get through waits 30 s before the next, doubling up to
   15 min; one that gets through resets it, and a pull goes every 5 min
   while no wake says sooner. What it shows is the phone's sentence
-  (`notice`, `loquax/src/home/board.rs:611`): "Your mailbox is not
+  (`loquax/src/home/board.rs#Session::notice`): "Your mailbox is not
   connected" for no path, no link, no answer or a refusal.
 - **The batch** (`Batch`, `loquax/src/home/board.rs:56`): the page is
   the LoRa page while the board's session census keeps `SESSION_PEAK`,
@@ -1541,22 +1570,28 @@ compares the panel with the same file. Written: `lnflash --home <code> --port <t
 as text with or without its rendezvous list. The M9 has no transport
 CDC, so the session opens the port it is named, which resets the board,
 and asks for the capability report until the boot is through (60 s at
-most). Both end in `Handheld::take_code` (`leviculum-esp/src/handheld.rs:248`):
+most). Both end in `Handheld::take_code` (`leviculum-esp/src/handheld.rs:266`):
 a new device identity, the pending record in flash before the ack, the
 client that joins with it. A text that is no code is refused
 `REFUSE_VALUE`, a record flash did not take `REFUSE_PERSIST`.
 
 **The join, the pull, the screen.** The client of 1414 now hands every
 pulled page to the board's loop, which folds it into the model the
-screen draws (`board::fold`, `loquax/src/home/board.rs:950`; the
+screen draws (`board::fold`, `loquax/src/home/board.rs:988`; the
 board's `take_in` without an engine: a message the home took in, one of
 the home's devices sent, a mark, a name). A board that is a device of a
 home draws that model from boot: its chats list and its chats come from
 the archive, and a line typed in a chat is the home's `/send`, queued
 ahead of the next pull. The board checks no signature (it holds no
-sender's identity), so received messages show unverified. The top bar
+sender's identity); it reads the home's (1744): a board asks its
+`/sync` with the word `vouched` after `board`, and a home that knows the
+word serves a received message whose signature it verified as
+`KIND_VOUCHED`, which the fold takes as verified. Every other received
+message shows unverified, and a group's copy or membership among them
+speaks for nobody, on the board as on every device. A home from before
+reads past the word and serves every message as it came. The top bar
 says the home at its right end (`board::Word`,
-`loquax/src/home/board.rs:653`): "Joining your mailbox", "Fetched N of
+`loquax/src/home/board.rs:674`): "Joining your mailbox", "Fetched N of
 M", "Mailbox unreachable", "You. Your mailbox is connected.", and for a
 refused code "The mailbox did not take this code. Make a new one on the
 computer." M is the home's: a paged `/sync` answer now carries how many
@@ -1636,9 +1671,9 @@ phone pulls from; the bench line is lnsd on schneckenschreck, the
 rendezvous, the home behind it. lnsd's serial interface to the M9 needs
 `interface_mode = gateway`: in the default full mode a path request
 from the board for the home is not discovered onwards
-(`leviculum-core/src/transport.rs:13246`, only access point, gateway
+(`leviculum-core/src/transport.rs#Transport::handle_path_request`, only access point, gateway
 and roaming re-originate), and the join ends in `NoPath`. The M9 sets
-its own end to Gateway already (`leviculum-esp/src/handheld.rs:228`).
+its own end to Gateway already (`leviculum-esp/src/handheld.rs:245`).
 
 1. Build and flash: `just build-m9`, then `just flash-m9
    /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0` (it carries the
@@ -2017,7 +2052,7 @@ words, and the picture was the shorter one while the bottom row had
 words. Now the picture always takes the bottom row and its names keep
 clear of the pins only; the hint, the pin's card and the credit are
 drawn over the copy (`Renderer::show`, `loquax-m9/src/render.rs:260`;
-`Kept`, `loquax-m9/src/map.rs:1270`), so a word that goes uncovers the
+`Kept`, `loquax-m9/src/map.rs:1290`), so a word that goes uncovers the
 picture kept under it. A name under a word stays hidden while the word
 stands. `the_words_over_the_map_never_draw_its_picture_again`
 (`loquax-m9/tests/map.rs:219`) walks the board's chrome clock: open with
@@ -2029,7 +2064,7 @@ instead of draws; a draw's own copy is not counted.
 **The census in the reader's size.** 1532's census walked every screen
 in both type sizes and core 0 waited 6026 ms for it (window 12: 2857).
 A release boot now walks the reader's size only; the bench image walks
-both (`thinknode_m9.rs:3059`).
+both (`thinknode_m9.rs:3141`).
 
 **The walk.** `expect <field> changed` waits for a `[PAGE]` line that
 moves the field, up to 1 s after the action began
@@ -2077,7 +2112,7 @@ read: those of messages pulled before a resumed boot and not opened
 since.
 
 `a_chat_opens_with_its_own_marks_only`
-(`loquax-m9/tests/restore_counts.rs:1101`) keeps the archive with 1800
+(`loquax-m9/tests/restore_counts.rs:1104`) keeps the archive with 1800
 read marks of another chat and a deleted mark of the small chat's: after
 a resumed boot the small chat's page is its 5 messages and the one mark
 from 8 sectors, its deleted message stays deleted, and the bubbles are
@@ -2095,12 +2130,12 @@ plus decode under 100 ms for the long chat, window 16's to prove.
 
 **An invitation keeps its row.** A group the reader is invited to that
 no message reached has the invitation's listing, "Einladung", from when
-the invitation came (`UiModel::listing_for`, `loquax/src/ui.rs:2377`);
+the invitation came (`UiModel::listing_for`, `loquax/src/ui.rs:2403`);
 the index keeps the group's name from the invitation, so both boots
 name and list it alike.
 
 **The boot's census.** The release image's census leaves out the map
-and its pan (`thinknode_m9.rs:3071`): window 15's boot `[MAP] zoom=15
+and its pan (`thinknode_m9.rs:3153`): window 15's boot `[MAP] zoom=15
 picture_ms=241` before the list was the census's own pan draw, kept by
 no reader's map. The census's map stats are dropped after it. A chat's
 draw may keep the renderer's seen record (ea3ffd02), and the next screen
@@ -2134,7 +2169,7 @@ of it waiting (`a_flush_gets_a_gap_between_two_flash_ops`,
 `loquax-m9/src/mspi/tests.rs:122`). On the board the flush line says
 `waited_ms=`, the wait before a draw is its own stall stage, `flush`,
 and a wait that moves feeds MWDT1 once per chunk started
-(`Panel::settle_fed`, `leviculum-esp/src/bin/thinknode_m9.rs:1154`); one
+(`Panel::settle_fed`, `leviculum-esp/src/bin/thinknode_m9.rs:1168`); one
 that stopped does not.
 
 **A reset reads the tail.** The summary written before a reset stands
@@ -2153,7 +2188,7 @@ entries with a 360-entry tail resume in 22 ms decoding the 360, against
 That test found a model bug on the way: a chat listed from its kept row
 counted only its loaded messages once a live one came in, 96 of 776
 unread. The unread beyond the received messages loaded now counts a row
-each (`Conversation::unread_rows`, `loquax/src/ui.rs:989`), on a live
+each (`Conversation::unread_rows`, `loquax/src/ui.rs:990`), on a live
 pull as on the tail boot.
 
 ### The pull starved both cores in the allocator (1569)
@@ -2180,7 +2215,7 @@ take 126 µs into 400 entries, 170 µs into 4000). The same fold under
 the firmware's own two choices (`leviculum-heap-lab/tests/pull.rs`,
 the lab routes the host's global allocator into either): llff 134 µs
 at 400, 1919 µs at 4000 — fourteenfold; tlsf 75 µs and 110 µs — flat.
-The firmware links tlsf now (`leviculum-esp/src/lib.rs:79`, constant
+The firmware links tlsf now (`leviculum-esp/src/lib.rs:80`, constant
 time both ways, same `critical-section` lock held O(1) instead of
 O(walk)). Not through `embedded_alloc::TlsfHeap` since 1574: that
 wrapper keeps rlsf's 4228 B control block in its `static`, in `.bss`,
@@ -2208,11 +2243,11 @@ boot the log shows `[PAGE] name=chats`, then a `[STORE] page_read`, a
 summary record, the cursor on row 12 and a bench `[OPEN]` with
 `keys=0`. That is 1546's preload: the boot's `house::set_size` asks
 the model, the model asks the cursor chat's page
-(`thinknode_m9.rs:3132`), and the fold runs behind the list
+(`thinknode_m9.rs:3214`), and the fold runs behind the list
 (`behind_the_list`, `loquax-m9/src/home.rs:292`), so no read mark is
 queued — `route` takes marks only from `take_marks`, and the hidden
 fold queues none. The summary write beside it is the touched row with
-its unread as it was (`UiModel::row`, `loquax/src/ui.rs:2441`, the
+its unread as it was (`UiModel::row`, `loquax/src/ui.rs:2467`, the
 a80038c2 rule); the cursor moves because the folded page gives the
 chat its real activity and the list re-sorts under a selection that
 follows the chat. A preload, not an open: nothing to stop for 1562/1564.
@@ -2504,17 +2539,16 @@ the image, the 1489 store's long chat has 1200). It failed because the
 reopen held a second whole model in the IO pool: the UI core's, every
 message of the ring after the boot's own rebuild, and the old client's
 shelf. Now the UI core is handed an empty model first and frees its own
-(`Handheld::bench_release`, `leviculum-esp/src/handheld.rs:1028`), and the
+(`Handheld::bench_release`, `leviculum-esp/src/handheld.rs:1114`), and the
 old client is dropped before the restore starts (`Handheld::bench_reopen`,
-`leviculum-esp/src/handheld.rs:1012`); the sim's `bench forget` frees in
+`leviculum-esp/src/handheld.rs:1098`); the sim's `bench forget` frees in
 the same order.
 
 Two blocks of the rebuild grew with the ring whatever the chats were,
 and both went: the batch's note scope held one peer per folded entry
-(8192 x 16 B), now each conversation once (`Batch::fold`,
-`loquax/src/ui.rs:3735`); and every received message left a toast that a
+(8192 x 16 B), now each conversation once (`loquax/src/ui.rs#Batch::fold`); and every received message left a toast that a
 board, which never ticks, never aged out, now at most `TOAST_KEEP`
-(`loquax/src/ui.rs:199`). The model after a rebuild holds about 470 KB
+(`loquax/src/ui.rs:200`). The model after a rebuild holds about 470 KB
 less on the host. `a_rebuild_of_short_chats_asks_for_no_block_that_grows_with_the_ring`
 (`leviculum-heap-lab/tests/rebuild.rs:173`) rebuilds 4400 entries under
 the firmware's TLSF heap and holds the largest block to 64 KiB: red at
@@ -2534,7 +2568,7 @@ entries=<n> ms=<t>` every `REBUILD_CHUNK` entries
 (the watchdog is not armed yet), so its 25 s lost what the 8 KiB keep
 could not hold (`rx_lost=7916`). Its clock now pumps the keep to the
 heap at every step, as the forget's reopen and a taken code do
-(`leviculum-esp/src/bin/thinknode_m9.rs:2225`). The held bytes live in
+(`leviculum-esp/src/bin/thinknode_m9.rs:2283`). The held bytes live in
 2 KiB blocks, at most 35 s of the line (`RxHeld`,
 `leviculum-nrf/serial-mux/src/rx.rs:126`): a doubling buffer would ask
 the pool for 256 KiB in one piece, and 22 s was shorter than the
@@ -2554,13 +2588,13 @@ rebuild runs where nothing draws from the model yet (the boot, the
 forget's reopen, a code taken), so 1597's spacing, which was for the UI
 core, is not owed there. A reset during the rebuild itself still
 rebuilds. `a_reboot_right_after_a_rebuild_resumes_with_the_same_list`
-(`loquax-m9/tests/home.rs:563`) was red on both halves (the summary left
+(`loquax-m9/tests/home.rs:589`) was red on both halves (the summary left
 owed, the reboot `rebuilt`).
 
 **A dump is its own stage.** Core 0 wrote a screen dump's lines inside
 the take stage, so the walks read takes of 1 to 6 s. The dump is now
 timed apart: stall stage `dump`, and `dump=` in the `[LOOP]` line beside
-`take=` (`leviculum-esp/src/bin/thinknode_m9.rs:2777`); `m9-walk.py`
+`take=` (`leviculum-esp/src/bin/thinknode_m9.rs:2859`); `m9-walk.py`
 takes `dump=` as the dump's turn and holds the rest of that turn to the
 bar.
 
@@ -2572,7 +2606,7 @@ keys were never deaf. One Back frame was lost on the line before core 0
 took it (`keys_rx=` stayed at 41; why the frame went is the UART FIFO
 during an erase, 1613). The walker's next Enter then came inside the
 open chat, where the shared key table's Enter opens the message under
-the cursor (1076), its detail view (`loquax/src/ui.rs:5846`). The M9
+the cursor (1076), its detail view (`loquax/src/ui.rs#details`). The M9
 draws no detail view and its `[PAGE]` line called it `chat`, so the next
 Back closed what nobody saw, and every Enter and Back after it did the
 same: each one a `KEY` line the UI core wrote itself, no page change. The
@@ -2590,11 +2624,10 @@ once and said as `[UI] notice="unshown=<state> closed"`.
 `no_key_leaves_a_screen_the_m9_does_not_draw`
 (`loquax-m9/tests/unshown.rs:85`) on the palette; the sim's replay of
 the walk's sequence left the chat on the second Back before, on the
-first after. Drawing a message's detail on the M9 is a screen of its own,
-not built.
+first after. The M9 has no separate message detail screen.
 
 The board now counts both ends of a key: `keys_ui=` beside `keys_rx=`
-in the `[UART]` line (`leviculum-esp/src/lib.rs:780`), the presses a UI
+in the `[UART]` line (`leviculum-esp/src/lib.rs:781`), the presses a UI
 turn read into a `KEY` line, and a press that reaches no turn is a
 `KEY_DROP reason=queue_full|malformed|value` line. A walk's `idle` step
 holds them to the walk (`check_keys`, `scripts/m9-walk.py:668`): the

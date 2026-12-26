@@ -1766,23 +1766,45 @@ mod tests {
     /// not appear in group B) needs an actual multi-NIC LAN and is not
     /// reproducible in CI; it is validated at the address layer by
     /// `test_derive_multicast_address_group_isolation`.
+    ///
+    /// The ports come from the host-wide test allocator, never from literals
+    /// (LV-1494). The sockets are bound with `SO_REUSEPORT`, so with fixed
+    /// numbers a second copy of this test on the same host (a pass's gate
+    /// beside a land gate) bound the same ports, heard the other copy's
+    /// discovery announce under a different nonce, admitted it as a peer, and
+    /// the peer count read 1. The allocator's shared counter hands each
+    /// process numbers no other test process is given.
     #[tokio::test]
     async fn test_two_sections_distinct_ports_spawn_without_conflict() {
+        use crate::test_support::port_alloc::{free_udp_port, free_udp_port_pair};
+
         let next_id = Arc::new(AtomicUsize::new(0));
         let (new_iface_tx, _new_iface_rx) = mpsc::channel(16);
 
+        // A pair for discovery: the interface derives its unicast discovery
+        // port as discovery_port + 1.
         let cfg_a = AutoInterfaceConfig {
             group_id: b"groupA".to_vec(),
-            discovery_port: 39716,
-            data_port: 42671,
+            discovery_port: free_udp_port_pair(),
+            data_port: free_udp_port(),
             ..AutoInterfaceConfig::default()
         };
         let cfg_b = AutoInterfaceConfig {
             group_id: b"groupB".to_vec(),
-            discovery_port: 39816,
-            data_port: 42771,
+            discovery_port: free_udp_port_pair(),
+            data_port: free_udp_port(),
             ..AutoInterfaceConfig::default()
         };
+        let ports = [
+            cfg_a.discovery_port,
+            cfg_a.discovery_port + 1,
+            cfg_a.data_port,
+            cfg_b.discovery_port,
+            cfg_b.discovery_port + 1,
+            cfg_b.data_port,
+        ];
+        let distinct: std::collections::HashSet<u16> = ports.into_iter().collect();
+        assert_eq!(distinct.len(), ports.len(), "ports overlap: {ports:?}");
 
         let rx_a = spawn_auto_interface(next_id.clone(), new_iface_tx.clone(), cfg_a);
         let rx_b = spawn_auto_interface(next_id.clone(), new_iface_tx.clone(), cfg_b);

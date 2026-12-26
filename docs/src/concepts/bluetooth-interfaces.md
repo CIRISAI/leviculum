@@ -124,7 +124,9 @@ app RAM base of `0x20005DA0` (23 968 B), 928 B under the linked
 ceiling in `leviculum-nrf/memory.x` (rig T114 `SD_RAM_FLOOR`,
 2026-09-08). The margin is deliberately small — the requirement is a
 fixed, deterministic property of this exact configuration and the
-boot-time `SD_RAM_FLOOR` assert refuses any config that outgrows it.
+boot's one `Softdevice::try_enable` judges it against `__sretained`: a config
+that outgrows it is refused with NoMem, and the board panics with both
+numbers after its `SD_RAM_FLOOR … fits=0` line.
 
 There is deliberately NO preference of a phone over a board for the
 last free slot. With more slots than nearby peers the policy would

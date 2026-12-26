@@ -1737,16 +1737,18 @@ fn the_firmware_still_emits_the_dial_refused_line() {
          leviculum-nrf/ble-tx/src/admission.rs; parse_dial_refused above still \
          expects `{FORMAT}`"
     );
-    let columba = nrf_source("ble/columba.rs");
+    // The refusal helper lives in the shared session module since 1715
+    // (leviculum-ble-link), one copy for both firmware families.
+    let session = tree_source("leviculum-nrf/ble-link/src", "session.rs");
     let body = body_after(
-        &columba,
-        "ble/columba.rs",
-        "fn note_dial_refused(",
+        &session,
+        "../ble-link/src/session.rs",
+        "pub fn note_dial_refused(",
         "the refusal helper",
     );
     assert!(
         body.contains(r#""[BLE ] ""#) && body.contains("DialRefusedLine {"),
-        "leviculum-nrf/src/ble/columba.rs::note_dial_refused no longer writes \
+        "leviculum-ble-link/src/session.rs::note_dial_refused no longer writes \
          DialRefusedLine under the `[BLE ] ` tag"
     );
     let lnsd = leviculum_std::event_log::EVENT_CATALOG
@@ -1990,4 +1992,259 @@ fn no_firmware_log_body_carries_its_own_stamp() {
              entry ({reason})"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// #359: the boot enables the SoftDevice once, through `try_enable`.
+//
+// The boot used to measure the SoftDevice's RAM requirement with a probe that
+// enabled it, read the requirement off a NO_MEM answer and disabled it again
+// before the real enable. After a reset during an LFRC calibration that
+// `sd_softdevice_disable` hung the next boot (5 of 5 on the bench; 20 of 20
+// clean without the probe). The fork's `Softdevice::try_enable` judges the
+// requirement against a ceiling the caller passes and hands it back either
+// way, so the one enable both enables and measures. A configuration the
+// ceiling cannot hold still panics loud, with both numbers, as before.
+// ---------------------------------------------------------------------------
+
+/// The text of `ble::init`, signature to closing brace.
+fn ble_init_body(ble: &str) -> &str {
+    body_after(ble, "ble/mod.rs", "pub fn init(", "ble::init")
+}
+
+/// The text of one arm of `init`'s `try_enable` match: from its pattern to
+/// the next arm's pattern, or to the end of `init`.
+fn try_enable_arm<'a>(init: &'a str, pattern: &str, next: Option<&str>) -> &'a str {
+    let start = init.find(pattern).unwrap_or_else(|| {
+        panic!("ble::init in leviculum-nrf/src/ble/mod.rs has no `{pattern}` arm")
+    });
+    let rest = &init[start..];
+    let end = next
+        .and_then(|n| rest[pattern.len()..].find(n).map(|i| i + pattern.len()))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+#[test]
+fn boot_enables_once_through_try_enable() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    assert!(
+        init.contains("Softdevice::try_enable(&sd_config(), sd_ceiling())"),
+        "ble::init no longer enables the SoftDevice through \
+         `Softdevice::try_enable(&sd_config(), sd_ceiling())` (#359)"
+    );
+    assert_eq!(
+        init.matches("try_enable(").count(),
+        1,
+        "ble::init enables the SoftDevice more than once (#359)"
+    );
+    for gone in [
+        "required_app_ram_base",
+        "sd_softdevice_disable",
+        "Softdevice::enable(",
+    ] {
+        assert!(
+            !init.contains(gone),
+            "ble::init calls `{gone}` again: the enable/disable RAM probe hung the next \
+             boot after a reset during an LFRC calibration (#359)"
+        );
+    }
+}
+
+#[test]
+fn no_mem_panics_with_both_numbers() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    let arm = try_enable_arm(init, "Err(EnableError::NoMem", Some("Err(EnableError::Raw"));
+    let line = "SD_RAM_FLOOR wanted=0x{:08x} floor=0x{:08x} margin={} fits=0 source=try_enable";
+    let logged = arm
+        .find(line)
+        .unwrap_or_else(|| panic!("the NoMem arm of ble::init no longer logs `{line}` (#359)"));
+    let first_panic = arm
+        .find("panic!(")
+        .unwrap_or_else(|| panic!("the NoMem arm of ble::init no longer panics (#359)"));
+    assert!(
+        logged < first_panic,
+        "the NoMem arm of ble::init panics before it logs SD_RAM_FLOOR fits=0 (#359)"
+    );
+    assert_eq!(
+        arm.matches("panic!(").count(),
+        2,
+        "the NoMem arm of ble::init must panic on both sides of `wanted <= floor` (#359)"
+    );
+    assert!(
+        arm.contains("if wanted <= floor"),
+        "the NoMem arm of ble::init no longer splits its panic on `wanted <= floor` (#359)"
+    );
+    let (too_large, too_low) = arm
+        .split_once("} else {")
+        .unwrap_or_else(|| panic!("the NoMem arm of ble::init has no `else` side (#359)"));
+    assert!(
+        too_large.contains("\"SD_CONFIG_TOO_LARGE wanted={wanted:#010x} floor={floor:#010x}"),
+        "the `wanted <= floor` side of the NoMem panic no longer starts with \
+         SD_CONFIG_TOO_LARGE and both numbers (#359)"
+    );
+    for part in [
+        "SoftDevice wants app RAM base {wanted:#010x}",
+        "its ceiling (ORIGIN(RETAINED)) is",
+        "{floor:#010x}",
+        "Raise ORIGIN(RETAINED) and ORIGIN(RAM) in memory.x by the shortfall",
+    ] {
+        assert!(
+            too_low.contains(part),
+            "the `wanted > floor` side of the NoMem panic lost `{part}` (#359)"
+        );
+    }
+    for spawned in ["columba::spawn", "softdevice_task", "must_spawn", "soc"] {
+        assert!(
+            !arm.contains(spawned),
+            "the NoMem arm of ble::init reaches `{spawned}`: a SoftDevice without its BLE \
+             stack must not come up as a BLE node or hand out a handle (#359)"
+        );
+    }
+}
+
+#[test]
+fn sd_ram_floor_line_names_its_source() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    let arm = try_enable_arm(init, "Ok(Enabled {", Some("Err(EnableError::NoMem"));
+    assert!(
+        arm.contains(
+            "SD_RAM_FLOOR wanted=0x{:08x} floor=0x{:08x} margin={} fits=1 source=try_enable"
+        ),
+        "the SD_RAM_FLOOR line of the success arm no longer says the requirement came \
+         from try_enable (#359)"
+    );
+}
+
+#[test]
+fn raw_enable_error_panics_and_floor_lines_order_their_numbers() {
+    let ble = nrf_source("ble/mod.rs");
+    let init = ble_init_body(&ble);
+    assert!(
+        init.contains("let floor = sd_ceiling();"),
+        "ble::init no longer binds `floor` to `sd_ceiling()` (#359)"
+    );
+
+    // The `Raw` arm runs to the end of the match, not of `init`: the
+    // `must_spawn(softdevice_task(..))` after the match is not its own.
+    let raw = try_enable_arm(init, "Err(EnableError::Raw(e))", Some("};"));
+    assert!(
+        raw.contains("panic!(\"sd_softdevice_enable or sd_ble_enable err {:?}\", e)"),
+        "the Raw arm of ble::init no longer panics with the enable error (#359)"
+    );
+    for spawned in ["columba::spawn", "must_spawn", "softdevice_task"] {
+        assert!(
+            !raw.contains(spawned),
+            "the Raw arm of ble::init reaches `{spawned}`: a failed enable must not \
+             come up as a BLE node (#359)"
+        );
+    }
+
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    for (pattern, next, fits) in [
+        ("Ok(Enabled {", Some("Err(EnableError::NoMem"), "fits=1"),
+        (
+            "Err(EnableError::NoMem",
+            Some("Err(EnableError::Raw"),
+            "fits=0",
+        ),
+    ] {
+        let arm = squeeze(try_enable_arm(init, pattern, next));
+        let args =
+            format!("{fits}source=try_enable\",wanted,floor,i64::from(floor)-i64::from(wanted),");
+        assert!(
+            arm.contains(&args),
+            "the SD_RAM_FLOOR {fits} line of ble::init no longer prints wanted, floor and \
+             floor - wanted in the order its keys name them (#359)"
+        );
+    }
+}
+
+/// Board-specific branches in `sd_config` and the items it is built from:
+/// an attribute or expression `cfg`, a BSP feature or a board name. Empty
+/// when the configuration is one and the same on every board.
+fn board_branches_in_sd_config(ble: &str) -> Vec<String> {
+    const ITEMS: [&str; 10] = [
+        "fn sd_config(",
+        "const CONN_GAP:",
+        "const CONN_GATT:",
+        "const ATTR_TAB_SIZE:",
+        "fn role_count_cfg(",
+        "fn gap_device_name_cfg(",
+        "const CONN_COUNT:",
+        "const PERIPH_LINKS:",
+        "const CENTRAL_LINKS:",
+        "const CLOCK_CFG:",
+    ];
+    const BRANCHES: [&str; 10] = [
+        "#[cfg", "cfg!(", "bsp-", "bsp_", "t114", "rak4631", "pocket", "t1000", "solar", "heltec",
+    ];
+    let mut found = Vec::new();
+    for item in ITEMS {
+        let at = ble
+            .find(item)
+            .unwrap_or_else(|| panic!("leviculum-nrf/src/ble/mod.rs has no `{item}`"));
+        // The attribute lines directly above the item, then the item to the
+        // `;` or `}` that ends it at brace depth 0.
+        let line_start = ble[..at].rfind('\n').map_or(0, |i| i + 1);
+        let mut attr_start = line_start;
+        for line in ble[..line_start].lines().rev() {
+            if line.trim_start().starts_with("#[") {
+                attr_start -= line.len() + 1;
+            } else {
+                break;
+            }
+        }
+        let mut depth = 0i32;
+        let mut end = ble.len();
+        for (i, c) in ble[at..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 && item.starts_with("fn ") {
+                        end = at + i + 1;
+                        break;
+                    }
+                }
+                ';' if depth == 0 => {
+                    end = at + i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let text = ble[attr_start..end].to_ascii_lowercase();
+        for branch in BRANCHES {
+            if text.contains(branch) {
+                found.push(format!("`{item}` carries `{branch}`"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn sd_config_is_the_same_on_every_board() {
+    let ble = nrf_source("ble/mod.rs");
+    let found = board_branches_in_sd_config(&ble);
+    assert!(
+        found.is_empty(),
+        "the SoftDevice configuration branches per board, so one board can end in \
+         NoMem and panic at boot while the others pass (#359): {found:?}"
+    );
+    // Positive control: the same check on a copy with a BSP gate on one of
+    // the five configs must see it, or the check above proves nothing.
+    let mutated = ble.replacen(
+        "const CONN_GATT:",
+        "#[cfg(feature = \"bsp-t114\")]\nconst CONN_GATT:",
+        1,
+    );
+    assert!(
+        !board_branches_in_sd_config(&mutated).is_empty(),
+        "the board-branch check does not see a `#[cfg(feature = \"bsp-t114\")]` on CONN_GATT"
+    );
 }

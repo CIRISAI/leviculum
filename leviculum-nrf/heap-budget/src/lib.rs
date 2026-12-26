@@ -219,7 +219,7 @@ pub const SERVE_RESOURCE_SDU: usize = 500 - RESOURCE_SDU_OVERHEAD;
 /// it funds 14 296 B, and the whole announced 8 KB cap costs 17 264 B
 /// instead of 48 922.)
 ///
-/// And what it costs: the slack is 64 B and one endpoint link is
+/// And what it costs: the slack is 8 B and one endpoint link is
 /// [`budget_per_link`] ≈ 2 696 B, so raising this
 /// still has to come out of the four links the budget affords — and
 /// [`MAX_LINKS`] is also four, asserted at boot and at
@@ -232,8 +232,8 @@ pub const SERVE_RESOURCE_SDU: usize = 500 - RESOURCE_SDU_OVERHEAD;
 /// bigger floor, not a bigger serve, and it would cost a link.
 ///
 /// **Decided, not open (Lead, 2026-11-11, order 1676): zero.** Funding
-/// the whole [`SERVE_PEAK_BYTES`] would take 17 248 B the plan does not
-/// have (16 B of slack), which is three of the four links with their
+/// the whole [`SERVE_PEAK_BYTES`] would take 17 256 B the plan does not
+/// have (8 B of slack), which is three of the four links with their
 /// BLE sessions ([`budget_per_link`] + [`SESSION_BUDGET_BYTES`] =
 /// 6 644 B each), and a propagation node with one link is no
 /// propagation node. The serve is gated live instead: every `/get`
@@ -320,11 +320,11 @@ pub const SERVE_PEAK_BYTES: usize = serve_peak_bytes(SYNC_SLICE_BYTES, SERVE_RES
 ///   the response out of the store and the four whole copies between
 ///   the store and the advertisement stopped existing);
 /// * what the plan leaves for it = [`SERVE_RESERVE_BYTES`] plus
-///   [`budget_slack`], **0 B** on the T114 — the
+///   [`budget_slack`], **8 B** on the T114 — the
 ///   remainder after `max_endpoint_links` floors its division, and it
 ///   cannot grow without taking a link away from
 ///   [`MAX_LINKS`];
-/// * deficit against the full announced cap = **17 264 B**;
+/// * deficit against the full announced cap = **17 256 B**;
 /// * so the BOOT-funded fetch response,
 ///   [`budget_serve_cap`], is **0 B** — not one
 ///   message, and that is what `serve_cap=` on the boot line
@@ -432,7 +432,7 @@ pub const fn budget_reserve() -> usize {
 /// [`budget_per_link`], the carrier-independent cost of one more link.
 /// With today's numbers (node box [`NODE_BOX_BYTES`], role 22 144 B,
 /// reserve 17 824 B, sessions 4 × 3 948 B, per-link 2 696 B) the
-/// division yields 4 with 16 B over — the heap affords exactly the
+/// division yields 4 with 8 B over — the heap affords exactly the
 /// BLE-session count, and no extra LoRa-backed links until a fixed term shrinks. The
 /// binaries assert `>=` [`MAX_LINKS`]: a node box grown past
 /// that line is a budget violation at compile time, not a dead session
@@ -468,7 +468,7 @@ pub const fn budget_total(node_box: usize) -> usize {
 ///
 /// Named because the propagation role's unfunded outbound serve
 /// transient ([`SERVE_PEAK_BYTES`]) is measured against it:
-/// on a T114 this is 0 B against a 17 264 B need (it was 880 B against
+/// on a T114 this is 8 B against a 17 264 B need (it was 880 B against
 /// 48 922 B before the serve was streamed, #384 B2).
 pub const fn budget_slack(node_box: usize) -> usize {
     HEAP_SIZE.saturating_sub(budget_total(node_box))
@@ -498,7 +498,7 @@ pub const fn budget_slack(node_box: usize) -> usize {
 /// `plaintext` block the T114 died in on 2026-09-23 (5 450 B = 4 + 5 427
 /// + 19) is one of the four whole copies that stopped existing.
 ///
-/// At the slack this board prints today, 0 B, this is **0 B**: not even
+/// At the slack this board prints today, 8 B, this is **0 B**: not even
 /// the smallest LXMF message the store takes, let alone a field one
 /// (224 B of body accounts to 296 B). The field build ed0754e4 printed
 /// 154 B at 608 B of slack (`rig-run/ble-drop/feld-t114.log`, 2026-10-11).
@@ -559,7 +559,7 @@ const _: () = assert!(SERVE_MARGIN_BYTES == 14_696);
 /// than the heap its boot plan feared (#388, order 138).
 ///
 /// [`budget_serve_cap`] is a worst case: every term of the plan at its
-/// maximum at once, which on a T114 leaves 64 B of slack and funds a
+/// maximum at once, which on a T114 leaves 8 B of slack and funds a
 /// 0 B response — not one message, let alone a field one.
 /// The heap that board actually had when it died was 30 380 B free
 /// (`[HEAP_CENSUS] … free=30380 largest=30320`,
@@ -772,7 +772,7 @@ pub const fn held_announce_bytes(per_iface: usize, ifaces: usize) -> usize {
 /// Lead can move: [`BOARD_MAX_HELD_ANNOUNCES`] is derived from it.
 ///
 /// **Not in [`budget_total`], and the boot plan funds none of it.** The
-/// plan's slack is [`budget_slack`], 0 B on a T114, and one interface's
+/// plan's slack is [`budget_slack`], 8 B on a T114, and one interface's
 /// first held announce costs 1 220 B (a 536 B map node, the 184 B outer
 /// node, a 500 B raw announce). Putting this slice into the sum would cost
 /// three of the four endpoint links the heap affords, below [`MAX_LINKS`].
@@ -852,7 +852,7 @@ const _: () =
 /// prints it, at 68429da6. The board prints the same figure at runtime as
 /// `size_of_val(&*node)`: the `node_box=` of every `[HEAP_CENSUS]` line,
 /// and the argument the binaries hand `log_budget_and_assert`, whose
-/// `HEAP_BUDGET … total= slack=` follow from it. Of the 31 744 B,
+/// `HEAP_BUDGET … total= slack=` follow from it. Of the 31 752 B,
 /// `EmbeddedStorage`'s inline tables are 29 968 B
 /// (`docs/src/firmware/heap-budget.md` has the table).
 ///
@@ -896,7 +896,14 @@ const _: () =
 /// build the node box is 31 744 B, 8 B smaller, and the slack is 16 B, so
 /// it now takes 17 more bytes in `NodeCore` to cost a link. The box is
 /// never allocated on a board, which declares no interface.
-pub const NODE_BOX_BYTES: usize = 31_744;
+///
+/// Order 2022 (Codeberg #232) reverted order 2002's path-request answer
+/// budget, but kept its changed-only `PKT_DROP_SUMMARY` cadence, whose
+/// signature rides `NodeCore` as a truncated `u32`
+/// (`Transport::last_drop_summary_signature`): measured on the bsp-t114
+/// build the node box is 31 752 B — the u32 plus 4 B of alignment
+/// padding before the `u64` behind it — and the slack is 8 B.
+pub const NODE_BOX_BYTES: usize = 31_752;
 
 // The role's structural term against what the bench measured (order 1641,
 // Refs LV-1006). Declared last, like the node box above, so the book's line
@@ -945,3 +952,34 @@ const _: () = assert!(
     peak::peer_table_bytes(BOARD_MAX_PEERS + 1) + ROLE_STRUCTURAL_REST_MEASURED_BYTES
         > ROLE_STRUCTURAL_BYTES
 );
+
+/// The most one `NodeCore` entry call (`handle_packet`, `handle_timeout`,
+/// `handle_interface_peer_up`, `handle_interface_peer_lost`) may raise the
+/// live heap by on the board's core shape with every storage table at its
+/// capacity (LV-1006, its design rule). The oracle is
+/// `leviculum-core/tests/board_call_transient.rs`, which asserts each
+/// measured row against this constant.
+///
+/// Provisional. The final value comes with the bench run at full tables
+/// (the `[HEAP_CENSUS]` line on firmware from 0434ec569) and is set by the
+/// oversight. Kept here, beside the other heap terms the board is judged
+/// against; it is not part of [`budget_total`] and not of the held-announce
+/// slice assertion.
+pub const CALL_TRANSIENT_BYTES: usize = 8_192;
+
+/// Sizes on `thumbv7em-none-eabihf` of the elements a core entry call
+/// collects (LV-1006, order A4): one `leviculum_core::transport::Action`
+/// in `pending_actions`, one `leviculum_core::NodeEvent` in the node's event
+/// list, one `leviculum_core::transport::TransportEvent` in the transport's,
+/// and one `leviculum_core::ReceivedAnnounce`, which the announce events
+/// carry boxed, so an event slot does not pay for it (LV-1006, order B2a).
+/// Pinned like [`LINK_BYTES`] and asserted by the firmware
+/// (`leviculum-nrf/src/heap_census.rs`), so the per-call figures computed
+/// from them are the board's, not a host triple's.
+pub const ACTION_BYTES: usize = 52;
+/// See [`ACTION_BYTES`].
+pub const NODE_EVENT_BYTES: usize = 96;
+/// See [`ACTION_BYTES`].
+pub const TRANSPORT_EVENT_BYTES: usize = 76;
+/// See [`ACTION_BYTES`].
+pub const RECEIVED_ANNOUNCE_BYTES: usize = 212;

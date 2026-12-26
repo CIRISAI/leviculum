@@ -12,5 +12,15 @@
 
 pub mod event_log;
 pub mod log_capture;
+/// The host-wide test port allocator the integration suites draw from,
+/// shared by source so a unit test that binds real sockets on fixed numbers
+/// can draw from the same counter instead (LV-1494). Its band 61000-65000
+/// sits above the kernel's ephemeral range and its flock'd counter keeps two
+/// test processes from ever being handed the same number; see that file's
+/// module docs for the contract.
+#[cfg(test)]
+#[path = "../../tests/support/port_alloc.rs"]
+#[allow(dead_code)]
+pub mod port_alloc;
 pub mod tracing_setup;
 pub mod warn_capture;

@@ -313,7 +313,21 @@ fn decode_payload(d: &[u8]) -> Result<Payload, MessageError> {
     let title = msgpack::read_bin(d, &mut p)?.to_vec();
     let content = msgpack::read_bin(d, &mut p)?.to_vec();
     let count = msgpack::map_len(d, &mut p)?;
-    let mut fields = Vec::with_capacity(count);
+    // Bound decoder reservations by the input length (LV-1647): at most
+    // `DECODE_BUDGET` bytes of fields.
+    let cap = crate::constants::DECODE_BUDGET / core::mem::size_of::<Field>();
+    if count > cap {
+        crate::tracing::debug!(
+            event = "LXMF_DECODE_REFUSED",
+            decoder = "fields",
+            count = count,
+            cap = cap,
+        );
+        return Err(MessageError::InvalidFormat);
+    }
+    // Bound decoder reservations by the input length (LV-1647): an entry
+    // takes at least two input bytes, a key and a value.
+    let mut fields = Vec::with_capacity(count.min(d.len().saturating_sub(p) / 2));
     for _ in 0..count {
         let k = msgpack::read_int(d, &mut p)?;
         fields.push((k, msgpack::raw(d, &mut p)?.to_vec()))
@@ -510,5 +524,17 @@ mod tests {
             Err(MessageError::InvalidFormat)
         );
         assert!(m.set_stamp(alloc::vec![0; 32]).is_ok());
+    }
+
+    /// Bound decoder reservations by the input length (LV-1647).
+    #[test]
+    fn decoder_reservation_is_bounded_by_the_input() {
+        let mut o = Vec::new();
+        msgpack::array(&mut o, 4);
+        msgpack::f64(&mut o, 1_700_000_000.0);
+        msgpack::bin(&mut o, b"Hi");
+        msgpack::bin(&mut o, b"Hello");
+        o.extend_from_slice(&[0xdf, 0xff, 0xff, 0xff, 0xff]);
+        assert!(decode_payload(&o).is_err());
     }
 }

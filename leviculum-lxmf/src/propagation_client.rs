@@ -29,6 +29,12 @@ use crate::{
 /// Reticulum destination aspect used by LXMF propagation nodes.
 pub const PROPAGATION_ASPECT: &str = "propagation";
 
+/// Ceiling of the known propagation node table (order 2042). Every validly
+/// signed propagation announce writes to it, and a fresh identity costs its
+/// sender nothing, so without a bound any remote sender could grow it until
+/// restart. 2,048 leaves room for the 2,000-node mailbox fixture.
+pub const MAX_KNOWN_PROPAGATION_NODES: usize = 2048;
+
 /// Semantic stage of an outgoing propagation `/get` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropagationRequestKind {
@@ -261,10 +267,25 @@ enum PreparedUploadKind {
     Resource(Box<leviculum_core::resource::PreparedResourceSend>),
 }
 
+/// One row of the known propagation node table with the in-memory sequence
+/// number of the last write that touched it. Not persisted.
+struct KnownEntry {
+    node: KnownPropagationNode,
+    heard: u64,
+}
+
 pub struct PropagationTransport {
     destination: DestinationHash,
     identity_hash: [u8; 16],
-    known_nodes: BTreeMap<DestinationHash, KnownPropagationNode>,
+    known_nodes: BTreeMap<DestinationHash, KnownEntry>,
+    /// Recency index over `known_nodes`, least recently heard first. Every
+    /// `heard` value in the table is a key here and nothing else is.
+    known_by_heard: BTreeMap<u64, DestinationHash>,
+    next_heard: u64,
+    known_capacity: usize,
+    /// The router's outbound node, set only through
+    /// [`Self::set_selected`].
+    selected: Option<DestinationHash>,
     wanted_links: BTreeSet<DestinationHash>,
     pending_links: BTreeMap<DestinationHash, LinkId>,
     link_destinations: BTreeMap<LinkId, DestinationHash>,
@@ -335,10 +356,24 @@ impl PropagationTransport {
     }
 
     fn new(destination: DestinationHash, identity_hash: [u8; 16]) -> Self {
+        Self::with_known_capacity(destination, identity_hash, MAX_KNOWN_PROPAGATION_NODES)
+    }
+
+    /// [`Self::new`] with another ceiling for the known node table; the
+    /// table's state-machine test runs against a small one.
+    fn with_known_capacity(
+        destination: DestinationHash,
+        identity_hash: [u8; 16],
+        known_capacity: usize,
+    ) -> Self {
         Self {
             destination,
             identity_hash,
             known_nodes: BTreeMap::new(),
+            known_by_heard: BTreeMap::new(),
+            next_heard: 0,
+            known_capacity,
+            selected: None,
             wanted_links: BTreeSet::new(),
             pending_links: BTreeMap::new(),
             link_destinations: BTreeMap::new(),
@@ -358,24 +393,96 @@ impl PropagationTransport {
     }
 
     pub fn known_node(&self, destination: &DestinationHash) -> Option<&KnownPropagationNode> {
-        self.known_nodes.get(destination)
+        self.known_nodes.get(destination).map(|entry| &entry.node)
     }
 
     pub fn known_nodes(&self) -> impl Iterator<Item = &KnownPropagationNode> {
-        self.known_nodes.values()
+        self.known_nodes.values().map(|entry| &entry.node)
     }
 
     pub fn retain_known_nodes(&mut self, destinations: &BTreeSet<DestinationHash>) {
+        let by_heard = &mut self.known_by_heard;
+        self.known_nodes.retain(|destination, entry| {
+            let keep = destinations.contains(destination);
+            if !keep {
+                by_heard.remove(&entry.heard);
+            }
+            keep
+        });
+    }
+
+    /// Drop the least recently heard unprotected entry. The walk starts at
+    /// the oldest entry and passes only protected ones, so a flood of new
+    /// identities costs a lookup per insert, not a scan of the table.
+    fn evict_least_recently_heard(&mut self) -> bool {
+        let victim = self
+            .known_by_heard
+            .iter()
+            .find(|(_, destination)| !self.is_protected(destination))
+            .map(|(heard, destination)| (*heard, *destination));
+        let Some((heard, destination)) = victim else {
+            return false;
+        };
+        self.known_by_heard.remove(&heard);
+        self.known_nodes.remove(&destination);
+        true
+    }
+
+    /// A node the router has selected or that has a link wanted, pending or
+    /// active is never evicted from the known node table.
+    fn is_protected(&self, destination: &DestinationHash) -> bool {
+        self.selected.as_ref() == Some(destination)
+            || self.wanted_links.contains(destination)
+            || self.pending_links.contains_key(destination)
+            || self.active_links.contains_key(destination)
+    }
+
+    /// Name the router's outbound propagation node. The selected node is
+    /// never evicted from the known node table.
+    pub(crate) fn set_selected(&mut self, selected: Option<DestinationHash>) {
+        self.selected = selected;
+    }
+
+    /// The only writer of the known node table (order 2042): both
+    /// [`Self::restore_known_node`] and [`Self::remember_announce`] come
+    /// here, and either one marks the node as the most recently heard.
+    /// A node already known is updated and nothing is evicted. A new node
+    /// in a full table evicts the least recently heard unprotected entry
+    /// ([`Self::is_protected`]); with none, the new node is not stored.
+    /// Returns whether the node is in the table afterwards.
+    fn insert_known(&mut self, known: KnownPropagationNode) -> bool {
+        let destination = known.destination;
+        let heard = self.next_heard;
+        self.next_heard = self.next_heard.wrapping_add(1);
+        if let Some(entry) = self.known_nodes.get_mut(&destination) {
+            self.known_by_heard.remove(&entry.heard);
+            entry.node = known;
+            entry.heard = heard;
+            self.known_by_heard.insert(heard, destination);
+            return true;
+        }
+        if self.known_nodes.len() >= self.known_capacity && !self.evict_least_recently_heard() {
+            return false;
+        }
+        self.known_by_heard.insert(heard, destination);
         self.known_nodes
-            .retain(|destination, _| destinations.contains(destination));
+            .insert(destination, KnownEntry { node: known, heard });
+        true
     }
 
-    pub fn restore_known_node(&mut self, known: KnownPropagationNode) {
-        self.known_nodes.insert(known.destination, known);
-    }
-
-    pub(crate) fn forget_known_node(&mut self, destination: &DestinationHash) -> bool {
-        self.known_nodes.remove(destination).is_some()
+    /// A restored node stays known even while the core holds no path,
+    /// cached announce or identity for it (order 2034, the fifth round of
+    /// #232): it is known-but-unreachable, costs the network nothing, and
+    /// becomes reachable again with its next announce — the way every
+    /// other destination is learned. A path is asked for only when the
+    /// node is about to be used (the sync's `ensure_link`), never from a
+    /// background walk over this list.
+    ///
+    /// Returns whether the node is known afterwards: a full table whose every
+    /// entry is protected (the selected node, a node with a link) takes no
+    /// new node.
+    pub fn restore_known_node(&mut self, known: KnownPropagationNode) -> bool {
+        self.insert_known(known)
     }
 
     /// Restore or update a propagation node from a previously validated
@@ -395,17 +502,30 @@ impl PropagationTransport {
             destination,
             announce: decoded,
         };
-        self.known_nodes.insert(destination, known.clone());
-        Some(known)
+        self.insert_known(known.clone()).then_some(known)
     }
 
     pub fn active_link(&self, destination: &DestinationHash) -> Option<LinkId> {
         self.active_links.get(destination).copied()
     }
 
+    /// Whether a link to `destination` was started (pending) or is up.
+    pub(crate) fn has_link_to(&self, destination: &DestinationHash) -> bool {
+        self.pending_links.contains_key(destination) || self.active_links.contains_key(destination)
+    }
+
     /// Return whether this adapter owns an outgoing Link.
     pub fn owns_link(&self, link_id: &LinkId) -> bool {
         self.link_destinations.contains_key(link_id)
+    }
+
+    /// Test seam: forget which node a Link belongs to while it stays the
+    /// node's active Link, so the next request submitted on it fails with
+    /// [`PropagationTransportError::LinkUnavailable`] although the core link
+    /// is still active.
+    #[cfg(test)]
+    pub(crate) fn forget_link_destination(&mut self, link_id: &LinkId) {
+        self.link_destinations.remove(link_id);
     }
 
     /// Return the clear LXMF message ID currently uploading on one Link.
@@ -449,6 +569,20 @@ impl PropagationTransport {
         }
 
         self.wanted_links.insert(destination);
+        if node.has_path(&destination) && !Self::has_identity(node, &destination) {
+            // The identity table evicted the node's key while its path stayed
+            // (order 2079): a link cannot be built without the key, and the
+            // answer to a path request brings the announce that carries it.
+            // The path stays (order 2081): the core takes the key from a
+            // valid announce even when it refuses the copy as a replay, as
+            // the reference does (`Identity.py:598`), so a relay's cached
+            // answer restores it and the caller's tick then connects. One
+            // request, through the ordinary per-destination throttle.
+            return Ok(PropagationTransportOutput {
+                core: node.request_path(&destination),
+                events: Vec::new(),
+            });
+        }
         if !node.has_path(&destination) {
             return Ok(PropagationTransportOutput {
                 core: node.request_path_unthrottled(&destination),
@@ -456,6 +590,78 @@ impl PropagationTransport {
             });
         }
         self.connect(node, destination)
+    }
+
+    /// Whether a link to `destination` can be built now: a path to it and
+    /// the identity whose key signs its link proofs.
+    pub(crate) fn can_connect<R, C, S>(
+        node: &NodeCore<R, C, S>,
+        destination: &DestinationHash,
+    ) -> bool
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        node.has_path(destination) && Self::has_identity(node, destination)
+    }
+
+    /// Expire the path to `destination` so the cached answer to the next
+    /// path request is accepted as a replacement route instead of being
+    /// refused as a replay of the emission the path was built from. The
+    /// core still takes the identity from such a refused copy (order 2081),
+    /// but not the announce event that carries a propagation node's signed
+    /// metadata, so a node whose route outlived that metadata (a legacy
+    /// snapshot) can only be learnt again this way. One path, never the
+    /// global replay protection.
+    pub(crate) fn expire_path_for_cached_answer<R, C, S>(
+        node: &mut NodeCore<R, C, S>,
+        destination: &DestinationHash,
+    ) where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        if node.has_path(destination) {
+            node.remove_path(destination.as_bytes());
+        }
+    }
+
+    /// An event said the wanted node may be reachable: link to it when a
+    /// link can be built, and otherwise (no path yet, or the identity was
+    /// evicted again in the same batch) ask once through the ordinary
+    /// throttle and leave the caller's wait as it is (order 2081).
+    fn connect_or_ask<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        destination: DestinationHash,
+    ) -> Result<PropagationTransportOutput, PropagationTransportError>
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        if Self::can_connect(node, &destination) {
+            return self.connect(node, destination);
+        }
+        if !node.has_path(&destination) {
+            return Ok(PropagationTransportOutput::default());
+        }
+        Ok(PropagationTransportOutput {
+            core: node.request_path(&destination),
+            events: Vec::new(),
+        })
+    }
+
+    fn has_identity<R, C, S>(node: &NodeCore<R, C, S>, destination: &DestinationHash) -> bool
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        node.storage()
+            .get_identity(destination.as_bytes())
+            .is_some()
     }
 
     fn connect<R, C, S>(
@@ -702,7 +908,49 @@ impl PropagationTransport {
         node.close_link(&link_id)
     }
 
+    /// Close every Link this adapter started and forget everything that
+    /// hangs on them: wanted, pending and active links, requests in flight,
+    /// uploads and the selection. A transport handed back by a disabled
+    /// client keeps no Link open in core, a late response on an old Link
+    /// matches no pending request and is dropped, and
+    /// [`Self::is_protected`] holds no node for the old runtime (audit 2088).
+    pub(crate) fn release<R, C, S>(&mut self, node: &mut NodeCore<R, C, S>) -> TickOutput
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        let links: BTreeSet<LinkId> = self
+            .link_destinations
+            .keys()
+            .chain(self.pending_links.values())
+            .chain(self.active_links.values())
+            .copied()
+            .collect();
+        self.selected = None;
+        self.wanted_links.clear();
+        self.pending_links.clear();
+        self.link_destinations.clear();
+        self.active_links.clear();
+        self.pending_requests.clear();
+        self.pending_uploads.clear();
+        let mut output = TickOutput::default();
+        for link_id in links {
+            output.merge(node.close_link(&link_id));
+        }
+        output
+    }
+
     /// Cancel path discovery or Link establishment for one remote node.
+    ///
+    /// The requests in flight on the closed Link are forgotten here, not
+    /// when the caller later feeds the core's `LinkClosed`: an answer the
+    /// core had already produced before the cancel then matches no pending
+    /// request and is dropped, as after `release`. Otherwise it
+    /// would reach the router for a round its caller gave up, and a get
+    /// request or acknowledgement on the closed Link would fail in `Idle`
+    /// (audit 2503). The Link itself stays listed until its `LinkClosed`,
+    /// which still reports a pending upload as failed.
     pub fn cancel<R, C, S>(
         &mut self,
         node: &mut NodeCore<R, C, S>,
@@ -714,11 +962,17 @@ impl PropagationTransport {
         S: Storage,
     {
         self.wanted_links.remove(&destination);
-        self.active_links
+        let Some(link_id) = self
+            .active_links
             .get(&destination)
             .or_else(|| self.pending_links.get(&destination))
             .copied()
-            .map_or_else(TickOutput::default, |link_id| node.close_link(&link_id))
+        else {
+            return TickOutput::default();
+        };
+        self.pending_requests
+            .retain(|_, pending| pending.link_id != link_id);
+        node.close_link(&link_id)
     }
 
     /// Map a NodeCore event into propagation-client state and events.
@@ -747,9 +1001,8 @@ impl PropagationTransport {
 
                 if self.wanted_links.contains(&destination)
                     && !self.pending_links.contains_key(&destination)
-                    && node.has_path(&destination)
                 {
-                    output.merge(self.connect(node, destination)?);
+                    output.merge(self.connect_or_ask(node, destination)?);
                 }
             }
             NodeEvent::PathFound {
@@ -757,7 +1010,7 @@ impl PropagationTransport {
             } if self.wanted_links.contains(destination_hash)
                 && !self.pending_links.contains_key(destination_hash) =>
             {
-                output.merge(self.connect(node, *destination_hash)?);
+                output.merge(self.connect_or_ask(node, *destination_hash)?);
             }
             NodeEvent::LinkEstablished {
                 link_id,

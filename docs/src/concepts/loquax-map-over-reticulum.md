@@ -29,17 +29,17 @@ the slices.
 ## 1. What exists
 
 Today a region is cut on the device: the autoload (`Loader`,
-`loquax/src/mapload.rs:254`) reads a PMTiles archive by HTTP range
+`loquax/src/mapload.rs#Loader`) reads a PMTiles archive by HTTP range
 requests — the newest Protomaps daily build (`PROTOMAPS_BUILDS`,
 `leviculum-mapcut/src/http.rs:17`) or the archive `map_source` names
-(`Source::of`, `loquax/src/mapload.rs:129`) — and writes an `.lmr`
+(`Source::of`, `loquax/src/mapload.rs:212`) — and writes an `.lmr`
 region into the maps directory. One request's whole budget is 60 s
 (`TIMEOUT`, `leviculum-mapcut/src/http.rs:21`); a load fetches at most
-64 MB of archive (`LOAD_CAP`, `loquax/src/mapload.rs:68`); a failed box
+64 MB of archive (`LOAD_CAP`, `loquax/src/mapload.rs:112`); a failed box
 backs off 30 s doubling to an hour (`BACKOFF_FIRST_MS`,
-`loquax/src/mapload.rs:72`); autoloaded regions are a cache under
-500 MB by default (`CACHE_DEFAULT_MB`, `loquax/src/mapload.rs:70`),
-evicted least recently viewed (`evict`, `loquax/src/mapload.rs:746`).
+`loquax/src/mapload.rs:116`); autoloaded regions are a cache under
+500 MB by default (`CACHE_DEFAULT_MB`, `loquax/src/mapload.rs:114`),
+evicted least recently viewed (`evict`, `loquax/src/mapload.rs#evict`).
 None of the Reticulum side below is built.
 
 The sizes, measured 2026-11-01 from the Protomaps build of 2026-10-28
@@ -56,7 +56,7 @@ the flat geometry inside is not pre-compressed the way gzipped MVT
 tiles are. So the Resource's own compression (`bz2_compress`,
 `leviculum-core/src/resource/compression.rs:18`), automatic below
 64 MB (`RESOURCE_AUTO_COMPRESS_MAX`,
-`leviculum-core/src/constants.rs:467`), carries every piece, and
+`leviculum-core/src/constants.rs#RESOURCE_AUTO_COMPRESS_MAX`), carries every piece, and
 pieces stay plain on disk and on the HTTP side: the transfer
 compresses, the artefact does not.
 
@@ -96,8 +96,8 @@ signed and are never shared.
 
 **The request API**, over a Link on `lev.maps`, with handlers
 registered per path (`register_request_handler`,
-`leviculum-core/src/node/mod.rs:1702`) and every answer a Resource
-(`send_response_resource`, `leviculum-core/src/node/mod.rs:2304`):
+`leviculum-core/src/node/mod.rs:1552`) and every answer a Resource
+(`send_response_resource`, `leviculum-core/src/node/mod.rs:2034`):
 
 - `/index` — no request data; the signed index as msgpack: per piece
   its id, bounds, zoom range, bytes and SHA-256 hash; the server's

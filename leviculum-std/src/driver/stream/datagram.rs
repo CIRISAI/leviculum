@@ -33,7 +33,7 @@ impl LinkHandle {
         if self.closed {
             return Err(Error::NotRunning);
         }
-        crate::driver::dispatch_committed(&self.action_dispatch_tx, || {
+        crate::driver::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             Ok(core.send_unordered(&self.link_id, data)?)
         })
@@ -118,7 +118,7 @@ impl LinkHandle {
         if self.closed {
             return Err(Error::NotRunning);
         }
-        crate::driver::dispatch_committed(&self.action_dispatch_tx, || {
+        crate::driver::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             let (sequence, output) = core.send_unordered(&self.link_id, data)?;
             hint_datagrams(self.egress.as_deref(), &output, kind);

@@ -264,7 +264,7 @@ sections the linker charged to `FLASH`, and it reads the region's bounds
 from the symbols the firmware itself mounts. An image that grew into the
 region would be a link error before it could be a lost store: the
 `ASSERT`s in `memory.x` hold the edges (`ASSERT`,
-`leviculum-nrf/memory.x:314`) — the image stops below the calendar
+`leviculum-nrf/memory.x:314`, the first of them) — the image stops below the calendar
 checkpoint ring (#166), the ring below the boot-record page (#380), that
 page below the store, the store stops at `USER_FLASH_END`, and the store
 is a whole number of 4 KiB pages.
@@ -474,7 +474,7 @@ given size, bounded at 1 000 records of 1 024 B
 (`STORE_STORM_MAX_BYTES`, `leviculum-core/src/envelope.rs:286`) and
 tagged so a later batch can purge exactly those (`TAG_BENCH`,
 `leviculum-nrf/firmware/src/record_store.rs:78`); `lnflash --store-storm
-COUNT[,BYTES]` sends it (`--store-storm`, `lnflash/src/main.rs:175`).
+COUNT[,BYTES]` sends it (`--store-storm`, `lnflash/src/main.rs:181`).
 The numbers owed are a connected phone's throughput and a LoRa link's
 delivery rate across a storm, measured against the same run without one.
 
@@ -617,7 +617,7 @@ validator short-circuits before the workblock when the cost is zero
 this way for delivery stamps until the role landed, with the LXMF
 dependency pulled without `pow`; the role brought `pow` in, because the
 board announces stamp cost 13 and has to validate what it accepts, through
-the streaming validator above (`leviculum-nrf/Cargo.toml:28-36`).
+the streaming validator above (`leviculum-nrf/Cargo.toml:32-40`).
 
 The expensive case is *peering out* to a Python node, which requires
 mining a key at that node's advertised peering cost, default 18, over a
@@ -808,8 +808,10 @@ the two rates that decide the stamp cost and the phone drain.
 
 1. **Store region and mount — done.** The log format was chosen against
    the internal flash in 59c36129 and given its region, its linker
-   symbols and its boot-time mount in 81fcb46e. Nothing stores messages
-   in it: no LXMF, nothing announced. The gap gate prints the remaining
+   symbols and its boot-time mount in 81fcb46e. Since part 3 of #384 the
+   propagation role stores LXMF messages in it and announces itself: the
+   board's engine is `leviculum-nrf/src/pn.rs#Engine`, over the record-log
+   adapters of `leviculum-nrf/pn-store`. The gap gate prints the remaining
    headroom for both bins on every `just fast`.
 2. **The erase storm under BLE and LoRa load, on the rig — owed, and it
    is the next batch.** The instrument is in the firmware already
@@ -1184,6 +1186,21 @@ not a default to align with the host's: it is what its heap holds while
 two phones' uploads are in flight (`BOARD_TRANSFER_LIMIT_KB`, above),
 and an upload past one record-log page is refused at its advertisement.
 A longer voice message for an offline peer goes through a host node.
+
+The 4 KB limit is a deviation from lxmd's 256 KB under the deviation
+rule ([Python-RNS compatibility](python-rns-compatibility.md), "The
+deviation rule"): the wire is unchanged, since the limit is announced in
+field 3 where every peer reads it; the semantics are unchanged, since a
+peer offers the board nothing above it, and a stock client, which does
+not read field 3 (below), sees an upload larger than the board holds
+refused at its advertisement, as lxmd refuses a propagation resource
+above its per-sync limit (`reference/LXMF/LXMF/LXMRouter.py:2220-2224`);
+and it measurably improves robustness, as the rule's third clause asks:
+two phones' uploads at `BOARD_TRANSFER_LIMIT_KB` (4 KB) are 8 KB of the
+96 KiB heap, which had 39 308 B free at the field run's high-water mark
+(§2, "Scan, and what it costs in RAM"), while one upload at 256 KB
+alone would exceed that heap. A notice to the sender whose message the board refused
+is later work (LV-1002).
 
 A client learns none of the board's limits before it uploads: only a
 peer reads fields 3 and 4 (`reference/LXMF/LXMF/LXMRouter.py:2367-2375`),

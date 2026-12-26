@@ -86,7 +86,7 @@ Not checked here: board revision (the serial DFU init packet states
 `leviculum-nrf/src/boards/rak4631.rs:209`. Two CDC ports: interface 00
 is the debug log, interface 02 the Reticulum transport. Both IDs are
 squatted pid.codes test IDs, flagged as a TODO at
-`leviculum-nrf/src/usb.rs:128`. Heltec stock firmware uses `239a:8071`.
+`leviculum-nrf/src/usb.rs:132`. Heltec stock firmware uses `239a:8071`.
 Meshtastic on the SenseCAP Solar Node uses `2886:0059`, and calls itself
 "XIAO-BOOT" while doing so. Nothing stops an application from naming
 itself after a bootloader, which is the sharpest available argument for
@@ -115,7 +115,7 @@ Two mechanisms, and only one of them is ours to control.
 
 **1200-baud touch.** The host opens a CDC port at exactly 1200 baud.
 Our firmware answers the resulting `SET_LINE_CODING` in
-`leviculum-nrf/src/usb.rs:198`, writes `DFU_MAGIC_UF2_RESET` (`0x57`) to
+`leviculum-nrf/src/usb.rs:202`, writes `DFU_MAGIC_UF2_RESET` (`0x57`) to
 `GPREGRET` at `0x4000_051C` and resets. The bootloader reads that
 retained register on the next boot and stays in mass-storage mode.
 Measured latency from `stty ... 1200` to the bootloader appearing on
@@ -127,7 +127,7 @@ reset arrives while the flag is still live.
 
 The touch only exists if the running firmware implements it. Ours does.
 Stock Meshtastic does not, which is why a first flash away from
-Meshtastic needs the manual double-tap (`Justfile:1719`); for that case
+Meshtastic needs the manual double-tap (`Justfile#flash-rak4631`); for that case
 Meshtastic offers its own admin command, wrapped as `just dfu-rak4631`.
 For Meshcore, microReticulum and RNode firmware on nRF we have not
 measured it.
@@ -349,7 +349,7 @@ with what each board's `INFO_UF2.TXT` claims. A tool that cross-checks
 the two is immune to a bootloader too old to report the line at all.
 
 **The image is not part of this repo's source.** The crate dependency
-(`leviculum-nrf/Cargo.toml:290`) supplies Rust bindings, not the blob.
+(`leviculum-nrf/Cargo.toml#dependencies::nrf-softdevice`) supplies Rust bindings, not the blob.
 The authoritative copy is Nordic's own distribution, downloaded
 2026-08-10 to `~/coding/s140_nrf52_730/`, containing
 `s140_nrf52_7.3.0_softdevice.hex` (md5
@@ -622,7 +622,7 @@ Start with how wide the field actually is. The Meshtastic tree carries
 
 **Two transports cover 155 of the 160 flashable variants**, and we
 already own both: the UF2 path in `leviculum-nrf/tools/uf2-runner.sh`
-and the ESP path behind `Justfile:901`, which drives `esptool`. The
+and the ESP path behind `Justfile:924`, which drives `esptool`. The
 work is not building 162 things. It is separating two mechanisms
 cleanly and turning everything else into data.
 

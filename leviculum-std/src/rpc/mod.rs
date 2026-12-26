@@ -31,7 +31,7 @@ use crate::driver::{AutoPeerCount, StdNodeCore};
 use crate::interfaces::inventory::SharedInventory;
 use crate::interfaces::InterfaceStatsMap;
 use connection::{read_message, read_message_bounded, server_handshake, write_message};
-use error::RpcError;
+pub(crate) use error::RpcError;
 use handlers::handle_request;
 use pickle::parse_requests;
 use radio_cache::SharedPacketRadioCache;
@@ -370,9 +370,14 @@ pub(crate) fn parse_rpc_key(value: &str) -> Option<Vec<u8>> {
 /// by `handlers::first_hop_timeout_secs`). Truncated to the millisecond, the
 /// floor [`leviculum_core::link::Link`] applies when it prices the same term
 /// from a bitrate, so the two routes to one figure agree.
-pub(crate) fn first_hop_timeout_ms_from_answer(answer: &serde_json::Value) -> Option<u64> {
+///
+/// The answer is untrusted, so it is bounded here, where it enters, by the
+/// one rule for it ([`leviculum_core::constants::clamp_first_hop_timeout_ms`]):
+/// every reader (the link, the packet receipt, `lnprobe`) gets a finite value.
+pub fn first_hop_timeout_ms_from_answer(answer: &serde_json::Value) -> Option<u64> {
     let secs = answer.as_f64()?;
-    (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0) as u64)
+    (secs.is_finite() && secs >= 0.0)
+        .then(|| leviculum_core::constants::clamp_first_hop_timeout_ms((secs * 1000.0) as u64))
 }
 
 /// Wall-clock cap on the shared-instance RPC handshake + request/response.
@@ -434,8 +439,62 @@ pub(crate) async fn rpc_client_call_at(
     // The connect either succeeds quickly or fails fast (ECONNREFUSED /
     // connection refused if nothing is listening) on the loopback transports we
     // use, so it stays outside the request/response timeout below.
-    let mut stream = endpoint.connect()?;
+    rpc_exchange(endpoint.connect()?, authkey, request).await
+}
 
+/// Whether a shared instance serves the RPC channel at `endpoint`, asked by
+/// the query a client tool would make anyway: a `link_count` under `authkey`,
+/// read-only on both stacks. No connect means no instance; a connect followed
+/// by an answer, by an authentication refusal (a key this caller could not
+/// know, say before a first start wrote the identity), or by any other end of
+/// the exchange means one is there. Not a bare connect-and-hang-up: Python's
+/// `rpc_loop` logs that as an error. And not the data channel, where a
+/// connect is a program attaching that the daemon counts (LV-1166).
+///
+/// Blocking. The exchange runs on a runtime of its own in a thread of its
+/// own, so a caller inside a tokio runtime (a tool's async `main`) can call
+/// it as well as a plain one.
+pub(crate) fn instance_answers_rpc(endpoint: &IpcEndpoint, authkey: &[u8]) -> bool {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return false;
+                };
+                runtime.block_on(async {
+                    let Ok(stream) = endpoint.connect() else {
+                        return false;
+                    };
+                    let request = pickle::pickle_dict(vec![(
+                        pickle::pickle_str_key("get"),
+                        pickle::pickle_str("link_count"),
+                    )]);
+                    let outcome = rpc_exchange(stream, authkey, &request).await;
+                    tracing::debug!(
+                        "instance probe on {endpoint}: {}",
+                        match &outcome {
+                            Ok(_) => "answered".to_string(),
+                            Err(e) => e.to_string(),
+                        }
+                    );
+                    true
+                })
+            })
+            .join()
+            .unwrap_or(false)
+    })
+}
+
+/// The handshake, request and response of one RPC call on a connected
+/// stream, bounded by [`RPC_CLIENT_TIMEOUT`].
+async fn rpc_exchange(
+    mut stream: IpcStream,
+    authkey: &[u8],
+    request: &serde_pickle::value::Value,
+) -> Result<serde_pickle::value::Value, RpcError> {
     // Upstream Python-RNS migrated the shared-instance RPC payload from pickle to
     // msgpack (reference/Reticulum a2ef9782): the client now sends `mp.packb(req)`
     // and reads `mp.unpackb(resp)`. We match that on the wire. The framing
@@ -631,6 +690,25 @@ pub(crate) async fn rpc_query_hash_param_at(
     param_key: &str,
     param: &[u8],
 ) -> Result<serde_json::Value, crate::Error> {
+    rpc_query_hash_param_typed(transport, instance_name, authkey, get_key, param_key, param)
+        .await
+        .map_err(|e| match e {
+            RpcError::Io(io) => crate::Error::Io(io),
+            other => crate::Error::Config(format!("shared-instance RPC error: {other}")),
+        })
+}
+
+/// [`rpc_query_hash_param_at`] with the RPC error kept typed, for a caller
+/// that tells a wrong key from a daemon that is down (the self-repair
+/// beat's cause codes, `crate::path_self_repair::SkipCause::of_rpc`).
+pub(crate) async fn rpc_query_hash_param_typed(
+    transport: &SharedInstanceTransport,
+    instance_name: &str,
+    authkey: &[u8],
+    get_key: &str,
+    param_key: &str,
+    param: &[u8],
+) -> Result<serde_json::Value, RpcError> {
     let endpoint = transport.endpoint(&format!("rns/{}/rpc", instance_name));
     let entries = vec![
         (pickle::pickle_str_key("get"), pickle::pickle_str(get_key)),
@@ -640,12 +718,7 @@ pub(crate) async fn rpc_query_hash_param_at(
         ),
     ];
     let request = pickle::pickle_dict(entries);
-    let response = rpc_client_call_at(&endpoint, authkey, &request)
-        .await
-        .map_err(|e| match e {
-            RpcError::Io(io) => crate::Error::Io(io),
-            other => crate::Error::Config(format!("shared-instance RPC error: {other}")),
-        })?;
+    let response = rpc_client_call_at(&endpoint, authkey, &request).await?;
     Ok(pickle_value_to_json(&response))
 }
 
@@ -2144,5 +2217,28 @@ mod tests {
                 "interface {case}: name mismatch"
             );
         }
+    }
+
+    /// Audit 2086: the `first_hop_timeout` answer is bounded where it is
+    /// decoded. A sane answer is kept to the millisecond, an absurd one is
+    /// cut to the ceiling, and what is not a duration is refused.
+    #[test]
+    fn a_first_hop_answer_is_bounded_where_it_is_decoded() {
+        use leviculum_core::constants::MAX_FIRST_HOP_TIMEOUT_MS;
+        let decode = |v: serde_json::Value| first_hop_timeout_ms_from_answer(&v);
+        assert_eq!(decode(serde_json::json!(8.276)), Some(8_276));
+        assert_eq!(
+            decode(serde_json::json!(MAX_FIRST_HOP_TIMEOUT_MS / 1000)),
+            Some(MAX_FIRST_HOP_TIMEOUT_MS)
+        );
+        for absurd in [1e300, f64::MAX, 1e15] {
+            assert_eq!(
+                decode(serde_json::json!(absurd)),
+                Some(MAX_FIRST_HOP_TIMEOUT_MS),
+                "answer {absurd}"
+            );
+        }
+        assert_eq!(decode(serde_json::json!(-1.0)), None);
+        assert_eq!(decode(serde_json::json!("6")), None);
     }
 }

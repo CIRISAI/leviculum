@@ -327,6 +327,8 @@ pub fn group_info() -> GroupInfo {
             admin: m == 0,
             joined: true,
             left: false,
+            since: Some(0),
+            left_from: None,
         })
         .collect();
     members.push(GroupMember {
@@ -335,6 +337,8 @@ pub fn group_info() -> GroupInfo {
         admin: false,
         joined: true,
         left: false,
+        since: Some(0),
+        left_from: None,
     });
     GroupInfo {
         address: peer(GROUP),
@@ -345,6 +349,7 @@ pub fn group_info() -> GroupInfo {
         epoch: 3,
         members,
         standing: Standing::Joined,
+        closed_at: None,
     }
 }
 
@@ -532,13 +537,21 @@ pub fn fill_store_for(home: &Path, me: [u8; 16]) -> Store {
         if let Some(group) = &stored.group {
             writes.push(StoreWrite::Group(group.clone()));
         }
+        // The live path's rule (1702, under the one rule of 1816): the
+        // stored group, through the writer rule the screen reads with.
+        let groups: loquax::ui::groups::Groups = stored
+            .group
+            .iter()
+            .map(|group| (group.address, group.clone()))
+            .collect();
+        let collectors = std::collections::BTreeSet::new();
+        let writers = loquax::ui::Writers {
+            groups: &groups,
+            collectors: &collectors,
+        };
         for message in &stored.messages {
             if !message.outbound {
-                let read = loquax::telemetry::read(
-                    stored.peer,
-                    &message.fields,
-                    message.at.map(|at| at.unix_secs),
-                );
+                let read = writers.read(stored.peer, message);
                 writes.extend(read.fixes.into_iter().map(|fix| {
                     StoreWrite::Position(loquax::telemetry::Fix {
                         message: Some(message.activity),
@@ -582,7 +595,7 @@ pub fn model_from_store<B: leviculum_ui::input::InputBuffer + Default>(
     }
     loquax::ui::update(&mut model, loquax::ui::UiEvent::Clock(now()));
     model.restore(store.restore().expect("restore"));
-    model.restore_positions(store.positions().expect("positions"));
+    model.restore_positions(own(), store.positions().expect("positions"));
     model
 }
 

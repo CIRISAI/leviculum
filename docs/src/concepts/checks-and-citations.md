@@ -17,7 +17,7 @@ person what to do. This one is about the cases where the person forgot.
 | Defect | Caught by |
 |---|---|
 | `execute_benchmark` ended in an unconditional `Ok(())` (`periculum/src/assertions.rs`); 6 of 10 recorded runs carried zero packets and reported GREEN | **neither** — a scenario step, not a Rust test |
-| the sx1262 RX-extend guard tested IRQ flags its own latch mask had disabled (#144, fixed 26ce3a0) | **neither** — no test at all, and `exclude` (`Cargo.toml:79`) puts `leviculum-nrf` outside the workspace |
+| the sx1262 RX-extend guard tested IRQ flags its own latch mask had disabled (#144, fixed 26ce3a0) | **neither** — no test at all, and `exclude` (`Cargo.toml:100`) puts `leviculum-nrf` outside the workspace |
 | `status_parity` `#[ignore]`d with a reason naming a procedure no script implements; never executed by any gate (#189) | **B** |
 | 14 further ignored tests in `rnsd_interop` executed by nothing (#189) | **B** |
 | scenario steps across the corpus produced a delivery figure no step asserted; GREEN at 70-90 % (#188, Periculum #25) | **neither** — scenario steps |
@@ -91,9 +91,9 @@ change in `leviculum-core/src/transport.rs` ~1.65 s; the downstream
 build-and-run 4.3 s. Floor ~2 s per mutant. `cargo-mutants` generates
 roughly 3-15 mutants per subject (its documented behaviour, not measured
 here). At an *assumed* 200 pins that is 600-3000 mutants:
-**realistically over an hour**, against a ~15 min batch budget. The
-dominant term is the rebuild, which scales with the codebase, not with
-the number of pins.
+**realistically over an hour**, on top of the per-batch check `just standard`,
+whose Tier 0 workspace run alone takes about 25 min on the land gate (LV-1125).
+The dominant term is the rebuild, which scales with the codebase, not with the number of pins.
 
 Two reach limits. `cargo-mutants` replaces a function body with a
 guessed value, swaps binary operators, deletes unary ones, deletes match
@@ -103,7 +103,7 @@ expression. It does not substitute literals and does not mutate consts —
 where this project's semantics live: `PATHFINDER_RETRIES`
 (`leviculum-core/src/constants.rs:157`). The #192 defect was
 `retries: 0` where `PATHFINDER_RETRIES` belonged, and the fixed site
-writes `PATHFINDER_RETRIES` (`leviculum-core/src/transport.rs:13163`)
+writes `PATHFINDER_RETRIES` (`leviculum-core/src/transport.rs:13003`)
 into a literal that spells every field out — so not even the
 field-deletion operator reaches it, and no operator substitutes one
 const for another.
@@ -695,7 +695,7 @@ because a refusal still leaves the citation red and a reader has to
 unpick it.
 
 Step 4 above, read from the other side, is the mechanism. The proof is
-`Placed::Proved` (`leviculum-std/tests/doc_citations.rs:3473`) — the
+`Placed::Proved` (`leviculum-std/tests/doc_citations.rs#Placed::Proved`) — the
 mapped line's text *now* against the text the *cited number* held in
 the base. The premise of the whole map is therefore that every number
 in the corpus is one the base was right about, and a citation an
@@ -784,9 +784,9 @@ rewrites and run once.*
 
 Built 2026-09-27. The proximity test had lived inline in the checker,
 closed over the current file's lines; it is now `ident_resolves`
-(`leviculum-std/tests/doc_citations.rs:718`), a function over the lines
+(`leviculum-std/tests/doc_citations.rs:702`), a function over the lines
 it is handed, and `place_citation` asks it a second time against the
-base copy of the file (`leviculum-std/tests/doc_citations.rs:3685`). A
+base copy of the file (`leviculum-std/tests/doc_citations.rs#place_citation`). A
 map repair is emitted only where both halves hold: the map proves the
 move, *and* the base resolved the citation's own identifier at the
 citation's own number. The refusal above is the other branch.
@@ -864,6 +864,142 @@ because that is the number #307 was argued from. "1035 lines from the
 cited span" distinguishes a citation a refactor slid past from one
 nobody has read in a year, and a reader should not have to subtract two
 four-digit line numbers to learn which one they are looking at.
+
+### 9. A new citation names its item
+
+A line number names whatever stands on that line today, so every batch
+that inserts a line above it repoints it, and the fixer above only
+follows what git's line map can see. A name survives the move. **A new
+citation into this tree is written `<path>#<Item>`**, with `path` from
+the repository root: `leviculum-core/src/transport.rs#Transport::emission_secs`,
+`Justfile#citation-guard`, `docs/src/concepts/checks-and-citations.md#what-c-cannot-reach`.
+Members are written with their owner (`Type::method`); a name two items
+share takes a kind prefix (`fn:`, `field:`); `<path>#anchor:<name>`
+cites a span between `ANCHOR: <name>` and `ANCHOR_END: <name>`. The
+scanners that find items are described at the top of
+`scripts/citations.py`.
+
+`scripts/check-citations-by-name.py` runs first in `just citation-guard`
+and refuses two things. A name citation that does not resolve to exactly
+one item: a renamed or deleted item, a name two items share, a path into
+another repository, and a base name or shortened path, which it never
+resolves, because order 1848 matched a citation into another repository
+by its base name. And a touched `path:line` citation whose verdict the
+census below does not call `agree` and that does not stay on the item
+its base partner resolved (order 1940: the census is the judge of every
+citation move). Touched means the citing line is one the diff against the
+base adds or changes, or the cited file changed. The base is the merge
+base with `origin/master`, never older than the commit that added the
+guard. There is no "unchanged since a merged parent" exemption and no
+line map to trust: a renumbered citation is right because the line it
+points at holds the item its text names, not because a map carried it
+there.
+
+Each touched citation is paired with at most one base citation, by
+occurrence through the citing text's own diff (the reviewer's decision of
+2026-11-16 21:05, which replaces the decision of 13:55 and its pool of
+excuses). On a line the diff left alone, its partner is the citation at
+the same place on the base line it stands on. On a line the diff adds or
+changes, its partner is the citation it replaced, by position inside the
+hunk: the k-th citation of the hunk's new lines pairs with the k-th of the
+base lines the hunk replaced, line by line when the hunk writes as many
+lines as it replaces. A name citation holds its place in that count, so
+turning one line citation into a name moves no other citation's partner;
+a line citation that stands where a name citation stood has none. Each
+base citation pairs once. The verdict per pair, with item(x) the item the
+census resolves at x's cited line (at head for the head citation, at the
+base for the base citation):
+
+- base `agree`: the head citation must be `agree`;
+- base `drift` or `nolabel`: the head citation passes only if it is
+  `agree` or item(head) is item(base), the same item of the same file;
+- no partner: the head citation must be `agree`.
+
+A cited line the census resolves to no item (`-`, between items or in a
+file without any; `past-end`, beyond the file's last line) is not an
+item, and neither is a line of a markdown file, which the census places
+under the heading above it, a section of prose of any length: two such
+lines are never "the same item" (audit of 1959, order 1965). A head
+citation that is not `agree` and whose own cited line or its partner's is
+such a line is refused, with one exception: the text of its cited line at
+head is byte for byte the text of its partner's cited line at the base,
+and that line is neither past the end nor blank. So a label-less citation
+renumbered from one blank line of a Rust file to another is refused, as
+is a drifting citation renumbered from one past-end line to another and a
+label-less citation into a markdown file renumbered onto a line of other
+text, and one left on a line whose text the change moved away; one that
+follows its line's text passes ("guard: a label-less citation that
+follows its line's text into a markdown file passes"). A blank line has
+no text to recognise it by, so a citation of one stays only by agreeing.
+Nor does a text the file holds more than once, at head or at the base: a
+code fence, a `|---|` row or a repeated comment line names none of its
+copies, so a citation moved from one copy to another is refused, and so
+is one whose cited file changed while it stands on such a line ("guard: a
+label-less citation moved from one code fence of a markdown file to an
+identical one is refused", "guard: a label-less citation moved between
+two identical comment lines of a Rust file is refused", "guard: a
+label-less citation standing on a repeated line is refused when its file
+changes"; audit of 1965, order 1971). Each half has its own control: a
+text unique at the base and copied at head ("guard: a label-less citation
+moved from a unique line onto a new copy of its text is refused"), and a
+text held twice at the base and once at head ("guard: a label-less
+citation moved from a deleted copy onto the one that remains is refused";
+order 1973).
+
+**The rule for every pass (order 1971).** A pass that moves code moves
+the citations of that code, by name where this page allows it, and runs
+`just citation-guard` before it commits. A refusal is fixed, by pointing
+the citation at the item its text names or by restoring the base line
+where the change made it worse; it is not argued with, and it is never
+cleared by loosening the guard, moving its base or adding an exemption.
+Order 1971 cleared 53 refusals one by one, and its report lists them: the
+52 that had piled up against the guard's base while other passes moved
+line citations, and one that the pass's own edit of a citing line caused.
+
+The same pairing judges a citation on an unchanged line whose cited file
+changed. So a drifting citation renumbered with its item passes ("guard: a
+drifting citation renumbered with its item passes"), and one renumbered
+onto a third item is refused ("guard: a drifting citation renumbered onto
+a third item is refused"); a drifting citation whose line stands is
+refused when its file moves a third item under it ("guard: a drift on an
+untouched line is refused when its file moves a third item under it"); an
+agreeing citation moved by one line onto another item is refused, also
+beside a drifting citation of the same label into the same file, and a
+file moved under an agreeing citation refuses until the citation is
+renumbered onto its item; a citation added beside a base citation of its
+label that still stands has no partner and must agree ("guard: an added
+drifting citation is refused although a same-label base citation
+stands"); a repaired citation, now `agree`, passes. A label-less citation
+is held to the item at its line like any other: one that follows its item
+passes, one renumbered onto another item is refused ("guard: a label-less
+citation that follows its item passes", "guard: a label-less citation
+renumbered onto another item is refused"). A bare name the tree cannot
+place (`foreign`, `unplaced`) resolves no item, so its own text is all it
+names: one carried word for word into a rewritten line keeps its partner,
+a renumbered one is refused ("guard: a bare name the tree cannot place,
+renumbered, is refused"). A citation a merged pre-guard branch wrote
+against lines that then grew is refused ("guard: a merged pre-guard
+branch's stale number is refused"). Citations into `reference/` and other
+repositories keep the line form and are not checked. A fixture line that
+must hold a citation-shaped string as data carries `citation-guard:
+line-fixture`.
+
+The existing line citations are left alone on purpose. Order 1848
+converted 195 files in one pass and trusted numbers that had already
+drifted, so it wrote wrong names that resolved; the guard was green
+because it checks that a name exists, not that it is the item the text
+means. The one exception so far: order 1955 converted the 32
+drifting citations the repaired guard refused, each to the item its text
+names, and its report lists them. Conversion therefore waits for the measurement:
+`just citation-census` prints, for every existing line citation, the
+label its text gives it, the item at the cited line, and a verdict
+(`agree`, `drift`, `nolabel`, `foreign`; the rule is in
+`scripts/citation-census.py#judge`). Conversion runs in waves of at most
+ten files, converts only `agree` lines automatically, lists `drift` lines
+for a hand fix, and is audited before the next wave.
+`scripts/citations-selftest.py` is the positive control of both tools,
+including the 64 citations commit 8482638d6 renumbered, whose verdicts
+were checked by hand (`scripts/citations-control-1908.tsv`).
 
 ### What C cannot reach
 
@@ -1305,7 +1441,8 @@ Two consequences worth writing down:
   worth recording where people read rather than only in the diff.
 
 The same reasoning is why `.githooks/commit-msg` and the Tier 0 half of
-`.githooks/pre-push` stay: milliseconds and ~3 minutes respectively,
+`.githooks/pre-push` stay: milliseconds and, since the workspace suite
+moved into Tier 0 (LV-1125), over 25 minutes respectively,
 deterministic given the tree, and each fails naming a file the author can
 open. It is also why neither of them is the *enforcement* — a fresh clone
 has no hooks at all. The forge check is the gate; the hook is the same

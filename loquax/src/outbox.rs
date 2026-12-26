@@ -175,7 +175,7 @@ pub enum Command {
     /// as a hub the client heard itself would be.
     HomeHub { hub: crate::ui::hubs::HeardHub },
     /// On a client: the rooms a hub named when the home asked it (1643,
-    /// [`crate::home::hub_rooms`]), pulled with the hub's entry; reported
+    /// `crate::home::hub_rooms`), pulled with the hub's entry; reported
     /// as [`OutboxEvent::HubRooms`].
     HomeHubRooms { hub: [u8; 16], rooms: Vec<String> },
     /// On a client: a name the home node heard a peer announce, pulled from
@@ -303,8 +303,8 @@ pub enum OutboxEvent {
     /// the router's outbound entry says (1662): emitted when it moved, at
     /// most once a hook. A message small enough for a packet has none.
     Progress { message_id: [u8; 32], permille: u16 },
-    /// The message left the router's outbound queue, which the router does
-    /// only in a terminal state (`leviculum-lxmf/src/router.rs:872-874`).
+    /// The message left the router's outbound queue, which the router does only
+    /// in a terminal state (`leviculum-lxmf/src/router.rs#LxmfRouter::remove_outbound`).
     /// `last` is the last state seen for it, when there was one, and
     /// `failure` why its last attempt failed, when one did: `Failed` alone
     /// does not say whether a link never came or died mid-transfer (1330).
@@ -489,6 +489,11 @@ pub enum OutboxEvent {
         message_id: [u8; 32],
         packed: Vec<u8>,
         arrived: Arrived,
+        /// Whether its signature verified as it came (1744): the home
+        /// keeps the verdict with the archive entry for its boards. One
+        /// whose sender's key came later is said by
+        /// [`OutboxEvent::Verified`].
+        verified: bool,
     },
 }
 

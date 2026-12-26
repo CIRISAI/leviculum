@@ -45,9 +45,9 @@ use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
 use crate::constants::{
-    ED25519_SIGNATURE_SIZE, ESTABLISHMENT_RESPONDER_BONUS_MS, ESTABLISHMENT_TIMEOUT_PER_HOP_MS,
-    KEEPALIVE_INITIATOR_BYTE, KEEPALIVE_PAYLOAD_SIZE, KEEPALIVE_RESPONDER_BYTE,
-    LINK_KEEPALIVE_MAX_RTT, LINK_KEEPALIVE_MIN_SECS, LINK_KEEPALIVE_SECS,
+    clamp_first_hop_timeout_ms, ED25519_SIGNATURE_SIZE, ESTABLISHMENT_RESPONDER_BONUS_MS,
+    ESTABLISHMENT_TIMEOUT_PER_HOP_MS, KEEPALIVE_INITIATOR_BYTE, KEEPALIVE_PAYLOAD_SIZE,
+    KEEPALIVE_RESPONDER_BYTE, LINK_KEEPALIVE_MAX_RTT, LINK_KEEPALIVE_MIN_SECS, LINK_KEEPALIVE_SECS,
     LINK_KEEPALIVE_TIMEOUT_FACTOR, LINK_STALE_FACTOR, LINK_STALE_GRACE_SECS, MS_PER_SECOND, MTU,
     PROOF_DATA_SIZE, SIGNALING_MODE_MASK, SIGNALING_MODE_SHIFT, SIGNALING_MTU_MASK,
     TRUNCATED_HASHBYTES, US_PER_MS, X25519_KEY_SIZE,
@@ -1270,11 +1270,18 @@ impl Link {
             // first_hop_timeout = MTU * per_byte_latency + DEFAULT_PER_HOP_TIMEOUT
             // We split it: first_hop_timeout_extra_ms carries the MTU*latency part,
             // and the base per_hop_timeout is folded into the hops term.
-            self.first_hop_timeout_extra_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (hops + 1)
+            // Saturating: a shared instance's `first_hop_timeout` RPC answer
+            // is attacker-sized (the std decoder saturates a float like
+            // 1e300 s to `u64::MAX` ms), and any stored extra must yield a
+            // finite window instead of a debug panic or a release wrap.
+            self.first_hop_timeout_extra_ms
+                .saturating_add(ESTABLISHMENT_TIMEOUT_PER_HOP_MS.saturating_mul(hops + 1))
         } else {
-            ESTABLISHMENT_TIMEOUT_PER_HOP_MS * hops + ESTABLISHMENT_RESPONDER_BONUS_MS
+            ESTABLISHMENT_TIMEOUT_PER_HOP_MS
+                .saturating_mul(hops)
+                .saturating_add(ESTABLISHMENT_RESPONDER_BONUS_MS)
         };
-        base + base * self.establishment_jitter_permille as u64 / 1000
+        base.saturating_add(base.saturating_mul(self.establishment_jitter_permille as u64) / 1000)
     }
 
     /// Re-draw the establishment jitter (Codeberg #129). Called on every
@@ -1344,8 +1351,9 @@ impl Link {
     }
 
     pub(crate) fn set_first_hop_timeout_ms(&mut self, first_hop_timeout_ms: u64) {
-        self.first_hop_timeout_extra_ms =
-            first_hop_timeout_ms.saturating_sub(ESTABLISHMENT_TIMEOUT_PER_HOP_MS);
+        // Clamped to a finite ceiling, the one rule for this answer.
+        self.first_hop_timeout_extra_ms = clamp_first_hop_timeout_ms(first_hop_timeout_ms)
+            .saturating_sub(ESTABLISHMENT_TIMEOUT_PER_HOP_MS);
     }
 
     /// The establishment jitter this link drew, in permille of the base
@@ -3091,7 +3099,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{LINK_MTU_MIN, MTU};
+    use crate::constants::{LINK_MTU_MIN, MAX_FIRST_HOP_EXTRA_MS, MTU};
     use crate::destination::DestinationHash;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -5003,6 +5011,135 @@ mod tests {
         // first_hop_extra = 500 * 8 * 1000 / 300 = 13333 ms
         // total = 13333 + 6000 * (2+1) = 13333 + 18000 = 31333
         assert_eq!(link.establishment_timeout_ms(), 31_333);
+    }
+
+    /// The ceiling covers one MTU at the slowest LoRa bitrate the radio
+    /// settings allow (SF12, CR 4/8, BW 7.8 kHz) at least twice over, the
+    /// derivation in the doc comment of [`MAX_FIRST_HOP_EXTRA_MS`].
+    #[test]
+    fn first_hop_ceiling_covers_the_slowest_lora_link_twice() {
+        let slowest_bps = crate::rnode::compute_bitrate(12, 8, 7_800);
+        assert_eq!(slowest_bps, 11);
+        let one_mtu_ms = (MTU as u64) * 8 * 1000 / u64::from(slowest_bps);
+        assert_eq!(one_mtu_ms, 363_636);
+        assert!(MAX_FIRST_HOP_EXTRA_MS >= 2 * one_mtu_ms);
+    }
+
+    /// A sane answer, and one that lands exactly on the ceiling, is stored
+    /// unchanged; one past it is clamped.
+    #[test]
+    fn first_hop_answer_is_clamped_only_past_the_ceiling() {
+        let dest_hash = DestinationHash::new([0x42; TRUNCATED_HASHBYTES]);
+        let mut link = Link::new_outgoing(dest_hash, &mut OsRng);
+        link.set_establishment_jitter_permille(0);
+        let hop_term = ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 2;
+
+        link.set_first_hop_timeout_ms(30_000);
+        assert_eq!(link.establishment_timeout_ms(), 24_000 + hop_term);
+
+        link.set_first_hop_timeout_ms(MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS);
+        assert_eq!(
+            link.establishment_timeout_ms(),
+            MAX_FIRST_HOP_EXTRA_MS + hop_term
+        );
+
+        link.set_first_hop_timeout_ms(
+            MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS + 1,
+        );
+        assert_eq!(
+            link.establishment_timeout_ms(),
+            MAX_FIRST_HOP_EXTRA_MS + hop_term
+        );
+
+        link.set_first_hop_timeout_ms(u64::MAX);
+        assert_eq!(
+            link.establishment_timeout_ms(),
+            MAX_FIRST_HOP_EXTRA_MS + hop_term
+        );
+    }
+
+    /// A clamped answer logs once, with the raw and the clamped value; a
+    /// sane answer logs nothing.
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn a_clamped_first_hop_answer_logs_once_with_both_values() {
+        let dest_hash = DestinationHash::new([0x42; TRUNCATED_HASHBYTES]);
+        let ((), logs) = crate::test_log_capture::with_captured_logs(|| {
+            let mut link = Link::new_outgoing(dest_hash, &mut OsRng);
+            link.set_first_hop_timeout_ms(30_000);
+            link.set_first_hop_timeout_ms(u64::MAX);
+        });
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("first-hop timeout answer clamped"))
+            .collect();
+        assert_eq!(lines.len(), 1, "logs={logs:?}");
+        assert!(
+            lines[0].contains(&alloc::format!("raw_ms={}", u64::MAX)),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(&alloc::format!("clamped_extra_ms={MAX_FIRST_HOP_EXTRA_MS}")),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// The one rule for a `first_hop_timeout` answer: exactly the ceiling
+    /// is kept, one past it is cut to the ceiling, the extremes too.
+    #[test]
+    fn the_first_hop_clamp_keeps_the_ceiling_and_cuts_one_past() {
+        use crate::constants::MAX_FIRST_HOP_TIMEOUT_MS;
+        assert_eq!(
+            MAX_FIRST_HOP_TIMEOUT_MS,
+            MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS
+        );
+        assert_eq!(clamp_first_hop_timeout_ms(0), 0);
+        assert_eq!(clamp_first_hop_timeout_ms(8_276), 8_276);
+        assert_eq!(
+            clamp_first_hop_timeout_ms(MAX_FIRST_HOP_TIMEOUT_MS),
+            MAX_FIRST_HOP_TIMEOUT_MS
+        );
+        assert_eq!(
+            clamp_first_hop_timeout_ms(MAX_FIRST_HOP_TIMEOUT_MS + 1),
+            MAX_FIRST_HOP_TIMEOUT_MS
+        );
+        assert_eq!(
+            clamp_first_hop_timeout_ms(u64::MAX),
+            MAX_FIRST_HOP_TIMEOUT_MS
+        );
+    }
+
+    /// Audit 2086: an answer that lands exactly on the ceiling is stored
+    /// unchanged and must not log a clamp; one past it logs once.
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn audit2086_an_answer_on_the_ceiling_logs_nothing() {
+        let dest_hash = DestinationHash::new([0x43; TRUNCATED_HASHBYTES]);
+        let ((), logs) = crate::test_log_capture::with_captured_logs(|| {
+            let mut link = Link::new_outgoing(dest_hash, &mut OsRng);
+            link.set_first_hop_timeout_ms(
+                MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS,
+            );
+        });
+        assert!(
+            !logs.contains("first-hop timeout answer clamped"),
+            "an unclamped answer logged a clamp: {logs:?}"
+        );
+        let ((), logs) = crate::test_log_capture::with_captured_logs(|| {
+            let mut link = Link::new_outgoing(dest_hash, &mut OsRng);
+            link.set_first_hop_timeout_ms(
+                MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS + 1,
+            );
+        });
+        assert_eq!(
+            logs.lines()
+                .filter(|l| l.contains("first-hop timeout answer clamped"))
+                .count(),
+            1,
+            "control: one past the ceiling logs once: {logs:?}"
+        );
     }
 
     // ==================== RAW DATA PACKET TESTS ====================

@@ -570,7 +570,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "168297bf80aaf114b3c9ad589bf38b01b3009b9af7f97cd18086c5bbf96f5693"
 dependencies = [
  "embassy-executor-timer-queue",
- "heapless 0.9.4",
+ "heapless 0.9.3",
 ]
 
 [[package]]
@@ -866,9 +866,9 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.9.4"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+checksum = "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4"
 dependencies = [
  "hash32",
  "stable_deref_trait",
@@ -930,6 +930,21 @@ name = "leviculum-battery-scale"
 version = "0.1.0"
 
 [[package]]
+name = "leviculum-ble-link"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-futures",
+ "embassy-sync 0.7.2",
+ "embassy-time",
+ "leviculum-ble-tx",
+ "leviculum-core",
+ "leviculum-heap-budget",
+ "leviculum-log-line",
+ "leviculum-media-state",
+]
+
+[[package]]
 name = "leviculum-ble-tx"
 version = "0.1.0"
 dependencies = [
@@ -957,12 +972,12 @@ dependencies = [
 
 [[package]]
 name = "leviculum-core"
-version = "0.35.0+ciris.4"
+version = "0.10.0-dev.44"
 dependencies = [
  "aes",
  "cbc",
  "ed25519-dalek",
- "heapless 0.9.4",
+ "heapless 0.8.0",
  "hkdf",
  "hmac",
  "rand_core 0.6.4",
@@ -993,9 +1008,10 @@ dependencies = [
  "embedded-alloc",
  "embedded-graphics",
  "embedded-storage-async",
- "heapless 0.9.4",
+ "heapless 0.9.3",
  "leviculum-announce-policy",
  "leviculum-battery-scale",
+ "leviculum-ble-link",
  "leviculum-ble-tx",
  "leviculum-boot-count",
  "leviculum-boot-trace",
@@ -1057,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-lxmf"
-version = "0.35.0+ciris.4"
+version = "0.10.0-dev.44"
 dependencies = [
  "leviculum-core",
  "rand_core 0.6.4",
@@ -1087,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-nrf"
-version = "0.4.9"
+version = "0.4.22"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -1103,9 +1119,10 @@ dependencies = [
  "embedded-hal-async",
  "embedded-storage",
  "embedded-storage-async",
- "heapless 0.9.4",
+ "heapless 0.9.3",
  "leviculum-announce-policy",
  "leviculum-battery-scale",
+ "leviculum-ble-link",
  "leviculum-ble-tx",
  "leviculum-boot-count",
  "leviculum-boot-trace",
@@ -1209,7 +1226,7 @@ name = "leviculum-screen"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
- "heapless 0.9.4",
+ "heapless 0.9.3",
 ]
 
 [[package]]
@@ -1354,7 +1371,7 @@ dependencies = [
 [[package]]
 name = "nrf-softdevice"
 version = "0.1.0"
-source = "git+https://github.com/reallew/nrf-softdevice?rev=1d813cb#1d813cb2a5cc4e479c6ff75dcfd9bf7e17c8d05c"
+source = "git+https://github.com/reallew/nrf-softdevice?rev=1d998aa#1d998aae10a5c1bed27c3da2c4af7ff0823f46f2"
 dependencies = [
  "cortex-m",
  "critical-section",
@@ -1373,7 +1390,7 @@ dependencies = [
 [[package]]
 name = "nrf-softdevice-macro"
 version = "0.1.0"
-source = "git+https://github.com/reallew/nrf-softdevice?rev=1d813cb#1d813cb2a5cc4e479c6ff75dcfd9bf7e17c8d05c"
+source = "git+https://github.com/reallew/nrf-softdevice?rev=1d998aa#1d998aae10a5c1bed27c3da2c4af7ff0823f46f2"
 dependencies = [
  "Inflector",
  "darling 0.13.4",
@@ -1386,7 +1403,7 @@ dependencies = [
 [[package]]
 name = "nrf-softdevice-s140"
 version = "0.1.2"
-source = "git+https://github.com/reallew/nrf-softdevice?rev=1d813cb#1d813cb2a5cc4e479c6ff75dcfd9bf7e17c8d05c"
+source = "git+https://github.com/reallew/nrf-softdevice?rev=1d998aa#1d998aae10a5c1bed27c3da2c4af7ff0823f46f2"
 
 [[package]]
 name = "num-traits"

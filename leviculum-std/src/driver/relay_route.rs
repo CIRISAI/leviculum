@@ -40,7 +40,7 @@ impl ReticulumNode {
         dest: &DestinationHash,
         interface_index: usize,
     ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx(), || {
+        dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             let output = self
                 .inner
                 .lock_recover()
@@ -73,7 +73,7 @@ impl ReticulumNode {
     ) -> Result<LinkHandle, Error> {
         let budget_ms =
             establish_timeout.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX).max(1));
-        let link_id = dispatch_committed(&self.action_dispatch_tx(), || {
+        let link_id = dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             let (link_id, output) =
                 self.inner
                     .lock_recover()

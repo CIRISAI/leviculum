@@ -25,7 +25,7 @@
 //! (`loquax_m9::glyphs`, ab_glyph's rasteriser), since cosmic-text needs
 //! `std`; everything but the shaping (the runs, the rule, the masks, the
 //! halos and the paint) is this module's, `no_std` with `alloc` under the
-//! `mapnames` feature, the cosmic-text [`Typesetter`] under `screenmap`.
+//! `mapnames` feature, the cosmic-text `Typesetter` under `screenmap`.
 
 use alloc::string::String;
 #[cfg(feature = "screenmap")]
@@ -332,7 +332,7 @@ type SetKey = (String, u32, usize, bool);
 /// What the label pass asks of a font (1565): a name's size shaped and
 /// its coverage drawn, at `size` pixels with `pad` pixels around, slanted
 /// with `italic`. The window and the phone shape with cosmic-text
-/// ([`Typesetter`]); the M9, which has no `std`, lays its glyphs out
+/// (`Typesetter`); the M9, which has no `std`, lays its glyphs out
 /// itself (`loquax_m9::glyphs`). Both set Fira Sans
 /// ([`FIRA_SANS_REGULAR`]), so the picture is one picture.
 pub trait Shaper {
@@ -731,6 +731,31 @@ pub fn place<'a>(
     scale: f32,
     type_: &mut (impl Shaper + ?Sized),
 ) -> Vec<PlacedName> {
+    let whole = Rect {
+        x0: 0,
+        y0: 0,
+        x1: i32::try_from(w).unwrap_or(i32::MAX),
+        y1: i32::try_from(h).unwrap_or(i32::MAX),
+    };
+    place_in_pane(w, h, whole, names, px, taken, scale, type_)
+}
+
+/// [`place`] into a picture whose `pane`, in its pixels, is what the
+/// screen shows, the rest margins a pan reveals (order 2064): a spot is
+/// taken wholly inside the pane or wholly outside it, never across its
+/// edge, where the screen would cut the name ("Antiatlas" at bani z10
+/// on the phone, the streets of Berlin and Florence at z14 to z19).
+#[allow(clippy::too_many_arguments)]
+pub fn place_in_pane<'a>(
+    w: u32,
+    h: u32,
+    pane: Rect,
+    names: impl IntoIterator<Item = &'a ViewLabel>,
+    px: impl Fn((i64, i64)) -> (f64, f64),
+    taken: &[Rect],
+    scale: f32,
+    type_: &mut (impl Shaper + ?Sized),
+) -> Vec<PlacedName> {
     let pad = (HALO * scale).ceil() as usize + 1;
     let (wf, hf) = (f64::from(w), f64::from(h));
     let mut settings: Vec<Setting> = Vec::new();
@@ -773,7 +798,11 @@ pub fn place<'a>(
             let whole = boxes
                 .iter()
                 .all(|b| b.x0 >= 0 && b.y0 >= 0 && f64::from(b.x1) <= wf && f64::from(b.y1) <= hf);
-            if !whole {
+            let meets = boxes.iter().any(|b| b.overlaps(&pane));
+            let within = boxes
+                .iter()
+                .all(|b| b.x0 >= pane.x0 && b.y0 >= pane.y0 && b.x1 <= pane.x1 && b.y1 <= pane.y1);
+            if !whole || (meets && !within) {
                 continue;
             }
             candidates.push(Candidate {
@@ -1195,8 +1224,10 @@ impl Sprite {
     }
 
     /// [`of`](Self::of) as it was written first, every pixel of the reach
-    /// sampled: the reference the boxed loop is held to.
-    #[cfg(test)]
+    /// sampled: the reference the boxed loop is held to. Its callers —
+    /// the tests below and `mapframe`'s unkept path — exist only with
+    /// `screenmap`, so without it this would be dead test code.
+    #[cfg(all(test, feature = "screenmap"))]
     pub(crate) fn of_whole_reach(name: &PlacedName) -> Self {
         let at = (name, name.boxes.clone(), name.centre);
         Self::boxed(at, reach(&name.mask, name.centre), None, |x, y| {
@@ -1446,7 +1477,10 @@ fn blend_level(px: &mut [u8], colour: [u8; 3], a: u8) {
     }
 }
 
-#[cfg(test)]
+// Every test here drives the `Typesetter`, which 1565 put behind
+// `screenmap`; ungated they broke every default-feature `--all-targets`
+// build of this crate (1480 found it in its clippy gate).
+#[cfg(all(test, feature = "screenmap"))]
 mod tests {
     use super::*;
 
@@ -1611,5 +1645,93 @@ mod tests {
         }
         type_.forget();
         assert_eq!(type_.kept(), (0, 0));
+    }
+
+    /// A point name at `at`, in picture pixels (the tests' `px` takes
+    /// sub-pixels as pixels).
+    fn town(text: &str, at: (i64, i64)) -> ViewLabel {
+        ViewLabel {
+            kind: LabelKind::Town,
+            rank: 0,
+            min_zoom: 0,
+            text: text.to_string(),
+            local: text.to_string(),
+            at: (at.0 as u32, at.1 as u32),
+            anchor: at,
+            line: Vec::new(),
+        }
+    }
+
+    /// The texts `place_in_pane` places of `names` in an 800 x 600
+    /// picture whose pane is `pane`.
+    fn placed_in(pane: Rect, names: &[ViewLabel]) -> Vec<String> {
+        let mut type_ = Typesetter::new();
+        let px = |v: (i64, i64)| (v.0 as f64, v.1 as f64);
+        place_in_pane(800, 600, pane, names, px, &[], 1.0, &mut type_)
+            .into_iter()
+            .map(|p| p.text)
+            .collect()
+    }
+
+    /// Audit of 2064: with a pane strictly inside the picture, a name
+    /// whose box crosses any one of the pane's four edges is not placed,
+    /// nor one crossing any of the picture's four edges, while a name
+    /// wholly inside the pane and one wholly in the margin are. Each
+    /// name is placed alone, so no other name can be what keeps it out.
+    #[test]
+    fn a_name_across_a_pane_edge_is_not_placed_one_inside_or_in_the_margin_is() {
+        let pane = Rect {
+            x0: 200,
+            y0: 150,
+            x1: 600,
+            y1: 450,
+        };
+        // Centred on an edge, the box lies on both sides of it.
+        for (edge, at) in [
+            ("pane left", (200, 300)),
+            ("pane right", (600, 300)),
+            ("pane top", (400, 150)),
+            ("pane bottom", (400, 450)),
+            ("picture left", (0, 75)),
+            ("picture right", (800, 75)),
+            ("picture top", (100, 0)),
+            ("picture bottom", (100, 600)),
+        ] {
+            let placed = placed_in(pane, &[town("Ort", at)]);
+            assert!(placed.is_empty(), "{edge}: {placed:?} placed across it");
+        }
+        for (where_, at) in [
+            ("inside the pane", (400, 300)),
+            ("in the margin", (100, 75)),
+        ] {
+            let placed = placed_in(pane, &[town("Ort", at)]);
+            assert_eq!(placed, vec!["Ort".to_string()], "{where_}");
+        }
+    }
+
+    /// Audit of 2064: `place`, the M9's path (`loquax-m9/src/map.rs`),
+    /// is `place_in_pane` with the whole picture for its pane: the same
+    /// names give the same placed names, and some are placed.
+    #[test]
+    fn place_is_place_in_pane_with_the_whole_picture() {
+        let names = [
+            town("Nord", (400, 40)),
+            town("Mitte", (400, 300)),
+            town("West", (60, 300)),
+            town("Ost", (760, 300)),
+            town("Rand", (0, 300)),
+            town("Mittendrin", (402, 302)),
+        ];
+        let px = |v: (i64, i64)| (v.0 as f64, v.1 as f64);
+        let whole = place(800, 600, &names, px, &[], 1.0, &mut Typesetter::new());
+        let pane = Rect {
+            x0: 0,
+            y0: 0,
+            x1: 800,
+            y1: 600,
+        };
+        let in_pane = place_in_pane(800, 600, pane, &names, px, &[], 1.0, &mut Typesetter::new());
+        assert!(!whole.is_empty(), "no name placed");
+        assert_eq!(whole, in_pane);
     }
 }

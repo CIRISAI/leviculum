@@ -3,7 +3,7 @@ name = "loquax"
 # Versioned independently of the leviculum stack, like lnomad: a messenger's
 # releases track its own UI and message handling, not the protocol core it
 # happens to be built from.
-version = "0.1.9"
+version = "0.1.23"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -70,9 +70,9 @@ assets = [
     ["target/release/loquax", "usr/bin/", "755"],
     # Rendered from docs/src/man/ by scripts/md2man.py in scripts/build-deb.sh.
     ["../target/man/loquax.1", "usr/share/man/man1/loquax.1", "644"],
-    # The launcher entry and the jackdaw for it (1336): the window, which
+    # The launcher entry and Nessa for it (1690): the window, which
     # `Exec=loquax gui` names explicitly (1342). The PNG is written by
-    # loquax-android/scripts/render-icon.py.
+    # scripts/nessa-render.py.
     ["../packaging/loquax/loquax.desktop", "usr/share/applications/loquax.desktop", "644"],
     ["../packaging/loquax/loquax.png", "usr/share/icons/hicolor/256x256/apps/loquax.png", "644"],
     ["README.md", "usr/share/doc/loquax/README.md", "644"],
@@ -161,6 +161,7 @@ restart-after-upgrade = true
 default = ["std"]
 std = [
     "dep:leviculum-std",
+    "dep:leviculum-alloc",
     "dep:clap",
     "dep:tokio",
     "leviculum-lxmf/compression",
@@ -192,11 +193,6 @@ picture = [
     "dep:leviculum-mapfill",
     "dep:embedded-graphics",
 ]
-# The world view as the orthographic globe instead of Equal Earth (1710):
-# the build switch Lew compares the two candidates behind. Both live in
-# leviculum-map::blend either way; this only flips `picture::world_shape`,
-# the default every frontend takes.
-globe-world = []
 # The map's autoload (`loquax::mapload`, 1089): regions cut from a PMTiles
 # archive read by HTTP range requests, through the cut the map tool runs.
 # Both frontends carry it; the CLI and the core do not.
@@ -285,6 +281,9 @@ gui = [
 ]
 
 [dependencies]
+# The one allocator of every program (1805, docs/src/architecture.md
+# "Memory allocator"): the binary installs it and starts it first in `main`.
+leviculum-alloc = { path = "../leviculum-alloc", optional = true }
 # The LXMF router, node and message codec. Everything protocol-shaped lives
 # there; this crate is wiring, a CLI and a bounded run loop.
 leviculum-lxmf = { path = "../leviculum-lxmf", default-features = false, features = ["pow"] }
@@ -423,12 +422,21 @@ leviculum-mapcut = { path = "../leviculum-mapcut" }
 # The window's golden picture of the map's names is a PNG (1100); in the
 # lock already, through leviculum-map's goldens.
 png = "0.18"
+# The relief test writes a synthetic height pack (1741); in the lock
+# already, through leviculum-map's height pieces.
+ruzstd = { version = "0.9", default-features = false, features = ["hash"] }
 # The emoji table's test counts graphemes (1137); in the lock already,
 # through ratatui.
 unicode-segmentation = "1"
+# `tests/support/held_port.rs` holds a relay's ports across its stop
+# (2055); in the lock already, through leviculum-std.
+socket2.workspace = true
 # The wire's property tests (1173), the workspace's version; in the lock
 # already, through leviculum-core.
 proptest.workspace = true
+# The limb-cut test of the picture (audit of 1818, condition 5) writes its
+# feature with the map filler's fixture writer, its `std` feature.
+leviculum-mapfill = { path = "../leviculum-mapfill", features = ["std"] }
 
 [lib]
 name = "loquax"
@@ -497,6 +505,11 @@ required-features = ["history"]
 name = "mailbox_setup"
 required-features = ["tui"]
 
+# 1760: a store a later Loquax wrote, said in plain words, left alone.
+[[test]]
+name = "store_newer"
+required-features = ["tui"]
+
 # The SIGUSR1 census of `loquax mailbox run` (1585), the real binary
 # beside an in-process shared instance.
 [[test]]
@@ -520,6 +533,10 @@ required-features = ["picture"]
 # `just map-bench` on the host and under the weak CPU emulation. It took
 # the rows of map_bench (1099), window_fps (1144) and names_cost (1225).
 # For the reviewer and the commit messages; never a gate, never packaged.
+[[example]]
+name = "heights_walk"
+required-features = ["mapload"]
+
 [[example]]
 name = "map_eye_bench"
 required-features = ["screenmap"]

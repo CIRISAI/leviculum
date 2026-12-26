@@ -27,8 +27,9 @@
 //! and a frame while the finger moves draws them where the view moved
 //! them, so they never leave the picture (1134). While a pinch stays
 //! within a step of the tiles it started on, it keeps them, and a frame
-//! draws at most [`MOVING_TILES_PER_WORKER`] missing tiles a worker,
-//! showing the step before where the rest are owed. The frame itself is
+//! draws at most the machine's frame budget of missing tiles
+//! ([`loquax::budget::Budgets::frame_tiles`], rule 6), showing the step
+//! before where the rest are owed. The frame itself is
 //! [`loquax::mapframe`]'s, which the window draws through too (1144).
 //!
 //! A frame at rest that owes no tile leaves the view to prefetch (1135):
@@ -57,31 +58,32 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use leviculum_map::mercator::{project, LatLon, World};
+use leviculum_map::region::Bounds;
 use leviculum_map::viewport::{ExactView, MILLI};
 use leviculum_mapfill::style::{MapTheme, Style};
 use leviculum_ui::theme::{Theme, ThemeFlag};
 use loquax::mapframe::{frame_size, hold, Ask, DrawnName, Framed, Frames, PlaceCost};
-use loquax::mapload::{Loader, Source, Step, StepKind, CACHE_DEFAULT_MB};
+use loquax::mapload::{Loader, Source, Step, StepKind, Watch, CACHE_DEFAULT_MB};
 use loquax::picture::{map_theme, Maps};
 use loquax::screenmap;
 use loquax::tiles::Stats;
 use loquax::ui::map::{
     fit, fit_at, in_window, want_pins, want_place, want_view, zoom_floor, MapPin, MapWant,
 };
+use loquax::ui::maploading::{self, Loads, Look};
 use loquax::ui::radar;
 use loquax::ui::strings::Lang;
 use loquax::ui::tracks::TrackWindow;
+use loquax::ui::viewload::holding;
 use loquax::ui::viewload::ViewLoads;
 use loquax::when::WallTime;
 
 use crate::friends;
 use crate::schema::{
-    MapFlingChoice, MapMark, MapRegions, MapRequest, MapShown, MapThemeChoice, RegionRow,
-    TrackChoice, VERSION,
+    MapFlingChoice, MapMark, MapRegions, MapReliefChoice, MapRequest, MapShown, MapThemeChoice,
+    RegionRow, TrackChoice, VERSION,
 };
 use crate::session::pins_in;
-
-pub use loquax::mapframe::MOVING_TILES_PER_WORKER;
 
 /// What the map screen says on "load this area" over a view the regions
 /// hold already: the terminal's words.
@@ -107,20 +109,26 @@ pub struct Renderer {
     maps: Maps,
     frames: Frames,
     loader: Loader,
+    /// The loader's report as the map shows it (1812).
+    watch: Watch,
     /// What the screen needs from the loader, decided frame by frame
     /// (1292).
     loads: ViewLoads,
     autoload: bool,
     /// The config's `map_fling` (1188).
     fling: bool,
+    /// The config's `map_relief` (1863): the relief under the light map.
+    relief: bool,
     theme: Option<ThemeFlag>,
     origin: Instant,
     /// The clock a test holds instead of [`origin`](Self::origin)'s
     /// ([`tune_clock`]).
     held_ms: Option<u64>,
-    /// The view the last fit chose: a region that lands fits again while
-    /// the view is still there.
-    fitted_at: Option<(World, u32)>,
+    /// The view the last frame showed (1819): what a `MapView` made anew
+    /// (an Activity the device's rotation recreated, walk finding 10)
+    /// shows when it asks without a view, instead of the start's fit.
+    /// The position sheet's frames leave it alone.
+    last: Option<ExactView>,
     /// Whether a fit with pins asked for their places already.
     pins_asked: bool,
     /// The time zone view (1684), from the map menu.
@@ -151,18 +159,31 @@ impl Renderer {
         let maps = Maps::new(Some(dir.join("maps")));
         let source = Source::of(config.map_source.as_deref());
         let cache = config.map_cache_mb.unwrap_or(CACHE_DEFAULT_MB) << 20;
+        // The relief's height packs come with every region that lands
+        // (1863), the same path as the window's.
+        let heights = loquax::mapload::heights_url(
+            config.height_source.as_deref(),
+            config.map_source.as_deref(),
+        );
+        // The phone keeps no curved memo (order 1943): a world frame is
+        // drawn straight into the Bitmap and allocates nothing
+        // frame-sized beside it (1797, `map_heap`'s law).
+        let mut frames = Frames::new(maps.clone());
+        frames.set_curved_memo(false);
         Self {
             dir: dir.to_path_buf(),
             maps: maps.clone(),
-            frames: Frames::new(maps.clone()),
-            loader: Loader::new(maps, source, cache),
+            frames,
+            loader: Loader::new(maps, source, cache).with_heights(heights),
+            watch: Watch::default(),
             loads: ViewLoads::new(),
             autoload: config.map_autoload.unwrap_or(true),
             fling: config.map_fling.unwrap_or(true),
+            relief: config.map_relief.unwrap_or(true),
             theme: config.map_theme,
             origin: Instant::now(),
             held_ms: None,
-            fitted_at: None,
+            last: None,
             pins_asked: false,
             time_zones: false,
             load_events: Vec::new(),
@@ -190,6 +211,9 @@ impl Renderer {
     /// landed.
     fn steps(&mut self, steps: Vec<Step>, notice: &mut Option<String>) -> bool {
         let mut landed = false;
+        // Height packs that came or went (1863): read again, but no region
+        // landed, so no refit.
+        let mut repaint = false;
         let now = self.now_ms();
         for step in steps {
             if step.kind() != StepKind::Skipped {
@@ -228,9 +252,42 @@ impl Renderer {
                     tracing::info!("MAPLOAD start reason={}", want.reason.word());
                 }
                 Step::Skipped { why, .. } => tracing::info!("MAPLOAD skipped why={why}"),
+                Step::Held { how, want } => {
+                    tracing::info!("MAPLOAD {} reason={}", how.word(), want.reason.word())
+                }
+                Step::Heights {
+                    landed: Ok(l),
+                    elapsed_ms,
+                    ..
+                } => {
+                    tracing::info!(
+                        event = "MAPHEIGHTS",
+                        ok = true,
+                        packs = l.packs.len(),
+                        had = l.had,
+                        fetched = l.fetched,
+                        elapsed_ms,
+                        names = %l.packs.join(","),
+                    );
+                    // A pack read again by every painter: the relief comes.
+                    repaint |= !l.packs.is_empty() || !l.evicted.is_empty();
+                }
+                Step::Heights {
+                    landed: Err(detail),
+                    elapsed_ms,
+                    ..
+                } => tracing::info!(
+                    event = "MAPHEIGHTS",
+                    ok = false,
+                    packs = 0,
+                    had = 0,
+                    fetched = 0,
+                    elapsed_ms,
+                    detail = %detail,
+                ),
             }
         }
-        if landed {
+        if landed || repaint {
             self.frames.refresh();
         }
         landed
@@ -286,6 +343,23 @@ impl Renderer {
         })
     }
 
+    /// The Advanced page's relief switch (1863): `set` stored as the
+    /// config's `map_relief` when given and drawn from the next frame;
+    /// the choice in force back, no frame drawn.
+    pub fn relief(&mut self, set: Option<bool>) -> Result<MapReliefChoice, String> {
+        if let Some(on) = set {
+            let word = if on { "on" } else { "off" };
+            loquax::config::save(&self.dir, "map_relief", word)
+                .map_err(|error| format!("map: the choice was not stored: {error}"))?;
+            self.relief = on;
+        }
+        Ok(MapReliefChoice {
+            v: VERSION,
+            ok: true,
+            relief: self.relief,
+        })
+    }
+
     /// The Advanced page's map fling (1188): `set` stored as the config's
     /// `map_fling` when given; the choice in force back, no frame drawn.
     pub fn fling(&mut self, set: Option<bool>) -> Result<MapFlingChoice, String> {
@@ -335,14 +409,13 @@ impl Renderer {
             tracing::info!("MAPLOAD deleted file={name}");
             self.maps.changed();
             self.frames.refresh();
-            self.fitted_at = None;
             self.loads.reset();
         }
         let (installed, _) = loquax::picture::load(&maps);
         let regions: Vec<RegionRow> = loquax::picture::newest_first(&installed)
             .into_iter()
             .map(|region| {
-                let header = region.region.header();
+                let header = &region.header;
                 let b = header.bounds;
                 // The bounds are degrees times ten million; the page's
                 // middle is times a million, as every place that crosses.
@@ -376,7 +449,6 @@ impl Renderer {
     pub fn delete_all(&mut self) -> Result<usize, String> {
         let gone = self.maps.delete_all();
         self.frames.refresh();
-        self.fitted_at = None;
         self.loads.reset();
         gone
     }
@@ -384,8 +456,9 @@ impl Renderer {
     /// One frame for `request` over `pins`, in a buffer of its own.
     pub fn frame(&mut self, request: &MapRequest, pins: &[MapPin]) -> (MapShown, Vec<u8>) {
         let mut rgba = Vec::new();
-        let shown = self.draw(request, pins, |frames, ask| {
-            let (pixels, framed) = frames.frame(ask).split();
+        let shown = self.draw(request, pins, |frames, ask, treat| {
+            let (mut pixels, framed) = frames.frame(ask).split();
+            treat.paint(&mut pixels, &framed.view);
             rgba = pixels;
             Ok(framed)
         });
@@ -401,12 +474,14 @@ impl Renderer {
         pins: &[MapPin],
         canvas: &mut dyn Canvas,
     ) -> MapShown {
-        self.draw(request, pins, |frames, ask| {
+        self.draw(request, pins, |frames, ask, treat| {
             let (w, h) = frame_size(ask);
             let pixels = canvas.pixels(w, h)?;
-            frames
+            let framed = frames
                 .frame_into(ask, pixels)
-                .ok_or_else(|| format!("map: the pixels are not {w}x{h}"))
+                .ok_or_else(|| format!("map: the pixels are not {w}x{h}"))?;
+            treat.paint(pixels, &framed.view);
+            Ok(framed)
         })
     }
 
@@ -416,7 +491,7 @@ impl Renderer {
         &mut self,
         request: &MapRequest,
         pins: &[MapPin],
-        draw: impl FnOnce(&mut Frames, &Ask<'_>) -> Result<Framed, String>,
+        draw: impl FnOnce(&mut Frames, &Ask<'_>, &Treat) -> Result<Framed, String>,
     ) -> MapShown {
         // The position sheet's map (1448, walk finding 16) shows the own
         // dot alone: nobody else's pin, cluster or track.
@@ -428,8 +503,15 @@ impl Renderer {
         let mut notice = None;
         let now = self.now_ms();
         let polled = self.loader.poll(now);
-        let landed = self.steps(polled, &mut notice);
-        let setup = screenmap::setup_for(self.frames.painter(), pins);
+        // A region that landed is drawn; it never moves the view (1819).
+        self.steps(polled, &mut notice);
+        let mut setup = screenmap::setup_for(self.frames.painter(), pins);
+        if self.autoload {
+            // The offer reaches the source's depth (1933): a load
+            // carries only its view's levels, so the regions alone no
+            // longer deepen it.
+            setup.zooms = loquax::ui::map::autoload_zooms(setup.zooms);
+        }
         let area = screenmap::area((request.w.max(1), request.h.max(1)));
         let scale = (request.density_milli.max(100) as f32) / 1000.0;
         let mut selected = request
@@ -437,7 +519,7 @@ impl Renderer {
             .as_deref()
             .and_then(|hex| loquax::address::parse(hex).ok());
         // The world at its smallest fills the screen (1796): the globe's
-        // disk its shorter side, Equal Earth its width.
+        // disk its shorter side.
         let floor = loquax::mapframe::floor_milli(
             area.width.into(),
             area.height.into(),
@@ -462,8 +544,6 @@ impl Renderer {
             _ => None,
         };
         let first = request.x.is_none() || request.y.is_none() || asked.is_none();
-        let fitted = |view: &ExactView| (view.centre, view.zoom_milli());
-        let refit = landed && self.fitted_at == Some(fitted(&view));
         let fit_to = |view: &mut ExactView, (centre, zoom): (World, u8)| {
             *view = ExactView::new(
                 centre,
@@ -497,7 +577,6 @@ impl Renderer {
                     view.size().1,
                 );
             }
-            self.fitted_at = None;
             if let Some(want) = want_place(at, &setup.regions) {
                 self.ask(want, &mut notice);
             }
@@ -507,10 +586,13 @@ impl Renderer {
                 .map(|session| session.map_inside())
                 .unwrap_or_default();
             fit_to(&mut view, fit(&in_window(pins, &inside), area, &setup));
-            self.fitted_at = Some(fitted(&view));
-        } else if first || request.fit || refit {
+        } else if let (true, false, Some(last)) = (first, request.fit, self.last) {
+            // A view made anew asks without one (finding 10): the view
+            // the user left, on the new screen.
+            view = ExactView::new(last.centre, last.zoom_milli(), view.size().0, view.size().1);
+        } else if first || request.fit {
+            // The start's fit, once, or "fit all" asked.
             fit_to(&mut view, fit(pins, area, &setup));
-            self.fitted_at = Some(fitted(&view));
             if selected.is_none() {
                 selected = pins.first().map(|p| p.peer);
             }
@@ -523,27 +605,66 @@ impl Renderer {
         }
         let held = |v: ExactView| hold(v, zooms.0, zooms.1);
         view = held(view);
-        if request.pan_x != 0 || request.pan_y != 0 {
-            self.frames
-                .pan(f64::from(request.pan_x), f64::from(request.pan_y), now);
+        // The about point with its thousandths (order 1840), on the view.
+        let about = |v: i32, milli: i32, of: u16| {
+            (f64::from(v) + f64::from(milli.clamp(-999, 999)) / 1000.0).clamp(0.0, f64::from(of))
+        };
+        let about_x = about(request.about_x, request.about_x_milli, area.width);
+        let about_y = about(request.about_y, request.about_y_milli, area.height);
+        let by = i64::from(request.zoom_by) * i64::from(MILLI) + i64::from(request.zoom_by_milli);
+        let pan = (
+            f64::from(request.pan_x) + f64::from(request.pan_x_milli) / 1000.0,
+            f64::from(request.pan_y) + f64::from(request.pan_y_milli) / 1000.0,
+        );
+        let pans = pan != (0.0, 0.0);
+        // The ground the gesture holds: drawn under (about + pan) of the
+        // last frame, the about point's ground after the pan. A turning
+        // answer says where this ground sits in ITS view (held_x_milli),
+        // the anchor for the app's leftover transform (order 1833).
+        // Said for EVERY frame, a frame that asks neither pan nor zoom
+        // too (order 1840): a pending answer makes Java ask again at
+        // once, the zoom's remainder of scale (a thousandth of a step
+        // rounded away) rides along as a pan of (1/s - 1) * about, and
+        // the ask after that has neither. Answered without the anchor,
+        // Java's fallback dropped the offset the pan had left, the next
+        // ask panned again, and the ground walked 0.05 px every two
+        // frames towards the view's corner: 48 km at 32 N on the
+        // emulator after two slow pinches (the reviewer's run on
+        // b74eb7e34), at 60 frames a second.
+        let gesture_held = loquax::mapframe::ground_under(&view, about_x + pan.0, about_y + pan.1);
+        if pans {
+            self.frames.pan(pan.0, pan.1, now);
             // At globe zooms the drag turns the sphere about its centre
-            // (1762); elsewhere it pans.
-            loquax::mapframe::drag(&mut view, request.pan_x, request.pan_y);
+            // (1762); elsewhere it pans. A pointer's pan in a blended
+            // view holds the ground drawn under the finger (order 1833):
+            // the request's about point is the gesture's focus. A
+            // pointer-less pan (the coast) keeps the Mercator contract.
+            match request.pan_about {
+                true => loquax::mapframe::drag_about(&mut view, pan.0, pan.1, about_x, about_y),
+                #[allow(clippy::cast_possible_truncation)]
+                false => {
+                    loquax::mapframe::drag(&mut view, pan.0.round() as i32, pan.1.round() as i32)
+                }
+            }
             view = held(view);
         }
-        let by = i64::from(request.zoom_by) * i64::from(MILLI) + i64::from(request.zoom_by_milli);
         self.frames.zoom(by);
         self.frames.asked(now);
         if by != 0 {
             let zoom = (i64::from(view.zoom_milli()) + by)
                 .clamp(i64::from(floor), i64::from(ceiling.max(floor)));
-            let about = |v: i32, of: u16| f64::from(v.clamp(0, i32::from(of)));
-            view.zoom_about(
+            // Through the blend where the frame is blended (1818): the
+            // geographic point under the fingers stays under them.
+            loquax::mapframe::zoom_about(
+                &mut view,
                 u32::try_from(zoom).unwrap_or(floor),
-                about(request.about_x, area.width),
-                about(request.about_y, area.height),
+                about_x,
+                about_y,
             );
             view = held(view);
+        }
+        if !request.own_only {
+            self.last = Some(view);
         }
         // At most a screen on each side: a frame of nine screens is as
         // far as any gesture between two frames reaches. The margins are
@@ -605,7 +726,12 @@ impl Renderer {
         // Unset follows the phone; the config's `map_theme` still wins.
         let flag = self.theme.or(Some(ThemeFlag::Auto));
         let table = map_theme(flag, Some(screen));
-        let style = Style::SCREEN.in_theme(table);
+        // The config's `map_relief` (1863); the dark table draws without
+        // relief in any case.
+        let style = Style {
+            relief: self.relief,
+            ..Style::SCREEN.in_theme(table)
+        };
         if request.time_zones_toggle {
             self.time_zones = !self.time_zones;
         }
@@ -660,15 +786,40 @@ impl Renderer {
                 .then(loquax::zoneclock::unix_minute)
                 .filter(|_| !request.own_only),
         };
-        let shot = match draw(&mut self.frames, &ask) {
+        // What of the view is still to come (1812), drawn over the frame
+        // in place; the stripes move with the frames Java asks while a
+        // load runs for the screen (`loading_here`, four a second).
+        let loads = self.watch.loads(&self.loader, now);
+        let held = match loads.areas.is_empty() {
+            true => Vec::new(),
+            false => holding(&setup.regions, view.tile_zoom()),
+        };
+        let treat = Treat {
+            held,
+            brush: maploading::Brush {
+                phase: loads.phase(now),
+                dark: table == MapTheme::Dark,
+                scale,
+                margin: (mx, my),
+                look: Look::default(),
+            },
+            loads,
+        };
+        self.frames.set_awaiting(!treat.loads.areas.is_empty());
+        let shot = match draw(&mut self.frames, &ask, &treat) {
             Ok(shot) => shot,
             Err(error) => return failed(error),
         };
         let (w, h) = shot.view.size();
+        // The blend the frame was drawn through, when it is curved
+        // (1799): marks and the own dot are placed with it, never with
+        // the flat view over a sphere.
+        let curved = loquax::mapframe::turns(&shot.shows);
         let marks = match request.avatars {
             true => marks(
                 pins,
                 &shot.shows,
+                curved.as_ref(),
                 (mx, my),
                 scale,
                 ceiling.max(floor),
@@ -676,26 +827,50 @@ impl Renderer {
             ),
             false => Vec::new(),
         };
+        // "No map here yet" only where there is none (1799, finding 16's
+        // family): up to the outline's deepest zoom the world data draws
+        // the view — coast, borders, names — and that IS a map. The chip
+        // comes only deeper, over ground no region covers.
         let no_map = !self.loader.loading_here()
+            && shot.shows.zoom_milli() > u32::from(leviculum_map::outline::MAX_ZOOM) * MILLI
             && !radar::any_region(&setup.regions, &shot.shows.at_zoom(rest_zoom));
         let name = |peer: [u8; 16]| pins.iter().find(|p| p.peer == peer).map(|p| p.words());
         let own = match (request.own_lat_e6, request.own_lon_e6) {
             (Some(lat), Some(lon)) => {
-                let (x, y) = shot.shows.to_screen(project(LatLon::from_e6(lat, lon)));
+                let ground = project(LatLon::from_e6(lat, lon));
+                let on = match &curved {
+                    Some(b) => b.facing(ground).then(|| b.to_screen(ground)),
+                    None => Some(shot.shows.to_screen(ground)),
+                };
                 let pixel =
                     |v: f64| v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-                Some((pixel(x), pixel(y)))
+                on.map(|(x, y)| (pixel(x), pixel(y)))
             }
             _ => None,
         };
         // A globe turns where Mercator would stop at the world's edge: a
         // coast has all the room it wants, the turn stops at the pole.
-        let turns =
-            loquax::mapframe::turns_as(loquax::picture::world_shape(), &shot.shows).is_some();
+        let turns = loquax::mapframe::turns(&shot.shows).is_some();
+        // The held ground's place in this frame's view (order 1833): the
+        // app's anchor for what the fingers did. Filled for flat frames
+        // too: the app's flat reconstruction is exact only flat-to-flat,
+        // and the handover's crossing frame (a blended frame answered by
+        // a flat one) seeded 1.4 px without the anchor, which the zoom
+        // then magnified.
+        let held_shown = gesture_held.map(|g| {
+            // Through the drawn picture's own projection: in a blended
+            // frame Mercator's numbers are not what is drawn; at t = 1
+            // the blend IS Mercator and nothing changes.
+            let (sw, sh) = shot.shows.size();
+            leviculum_map::blend::Blend::new(shot.shows.centre, shot.shows.zoom(), sw, sh)
+                .to_screen(g)
+        });
+        let micro = |v: f64| (v * 1e6).round().clamp(-9.0e15, 9.0e15) as i64;
         let (room_north, room_south) = match turns {
             true => (u32::MAX >> 1, u32::MAX >> 1),
             false => room(&shot.shows),
         };
+        let blended = loquax::mapframe::blends(&shot.shows);
         let shown = MapShown {
             v: VERSION,
             ok: true,
@@ -714,6 +889,9 @@ impl Renderer {
             pending: shot.missing > 0 || shot.fading,
             min_zoom: zoom_floor(area, &setup),
             min_zoom_milli: floor,
+            held_x_micro: held_shown.map(|(x, _)| micro(x)),
+            held_y_micro: held_shown.map(|(_, y)| micro(y)),
+            blended,
             max_zoom: setup.zooms.1,
             selected: selected.map(|p| loquax::address::to_hex(&p)),
             attribution: shot.attribution,
@@ -722,7 +900,12 @@ impl Renderer {
             tapped_name: tapped.and_then(name),
             loading: self.loader.busy(),
             loading_here: self.loader.loading_here(),
+            load_line: treat.loads.line(lang),
             filling: shot.filling > 0,
+            // A box waits to retry (1821): the instant of the loader's
+            // next own move, so Java posts a frame for it and a box that
+            // failed at rest is retried with no touch.
+            retry_in_ms: self.loader.next_due_ms(now),
             notice,
             ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
             dark: table == MapTheme::Dark,
@@ -752,6 +935,7 @@ impl Renderer {
             track_windows: track_choices(window, lang),
             time_zones: self.time_zones && !request.own_only,
         };
+        said_gesture(request, &shown);
         shown
     }
 
@@ -806,6 +990,21 @@ impl Renderer {
     }
 }
 
+/// What of the view is still to come as one frame draws it (1812).
+pub struct Treat {
+    pub loads: Loads,
+    /// The boxes of the regions that hold the view's zoom: left bare.
+    pub held: Vec<Bounds>,
+    pub brush: maploading::Brush,
+}
+
+impl Treat {
+    /// The treatment over `rgba`, which `view` drew.
+    pub fn paint(&self, rgba: &mut [u8], view: &ExactView) {
+        maploading::paint(rgba, view, &self.loads, &self.held, &self.brush);
+    }
+}
+
 /// The map menu's "Time window" sheet (1419) in `lang`: every window in
 /// the menu's order, the default first, `shown` chosen. Java draws the
 /// entries and sends the chosen one's word back.
@@ -829,6 +1028,7 @@ pub fn track_choices(shown: TrackWindow, lang: Lang) -> Vec<TrackChoice> {
 pub fn marks(
     pins: &[MapPin],
     shows: &ExactView,
+    blend: Option<&leviculum_map::blend::Blend>,
     margin: (u32, u32),
     scale: f32,
     max_milli: u32,
@@ -839,9 +1039,20 @@ pub fn marks(
     let in_frame = |(x, y): (f64, f64)| {
         (-mx..f64::from(w) + mx).contains(&x) && (-my..f64::from(h) + my).contains(&y)
     };
+    // A curved frame's marks go through its blend (1799: the own dot
+    // stood in space over the disk, the "LC" pin on Iceland): the same
+    // projection the ground was drawn with, and a pin on the far side
+    // of the sphere is not drawn.
     let landed: Vec<(&MapPin, (f64, f64))> = pins
         .iter()
-        .map(|pin| (pin, shows.to_screen(pin.at)))
+        .filter(|pin| blend.is_none_or(|b| b.facing(pin.at)))
+        .map(|pin| {
+            let at = match blend {
+                Some(b) => b.to_screen(pin.at),
+                None => shows.to_screen(pin.at),
+            };
+            (pin, at)
+        })
         .filter(|(_, at)| in_frame(*at))
         .collect();
     let points: Vec<(f64, f64)> = landed.iter().map(|(_, at)| *at).collect();
@@ -927,6 +1138,11 @@ pub fn theme(dir: &Path, set: Option<&str>) -> Result<MapThemeChoice, String> {
 /// the renderer the map draws with, so the next frame says it.
 pub fn fling(dir: &Path, set: Option<bool>) -> Result<MapFlingChoice, String> {
     with_dir(dir, |renderer| renderer.fling(set))
+}
+
+/// The relief switch (1863) for the renderer over `dir`.
+pub fn relief(dir: &Path, set: Option<bool>) -> Result<MapReliefChoice, String> {
+    with_dir(dir, |renderer| renderer.relief(set))
 }
 
 /// The map's ground in `table` as Android's `0xAARRGGBB` (1441): the
@@ -1048,6 +1264,20 @@ pub fn drawn_names(dir: &Path) -> Option<Vec<DrawnName>> {
         .map(|r| r.frames.drawn_names())
 }
 
+/// The passes the renderer over `dir` ran for its last frame, each with
+/// its microseconds ([`loquax::mapframe::Frames::trace`]): where a slow
+/// frame's time went, for the walk's strip (order 1818).
+pub fn frame_trace(dir: &Path) -> Vec<(leviculum_map::ladder::Pass, u32)> {
+    let renderers = RENDERERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    renderers
+        .iter()
+        .find(|r| r.dir == dir)
+        .map(|r| r.frames.trace().to_vec())
+        .unwrap_or_default()
+}
+
 /// What the last frame that zoomed of the renderer over `dir` spent
 /// placing its names (1225): the measuring tool's row.
 pub fn place_cost(dir: &Path) -> Option<PlaceCost> {
@@ -1150,6 +1380,46 @@ pub fn hold_rung(dir: &Path, rung: Option<u8>) {
             held.push((dir.to_path_buf(), rung));
         }
     }
+}
+
+/// One line per frame, request and answer, catalogued (`MAPGESTURE`,
+/// `leviculum-std/src/event_log.rs`): logcat carries it (`adb logcat -s
+/// loquax`), so a device's pinch is replayed from exactly what Java asked
+/// and what the library answered (order 1840). Until 1840 this was a
+/// `debug!` line no device ever showed: the phone's subscriber renders
+/// catalogued events only.
+fn said_gesture(request: &MapRequest, shown: &MapShown) {
+    tracing::info!(
+        event = "MAPGESTURE",
+        w = request.w,
+        h = request.h,
+        mx = request.margin_x,
+        my = request.margin_y,
+        moving = request.moving,
+        x = request.x.unwrap_or(0),
+        y = request.y.unwrap_or(0),
+        z = request.zoom_milli.unwrap_or(0),
+        pan_x = request.pan_x,
+        pan_y = request.pan_y,
+        pan_xm = request.pan_x_milli,
+        pan_ym = request.pan_y_milli,
+        pan_about = request.pan_about,
+        by = request.zoom_by_milli,
+        about_x = request.about_x,
+        about_y = request.about_y,
+        about_xm = request.about_x_milli,
+        about_ym = request.about_y_milli,
+        to_x = shown.x,
+        to_y = shown.y,
+        to_z = shown.zoom_milli,
+        held_x = shown.held_x_micro.unwrap_or(i64::MIN),
+        held_y = shown.held_y_micro.unwrap_or(i64::MIN),
+        blended = shown.blended,
+        turns = shown.turns,
+        own_x = shown.own_x.unwrap_or(i32::MIN),
+        own_y = shown.own_y.unwrap_or(i32::MIN),
+        ms = shown.ms,
+    );
 }
 
 /// The config's word for a map theme; unset follows the phone.

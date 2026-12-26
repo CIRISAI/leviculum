@@ -296,10 +296,12 @@ impl IncomingResource {
         max_size: usize,
         window_policy: WindowPolicy,
     ) -> Result<(Self, Vec<u8>), ResourceError> {
-        // Reject oversized resources before allocating
-        if adv.transfer_size as usize > max_size {
-            return Err(ResourceError::ResourceTooLarge);
-        }
+        // Reject oversized resources before allocating. Bound decoder
+        // reservations by the input length (LV-1647).
+        let transfer_size = usize::try_from(adv.transfer_size)
+            .ok()
+            .filter(|&size| size <= max_size)
+            .ok_or(ResourceError::ResourceTooLarge)?;
 
         // `d` is the total uncompressed size of the whole transfer, summed
         // over all segments (Resource.py:1282 `self.d = resource.total_size`),
@@ -333,12 +335,22 @@ impl IncomingResource {
         // reference does: `total_parts = ceil(size / sdu)` (Resource.py:187,
         // computed from `adv.t`). Python never reads the advertisement's `n`
         // at all, so a peer cannot size our allocations with it.
-        let num_parts = u32::try_from((adv.transfer_size as usize).div_ceil(sdu))
+        let num_parts = u32::try_from(transfer_size.div_ceil(sdu))
             .map_err(|_| ResourceError::InvalidAdvertisement)?;
 
         // `n` is still read off the wire, but only to reject an advertisement
         // that contradicts itself. It never sizes an allocation.
         if adv.num_parts > num_parts {
+            return Err(ResourceError::InvalidAdvertisement);
+        }
+
+        // The part tables below hold one slot per part, so their size
+        // follows the part count, not the transfer size. Bound them by the
+        // caller's `max_size` before either is allocated (LV-1647).
+        let slot_bytes = core::mem::size_of::<Option<Vec<u8>>>()
+            + core::mem::size_of::<Option<[u8; RESOURCE_HASHMAP_LEN]>>();
+        let table_bytes = (num_parts as usize).checked_mul(slot_bytes);
+        if table_bytes.is_none_or(|bytes| bytes > max_size) {
             return Err(ResourceError::InvalidAdvertisement);
         }
 
@@ -668,6 +680,8 @@ impl IncomingResource {
                     self.sdu as u64
                 };
                 self.eifr = bytes_per_part.saturating_mul(1000) / elapsed;
+                self.window_state
+                    .on_first_part_rate(self.window_policy, self.eifr);
             }
         }
 
@@ -879,7 +893,11 @@ impl IncomingResource {
         if self.parts.iter().any(|p| p.is_none()) {
             return Err(ResourceError::HashMismatch);
         }
-        let mut stream = Vec::with_capacity(self.transfer_size as usize);
+        // Bound decoder reservations by the input length (LV-1647); the check
+        // is in `from_advertisement`.
+        let capacity =
+            usize::try_from(self.transfer_size).map_err(|_| ResourceError::ResourceTooLarge)?;
+        let mut stream = Vec::with_capacity(capacity);
         for part in self.parts.iter_mut() {
             if let Some(data) = part.take() {
                 stream.extend_from_slice(&data);
@@ -1121,12 +1139,14 @@ impl IncomingResource {
                 if now_ms.saturating_sub(self.last_activity_ms) >= timeout {
                     self.retries += 1;
                     crate::tracing::debug!(
-                        "Resource timeout: retry={}/{}, waiting_for_hmu={}, consecutive_height={}, hashmap_height={}, outstanding={}",
+                        "Resource timeout: retry={}/{}, waiting_for_hmu={}, consecutive_height={}, hashmap_height={}, outstanding={}, window={}, wmax={}",
                         self.retries, RESOURCE_MAX_RETRIES,
                         self.waiting_for_hmu,
                         self.consecutive_completed_height,
                         self.hashmap_height,
                         self.outstanding_parts,
+                        self.window_state.window(),
+                        self.window_state.window_max(),
                     );
                     if self.retries >= RESOURCE_MAX_RETRIES {
                         self.status = ResourceStatus::Failed;
@@ -2234,6 +2254,26 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got Err");
     }
 
+    /// Bound decoder reservations by the input length (LV-1647).
+    #[test]
+    fn advertised_size_is_compared_at_its_wire_width() {
+        let mut adv = make_test_adv(1, vec![0u8; RESOURCE_HASHMAP_LEN]);
+        adv.transfer_size = (1u64 << 32) + 8;
+        let result = IncomingResource::from_advertisement(
+            &adv,
+            431,
+            400,
+            1000,
+            8 * 1024,
+            WindowPolicy::Current,
+        );
+        match result {
+            Err(ResourceError::ResourceTooLarge) => {}
+            Err(e) => panic!("expected ResourceTooLarge, got {e}"),
+            Ok(_) => panic!("expected Err, got Ok"),
+        }
+    }
+
     /// Pins the exact receive-window trajectory of the window adaptation
     /// logic (Codeberg #85). Drives an IncomingResource through 19 rounds
     /// with controlled first-part timing so the measured rate crosses the
@@ -2623,6 +2663,175 @@ mod tests {
             &proof[32..],
             &sha256(&p_input),
             "proof hash must equal full_hash(assembled-with-metadata + h)"
+        );
+    }
+
+    /// Bound decoder reservations by the input length (LV-1647): the part
+    /// tables are accepted exactly up to the caller's `max_size` and refused
+    /// one byte below it, and every SDU a real link can negotiate stays
+    /// within an 8 KiB cap.
+    #[test]
+    fn part_table_bound_is_exact_and_admits_real_links() {
+        use crate::constants::LINK_MTU_MIN;
+        use crate::resource::resource_sdu;
+        use core::mem::size_of;
+
+        let slot = size_of::<Option<Vec<u8>>>() + size_of::<Option<[u8; RESOURCE_HASHMAP_LEN]>>();
+
+        let mut adv = make_test_adv(1, Vec::new());
+        adv.transfer_size = 4;
+        let at_limit = |max_size: usize| {
+            IncomingResource::from_advertisement(&adv, 431, 1, 100, max_size, WindowPolicy::Current)
+        };
+        let (incoming, _) = at_limit(4 * slot).expect("exact limit is accepted");
+        assert_eq!(incoming.heap_bytes(), 4 * slot);
+        assert!(matches!(
+            at_limit(4 * slot - 1),
+            Err(ResourceError::InvalidAdvertisement)
+        ));
+
+        let mut adv = make_test_adv(1, Vec::new());
+        adv.transfer_size = 8192;
+        for sdu in resource_sdu(LINK_MTU_MIN)..=464 {
+            let (incoming, _) = IncomingResource::from_advertisement(
+                &adv,
+                431,
+                sdu,
+                100,
+                8192,
+                WindowPolicy::Current,
+            )
+            .unwrap_or_else(|e| panic!("sdu {sdu} refused: {e:?}"));
+            assert!(
+                incoming.heap_bytes() <= 8192,
+                "sdu {sdu}: {} bytes",
+                incoming.heap_bytes()
+            );
+        }
+    }
+}
+
+/// The largest single allocation `from_advertisement` makes, measured
+/// (LV-1647). A counting allocator for this crate's unit-test binary: it
+/// forwards to System and, on a thread that armed it, remembers the largest
+/// request. The probe is a `const`-initialised thread-local read through
+/// `try_with`, so the other tests of the binary, running beside it, neither
+/// show up in its number nor pay more than one flag read per allocation.
+#[cfg(test)]
+mod reservation_probe {
+    extern crate std;
+
+    use super::*;
+    use crate::resource::RESOURCE_MAX_INCOMING_SIZE;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note(size: usize) {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            let _ = LARGEST.try_with(|l| l.set(l.get().max(size)));
+        }
+    }
+
+    struct LargestAlloc;
+
+    // SAFETY: every op forwards to System with the layout it was handed;
+    // the bookkeeping only reads the requested size.
+    unsafe impl GlobalAlloc for LargestAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc(layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc_zeroed(layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note(new_size);
+            System.realloc(ptr, layout, new_size)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: LargestAlloc = LargestAlloc;
+
+    /// Run `from_advertisement` for a transfer of `size` bytes over `sdu`
+    /// with `max_size`; returns whether it accepted and the largest single
+    /// allocation it made.
+    fn largest_allocation(size: usize, sdu: usize, max_size: usize) -> (bool, usize) {
+        let adv = ResourceAdvertisement {
+            transfer_size: size as u64,
+            // The uncompressed size of one segment stays within what one
+            // advertisement may carry; `transfer_size` is that plus the
+            // random hash and the token overhead.
+            data_size: size.min(RESOURCE_MAX_EFFICIENT_SIZE) as u64,
+            num_parts: 1,
+            resource_hash: [0xAA; 32],
+            random_hash: [0xBB; RESOURCE_RANDOM_HASH_SIZE],
+            original_hash: [0xCC; 32],
+            segment_index: 1,
+            total_segments: 1,
+            request_id: None,
+            flags: ResourceFlags {
+                encrypted: true,
+                ..Default::default()
+            },
+            hashmap_data: vec![0x11; RESOURCE_HASHMAP_LEN],
+        };
+        LARGEST.with(|l| l.set(0));
+        ARMED.with(|a| a.set(true));
+        let result = IncomingResource::from_advertisement(
+            &adv,
+            431,
+            sdu,
+            0,
+            max_size,
+            WindowPolicy::Current,
+        );
+        ARMED.with(|a| a.set(false));
+        let largest = LARGEST.with(Cell::get);
+        (result.is_ok(), largest)
+    }
+
+    #[test]
+    fn part_reservation_is_bounded_for_every_sdu() {
+        const BOARD_MAX: usize = 8192;
+        let mut over = Vec::new();
+
+        let (accepted, largest) = largest_allocation(BOARD_MAX, 464, BOARD_MAX);
+        std::println!("board sdu 464: accepted={accepted} largest={largest}");
+        assert!(accepted, "sdu 464 must be accepted at max_size {BOARD_MAX}");
+        if largest > BOARD_MAX {
+            over.push((464, largest));
+        }
+
+        for sdu in [1usize, 2, 4, 8, 16] {
+            let (accepted, largest) = largest_allocation(BOARD_MAX, sdu, BOARD_MAX);
+            std::println!("board sdu {sdu}: accepted={accepted} largest={largest}");
+            if accepted && largest > BOARD_MAX {
+                over.push((sdu, largest));
+            }
+        }
+
+        let host = RESOURCE_MAX_INCOMING_SIZE;
+        let (accepted, largest) = largest_allocation(host, 464, host);
+        std::println!("host sdu 464: accepted={accepted} largest={largest}");
+        assert!(accepted, "sdu 464 must be accepted at max_size {host}");
+        assert!(
+            largest <= host,
+            "host sdu 464 reserved {largest} over {host}"
+        );
+
+        assert!(
+            over.is_empty(),
+            "accepted with a reservation over {BOARD_MAX} bytes (sdu, bytes): {over:?}"
         );
     }
 }

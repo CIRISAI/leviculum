@@ -7,7 +7,8 @@ conversation and the three studies run beside it. [Loquax: the
 map](loquax-map.md) keeps the renderer, the region format and positions
 as they are today; this page is where the map goes next.
 
-Status words: **decided** is Lew's word of 2026-11-11, **proposed** is
+Status words: **decided** is Lew's word of 2026-11-11, or of the date
+given beside it (sections 3, 3b and 12 carry later ones), **proposed** is
 the reviewer's and not yet confirmed, **open** needs Lew or a study.
 Later orders cite this page by section number and by the K-numbers of
 the last section, so neither is renumbered. The draft it was made from
@@ -102,54 +103,61 @@ not in the tree). Total about 166 KB beside today's 209 KB.
   Flash is ample by the last documented headroom (`free=6605664` of the
   8 MiB application, [the handheld messenger](handheld-messenger.md));
   the draw scratch in RAM is not measured.
-- Desktop users never see Protomaps' own Natural Earth zooms, since the
-  autoload starts at z7 at the earliest: nothing is asked for below
-  `MIN_ZOOM` (`loquax/src/ui/viewload.rs:57`), z10, and a view loads
-  `VIEW_BELOW` (`loquax/src/ui/map.rs:127`), three zooms above its own.
-  The world view is ours alone.
+- Since order 1933 desktop users do see Protomaps' own Natural Earth
+  zooms: the autoload asks from `MIN_ZOOM`
+  (`loquax/src/ui/viewload.rs:67`), z3, and a view loads `VIEW_BELOW`
+  (`loquax/src/ui/map.rs:132`), three zooms above its own, so a world
+  view fills with the source's coarse tiles. Only below z3, the pure
+  globe, is the world view ours alone. (Before 1933 nothing was asked
+  below z10 and the world view was always ours.)
 
-### The world in Equal Earth, flowing into Mercator
+### The world as a globe, flowing into Mercator
 
-Built by order 1710 (Lew, 2026-11-11): the world view's projection.
+**Globe, decided 2026-11-13** (Lew, order 1809): the world view is the
+orthographic globe on every target and in every build, and from some
+zoom on it goes over into Mercator, what every tile in the world is
+cut in. Built by order 1710 (2026-11-11) as one of two candidates; the
+globe's fixes came with 1762 and 1799.
 
-The world view is drawn in the Equal Earth projection — areas true to
-size, so Greenland is a third of Australia and not seven times
-Africa's share — and from some zoom on it goes over into Mercator,
-what every tile in the world is cut in. There is no hard break: one
-mapping for the view, a blend of two screen positions
-(`leviculum-map/src/blend.rs`),
+History: 1710 shipped Equal Earth (Šavrič, Patterson, Jenny 2018) as
+the default world projection — areas true to size, Greenland a third
+of Australia — with the globe behind a `globe-world` build switch, so
+Lew could choose on pictures. He chose the globe on 2026-11-13; order
+1809 removed Equal Earth's projection, its blend arm, its goldens and
+tests, the build switch and the render walk's second variant. Its
+measurements (area ratios within 2 % at `t = 0`, a 0.47 px shape morph
+per tenth of a zoom, an anisotropy of up to 2.82 px raw at 65 N) are in
+the 1710 report and this page's history.
+
+There is no hard break: one mapping for the view, a blend of two screen
+positions (`leviculum-map/src/blend.rs`),
 
 ```text
-P(point) = (1 - t) · W_c(point) + t · M_c(point)
+P(point) = (1 - t) · G_c(point) + t · M_c(point)
 ```
 
 - `M_c` is the view's Mercator as every deeper zoom draws it, the
   centre on the middle pixel.
-- `W_c` is the world projection with its **central meridian at the view
-  centre's longitude** (north is up at the centre in both, nothing
-  tilts while blending), **scaled and shifted so the view centre maps
-  to the same pixel at the same local scale** as Mercator's. The world
-  projection is a parameter: Equal Earth (Šavrič, Patterson, Jenny
-  2018; the published polynomial, its inverse by Newton) ships as the
-  default; the orthographic globe is implemented behind the same
-  parameter and the `globe-world` build switch, until Lew has chosen
-  on pictures.
+- `G_c` is the orthographic globe with its **central meridian at the
+  view centre's longitude** (north is up at the centre in both,
+  nothing tilts while blending), **scaled so the view centre maps to
+  the same pixel at the same local scale** as Mercator's.
 - `t` is a smooth step of the view zoom, `6u⁵−15u⁴+10u³` — C² at both
-  ends, no kink: 0 up to z2 (or the width's world floor on a screen
-  wider than 1024 px), 1 from z5 on. Regions are cut from z6 down
-  today, and the blend additionally holds **only where no region
-  reaches into the view**, so no raster or tile is ever reprojected:
-  the moment region data appears, the view is Mercator-linear exactly.
+  ends, no kink. Its window follows the limb and the visible ground
+  (`blend::globe_window`, 1799 item 0): the pure sphere while any of
+  the limb is within two half-diagonals of the view or the short side
+  shows more than 900 km, Mercator exactly from where it shows 200 km.
+  On the phone's 1224 × 2197 that is about z7.7 to z9.9. A region that
+  reaches into a blended view draws through the blend, each placed
+  point warped (1799); no raster or tile is ever reprojected.
 
 Because both mappings pin the centre at the same local scale, what is
 in the middle of the screen does not move during a zoom beyond what
 the zoom itself explains; only the far parts of a world view bend.
 Panning turns the central meridian with the view, so the world wraps
-and nothing jumps at the antimeridian; a land ring crossing the
-projection's cut (the meridian opposite the centre) is unwrapped and,
-where it overshoots one edge, drawn again a turn over, so both edges
-show their part (Equal Earth; the globe needs no second copy, it is
-periodic).
+and nothing jumps at the antimeridian; the globe is periodic, so a
+land ring across the cut (the meridian opposite the centre) needs no
+second copy.
 
 #### The globe's horizon and ground (1762)
 
@@ -199,48 +207,57 @@ instead, measured below.
 
 #### The scale match, and what it costs at high latitudes
 
-Equal Earth is not conformal: at the centre its east–west and
-north–south scales differ by k², where k is the east–west scale per
-unit of arc. The match takes their geometric mean — exactly one, Equal
-Earth being equal-area — so `t = 0` is true Equal Earth and area
-ratios hold; as `t` grows, each axis' scale slides towards Mercator's
-(`k^∓t`), so near the handover the world term agrees with Mercator
-locally. The anisotropy k² per latitude:
-
-| centre latitude | 0° | 31° | 52.5° | 65° |
-|---|---|---|---|---|
-| k² (EW/NS) | 0.74 | 0.95 | 1.31 | 2.12 |
-
-Measured on the z1→z7 ramp at 0/0, Berlin, Merzouga, Singapore and
-65 N (every tenth of a zoom, fixed ground points in the middle third
-of a 480×320 view; `leviculum-map/tests/blend.rs`, asserted):
+The globe is conformal at its centre: one scale in every direction,
+matched to Mercator's there, so nothing slides between axes. Measured
+on the z1→z9 ramp at 0/0, Berlin, Merzouga, Singapore and 65 N (every
+tenth of a zoom, fixed ground points in the middle third of a 480×320
+view; `leviculum-map/tests/blend.rs`, asserted, measured again
+2026-11-14 for 1809):
 
 - Beyond the zoom and a per-axis scale about the centre, the middle
-  third moves at most **0.47 px (Equal Earth)** per tenth of a zoom —
-  the irreducible shape morph, under the one-pixel bound. The globe
-  measured 0.59 px until 1762; since its radius at the world no longer
-  carries sec φ it grows by that factor through the handover at a
-  high-latitude centre, a tenth of a zoom there is up to 0.18 of one
-  in scale, and the morph per step is **1.29 px** at 65 N (bound 1.5).
-- Raw (beyond the uniform zoom alone) the globe paid 0.59 px before
-  1762 and **5.52 px** at 65 N z3.4 since (bound 6), the sec φ growth;
-  Equal Earth pays its anisotropy with up to **2.82 px** per tenth of
-  a zoom at the 65 N centre (1.1 px at Berlin-like latitudes), spread
-  evenly across the thirty steps of the band. The one-pixel bound
-  does not hold raw for Equal Earth at high latitudes and cannot:
-  the shapes themselves differ by k² between the ends of the ramp.
-- Where it further does not hold: with the scale matched at a 65 N
-  centre, the drawn world is sec 65° ≈ 2.4 times wider than
-  Mercator's square, so the whole world does not fit one screen
-  there; it shrinks back as the centre pans south. The globe shows
-  half the world by its nature.
+  third moves at most **0.14 px** per tenth of a zoom (bound 0.5): at
+  the handover the view shows a country, where the sphere and Mercator
+  barely differ in shape.
+- Raw (beyond the uniform zoom alone) **7.04 px** at 65 N z6.8 (bound
+  8): the globe's radius at the world carries no sec φ (1762), so at
+  a high-latitude centre it grows by that factor (2.37 at 65 N)
+  through the handover on top of the zoom.
+- The globe shows half the world by its nature; what that means for
+  the views that want all of it is below.
 
-Area check at `t = 0`: Greenland against Africa in drawn pixels is
-the true spherical ratio to well within 2 % (the same table's rings,
-Lambert shoelace against screen shoelace, asserted). Angle check at
-`t = 1`: the blend equals today's Mercator mapping to float precision,
-and every golden from z5 up is untouched — the linear drawers' code
-path did not change.
+Angle check at `t = 1`: the blend equals today's Mercator mapping to
+float precision, and every golden past the handover is untouched — the
+linear drawers' code path did not change.
+
+#### Views that want the whole world (1809)
+
+1710 listed the views that need the whole world at once. On the globe
+each does this now:
+
+- **Fit all over people on two continents** turns the globe to their
+  centroid on the sphere (the mean of their unit vectors), at the
+  globe's floor, whenever the fit needs the whole disk
+  (`ui::map::whole_world_fit`, shared by the phone, the window and the
+  terminal). The Mercator box's middle left Anchorage behind the limb
+  with Cape Town, and Lima with Berlin and Tokyo; turned to the
+  centroid all of them face the viewer. Fallbacks: one point, a fit
+  deeper than the floor, or a centroid that is no direction (people at
+  antipodes, whose vectors cancel) keep the box's middle; people more
+  than a quarter turn from the centroid stay on the far side, a drag
+  away. In the terminal the whole-zoom floor draws the disk larger
+  than the picture's short side, so a pin near the limb can lie past
+  the picture's edge there. Tested by
+  `ui::map::tests::a_fit_over_two_continents_turns_the_globe_to_their_centroid`.
+- **The time zone view** keeps the view where it is and shows the zones
+  of the hemisphere the globe is turned to; their borders and clocks
+  behind the limb are not drawn, and a drag turns to the rest. The
+  ocean zones run from pole to pole, so a far zone's polar end can
+  carry its clock near the limb. Tested by
+  `mapframe::tests::the_time_zone_view_shows_the_hemisphere_the_globe_is_turned_to`.
+- **The terminal's world outline** is the globe: the terminal paints
+  through the same painter with the blend on, its disk on the ground,
+  the ground alone either side of it in a wide pane. Tested by
+  `tui::map::tests::the_terminal_draws_the_world_as_the_globe`.
 
 #### Everything that reads the projection
 
@@ -259,15 +276,14 @@ The blend holds in every reader of the view's mapping when (shape set,
   none of them;
 - hit testing: screen to world is Newton on the blend
   (`Blend::to_world`), started at the Mercator inverse, answering
-  only within 1/32 px; a point off the world (past Equal Earth's
-  edge, off the globe) has no answer. Wired in the core; the
+  only within 1/32 px; a point off the globe has no answer. Wired in the core; the
   frontends' click paths still use the Mercator inverse and meet the
   blend only on world views, where a click's error is the blend's
   bend at that point — the remaining wiring is listed in the 1710
   report;
-- the fit-all rule and fly-to run in world coordinates and need no
-  change: the centre they aim at lands on the centre pixel under any
-  `t`;
+- fly-to runs in world coordinates and needs no change: the centre it
+  aims at lands on the centre pixel under any `t`; fit all turns the
+  globe to the centroid where it needs the whole world (above);
 - the scale bar (1701, not yet landed): under `t < 1` there is no
   single scale; the decision recorded here is **show none at world
   zoom**, from `t = 1` down the bar as specified;
@@ -276,30 +292,31 @@ The blend holds in every reader of the view's mapping when (shape set,
   blended ground until the frame comes to rest, which replaces them
   exactly.
 
-The M9 keeps Mercator: its world view is not the outline but its own
-z0–z3 overview region — tiles, which the blend never reprojects by
+The M9 keeps its own world table and Mercator (confirmed by 1809, the
+same rule does not fit): its world view is not the outline but its
+own z0–z3 overview region — tiles, which the blend never reprojects by
 design — and its FPU has no doubles for the per-vertex trigonometry.
 A later fixed-point or table build can revisit this; nothing in its
 budget moved.
 
 #### Pictures and cost
 
-Pinned: `leviculum-map/tests/golden/world-blend-{ee,globe}-480x320-{z2,z35}.png`,
+Pinned: `leviculum-map/tests/golden/world-blend-globe-480x320-{z2,z69}.png`,
 and since 1762 the turned globe, `world-turned-*.png`: Africa with the
 Americas across the limb, the Pacific with Antarctica, the Arctic from
-80 N, and the 40 S 75 E handover view of Lew's screenshot in both
-shapes (`tests/globe.rs` holds the mechanism without pictures).
-The zoom strips (five centres, both shapes, z1→z7) and the two frame
-series at Berlin and Merzouga are the 1710 report's, rendered by
+80 N, and the 40 S 75 E view of Lew's screenshot (`tests/globe.rs`
+holds the mechanism without pictures; Equal Earth's goldens went with
+1809). The zoom strips (five centres, z1→z7) and the two frame series
+at Berlin and Merzouga are rendered by
 `cargo run --release -p leviculum-map --example world_blend_pictures`.
-A 1024×768 world view on the reference host draws in 11.3 ms linear,
-21.1 ms Equal Earth, 24.1 ms globe (release, median of nine): a
-blended frame redrawn whole every zoom frame holds 40 fps on the
-desktop; the phone runs the same code through the facade.
+A 1024×768 world view on the reference host drew in 11.3 ms linear and
+24.1 ms globe in 1710 (release, median of nine): a blended frame
+redrawn whole every zoom frame holds 40 fps on the desktop; the phone
+runs the same code through the facade.
 
 Turning the globe (1762), the phone's frame path on the host
-(`cargo run --release -p loquax-android --example globe_fps
---features loquax/globe-world`, 1224×2100 at density 2.75, a drag of
+(`cargo run --release -p loquax-android --example globe_fps`,
+1224×2100 at density 2.75, a drag of
 40 px a frame, 60 frames a row, median and 95th percentile; the host
 under a load of 5 to 9 on four cores, so the rows are comparisons,
 not budgets): before 1762 the rows were 20 to 38 ms at the median,
@@ -374,8 +391,188 @@ section 6b: Lew's CoMaps generator ported to Rust, golden tests against
 its tiles. The single sibling file of that draft becomes a pyramid
 served in pieces (section 5).
 
+**Two goals of the relief (decided, Lew 2026-11-12).** First,
+legibility: every terrain detail is seen at a glance, nothing sinks
+into shadow, as little detail as possible is lost. Second, beauty: one
+should enjoy looking at the map. Where the two conflict, the compromise
+is chosen and named, not left to chance.
+
+- **The model is MapOut (iOS),** as for the map picture in section 1.
+  Measured on a screenshot: shadows lifted (the darkest 5 % of terrain
+  at 152 of 255, the median at 202), contrast normalised to local
+  relief (the high Alps and the Swiss plateau show the same spread),
+  warm light and cool shadows, light base colours, several lights,
+  several scales, no cast shadows.
+- The images of the Morocco pilot (2026-11-11) were darker: a shade
+  floor of 0.35 to 0.45 and a dark brown class for mountains. A study
+  tests a MapOut-like style on desert data (`mapout-style/`; not
+  verified in the tree: the study's files were handed over beside the
+  draft and are not committed).
+- What the pilot found for desert relief (not verified in the tree, the
+  pilot report is not committed): CoMaps' flat-land damping, which
+  keeps plains clean, also removes the 20 to 80 m linear dunes of Erg
+  Chegaga, whose shade sits near the noise threshold. Normalising by
+  local relief makes a dune chain on a plain read as clearly as a
+  mountain spur.
+
+**The device gets elevation, not shade (proposed, from the pilot of
+2026-11-12).** Metres with a 2D predictor and zstd cost 1.16 times
+CoMaps' shade tiles; z12 alone, with the coarser levels derived on the
+device, 0.77 times (all 1,821 tiles z9 to z12 of the pilot box, measured
+there). Everything below is then computed on the device and needs
+nothing extra from the server.
+
+**Plasticity, CPU first** (study of 2026-11-12, `plastic/`, not verified
+in the tree: the study is not committed; times for one phone screen on
+one desktop core):
+
+- **Sky-view factor** (how much sky a point sees: valleys, wadis and
+  interdune lanes darker, crests lighter, independent of the light
+  direction): the most plasticity per cost, computed at z12 and
+  upsampled, 274 ms, once per tile. **Part of the default style R
+  (decided, Lew 2026-11-12).** Proposed beside it in the default:
+  aerial perspective (48 ms). (Style R is the study's name for the
+  default style; the study is not in the tree.)
+- **Specular sheen on dry lakes:** dropped, it suggests water.
+- **The CPU map gets no plastic mode and no switch for plasticity
+  (decided, Lew 2026-11-12).** Three looks the study tried move to the
+  GPU idea set of section 3b and are not CPU work: real sun position
+  with cast shadows (135 ms at z12; light from the south or south-east
+  inverts relief for many readers, dune shadows need exaggeration),
+  idea 5a; plan oblique (each point shifted north by its height, after
+  Jenny, 37 ms; every coordinate function would have to know the shift,
+  up to 1.8 km at Jbel Bani), idea 5b; and the tilted view by column
+  ray marching (217 to 596 ms), which the GPU builds as a real 3D view
+  instead.
+
+**Vectorisation: benchmark-driven on every platform (decided, Lew
+2026-11-12).**
+
+- The kernels are first written as plain loops over planes so the
+  compiler can vectorise them, each with a benchmark on x86-64
+  baseline, x86-64-v3 and aarch64, single core and all cores. The
+  benchmark table is part of the kernel's landing.
+- Hand-written vector code (a small own lane layer over `std::arch`,
+  NEON and AVX2, with a scalar fallback) follows only for kernels the
+  numbers show to be slow, and every variant and every tuning step is
+  measured against the others before it stays.
+- Each vector kernel has an equality test against its scalar form.
+
+**GPU later.** The same formulas as shaders; the CPU function stays the
+reference and a test compares both images. Lighting is then computed
+per frame, so sun, exaggeration and style move freely. The data format
+does not change. Section 3b holds the rules and the ideas.
+
 **Contour lines (decided):** low priority, later, behind a switch, off
 by default.
+
+### 3b. The GPU map (decided, Lew 2026-11-12)
+
+**When (decided).** Work on the GPU map begins once the CPU map is
+complete: not before the clean-up ends, and then only once every walk
+is green and Lew has accepted the CPU map. From the idea set below some are picked and simply built.
+The pick, the discussion with Lew and the building enter the pipeline
+by themselves when the CPU map is done; nobody has to remember them.
+
+**Rules (decided):**
+
+- **The CPU map always works, as the fallback.** The device checks at
+  start whether a GPU is present and usable, and draws the CPU map if
+  not, or if the GPU path fails.
+- **Each GPU formula has its CPU form as the reference;** a test
+  compares both images.
+- **The map stays a map:** top down, usable, every look shows real data
+  only. Generalising is allowed, inventing detail is not: no network
+  that "upsamples" 30 m to 5 m and draws dunes that do not exist. A
+  fly-over is a gimmick, not the goal; the goal is a feel for the
+  ground at a glance and joy in the map's beauty (the two goals of
+  section 3).
+- **Still images before building:** every idea is first tried as a
+  study with still images offline, as the plasticity and MapOut studies
+  were, judged by Lew against the two goals, and only then built.
+- **Speed is measured on real devices** (desktop, Android phones)
+  before a default is set.
+
+**The idea set** (brainstorm of 2026-11-12). Ideas 1, 2, 4 and 8 are
+the **proposed** start; none of the ideas is decided. The numbers are
+stable, later orders cite them.
+
+*Light*
+
+- **1.** *(proposed start)* HDR with local tone mapping: light computed
+  linear with full range, then compressed locally like a good HDR
+  photograph. It serves both goals directly: no face sinks into shadow,
+  and the whole still reads strong.
+- **2.** *(proposed start, with 1)* Local light direction as in Swiss
+  relief art (Imhof, swisstopo): the light turns gently per ridge,
+  derived from the ridge orientation in the height field, so every
+  ridge gets contrast and no valley parallel to the light vanishes.
+- **3.** Sky light from hundreds of directions, warm sun and cool sky
+  blue: the soft painted light.
+- **4.** *(proposed start)* Raking light by finger: drag the sun low
+  across the ground; terraces, wadi edges and old track scars of 1 to
+  2 m show that normal light hides. A tool, not a toy.
+- **5.** Motion parallax from the tilt sensor: tilting the phone moves
+  the light a few degrees and nudges a hint of plan oblique; the relief
+  looks like a model under glass, the map stays registered.
+- **5a.** Real sun position with cast shadows, as a short look ("sun
+  now" with a time slider, back to the standard light on leaving), not
+  a lasting mode, because light from the south inverts relief.
+- **5b.** Plan oblique (after Jenny), at most an entry in the settings
+  menu, off by default; every coordinate function must know the shift.
+
+*Form*
+
+- **6.** Generalisation that follows the zoom: from a pyramid of the
+  height field each frame, stepless, coarse form and fine detail mixed
+  by scale (Patterson's "resolution bumping").
+- **7.** Neural relief shading (Jenny et al., "Eduard", trained on
+  Swiss manual relief): per tile on the GPU; its licence, and whether
+  to train our own, to be checked.
+
+*Surface*
+
+- **8.** *(proposed start)* Procedural textures per ground class:
+  ripples on dune sand aligned with the dune direction from the height
+  field, stones on hamada, gravel on reg, palm symbols on oases. Clearly
+  symbols, never a photo substitute (the ground classes are section
+  12).
+- **9.** Tanaka illuminated contours (light side bright, shadow side
+  dark): if contour lines are built, this way.
+- **10.** Hachures as in old maps (strokes along the fall line, width by
+  steepness), a "historic" look to try.
+
+*Colour*
+
+- **11.** Blending in a perceptual colour space (OKLab), computed
+  linear: no muddy transitions, shadows keep colour.
+- **12.** Hypsometric tint adapted to the visible elevation range, so
+  30 m in a flat desert shows; a switch with a live legend, since the
+  colours are no longer absolute.
+
+*Beauty that serves*
+
+- **13.** Viewshed: what is visible from here, from where my camp is
+  seen; a shadow computation from the observer, also for radio line of
+  sight (ties to the radio trail and line-of-sight effects of section
+  7).
+- **14.** Slope along the route: the planned track coloured by
+  gradient.
+- **15.** Weather and dust as real data: a haze from the dust forecast
+  received by message (the dust forecast itself is proposed only,
+  section 12).
+
+*Craft*
+
+- **16.** Text as signed distance fields, sharp at every size; lines
+  antialiased with correct gamma; stepless zoom without tile pops;
+  blended detail levels instead of hard switches.
+
+*The free 3D view*
+
+- **3D.** A free 3D view (rotate, tilt to the horizon) is built only on
+  the GPU, from a terrain mesh with levels of detail, not by ray
+  marching. It belongs to this idea set, not to the CPU map.
 
 ## 4. Points of interest, search, articles
 
@@ -420,6 +617,56 @@ by default.
   guide articles under the same licence; how they fit in best is a
   study of its own, at a convenient time.
 - **Place search** is wanted (Lew's opening list); scope is open.
+
+### The points of interest in a region (K3, 1685; 1714)
+
+Since 1685 a cut keeps every point of interest of the deepest zoom in a
+poi section of its own per tile (region version 5,
+`leviculum-map/src/pois.rs`). Measured on the two fixture archives: Oltrarno
+z14-15 holds 21 pois and grows by 6.5 %, Grunewald z12-15 holds 40 and
+grows by 3.2 %. Frankfurt is extrapolated, not measured: 168,433 pois at
+30 to 40 bytes are 5.1 to 6.7 MB. A board pays for them in flash, so
+`leviculum-map-tool strip-pois` and `lnflash --no-pois` write a region
+without them (version 4, the file a cut without pois writes).
+
+**The display rule (proposed, not built).** The source gives pois no
+population rank; its `min_zoom`, the shallowest view that shows a
+point, is the rank, and the record carries it.
+
+1. No pois below view zoom 13.
+2. A point shows at view zoom z when its `min_zoom` is at most z, the
+   filter the labels use. Frankfurt's named pois by `min_zoom`: 1,221
+   at z11-12, 1,640 at z13, 6,239 at z14, 34,540 at z15, of 168,433. A
+   z15 view shows every tier up to 15, so 43,640 named pois over
+   Frankfurt's 1,363 tiles, about 32 per 256-pixel tile (the 1685 report
+   said 25, counting the z15 tier alone; corrected in 1714).
+3. Unnamed pois (benches, waste baskets) only from view zoom 17.
+4. At most 16 per 256-pixel tile of the view, filled in ascending
+   `min_zoom`, ties in the source's order. The cap bites in dense city
+   tiles; 16 is the one number chosen by judgment.
+
+A point the source gives no `min_zoom` is stored as "unknown" (255),
+never 0, which would rank it with the most important points and show it
+at every zoom (1714). The rule treats it as the least important: it
+shows from view zoom 17 on, as the unnamed ones do, and fills a tile's
+cap after every ranked point. In both fixture archives Protomaps ranks
+every poi, so the rule is a guard for other sources.
+
+**The attributes the source does not carry (open decision, 1714).** The
+order of K3 asked for the travel attributes of item 1 below. The cut
+keeps all of them where the source has them, but the Protomaps archive
+has few: in both fixture archives it carries the poi kinds verbatim, a
+poi's `kind_detail`, and on ways `kind_detail`, `ref`, `network`,
+`oneway` (and `service`), asserted on the real data
+(`the_fixture_archives_measure_their_pois`). It carries no surface,
+track grade, hiking difficulty, trail visibility, ford, access, opening
+hours or fuel kind, and a marked route only as `ref` and `network` on
+road pieces, never as a whole named line. Its `kind`, `kind_detail` and
+`min_zoom` are Protomaps' own derivations, not OpenStreetMap tags. So
+those families are not delivered, and the choice is Lew's: an own
+profile cut from OpenStreetMap data (the tags as they are, route
+relations as lines, more cut work on the server), or Protomaps as it is
+(no way state, no opening hours).
 
 ### Other data for travel (decided: all of it, the light things first)
 
@@ -658,27 +905,163 @@ Additions (decided):
      the field loop at lines 1407 to 1426), and its LXMF source is the
      group, so the reader books a plain telemetry field under the writer
      `lev.group_copy` names, not under the group the copy came from
-     (1687), but only where the copy's source is a group that vouches for
-     that writer: one the reader joined itself, by its own Join from any
-     of its devices or because it made the group, whose membership lists
-     the writer, not as left (`copy_writer`, `loquax/src/ui.rs:6742`, the
-     audits of 1757 and 1787), and whose `lev` map is the group's own
-     word (`Lev::from_fields_of`, 1482). The rule is one function in
-     LXMF, `Lev::reading_writer`, which the node helper's telemetry
-     report goes through too. A membership list never joins the reader,
-     an invitation to the sender's own address makes no group, and a copy
-     is judged by the group state from before its own message. A copy
-     whose writer no such group vouches for is the source's own reading,
-     a stranger's on the stranger's pin and a group's on the group's, in
-     the pin, the store, the bubble and the Info (`Writers`,
-     `loquax/src/ui.rs:6782`; the second audit of 1757); the source's
-     liveness leaves every message that names a writer out
-     (`peers_own_fix`).
-     A copy whose epoch is newer than the membership the reader holds is
-     the group's reading when it comes, and filed under its writer once
-     that membership comes (the pass of order 1792, 2026-11-13,
-     answering the second audit of 1787: a copy that outruns its list
-     would otherwise lose a member's position for good).
+     (1687), but only where ALL of this holds (Lew 2026-11-13, rule 1):
+     the message's signature was verified; the copy's source is a group
+     that vouches for that writer — one the reader joined itself, by its
+     own Join from any of its devices or because it made the group,
+     whose membership at the copy's epoch lists the writer, listed from
+     an epoch at or before the copy's and not left by then
+     (`GroupMember::since` and `left_from`, kept in the store from
+     schema 23; where the store cannot date a member, the copy is
+     refused — rule 4; a member relisted after it left starts over at
+     the relisting epoch, so neither its gap nor its time before the
+     gap vouches for a copy — the audits of 1816, the second audit of
+     1823); and the `lev` map is the group's own word
+     (`Lev::said_by`, 1482). A message whose `lev` map names
+     ANOTHER writer is nobody's reading even without a group copy: a
+     relay's pass-through of a member's plain telemetry field names the
+     member in `lev.writer`, that word is foreign
+     (`Refusal::ForeignWord`, said as `reason=foreign-word`), and no
+     pin moves for the relay or for the member — the member's own
+     signed message is the only word about the member's position
+     outside a vouched group copy. The rule is one function in LXMF,
+     `Lev::reading_writer` (`copy_writer`, `loquax/src/ui.rs:7123`, the
+     audits of 1757, 1787 and 1808), which the node helper's telemetry
+     report and the liveness judgement go through too (rule 5: one
+     definition of "this message names a copy's writer", so filing and
+     liveness cannot disagree). A membership list never joins the
+     reader, an invitation to the sender's own address makes no group,
+     and a copy is judged by the group state from before its own
+     message — on the arrival path and on the verdict path alike: the
+     early-copy refiling skips the message that carried the membership
+     (`file_early_copies`, the second auditor's audit of 1828).
+     A group's copy or a collector's row naming the READER moves no pin
+     of the reader's, joins no track of the reader's and stores nothing.
+     The rule is one predicate (`UiModel::anothers_word_about_the_reader`:
+     the peer is the reader's address and `via` is not the peer), judged
+     against the address its caller hands it; with no address known it
+     refuses nothing. Each of the five writers of the screen's
+     `positions` and `tracks` applies it where it writes.
+     `UiModel::take_fix` files every reading received from another, at
+     arrival, on the settled path and in the early-copy refiling, and
+     refuses such a fix before anything is written, the store included
+     (the second audit of 1824, after the early-copy refiling had
+     bypassed a filter on the arrival path alone); it judges by the
+     model's `address`, which the engine's `Ready` sets, so a reading
+     filed before `Ready` is not judged by this rule.
+     `UiModel::restore_positions` and `UiModel::restore_tracks` bring the
+     store's fixes back at start and skip such a fix (the audit of 1871).
+     The shells restore BEFORE `Ready`, while `address` is still unset,
+     so both take the owner's address as a parameter and judge by it
+     (the audit of 1877, which found the rule idle in that order). Where
+     each caller has it when it restores: the desktop's start
+     (`shell.rs`) passes the address it opened the store with, the home
+     node's for a client and the identity's delivery address otherwise;
+     the phone's `known()` passes `Store::owner`, the address its caller
+     opened the store with, which is the session's own address at the
+     session's start and the client's home address in the sessionless
+     map's `pins_in`. The store keeps such rows from the reader on its
+     own as well, since an older Loquax may have stored one: a writable
+     open deletes them (`Store::check`, the audit of 1871), and the one
+     reader of the store's fixes, `Store::fixes_between`, which every
+     open uses, the read-only one included, never hands one out (its
+     query skips a row whose peer is the owner and whose `via` is
+     another; the audit of 1877).
+     `UiModel::mesh_position` files an announced position whose `via` is
+     its peer by construction, so the rule never refuses one, and
+     `UiEvent::OwnFix` puts this device's own reading into the reader's
+     track, its peer and `via` both the reader's. A message
+     the reader's own address signed, from another of its devices,
+     stays its own. The membership test the map and the chat ask is one
+     function (`groups::vouches_for`, the audit of 1824), and the self-
+     inviter refusal is in it once; they differ in one parameter
+     (`CopyUse`: the map books only a joined group's copies, the chat
+     also draws a left or ended group's from before it closed).
+     The chat, the info view and the reaction line draw a copy under its
+     writer by the same rule (`groups::copy_writer`; 1696, 1702, 1728): a
+     copy the rule does not credit is the group's own text under no
+     name. A group that names its own address as its inviter vouches for
+     nobody; an invitation naming a group the reader is in, left or saw
+     end renames nothing and names no other admin or inviter; and a
+     group the reader was only invited to says who is in it and nothing
+     of the reader, so its word that the reader left or that it ended
+     changes nothing of the reader's standing (1728). A group the reader
+     left or that ended keeps the epoch from which the reader was out
+     (`closed_at`, kept in the store), but vouches for no copy, earlier
+     ones included: only a joined group vouches (the reviewer's decision
+     D2 of order 1824). A verdict on a message the screen no longer holds
+     asks the store for it, and its claims are applied as on the screen
+     (`settled_elsewhere`, 1744). What stays: the home of a group the
+     reader joined can write anyone into its membership, and its copies
+     then speak for them; joining a group is trusting its home that far.
+     **Nothing a message says is believed before its signature is
+     VERIFIED** (reviewer decision 2026-11-14, order 1834, after rounds
+     three to five of the take-back design each failed in the same
+     place: undoing what an unverified message had already put in mixed
+     its effects with genuine ones). A message that is not verified
+     changes no derived state of the map or the groups: no pin, no
+     track point, no liveness, no stored reading row, no group
+     membership, epoch, name, admin or inviter, no share mark (the
+     reviewer's enumerated list, order 1834). Its text may still show
+     in the conversation, marked as unverified, as LXMF shows it. The
+     gate is one place, the single entry where a received message's
+     position and group claims become state (`apply_message_claims`,
+     `loquax/src/ui.rs:6829`; the restore has the same gate at its own
+     entry, `learn_groups`); nothing behind the gate knows about
+     verification. The held message is kept as received with its
+     verdict pending: when the verdict says valid, its claims are
+     applied THEN, through the same path a verified arrival takes, in
+     the order of its own timestamp rules — an older reading does not
+     replace a newer pin — and with the message's time, not the
+     verdict's. When the verdict says INVALID, nothing happens, because
+     nothing was applied: the take-back paths of rounds three to five
+     (`take_back_fixes`, the store's keyed `ForgetPosition` delete) are
+     gone. A store written by those rounds is cleaned at open: a
+     position row filed by an inbound message that is not verified is
+     dropped (the schema step's companion rule; the 23 layout holds it).
+     ONE subsystem stays outside this gate on purpose: the read-receipt
+     handshake (1230, 1233). The peer's receipt capability and the
+     receipts it sends of OUR messages are a protocol exchange, not a
+     claim about anyone's position or group, and they are learned for
+     every received message whether its signature has verified yet or
+     not (`take_lev`, the `Received` arm). Gating them would stop this
+     device sending read receipts to a peer whose message has not yet
+     verified — the normal case until a path to the sender resolves —
+     which would regress on-the-air interop with Python-RNS peers
+     (Priority 1); the loquax-android facade test proves it. Delivery
+     rungs a receipt moves are therefore not under order 1834's gate.
+     A reading that fails the writer rule is NOBODY's (rule 2, back to
+     what 1792 did): it moves no pin, no track and no liveness, for the
+     named writer, for the source and for the group address — a group
+     is not a place and gets no pin of its own. Nothing of it shows in
+     the pin, the store, the bubble's position line or the Info
+     (`Writers`, `loquax/src/ui.rs#Writers`); each refused reading is said
+     in one structured `POSITION_REFUSED reason=…` event in `tui.log`,
+     nothing on screen — exactly one, where the judging happens: at
+     arrival for a verified message, at the valid verdict for a held
+     one, whose claims are not judged at arrival at all.
+     A plain message from a person about its OWN position is untouched
+     by the writer rule, but stands under the same signature gate.
+     A copy whose epoch is newer than the membership the reader holds
+     is nobody's reading when it comes, and filed under its writer once
+     that membership comes (`file_early_copies`; the second audit of
+     1787: a copy that outruns its list would otherwise lose a member's
+     position for good) — still held, though, while its signature is
+     unverified.
+     **Pending the reviewer's written confirmation** (the audit of order
+     1824: this sentence came in from homenode, where master's said the
+     board believes no message at all, and D2 lets master win where the
+     sides differ; until confirmed, the board's trust in the home's
+     verdict is not a decision of this concept):
+     The M9 board checks no signature (it holds no sender's key); it
+     takes the home's verdict instead (1744): the home keeps its own
+     verdict with each received archive entry (`archive.vouched`, schema
+     25 since the merge of order 1824), a board asks for it with the
+     `vouched` word of its `/sync`, and the home serves a message it
+     verified as `KIND_VOUCHED`. The board reads only that kind as
+     verified; every other message it believes no more than an
+     unverified one. The rule is not weakened for the board (Lew
+     2026-11-13, rule 3).
      A collector's `FIELD_TELEMETRY_STREAM` row names its measurer, a
      claim of the same kind. It is filed under that measurer only when the
      deliverer is a collector the reader chose (`UiModel::collectors`).
@@ -768,9 +1151,11 @@ by our own server. Today there is none in operation: the default source
 is the Protomaps daily build (`PROTOMAPS_BUILDS`
 (`leviculum-mapcut/src/http.rs:17`)), which that project discourages as
 hotlinking ([Loquax: the map](loquax-map.md), "The autoload"); `lnmapd`
-is designed ([map data over Reticulum](loquax-map-over-reticulum.md))
-and not built, and `leviculum.network/maps/` answered 404 on
-2026-11-11.
+is built ([the map server](map-server.md)): it serves a store over HTTP
+(`lnmapd/src/serve.rs#router`) and as the `lev.maps` destination
+(`lnmapd/src/node.rs#MapNode`), but no client fetches from it yet (no
+code under `loquax/` or `leviculum-map*/` names it), and
+`leviculum.network/maps/` answered 404 on 2026-11-11.
 
 **The server is a setting (decided).** By default it is ours; a user
 may name another. The setting is the server's Reticulum address, and
@@ -837,6 +1222,9 @@ which fetches missing pieces through it.
    phone.
 4. The sizes of everything but elevation in the store, known after the
    first cuts.
+5. The source of the travel attributes: an own OpenStreetMap-derived
+   profile or Protomaps as it is (section 4, "The attributes the source
+   does not carry").
 
 ## 11. What is left for the user to decide
 
@@ -874,6 +1262,80 @@ Decided, removing choices the draft still had:
 - Cache limit, sharing map data, the source of a piece, the transport,
   the depth loaded on a slow link: all rules, with settings only for
   those who look for them.
+
+## 12. Desert and ground map
+
+Lew's decisions of 2026-11-11 and 2026-11-12 after two studies run
+beside the concept: a pilot from Merzouga to Iriqui in Morocco (relief,
+a ground map, its validation against OpenStreetMap tracks, costs) and a
+survey of the imagery the OpenStreetMap editors list for North Africa.
+Both reports were handed over beside the draft (not verified in the
+tree: neither is committed); the findings cited below are theirs.
+
+**a. What OpenStreetMap maps comes only from OpenStreetMap (decided,
+Lew 2026-11-11).** No machine-detected roads, no machine-detected
+buildings, no wells or names from GNS or any other non-OSM source for a
+kind of feature OpenStreetMap maps. Other sources are wanted only for
+what neither OpenStreetMap nor a classic map carries: slopes,
+landforms, ground, geology, imagery.
+
+**b. No mine, hazard or travel-advisory layer (decided, Lew
+2026-11-11/12).** An exclusion, not a postponement: such a layer is too
+unreliable and gives false safety, so it is not proposed again. (The
+Sahara study found no open geodata for mines at all.)
+
+**c. Terrain before satellite imagery (decided, Lew 2026-11-11/12).**
+Imagery is an option only. What is new is the ground map: ground
+classes built from radar, imagery and elevation (dune sand, sand sheet,
+gravel plain, rock plateau, mountain, dry lake, wadi bed, vegetation,
+and "uncertain" left untinted). Its legend never says "passable", nor
+any other word that promises a vehicle gets through.
+
+- The pilot found that the ground map reads at a glance (ergs, massifs,
+  wadi bands, oases, Lac Iriki) without the colour noise of a satellite
+  image on flat ground, and that it carries route information: OSM
+  tracks run on the gravel plain 1.54 times as often as its area
+  predicts, on dune sand 0.50 times. Its weakest split is rock plateau
+  against gravel plain, for want of ground truth.
+- For the box of about 91,000 km² the ground map cost about 3.4 MB for
+  z9 to z12; the Sahara is estimated at about 350 MB.
+- Hamada gets its own cooler grey with a fine stone signature, no
+  longer the dark brown of steep rock (Lew, 2026-11-12, on the pilot's
+  images). Whether the pastel or the strong style becomes the default
+  is open.
+- Stage A landed with order 1743: ground packs, their cut and its
+  validation, and both styles on the shared painter
+  ([the map server, "Ground packs"](map-server.md#ground-packs)).
+- Why imagery cannot lead (the imagery survey): none of the sharp
+  imagery in the OpenStreetMap editors may be shipped by our server
+  (Bing, Esri, Mapbox, Maxar), and nothing sharper than 10 m is openly
+  redistributable for the open Sahara apart from declassified film of
+  the 1960s. This narrows item 6 of "Other data for travel" (section
+  4): in the desert the image is not the map, the ground map is.
+
+**d. The Sahara order (decided, Lew 2026-11-12, revised that evening).**
+
+1. First the desert relief (section 3, its two goals) and stage A of the
+   ground map.
+2. The satellite layer moves to the back, without a date: the app is
+   offline first, and imagery of Bing's class is not reachable from
+   free sources.
+3. A dust forecast is no Sahara item of its own. At most it is a
+   sub-point of weather and warnings by message (K12), also at the
+   back, and it is **proposed** only: Lew is sceptical, it is not
+   decided.
+
+**e. Search uses only the OpenStreetMap data on the device (decided,
+Lew 2026-11-11/12).** No GNS names. What place search covers is
+deferred ("first we make the map beautiful"); it stays open item 1 of
+section 10.
+
+**f. The map data source is a setting anyone can serve (decided, Lew
+2026-11-11/12).** Anyone may run their own service: decentralisation, no
+central provider. A server is any that speaks our format, addressed by
+its Reticulum address as the trust anchor, or by HTTP. This is the
+setting of section 9, and it does not mean foreign tile URLs (Esri and
+the like).
 
 ## See also
 

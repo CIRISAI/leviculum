@@ -116,7 +116,7 @@
 //! appended to that handle's buffer:
 //!
 //! ```text
-//! EVENT_SCHEMA_VIOLATION event=PKT_RX missing=[hops,len] caller=transport.rs:1074 t=<rel-ms>
+//! EVENT_SCHEMA_VIOLATION event=PKT_RX missing=[hops,len] caller=<file>:<line> t=<rel-ms>
 //! ```
 //!
 //! ## Field-value validation (per-event, per-handle)
@@ -128,7 +128,7 @@
 //! into every active buffer:
 //!
 //! ```text
-//! EVENT_FIELD_VIOLATION event=PKT_RX field=note value_problem=whitespace caller=transport.rs:1074 t=<rel-ms>
+//! EVENT_FIELD_VIOLATION event=PKT_RX field=note value_problem=whitespace caller=<file>:<line> t=<rel-ms>
 //! ```
 //!
 //! `value_problem` ∈ {`whitespace`, `equals`, `non_printable`}.
@@ -160,6 +160,18 @@ const LOG_FILE_ENV_VAR: &str = "LEVICULUM_EVENT_LOG";
 /// Opt back in to the pre-#418 blocking write on the emitting thread.
 /// Set to anything but `0`.
 const LOG_SYNC_ENV_VAR: &str = "LEVICULUM_EVENT_LOG_SYNC";
+/// Per-packet journey lines in the event-log FILE; set to anything but
+/// `0` for an investigation that needs every packet.
+///
+/// Unset (the default), the hot per-packet events ([`HOT_EVENTS`]) are
+/// counted and the file gets one `PKT_COUNTS` line per
+/// [`HOT_COUNTS_WINDOW_MS`] window instead of a line per packet: the
+/// miauhaus field log of 2026-11-22 was 98.6 % `PKT_TX`/`PKT_RX` lines
+/// (176,389 of 178,874 in the kept sample) and grew 19 GB a day, for
+/// local-client traffic nobody was investigating (order 2002). Test
+/// captures and the line hook always get every line; only the file sink
+/// aggregates.
+const LOG_PACKETS_ENV_VAR: &str = "LEVICULUM_EVENT_LOG_PACKETS";
 
 /// Schema for one structured event.  Declares the keys that MUST be
 /// present on every emission of this event name.
@@ -232,6 +244,20 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     EventSchema {
         name: "PKT_TX",
         required_keys: &["iface", "hops", "len", "ph"],
+    },
+    // One line per window where the file sink counted the hot journey
+    // events instead of writing them (order 2002); see
+    // `LEVICULUM_EVENT_LOG_PACKETS`. `interval_ms` is the window's real
+    // length, so a reader can turn the counts into rates.
+    EventSchema {
+        name: "PKT_COUNTS",
+        required_keys: &[
+            "dedup_drop",
+            "interval_ms",
+            "pkt_forward",
+            "pkt_rx",
+            "pkt_tx",
+        ],
     },
     EventSchema {
         name: "ANN_RX",
@@ -937,6 +963,18 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "LNMSG_SENDER",
         required_keys: &["from", "source"],
     },
+    // The map's budgets from the machine's facts, said once at start
+    // (`loquax/src/budget.rs`, rule 6 of order 1836, built in 1910).
+    EventSchema {
+        name: "MAP_BUDGET",
+        required_keys: &[
+            "ram_mb",
+            "cores",
+            "tile_cache_mb",
+            "frame_tiles",
+            "prefetch_tiles",
+        ],
+    },
     EventSchema {
         name: "LNMSG_ATTACHED",
         required_keys: &["instance", "address"],
@@ -960,6 +998,22 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     // Loquax's rendezvous (1196, `loquax/src/home/rendezvous.rs`): one
     // line per change of the entry that carries a phone's or a mailbox's
     // traffic, and the phone's path request for its mailbox on every up.
+    // One line per map frame on the phone (order 1840,
+    // `loquax-android/src/map.rs`): the request Java built and the
+    // library's answer, so a device's pinch replays from logcat.
+    EventSchema {
+        name: "MAPGESTURE",
+        required_keys: &[
+            "w", "h", "moving", "x", "y", "z", "by", "to_x", "to_y", "to_z", "ms",
+        ],
+    },
+    // One line per height fetch the phone's loader ended (order 1868, the
+    // audit of 1863): the packs it wrote, those it had, the bytes, or why
+    // it failed; without it a device's relief arrives unseen in logcat.
+    EventSchema {
+        name: "MAPHEIGHTS",
+        required_keys: &["ok", "packs", "had", "fetched", "elapsed_ms"],
+    },
     EventSchema {
         name: "HOME_ABOUT",
         required_keys: &["host", "version", "ours", "started", "devices"],
@@ -1047,6 +1101,18 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "EXPLORE_OPEN",
         required_keys: &["ask", "reason", "since_ms"],
     },
+    // The phone's first start (1798, render walk 2026-11-13 finding 2):
+    // one line per step of the Android session's start, and the state of
+    // the mailbox running inside the app, whose end carried its `Err` to
+    // nothing before. Emitters in `loquax-android/src/events.rs`.
+    EventSchema {
+        name: "FIRST_START",
+        required_keys: &["step", "ok", "detail"],
+    },
+    EventSchema {
+        name: "MAILBOX_HERE",
+        required_keys: &["state", "detail"],
+    },
     EventSchema {
         name: "LNMSG_SYNC_DONE",
         required_keys: &["received", "duplicates", "new"],
@@ -1062,6 +1128,12 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     EventSchema {
         name: "LXMF_RX_UNDECRYPTABLE",
         required_keys: &["dst", "len", "ratchets", "count"],
+    },
+    // An LXMF decoder refused a list above its cap (LV-1647): `decoder`
+    // is `fields` or `files`, `count` the count read, `cap` the cap.
+    EventSchema {
+        name: "LXMF_DECODE_REFUSED",
+        required_keys: &["decoder", "count", "cap"],
     },
     // lnpnd propagation-node events (Codeberg #384 part 1), one line per
     // accepted upload, per `/get`, per eviction. `tid` is the first 16 hex
@@ -1307,6 +1379,34 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     EventSchema {
         name: "PATH_UNRESPONSIVE",
         required_keys: &["dst", "next_hop", "iface", "path_hops"],
+    },
+    // Reviewer decision 2026-11-16: a shared-instance client found the
+    // daemon's path to its own announced destination (`dest`) off its own
+    // attachment and announced afresh
+    // (`leviculum-std/src/driver/mod.rs#run_path_self_repair`). `was` says
+    // what the daemon answered, as one token: `no_path`,
+    // `relayed_via_<id>_on_<interface>`, `direct_on_<interface>_not_<own>`.
+    EventSchema {
+        name: "PATH_SELF_REPAIR",
+        required_keys: &["dest", "was"],
+    },
+    // Audit of 1939: the self-repair beat cannot ask its daemon about
+    // `dest`. `reason` is a fixed code (audit of 1950): `no_authkey`,
+    // `auth_failed`, `refused` or `rpc_error`; the error's text follows on
+    // a plain warn line. Logged at warn on a destination's first failure
+    // and on each change of its cause, never once per beat; the rule holds
+    // per destination, so a healthy sibling does not re-arm it
+    // (`leviculum-std/src/driver/mod.rs#report_beat_health`).
+    EventSchema {
+        name: "PATH_SELF_REPAIR_SKIP",
+        required_keys: &["dest", "reason"],
+    },
+    // Audit of 1939: the daemon answers the beat about `dest` again after
+    // a reported failure (`after` is the failure's code, as `reason`
+    // above); logged once at info.
+    EventSchema {
+        name: "PATH_SELF_REPAIR_RESUMED",
+        required_keys: &["dest", "after"],
     },
     // Remaining `leviculum-core` transport events.
     EventSchema {
@@ -1969,6 +2069,73 @@ fn file_sink(init_time: Instant) -> Option<&'static FileSink> {
 
 static FILE_SINK: OnceLock<Option<FileSink>> = OnceLock::new();
 
+/// The journey events the file sink counts instead of writes (order
+/// 2002), in the order their counters appear in `PKT_COUNTS`. `PKT_DROP`
+/// stays a line per packet: a drop is diagnostic and already has its own
+/// `PKT_DROP_SUMMARY` aggregation.
+const HOT_EVENTS: [&str; 4] = ["PKT_RX", "PKT_TX", "PKT_FORWARD", "DEDUP_DROP"];
+
+/// One `PKT_COUNTS` line per window of this length (while hot events
+/// arrive at all; an idle node writes nothing).
+const HOT_COUNTS_WINDOW_MS: u64 = 60_000;
+
+/// The open counting window: when it started, when its last hot event
+/// arrived, and one counter per [`HOT_EVENTS`] entry.
+struct HotCounts {
+    window_started_ms: u64,
+    last_event_ms: u64,
+    counts: [u64; 4],
+}
+
+static HOT_COUNTS: Mutex<Option<HotCounts>> = Mutex::new(None);
+
+/// Whether `LEVICULUM_EVENT_LOG_PACKETS` asks for a line per packet.
+fn per_packet_lines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(LOG_PACKETS_ENV_VAR).is_ok_and(|v| v != "0"))
+}
+
+/// Count one hot emission. When this event closes a full window, the
+/// window's counts come back and the caller owes the log their
+/// `PKT_COUNTS` line (via [`emit_hot_counts`], outside this lock).
+fn note_hot_event(index: usize, t_ms: u64) -> Option<HotCounts> {
+    let mut slot = HOT_COUNTS.lock_recover();
+    let window = slot.get_or_insert_with(|| HotCounts {
+        window_started_ms: t_ms,
+        last_event_ms: t_ms,
+        counts: [0; 4],
+    });
+    window.counts[index] += 1;
+    window.last_event_ms = t_ms;
+    if t_ms.saturating_sub(window.window_started_ms) < HOT_COUNTS_WINDOW_MS {
+        return None;
+    }
+    slot.take()
+}
+
+/// Take whatever the open window holds, for a shutdown flush.
+fn take_hot_counts() -> Option<HotCounts> {
+    HOT_COUNTS.lock_recover().take()
+}
+
+/// Emit one window's counts as a `PKT_COUNTS` event through the normal
+/// pipeline (so the line is schema-checked and catalogued like any
+/// other). Re-enters `on_event` from inside an emission in the common
+/// case, which the scratch-buffer fallback there is built for;
+/// `PKT_COUNTS` is not itself hot, so the recursion ends at depth one.
+fn emit_hot_counts(window: &HotCounts) {
+    tracing::debug!(
+        event = "PKT_COUNTS",
+        dedup_drop = window.counts[3],
+        interval_ms = window
+            .last_event_ms
+            .saturating_sub(window.window_started_ms),
+        pkt_forward = window.counts[2],
+        pkt_rx = window.counts[0],
+        pkt_tx = window.counts[1],
+    );
+}
+
 /// Bounded hand-off queue between the emitting threads and the writer
 /// thread, in lines.
 ///
@@ -2067,7 +2234,7 @@ enum SinkMode {
 /// hundred lines apart in `handle_announce`, and nothing between them
 /// can take seconds.  What can is the emission itself: the driver's
 /// event loop calls `tracing::debug!` while it holds the core mutex
-/// (`apply_inbound`, `leviculum-std/src/driver/mod.rs:6211`), the layer
+/// (`apply_inbound`, `leviculum-std/src/driver/mod.rs:5185`), the layer
 /// wrote the line with a blocking `write(2)` on that very thread, and a
 /// `write(2)` to a USB disk under writeback throttling blocks for
 /// seconds.  Every other task then queued behind the core mutex, so the
@@ -2286,6 +2453,11 @@ extern "C" fn flush_event_log_at_exit() {
 /// force, because in both cases the write already happened on the
 /// caller's thread.
 pub fn flush_event_log(timeout: Duration) {
+    // A shutdown loses no packet counts: whatever the open window holds
+    // goes out as a last `PKT_COUNTS` before the queue is drained.
+    if let Some(window) = take_hot_counts() {
+        emit_hot_counts(&window);
+    }
     let Some(Some(sink)) = FILE_SINK.get() else {
         return;
     };
@@ -2617,11 +2789,29 @@ impl EventLogLayer {
         // violations are per-handle so they don't appear in the file.
         // The sink copies the line into its queue; `line` stays this
         // thread's buffer for the next event.
+        //
+        // The hot journey events are counted, not written, unless
+        // `LEVICULUM_EVENT_LOG_PACKETS` asks for the detail (order
+        // 2002); the counts leave as one `PKT_COUNTS` per window. Only
+        // the file is spared — the test captures above and the line hook
+        // below keep every line.
         if let Some(sink) = file_sink(self.init_time) {
             for v in &field_violation_lines {
                 sink.write(t_ms, v);
             }
-            sink.write(t_ms, line);
+            let hot = if per_packet_lines() {
+                None
+            } else {
+                HOT_EVENTS.iter().position(|name| *name == event_name)
+            };
+            match hot {
+                Some(index) => {
+                    if let Some(window) = note_hot_event(index, t_ms as u64) {
+                        emit_hot_counts(&window);
+                    }
+                }
+                None => sink.write(t_ms, line),
+            }
         }
         if let Some(hook) = LINE_HOOK.get() {
             for v in &field_violation_lines {
@@ -3245,6 +3435,34 @@ mod tests {
         ] {
             assert_eq!(format!("{}", Scalar(s)), sanitize_scalar(s));
         }
+    }
+
+    /// Order 2002: the hot-event window counts until it is a window old,
+    /// then hands its counts over exactly once and starts fresh. Serial
+    /// with the global state it drives: `HOT_COUNTS` is process-wide.
+    #[test]
+    fn hot_counts_roll_once_per_window() {
+        // Drain whatever another test's emissions left behind.
+        let _ = super::take_hot_counts();
+
+        assert!(super::note_hot_event(0, 1_000).is_none());
+        assert!(super::note_hot_event(1, 2_000).is_none());
+        assert!(super::note_hot_event(0, 3_000).is_none());
+        let rolled = super::note_hot_event(3, 1_000 + super::HOT_COUNTS_WINDOW_MS)
+            .expect("a window-old event closes the window");
+        assert_eq!(rolled.counts, [2, 1, 0, 1]);
+        assert_eq!(rolled.window_started_ms, 1_000);
+        assert_eq!(
+            rolled.last_event_ms,
+            1_000 + super::HOT_COUNTS_WINDOW_MS,
+            "the closing event is part of the window it closes"
+        );
+
+        // The next window starts empty.
+        assert!(super::take_hot_counts().is_none());
+        assert!(super::note_hot_event(2, 70_000).is_none());
+        let flushed = super::take_hot_counts().expect("flush takes the open window");
+        assert_eq!(flushed.counts, [0, 0, 1, 0]);
     }
 
     #[test]

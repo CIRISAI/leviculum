@@ -26,6 +26,11 @@ mod lnpnd_node;
 mod support {
     pub mod java;
 }
+
+#[path = "../../loquax/tests/support/held_port.rs"]
+mod held_port;
+
+use held_port::HeldPort;
 use support::java::{java_map, Java};
 
 /// The exported facade keeps one session per process, and the tests of a
@@ -51,6 +56,114 @@ fn started(bytes: &[u8]) -> Started {
 
 fn start_bytes(start: &Start) -> Vec<u8> {
     schema::encode(start)
+}
+
+/// The store at `path` stamped `ahead` schemas past this build's: the
+/// header's `user_version`, four bytes big end first at offset 60, as a
+/// later Loquax's migration leaves it (SQLite keeps no checksum over it).
+fn stamp_ahead(path: &Path, ahead: i32) {
+    let mut bytes = std::fs::read(path).expect("the store");
+    let version = loquax::store::SCHEMA_VERSION + ahead;
+    bytes[60..64].copy_from_slice(&version.to_be_bytes());
+    std::fs::write(path, bytes).expect("stamp the store");
+}
+
+/// The phone's start answer over a store a later Loquax wrote (1760), as
+/// Java decodes it, the app's directory said as `<dir>`; pinned in German
+/// as `golden/store-newer-started.json`.
+fn newer_golden(answer: &Started, dir: &Path) -> String {
+    let mut got = serde_json::to_string_pretty(answer)
+        .expect("json")
+        .replace(&dir.display().to_string(), "<dir>")
+        // The schemas move with every migration; the golden does not.
+        .replace(
+            &format!("schema {}", loquax::store::SCHEMA_VERSION + 1),
+            "schema <later>",
+        )
+        .replace(
+            &format!("knows {}", loquax::store::SCHEMA_VERSION),
+            "knows <ours>",
+        );
+    got.push('\n');
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/store-newer-started.json");
+    if std::env::var_os("LOQUAX_WRITE_GOLDEN").is_some() {
+        std::fs::write(&path, &got).expect("write the golden");
+    }
+    got
+}
+
+/// A store from a later Loquax is no first start (1760): the start says
+/// so in plain words in the phone's language, asks for nothing the join
+/// form would (`need` is `newer`, not `code` or `server`), keeps the path
+/// and the schema numbers under Details, and leaves the file byte for
+/// byte as it was. The phone's own store and the mailbox's alike.
+#[test]
+fn a_store_from_a_later_loquax_says_so_and_is_left_alone() {
+    let _facade = FACADE.blocking_lock();
+    loquax_android::stop();
+    for under in ["", "mailbox"] {
+        let dir = tempfile::tempdir().expect("app dir");
+        let at = dir.path().join(under);
+        std::fs::create_dir_all(&at).expect("the store's directory");
+        drop(loquax::store::Store::open_in(&at, [0x42; 16]).expect("a store"));
+        let path = at.join(loquax::store::STORE_FILE);
+        stamp_ahead(&path, 1);
+        let before = std::fs::read(&path).expect("the store");
+        for (lang, said) in [
+            (
+                Some("de-DE"),
+                "Deine Chats wurden mit einer neueren Loquax-Version gespeichert. \
+                 Installiere die neuere Version, dann ist alles wieder da. \
+                 Deine Daten sind unverändert.",
+            ),
+            (
+                None,
+                "Your chats were saved by a newer version of Loquax. Install the \
+                 newer version and everything is back. Your data is unchanged.",
+            ),
+        ] {
+            let answer = started(&loquax_android::start(&start_bytes(&Start {
+                dir: dir.path().display().to_string(),
+                lang: lang.map(str::to_string),
+                ..Start::default()
+            })));
+            assert!(!answer.ok, "{under}: {answer:?}");
+            assert_eq!(answer.need.as_deref(), Some("newer"), "{under}: {answer:?}");
+            let error = answer.error.clone().expect("words");
+            assert_eq!(error, said, "{under}");
+            assert!(
+                !error.contains("sqlite") && !error.contains("schema"),
+                "{error}"
+            );
+            let details = answer.details.clone().expect("details");
+            assert!(details.contains(&path.display().to_string()), "{details}");
+            assert!(
+                details.contains(&format!("schema {}", loquax::store::SCHEMA_VERSION + 1)),
+                "{details}"
+            );
+            if under.is_empty() && lang.is_some() {
+                let got = newer_golden(&answer, dir.path());
+                let want = std::fs::read_to_string(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/golden/store-newer-started.json"),
+                )
+                .unwrap_or_default();
+                assert!(
+                    got == want,
+                    "the answer moved:\n{got}\n(LOQUAX_WRITE_GOLDEN=1 writes it)"
+                );
+            }
+        }
+        assert!(
+            std::fs::read(&path).expect("the store") == before,
+            "{under}: the store was touched"
+        );
+        // Nothing ran: no session answers.
+        let done: schema::Done =
+            rmp_serde::from_slice(&loquax_android::command(&schema::encode(&Request::Pull)))
+                .expect("a Done");
+        assert_eq!(done.error.as_deref(), Some("not started"), "{under}");
+    }
 }
 
 /// The ways a first start goes wrong, each with what the join screen asks
@@ -1984,6 +2097,36 @@ fn home_keeps_petname(session: &Session, home: &Path, peer: [u8; 16], want: Opti
     }
 }
 
+/// Wait until the phone's store owes nothing for one word any more
+/// (1635, 1640), reading `session`'s events meanwhile: the home took it
+/// and the phone folded the home's answer, which is what the assertion
+/// after the stop reads. The home's journal alone says only that the
+/// home took it: its answer reaches the phone's pump a turn later, and a
+/// stop in between keeps the word owed in the store — the module's own
+/// rules ([`loquax::ui::owed`]) make it settle on that answer, not on
+/// the home's journal. Waiting on the journal alone made the `taken`
+/// cases depend on that turn's timing under the suite's load.
+fn the_phone_owes_nothing(
+    session: &Session,
+    store: &Path,
+    settled: impl Fn(&loquax::store::Store) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let kept = loquax::store::Store::open_read_only(store, session.address())
+            .expect("the phone's store")
+            .expect("there");
+        if settled(&kept) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the phone never recorded what its home took"
+        );
+        let _ = session.next_event(Duration::from_millis(200));
+    }
+}
+
 /// 1635: the reader names a peer "Mum", the home node keeps it, and the
 /// reader clears the name again. `taken` says whether the home node took
 /// the clearing before the session stopped; without it the home is
@@ -1995,14 +2138,17 @@ fn home_keeps_petname(session: &Session, home: &Path, peer: [u8; 16], want: Opti
 async fn a_cleared_petname_across_a_restart(taken: bool) {
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let home_dir = home.path().to_path_buf();
     let phone = tempfile::tempdir().expect("app dir");
     let dir = phone.path().display().to_string();
+    let phone_store = phone.path().join(loquax::store::STORE_FILE);
     let first = Start {
         dir: dir.clone(),
         code: Some(format!("{code}@127.0.0.1:{port}")),
@@ -2039,6 +2185,9 @@ async fn a_cleared_petname_across_a_restart(taken: bool) {
             .expect("clear");
         if taken {
             home_keeps_petname(&session, &at, peer, None);
+            the_phone_owes_nothing(&session, &phone_store, |kept| {
+                !kept.owed_petnames().expect("owed").contains_key(&peer)
+            });
             kill();
         }
         let address = session.address();
@@ -2071,8 +2220,7 @@ async fn a_cleared_petname_across_a_restart(taken: bool) {
         std::fs::write(&cursor, format!("{}\n", mum - 1)).expect("the cursor set back");
     }
 
-    let listener =
-        std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let again = Start {
         dir,
@@ -2184,14 +2332,17 @@ fn home_keeps_pin(session: &Session, home: &Path, peer: [u8; 16], pinned: bool) 
 async fn an_unpinned_peer_across_a_restart(taken: bool) {
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let home_dir = home.path().to_path_buf();
     let phone = tempfile::tempdir().expect("app dir");
     let dir = phone.path().display().to_string();
+    let phone_store = phone.path().join(loquax::store::STORE_FILE);
     let first = Start {
         dir: dir.clone(),
         code: Some(format!("{code}@127.0.0.1:{port}")),
@@ -2228,6 +2379,9 @@ async fn an_unpinned_peer_across_a_restart(taken: bool) {
             .expect("unpin");
         if taken {
             home_keeps_pin(&session, &at, peer, false);
+            the_phone_owes_nothing(&session, &phone_store, |kept| {
+                !kept.owed_peer_states().expect("owed").contains_key(&peer)
+            });
             kill();
         }
         let address = session.address();
@@ -2260,8 +2414,7 @@ async fn an_unpinned_peer_across_a_restart(taken: bool) {
         std::fs::write(&cursor, format!("{}\n", pinned - 1)).expect("the cursor set back");
     }
 
-    let listener =
-        std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let again = Start {
         dir,
@@ -2846,8 +2999,10 @@ async fn a_phone_session_rides_out_a_dead_home_node_and_a_dead_engine() {
     let _facade = facade_turn().await;
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     ugly(home.path());
@@ -2894,7 +3049,7 @@ async fn a_phone_session_rides_out_a_dead_home_node_and_a_dead_engine() {
     .await
     .expect("the link goes down");
 
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let to = peer.clone();
     tokio::task::spawn_blocking(move || {
@@ -3101,6 +3256,14 @@ async fn the_first_pull_of_a_big_mailbox_never_blocks_the_screen() {
         name: Some("Pixel".to_string()),
         ..Start::default()
     };
+    // Where the sync ends (1894): the phone's cursor at the newest entry
+    // the home wakes a client for.
+    let phone_home = phone.path().to_path_buf();
+    let home_store = home.path().join(loquax::store::STORE_FILE);
+    let home_address = loquax::engine::delivery_address(
+        &loquax::identity::load_or_create(&home.path().join("identity")).expect("identity"),
+    )
+    .expect("the home's address");
     tokio::task::spawn_blocking(move || {
         let joined = std::time::Instant::now();
         let answer = started(&loquax_android::start(&schema::encode(&first)));
@@ -3144,43 +3307,122 @@ async fn the_first_pull_of_a_big_mailbox_never_blocks_the_screen() {
         });
 
         // The history whole: every conversation but the archived and the
-        // blocked one listed, each of them with every bubble.
+        // blocked one listed ([`schema::Query::Conversations`] at least
+        // `listed` rows), every conversation but the blocked one with every
+        // bubble, no more and no fewer, and the sync ended, the phone's
+        // cursor at the newest entry the home wakes a client for.
         let pulled = std::time::Instant::now();
+        // Liveness is progress, not a total (1832): the pull's time is the
+        // host's disk, one store commit a message, and a busy host takes it
+        // past any total a quiet one suggests. So the bound in time is on
+        // the pull standing still: [`BIG_PULL_STILL`] without one more
+        // message or listed conversation on the phone is a stall, however
+        // long the whole took. Two bounds that no host's load moves end
+        // a pull that churns (1894): a conversation with more bubbles than
+        // it has fails at once, and so does a first sync that brought
+        // messages in more than [`BIG_PULL_ROUNDS`] pulls, the session's
+        // own `done` lines: a sync that fetches the archive again and again
+        // never ends, whatever it adds each time.
         let listed = BIG_CONVERSATIONS - 2;
-        let deadline = std::time::Instant::now() + Duration::from_secs(BIG_PULL_SECS);
-        let mut whole = false;
-        while std::time::Instant::now() < deadline {
-            // The check reads all hundred conversations under the lock: four
-            // times a second, not once per event, or the harness's own
-            // reads are the probes' longest waits (1464).
-            std::thread::sleep(Duration::from_millis(250));
+        let per = ugly_store::PER_CONVERSATION - ugly_store::REACTIONS;
+        let expected = (BIG_CONVERSATIONS - 1) * per;
+        let mut have = (0, 0, 0);
+        let mut pulls = 0;
+        let mut moved = std::time::Instant::now();
+        let mut still = Duration::ZERO;
+        let (whole, why) = loop {
+            // The count reads all hundred conversations under the lock:
+            // every [`BIG_PULL_COUNT`], not once per event, or the harness's
+            // own reads are the probes' longest waits (1464).
+            std::thread::sleep(BIG_PULL_COUNT);
             for _ in 0..10_000 {
-                if loquax_android::next_event(Duration::ZERO).is_none() {
+                let Some(bytes) = loquax_android::next_event(Duration::ZERO) else {
                     break;
+                };
+                if let Ok(Event::Sync { state, detail, .. }) = rmp_serde::from_slice(&bytes) {
+                    if state == "done" && detail.parse::<usize>().is_ok_and(|n| n > 0) {
+                        pulls += 1;
+                    }
                 }
             }
             let list: schema::Conversations = rmp_serde::from_slice(&loquax_android::query(
                 &schema::encode(&schema::Query::Conversations { search: None }),
             ))
             .expect("the list");
-            if list.conversations.len() < listed {
-                continue;
-            }
-            whole = (0..BIG_CONVERSATIONS)
+            let counts: Vec<(usize, usize)> = (0..BIG_CONVERSATIONS)
                 .filter(|i| *i != ugly_store::BLOCKED)
-                .all(|i| {
+                .map(|i| {
                     let messages: schema::Messages = rmp_serde::from_slice(&loquax_android::query(
                         &schema::encode(&schema::Query::Messages {
                             peer: ugly_store::peer_hex(i),
                         }),
                     ))
                     .expect("the messages");
-                    messages.messages.len() == ugly_store::PER_CONVERSATION - ugly_store::REACTIONS
-                });
-            if whole {
-                break;
+                    (i, messages.messages.len())
+                })
+                .collect();
+            // The cursor against the home's newest waking entry: a sync
+            // that queues the archive again never moves it there. A read
+            // the home's own commits refuse counts as not there yet.
+            let cursor = loquax::home::client::load_cursor(&phone_home);
+            let newest = loquax::store::Store::open_read_only(&home_store, home_address)
+                .ok()
+                .flatten()
+                .and_then(|store| store.archive_newest_waking().ok())
+                .unwrap_or(u64::MAX);
+            let now = (
+                counts.iter().map(|(_, n)| n).sum(),
+                list.conversations.len(),
+                cursor,
+            );
+            if now != have {
+                still = still.max(moved.elapsed());
+                moved = std::time::Instant::now();
+                have = now;
+                eprintln!(
+                    "BIGPULL progress {} of {expected} messages, {} of {listed} listed, \
+                     cursor {cursor} of {newest}, {pulls} pulls at {} ms",
+                    have.0,
+                    have.1,
+                    pulled.elapsed().as_millis()
+                );
             }
-        }
+            let short: Vec<(usize, usize)> =
+                counts.iter().copied().filter(|(_, n)| *n != per).collect();
+            if let Some((i, n)) = counts.iter().find(|(_, n)| *n > per) {
+                break (
+                    false,
+                    format!("conversation {i} shows {n} bubbles of {per}: the history churned"),
+                );
+            }
+            if pulls > BIG_PULL_ROUNDS {
+                break (
+                    false,
+                    format!(
+                        "the first sync brought messages in {pulls} pulls (bar \
+                         {BIG_PULL_ROUNDS}); short: {short:?}"
+                    ),
+                );
+            }
+            if short.is_empty() && have.1 >= listed && cursor >= newest {
+                break (true, String::new());
+            }
+            if moved.elapsed() > BIG_PULL_STILL {
+                break (
+                    false,
+                    format!(
+                        "the first pull stood still for {} ms at {} of {expected} messages, \
+                         {} of {listed} listed, cursor {cursor} of {newest} (bar {} s); \
+                         short (index, bubbles of {per}): {short:?}",
+                        moved.elapsed().as_millis(),
+                        have.0,
+                        have.1,
+                        BIG_PULL_STILL.as_secs()
+                    ),
+                );
+            }
+        };
+        still = still.max(moved.elapsed());
         let took = pulled.elapsed();
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         let blocks = probe.join().expect("the probe");
@@ -3188,10 +3430,14 @@ async fn the_first_pull_of_a_big_mailbox_never_blocks_the_screen() {
         let engine = Block::worst(&blocks);
         let ui = Block::worst(&looks);
         eprintln!(
-            "BIGPULL whole={whole} after {} ms; onResume probes={} longest={} ms cpu={} ms \
+            "BIGPULL whole={whole} after {} ms, {} of {expected}, {} listed, cursor {}, {pulls} pulls, longest still {} ms; onResume probes={} longest={} ms cpu={} ms \
              waited behind {} events in {} locks; list probes={} longest={} ms cpu={} ms \
              waited behind {} events in {} locks rows={rows}",
             took.as_millis(),
+            have.0,
+            have.1,
+            have.2,
+            still.as_millis(),
             blocks.len(),
             engine.wall.as_millis(),
             engine.cpu.as_millis(),
@@ -3204,7 +3450,7 @@ async fn the_first_pull_of_a_big_mailbox_never_blocks_the_screen() {
             ui.locks,
         );
         loquax_android::stop();
-        assert!(whole, "the history not whole in {BIG_PULL_SECS} s");
+        assert!(whole, "{why}");
         assert!(
             ui.cpu < UI_BAR,
             "the list's query worked {} ms on the UI thread during the first pull (bar {} ms)",
@@ -3242,10 +3488,32 @@ async fn the_first_pull_of_a_big_mailbox_never_blocks_the_screen() {
 const BIG_CONVERSATIONS: usize = 100;
 /// Its archive cap: room for all of it.
 const BIG_CAP: u64 = 64 << 20;
-/// How long its first pull may take: a liveness bound, nothing measures
-/// it. The pull took 16 to 24 s on the coder host, 65 to 76 s under a
-/// quarter of a CPU and 187 to 199 s under 15 % (1610).
-const BIG_PULL_SECS: u64 = 600;
+/// How long its first pull may stand still, no message, conversation or
+/// cursor step more on the phone: a liveness bound, nothing measures it
+/// (1832). The whole pull is the host's disk, one store commit a message:
+/// 16 to 24 s on an idle coder host, 236 and 382 s under stress-ng's CPU
+/// and disk load, so the former 600 s for the whole was a wall budget a
+/// busy host could spend. The longest standstill was 2 to 9 s, 13 s under
+/// that stress, 17 s at a load of 28 and 38 s at a load of 25 with eight
+/// runs beside each other. The red of the nightly of 2026-11-14
+/// (9b9b3be38) was not slow but stuck (1894): reproduced there, with the
+/// old check and a dump after 60 s without change, the off-lock read of
+/// the pull's imported history waited out the store's busy time while the
+/// pump committed, the Ratspeak and NomadNet conversations never reached
+/// the screen, and the list stayed at 96 while the store held all 4000
+/// messages. What this check was shown to catch, each by a temporary patch
+/// under a quarter of a CPU: one conversation hidden from the list failed
+/// here after 122 s standing still; a session that never moves its cursor
+/// and pulls again at once failed on [`BIG_PULL_ROUNDS`] at 100 s; one
+/// bubble shown twice failed at once, 6 s in.
+const BIG_PULL_STILL: Duration = Duration::from_secs(120);
+/// How often the harness counts the pulled messages.
+const BIG_PULL_COUNT: Duration = Duration::from_secs(2);
+/// How many pulls of the first sync may bring messages (1894): one on a
+/// build whose first sync settles, more only when it stalled and went on
+/// from its cursor. A sync that fetches the whole archive again and again
+/// fails on this count, not on the host's clock.
+const BIG_PULL_ROUNDS: usize = 4;
 /// The list query's work on the UI thread (1464): 100 ms, a few frames.
 /// 1446's 1 s kept Android's 5 s input limit away, but the Pixel still
 /// froze 35 s in blocks of 80 to 100 ms, one per event, and lost taps.
@@ -4864,6 +5132,30 @@ async fn the_settings_pages_ask_the_renderer_in_javas_bytes() {
         )
         .expect("the fling on");
         assert!(on.ok && on.fling, "{on:?}");
+
+        // The Advanced page's relief switch (1863), as `Core.mapRelief`
+        // asks: on by default, off stored in the config, on again.
+        let relief: schema::MapReliefChoice =
+            java_query(&session, &[("t", Java::Str("maprelief"))]).expect("Advanced");
+        assert!(relief.ok && relief.relief, "on by default: {relief:?}");
+        let off: schema::MapReliefChoice = java_query(
+            &session,
+            &[("t", Java::Str("maprelief")), ("set", Java::Bool(false))],
+        )
+        .expect("the relief off");
+        assert!(off.ok && !off.relief, "{off:?}");
+        assert_eq!(
+            loquax::config::load(Path::new(&first.dir))
+                .expect("config")
+                .map_relief,
+            Some(false)
+        );
+        let on: schema::MapReliefChoice = java_query(
+            &session,
+            &[("t", Java::Str("maprelief")), ("set", Java::Bool(true))],
+        )
+        .expect("the relief on");
+        assert!(on.ok && on.relief, "{on:?}");
 
         // The Privacy page's "Send read receipts" (1233), as
         // `Core.receipts` asks: on by default, off stored in the config.
@@ -8775,4 +9067,188 @@ async fn a_python_writer_sees_the_read_once_the_phone_says_its_viewport() {
     tokio::task::spawn_blocking(move || session.stop())
         .await
         .expect("stopped");
+}
+
+/// Audit of 2062 (second auditor): after the kept send is taken back, a
+/// send while the home node is away ends as a failed bubble (the user is
+/// told), and nothing is written to `home-pending/` that no code would
+/// ever read again. Helpers: `facade_turn`, `instance`, `admit`,
+/// `HomeNode`, `HeldPort`, `started`, `link_event`, `facade_home_link`
+/// (all in this file / its support modules).
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_2062_a_send_while_the_home_is_away_fails_visibly_and_keeps_no_file() {
+    let _facade = facade_turn().await;
+    let instance = instance();
+    let rns = tempfile::tempdir().expect("transport config dir");
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
+    let home = tempfile::tempdir().expect("home node dir");
+    let code = admit(home.path());
+    let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
+
+    let phone = tempfile::tempdir().expect("app dir");
+    let dir = phone.path().display().to_string();
+    let first = Start {
+        dir,
+        code: Some(format!("{code}@127.0.0.1:{port}")),
+        name: Some("Pixel".to_string()),
+        ..Start::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        let answer = started(&loquax_android::start(&schema::encode(&first)));
+        assert!(answer.ok, "{answer:?}");
+        link_event(true, 30);
+        facade_home_link(true, 30);
+    })
+    .await
+    .expect("the joining session");
+
+    node.kill().await;
+    let phone_dir = phone.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        link_event(false, 30);
+        facade_home_link(false, 30);
+        let peer = loquax::address::to_hex(&[0x6b; 16]);
+        let body = "while the home is away";
+        let done: schema::Done =
+            rmp_serde::from_slice(&loquax_android::command(&schema::encode(&Request::Send {
+                peer: peer.clone(),
+                body: body.to_string(),
+            })))
+            .expect("a Done");
+        // Measured from the moment `Request::Send` returns. The deadline is
+        // `session::BUDGET` (60 s) plus 20 s of slack, but that budget is not
+        // what ends the send: under CPUQuota=25% (order 2075, six runs of
+        // this test and its sibling) send to failure took 39.7 s to 42.7 s,
+        // so a timer shorter than `session::BUDGET` sets it, somewhere in
+        // `loquax/src/home/client.rs` or `loquax/src/home/runner.rs`, and
+        // that timer is still unidentified. Tightening this deadline means
+        // naming that timer first, not shrinking `BUDGET`.
+        let sent = std::time::Instant::now();
+        let deadline = sent + loquax_android::session::BUDGET + Duration::from_secs(20);
+        assert!(done.ok, "{done:?}");
+        loop {
+            let messages: schema::Messages = rmp_serde::from_slice(&loquax_android::query(
+                &schema::encode(&schema::Query::Messages { peer: peer.clone() }),
+            ))
+            .expect("Messages");
+            if messages
+                .messages
+                .iter()
+                .any(|m| m.body == body && m.state == "failed")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a send to an unreachable home must end as a failed bubble within \
+                 BUDGET + 20 s ({:?} since the send): {messages:?}",
+                sent.elapsed()
+            );
+            let _ = loquax_android::next_event(Duration::from_millis(200));
+        }
+        assert!(
+            !phone_dir.join("home-pending").exists(),
+            "nothing may be kept in home-pending/ after the revert: no code reads it"
+        );
+        loquax_android::stop();
+    })
+    .await
+    .expect("the session with the home away");
+}
+
+/// Order 2065 (first auditor of 2062): the send restored by the take-back
+/// of the kept send, against a home that does not answer. The runner's
+/// `/send` fails (`loquax/src/home/runner.rs`, `send_home`), the bubble
+/// ends `failed` within the runner's budget, the session raises the
+/// error toast as a `Notice`, and nothing is kept under `home-pending/`.
+/// Made red by having `send_home` answer `SendDone(Ok(()))` on a failed
+/// `/send`: the bubble then never fails and no notice comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_to_a_home_that_does_not_answer_fails_with_a_notice() {
+    let _facade = facade_turn().await;
+    let instance = instance();
+    let rns = tempfile::tempdir().expect("transport config dir");
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
+    let home = tempfile::tempdir().expect("home node dir");
+    let code = admit(home.path());
+    let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
+
+    let phone = tempfile::tempdir().expect("app dir");
+    let dir = phone.path().display().to_string();
+    let first = Start {
+        dir,
+        code: Some(format!("{code}@127.0.0.1:{port}")),
+        name: Some("Pixel".to_string()),
+        ..Start::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        let answer = started(&loquax_android::start(&schema::encode(&first)));
+        assert!(answer.ok, "{answer:?}");
+        link_event(true, 30);
+        facade_home_link(true, 30);
+    })
+    .await
+    .expect("the joining session");
+
+    node.kill().await;
+    let phone_dir = phone.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        link_event(false, 30);
+        facade_home_link(false, 30);
+        let peer = loquax::address::to_hex(&[0x6c; 16]);
+        let body = "to a home that does not answer";
+        let done: schema::Done =
+            rmp_serde::from_slice(&loquax_android::command(&schema::encode(&Request::Send {
+                peer: peer.clone(),
+                body: body.to_string(),
+            })))
+            .expect("a Done");
+        // Measured from the moment `Request::Send` returns. The deadline is
+        // `session::BUDGET` (60 s) plus 20 s of slack, but that budget is not
+        // what ends the send: under CPUQuota=25% (order 2075, six runs of
+        // this test and its sibling) send to failure took 39.7 s to 42.7 s,
+        // so a timer shorter than `session::BUDGET` sets it, somewhere in
+        // `loquax/src/home/client.rs` or `loquax/src/home/runner.rs`, and
+        // that timer is still unidentified. Tightening this deadline means
+        // naming that timer first, not shrinking `BUDGET`.
+        // The link is already down before the send, so no link watch needs
+        // room here.
+        let sent = std::time::Instant::now();
+        let deadline = sent + loquax_android::session::BUDGET + Duration::from_secs(20);
+        assert!(done.ok, "{done:?}");
+        let mut notices: Vec<String> = Vec::new();
+        let mut failed = false;
+        while !(failed && notices.iter().any(|n| n == loquax::ui::NOT_SENT)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a send to a home that does not answer must fail with a notice within \
+                 BUDGET + 20 s ({:?} since the send): failed={failed} notices={notices:?}",
+                sent.elapsed()
+            );
+            if let Some(bytes) = loquax_android::next_event(Duration::from_millis(200)) {
+                if let Ok(Event::Notice { text, .. }) = rmp_serde::from_slice(&bytes) {
+                    notices.push(text);
+                }
+            }
+            let messages: schema::Messages = rmp_serde::from_slice(&loquax_android::query(
+                &schema::encode(&schema::Query::Messages { peer: peer.clone() }),
+            ))
+            .expect("Messages");
+            failed = messages
+                .messages
+                .iter()
+                .any(|m| m.body == body && m.state == "failed");
+        }
+        assert!(
+            !phone_dir.join("home-pending").exists(),
+            "no send may be kept under home-pending/: no code reads it"
+        );
+        loquax_android::stop();
+    })
+    .await
+    .expect("the session with the home away");
 }

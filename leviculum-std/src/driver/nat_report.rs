@@ -43,7 +43,7 @@ impl ReticulumNode {
         let report =
             crate::direct_link::nat::probe_nat_now(&self.direct_link, &self.direct_link_extras)
                 .await?;
-        dispatch_committed(&self.action_dispatch_tx(), || {
+        dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             let mut core = self.inner.lock_recover();
             let output = core.record_nat_report(None, report);
             let stamped = core.nat_report().expect("just recorded");

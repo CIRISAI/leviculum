@@ -21,6 +21,15 @@
 //!   [`SPACE_MAX_PCT`] per cent of the middle line across the shorter side
 //!   is space: the world at its smallest fills the view (1796).
 //! - [`NO_ERROR_TEXT`]: the frame says no error and no notice.
+//! - [`MAP_CONTENT`]: at least [`CONTENT_MIN_PCT`] per cent of the map
+//!   area's blocks hold something besides the map's one most common
+//!   colour, names and the globe's space aside ([`map_content`],
+//!   LV-1009): a blank frame fails whatever its rest frame shows, unless
+//!   its name makes its view an [`EmptyScene`] ([`empty_scene`]) and the
+//!   one colour is that scene's, or its [`Ground`] holds no data at all
+//!   ([`NO_REGION_DATA`]: no region tile under its keys, no ground or
+//!   height pack block under it and no outline line across it) and the
+//!   one colour is the bare ground's there ([`bare_ground`]).
 //! - [`NO_MAP_CHIP_OVER_DATA`]: no "no map here" chip where the world's
 //!   outline is drawn (zoom at most [`leviculum_map::outline::MAX_ZOOM`]).
 //! - [`LABEL_INSIDE_VIEW`]: no shown name straddles the screen's edge.
@@ -33,25 +42,53 @@
 //! - [`LABEL_ON_WORLD`]: on a turning globe, moving or not, no name floats
 //!   in space: at most two of its box's corners and middle are space.
 //!
-//! The four label rules before the last judge a frame at rest only: while
-//! a finger moves, the names of the last rest frame ride along by design.
+//! [`LABEL_INSIDE_VIEW`], [`LABEL_CLEAR_OF_CONTROLS`] and
+//! [`LABEL_OVERLAP`] judge moving frames too (order 1818): the names of
+//! the last rest frame ride along while a finger moves, and the ride
+//! must not push them over the edge, the buttons or each other.
+//! [`LABEL_CURRENT_ZOOM`] judges a settled frame only, since names fade
+//! by design while the map moves.
+//!
+//! Two rules watch a gesture frame by frame (order 1818):
+//!
+//! - [`GLOBE_DISK_FIXED`]: on a turning globe, the disk fitted from the
+//!   frame's own pixels ([`disk_fit`]) stays where the gesture's
+//!   reference frame at the same zoom put it, centre and radius within
+//!   [`DISK_MAX_PX`]: the wobble proof.
+//! - [`ZOOM_KEEPS_THE_PLACE`]: through a zoom gesture, the geographic
+//!   point under the pinch focus stays under it within
+//!   [`PLACE_MAX_PX`], in every frame, blended or not.
+//! - [`BARE_PAPER`]: no more than [`BARE_MAX_PCT`] per cent of a gesture
+//!   frame's screen is bare paper where the same view at rest shows map
+//!   content ([`PaperMask`], [`bare_paper`]; the audit of order 1851: a
+//!   pan over Berlin drew a nearly empty frame and no rule saw it).
 //!
 //! The gesture rules ([`sequence_rules`]):
 //!
 //! - [`FRAME_P95`]: the 95th percentile of the gesture's frame times is at
-//!   most half a frame of the display (the GPU rule: 8.3 ms at 60 Hz).
+//!   most half a frame of the display (8.3 ms at 60 Hz, order 1853: the
+//!   rule's own note named that line while it judged against the whole
+//!   frame of 1799).
 //! - [`HEAP_RETURNS`]: the live heap at the gesture's end is at most
 //!   [`HEAP_KEPT_MAX_MB`] above its start.
 //! - [`HEAP_PEAK`]: the live heap never grows more than [`HEAP_PEAK_MAX_MB`]
 //!   above the gesture's start.
 //! - [`VIEW_KEPT`]: a device rotation and back leaves the centre and zoom
 //!   where they were.
+//! - [`VIEW_ONLY_BY_INPUT`] (1819): a frame asked with no input shows the
+//!   view the last input left, bit for bit: every settle's frames, a
+//!   gesture's rest asked again for [`REST_HOLD_MS`] of held clock, and
+//!   the rotation's `MapView` made anew, which asks without a view.
 //!
 //! Host only: nothing of this is in the app.
 
+use std::path::Path;
+
 use leviculum_map::labels::Rect;
+use leviculum_map::mercator::World;
 use leviculum_map::outline::MAX_ZOOM;
-use leviculum_map::viewport::MILLI;
+use leviculum_map::viewport::{ExactView, Viewport, MILLI};
+use leviculum_mapfill::style::MapTheme;
 use loquax::mapframe::DrawnName;
 
 use crate::map::Canvas;
@@ -230,6 +267,638 @@ pub const FRAME_P95: &str = "frame_p95";
 pub const HEAP_RETURNS: &str = "heap_returns";
 pub const HEAP_PEAK: &str = "heap_peak";
 pub const VIEW_KEPT: &str = "view_kept";
+pub const GLOBE_DISK_FIXED: &str = "globe_disk_fixed";
+pub const ZOOM_KEEPS_THE_PLACE: &str = "zoom_keeps_the_place";
+pub const BARE_PAPER: &str = "bare_paper";
+pub const MAP_CONTENT: &str = "map_content";
+
+/// Per cent of a frame's map-area [`MASK_BLOCK`] blocks that must hold a
+/// pixel other than the map's one most common colour, names and space
+/// aside, for [`MAP_CONTENT`] (LV-1009). Measured on the walks' full-size
+/// frames of 2026-11-26 to 2026-11-29: the blank ones hold 0.0 % (bare
+/// paper, or paper and one name) up to 0.7 % (paper, a name and a scrap
+/// of border in a corner). The good fixture, the window's wheel-in rest
+/// at 1800 x 1320 (a border and a river across the whole screen and a
+/// corner of Berlin's patch, fully drawn), holds 3.3 %: 2.3 points, or
+/// 3.3 times the limit, above it.
+pub const CONTENT_MIN_PCT: f64 = 1.0;
+
+/// A view whose scene really is one colour, named by the walk: open sea
+/// at a zoom with no feature in view. [`map_content`] passes such a frame
+/// only while its one colour is `colour`, so a blank of paper there still
+/// fails.
+#[derive(Clone, Copy, Debug)]
+pub struct EmptyScene<'a> {
+    pub colour: [u8; 3],
+    pub why: &'a str,
+}
+
+/// The views whose scene really is one colour (LV-1009): a frame whose
+/// image name holds the first word is the [`EmptyScene`] the second
+/// names, in the table's water ([`empty_scene`]).
+pub const EMPTY_SCENES: [(&str, &str); 1] = [(
+    "-north-pole-",
+    "the Arctic Ocean at 85 N, open sea with no feature in view",
+)];
+
+/// The [`EmptyScene`] of the walk frame named `image`, in the table's
+/// `water`, or `None` when the name holds none of [`EMPTY_SCENES`].
+pub fn empty_scene(image: &str, water: [u8; 3]) -> Option<EmptyScene<'static>> {
+    EMPTY_SCENES
+        .iter()
+        .find(|(at, _)| image.contains(at))
+        .map(|&(_, why)| EmptyScene { colour: water, why })
+}
+
+/// Where a frame's data lies (LV-1009): the maps directory of the home
+/// it was drawn from, the store at hand, the frame's view at the step its
+/// data is looked up in ([`ExactView::at_zoom`]), and its table.
+#[derive(Clone, Copy, Debug)]
+pub struct Ground<'a> {
+    pub maps: &'a Path,
+    pub view: Viewport,
+    /// The frame is in the map's dark table ([`MapShown::dark`]).
+    pub dark: bool,
+}
+
+/// What the renderer rightly draws where a frame has no data
+/// ([`Ground::nothing`]): why, which bare ground the view lies on, and
+/// that ground's colour in the frame's table, as the screen shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bare {
+    pub why: String,
+    pub kind: &'static str,
+    pub colour: [u8; 3],
+}
+
+impl<'a> Ground<'a> {
+    /// The ground of the flat frame `shown` drawn from the home whose maps
+    /// directory is `maps`; `None` for a failed frame and for a turning or
+    /// blended globe, whose picture the flat view does not describe.
+    pub fn of(maps: &'a Path, shown: &MapShown) -> Option<Self> {
+        if !shown.ok || shown.turns || shown.blended {
+            return None;
+        }
+        let exact = ExactView::new(
+            World {
+                x: shown.x,
+                y: shown.y,
+            },
+            shown.zoom_milli,
+            shown.w,
+            shown.h,
+        );
+        Some(Self {
+            maps,
+            view: exact.at_zoom(shown.tile_zoom),
+            dark: shown.dark,
+        })
+    }
+
+    /// Why the frame has nothing to draw ([`NO_REGION_DATA`]) and the bare
+    /// ground it lies on ([`bare_ground`]), or `None` where it has: a
+    /// region of the store holds, or is still loading, a tile under one of
+    /// the view's keys at the region's zooms, a ground or height pack
+    /// holds a block under the view, or the world outline draws a line in
+    /// the view. A store that cannot be read answers `None` too: the frame
+    /// keeps its failure.
+    pub fn nothing(&self) -> Option<Bare> {
+        let (regions, held) = region_data(self.maps, &self.view).ok()?;
+        if held || outline_in(&self.view) {
+            return None;
+        }
+        let z = self.view.zoom();
+        let theme = match self.dark {
+            true => MapTheme::Dark,
+            false => MapTheme::Light,
+        };
+        let (kind, colour) = bare_ground(&self.view, theme);
+        Some(Bare {
+            why: format!(
+                "{NO_REGION_DATA}: none of {regions} regions holds a tile under the view's {} keys at z{z}, no pack a block, and no outline line crosses it",
+                self.view.tiles(z..=z).len()
+            ),
+            kind,
+            colour,
+        })
+    }
+}
+
+/// The reason [`map_content`] names for a one-colour frame whose keys
+/// hold no data at all ([`Ground::nothing`]).
+pub const NO_REGION_DATA: &str = "no-region-data";
+
+/// How many regions the maps directory `maps` holds (its `.lmr` files)
+/// and whether one of them holds, or is still loading, a tile under
+/// `view` at its zooms ([`Viewport::tiles`], the keys the renderer asks
+/// it for), or a coarser one that stands in; or whether a ground pack
+/// (`.lmg`) or height pack (`.lmh`) beside them holds a block under the
+/// view: a region's pass lays ground and relief over its whole box, a
+/// tile in view or not (`loquax::picture`, the audit of 2224).
+fn region_data(maps: &Path, view: &Viewport) -> Result<(usize, bool), String> {
+    use leviculum_map::elevation::PackKind;
+    use leviculum_map::region::{Region, Slot};
+    let mut regions = 0;
+    let mut held = false;
+    let dir = std::fs::read_dir(maps).map_err(|e| format!("{}: {e}", maps.display()))?;
+    for entry in dir {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let kind = match path.extension().and_then(|e| e.to_str()) {
+            Some("lmr") => None,
+            Some("lmg") => Some(PackKind::Ground),
+            Some("lmh") => Some(PackKind::Heights),
+            _ => continue,
+        };
+        if let Some(kind) = kind {
+            held |= pack_under(&path, kind, view)?;
+            continue;
+        }
+        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let region = Region::open(file).map_err(|e| format!("{}: {e:?}", path.display()))?;
+        regions += 1;
+        for tile in view.tiles(region.zooms()) {
+            let slot = region.find_slot(tile.id).map_err(|e| format!("{e:?}"))?;
+            let stand_in = region.stand_in(tile.id).map_err(|e| format!("{e:?}"))?;
+            if !matches!(slot, Slot::Empty) || stand_in.is_some() {
+                held = true;
+            }
+        }
+    }
+    Ok((regions, held))
+}
+
+/// Whether the pack of `kind` at `path` holds a block under `view`: a
+/// block is a tile at the pack's block zoom.
+fn pack_under(
+    path: &Path,
+    kind: leviculum_map::elevation::PackKind,
+    view: &Viewport,
+) -> Result<bool, String> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let index = leviculum_map::elevation::PackIndex::read_of(kind, len, |at, buf| {
+        file.read_exact_at(buf, at).is_ok()
+    })
+    .map_err(|e| format!("{}: {e:?}", path.display()))?;
+    let bz = index.block_zoom();
+    let shift = 32 - u32::from(bz);
+    let [west, north, east, south] = view_rect(view);
+    let grid = 1i64 << bz;
+    let (y0, y1) = (
+        (north.max(0) >> shift),
+        ((south - 1).max(0) >> shift).min(grid - 1),
+    );
+    let (x0, x1) = (west >> shift, (east - 1) >> shift);
+    for y in y0..=y1 {
+        for x in x0..=x1.min(x0 + grid - 1) {
+            let x = x.rem_euclid(grid);
+            if index.block_for(bz, x as u32, y as u32).is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `view`'s rectangle in world units: west, north, east, south.
+fn view_rect(view: &Viewport) -> [i64; 4] {
+    let unit = 1i64 << (24 - u32::from(view.zoom().min(24)));
+    let (w, h) = view.size();
+    let (cx, cy) = (i64::from(view.centre.x), i64::from(view.centre.y));
+    let (hw, hh) = (i64::from(w) * unit / 2, i64::from(h) * unit / 2);
+    [cx - hw, cy - hh, cx + hw, cy + hh]
+}
+
+/// The bare ground under the middle of `view` and its colour in `theme`,
+/// as [`leviculum_map::outline::draw_world`] lays it with no region drawn
+/// over it: the ice ([`leviculum_map::outline::ice`]) on glaciated land
+/// and ice shelves, the water on a lake and at sea, else the land (the
+/// table's background, the paper). Past [`MAX_ZOOM`] the outline draws
+/// the land alone, so there Antarctica's ice and the lakes are land. Where
+/// no outline line crosses the view ([`outline_in`]) the whole view lies
+/// on this one ground.
+pub fn bare_ground(view: &Viewport, theme: MapTheme) -> (&'static str, [u8; 3]) {
+    use leviculum_map::outline::{self, WORLD};
+    use leviculum_mapfill::frame::rgb888;
+    let p = (i64::from(view.centre.x), i64::from(view.centre.y));
+    let shallow = view.zoom() <= MAX_ZOOM;
+    if shallow && (covers(WORLD.ice, p) || covers(WORLD.shelves, p)) {
+        return ("ice", rgb888(outline::ice(theme)));
+    }
+    let land = covers(WORLD.land, p);
+    if land && !(shallow && covers(WORLD.lakes, p)) {
+        return ("land", rgb888(theme.palette().background));
+    }
+    match land {
+        true => ("lake", rgb888(outline::water(theme))),
+        false => ("sea", rgb888(outline::water(theme))),
+    }
+}
+
+/// Whether the ring table `table` holds the world point `p`, even-odd
+/// over all its rings, holes included.
+fn covers(table: &[u8], (px, py): (i64, i64)) -> bool {
+    use leviculum_map::outline;
+    let Some(bits) = outline::bits(table) else {
+        return false;
+    };
+    let shift = 32 - bits;
+    let mut inside = false;
+    for ring in outline::rings(table) {
+        let [west, north, east, south] = ring.bbox.map(|v| i64::from(v) << shift);
+        if px < west || px > east || py < north || py > south {
+            continue;
+        }
+        let points: Vec<(i64, i64)> = ring
+            .points()
+            .map(|(x, y)| (i64::from(x) << shift, i64::from(y) << shift))
+            .collect();
+        let Some(&first) = points.first() else {
+            continue;
+        };
+        let mut a = first;
+        for &b in points.iter().skip(1).chain(core::iter::once(&first)) {
+            if (a.1 > py) != (b.1 > py) {
+                // The edge's x at py lies east of px, cross-multiplied
+                // with the sign of by - ay; i128 since each product needs
+                // 65 bits.
+                let lhs = i128::from(px - a.0) * i128::from(b.1 - a.1);
+                let rhs = i128::from(b.0 - a.0) * i128::from(py - a.1);
+                if (b.1 > a.1 && lhs < rhs) || (b.1 < a.1 && lhs > rhs) {
+                    inside = !inside;
+                }
+            }
+            a = b;
+        }
+    }
+    inside
+}
+
+/// Whether the world outline ([`leviculum_map::outline::WORLD`]) draws a
+/// line across `view`: a coast at any zoom, and up to [`MAX_ZOOM`] the
+/// lakes, rivers, ice, shelves, borders and disputed lines too (past it
+/// [`leviculum_map::outline::draw_world`] draws the land alone).
+pub fn outline_in(view: &Viewport) -> bool {
+    use leviculum_map::outline::{self, WORLD};
+    let rect = view_rect(view);
+    let deep = view.zoom() > MAX_ZOOM;
+    let rings = [
+        (WORLD.land, true),
+        (WORLD.lakes, !deep),
+        (WORLD.ice, !deep),
+        (WORLD.shelves, !deep),
+    ];
+    let lines = [
+        (WORLD.rivers, !deep),
+        (WORLD.borders, !deep),
+        (WORLD.disputed, !deep),
+    ];
+    let crosses = |table: &[u8], closed: bool| {
+        let Some(bits) = outline::bits(table) else {
+            return false;
+        };
+        let shift = 32 - bits;
+        let world = |(x, y): (u32, u32)| (i64::from(x) << shift, i64::from(y) << shift);
+        let entries: Box<dyn Iterator<Item = outline::Ring<'_>>> = match closed {
+            true => Box::new(outline::rings(table)),
+            false => Box::new(outline::lines(table)),
+        };
+        entries.into_iter().any(|ring| {
+            let [west, north, east, south] = ring.bbox;
+            let (w0, n0) = world((west, north));
+            let (e0, s0) = world((east, south));
+            let near = (-1i64..=1).any(|k| {
+                let r = shifted(rect, k);
+                w0 <= r[2] && e0 >= r[0] && n0 <= r[3] && s0 >= r[1]
+            });
+            if !near {
+                return false;
+            }
+            let points: Vec<(i64, i64)> = ring.points().map(world).collect();
+            let closing = match closed {
+                true => points.last().copied().zip(points.first().copied()),
+                false => None,
+            };
+            points
+                .windows(2)
+                .map(|p| (p[0], p[1]))
+                .chain(closing)
+                .any(|(a, b)| (-1i64..=1).any(|k| segment_meets(a, b, shifted(rect, k))))
+        })
+    };
+    rings.iter().any(|&(t, on)| on && crosses(t, true))
+        || lines.iter().any(|&(t, on)| on && crosses(t, false))
+}
+
+/// `rect` (west, north, east, south in world units) moved `k` worlds east.
+fn shifted(rect: [i64; 4], k: i64) -> [i64; 4] {
+    let d = k << 32;
+    [rect[0] + d, rect[1], rect[2] + d, rect[3]]
+}
+
+/// Whether the segment `a`..`b` meets `rect` (west, north, east, south),
+/// by Liang and Barsky's clip.
+fn segment_meets(a: (i64, i64), b: (i64, i64), rect: [i64; 4]) -> bool {
+    let (x0, y0) = (a.0 as f64, a.1 as f64);
+    let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+    let [west, north, east, south] = rect.map(|v| v as f64);
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, x0 - west),
+        (dx, east - x0),
+        (-dy, y0 - north),
+        (dy, south - y0),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let t = q / p;
+        match p < 0.0 {
+            true => lo = lo.max(t),
+            false => hi = hi.min(t),
+        }
+        if lo > hi {
+            return false;
+        }
+    }
+    true
+}
+
+/// [`MAP_CONTENT`] for one screen's map area: the per cent of its blocks
+/// that hold a pixel other than its most common colour, the shown `names`
+/// (in frame pixels, the frame's margins `margins`), undrawn pixels and
+/// pixels of the globe's `space` colour aside. A block of nothing but
+/// space is not part of the map and is not counted; a screen of space
+/// alone shows no map and fails. At least [`CONTENT_MIN_PCT`], or the
+/// frame is the named `scene` in its colour. Unlike [`bare_paper`] it
+/// needs no rest frame, so a view that is blank at rest too fails here.
+pub fn map_content(
+    screen: &Screen,
+    names: &[DrawnName],
+    margins: (u32, u32),
+    space: Option<[u8; 3]>,
+    scene: Option<&EmptyScene<'_>>,
+    ground: Option<&Ground<'_>>,
+) -> Verdict {
+    let (w, h) = (screen.w as usize, screen.h as usize);
+    let mut aside = vec![false; w * h];
+    for b in names
+        .iter()
+        .filter(|n| n.alpha > 0)
+        .filter_map(|n| name_box(n, margins))
+    {
+        let clamp = |v: i32, max: usize| (v.max(0) as usize).min(max);
+        for y in clamp(b.y0, h)..clamp(b.y1, h) {
+            for flag in &mut aside[y * w + clamp(b.x0, w)..y * w + clamp(b.x1, w)] {
+                *flag = true;
+            }
+        }
+    }
+    let is_space = |c: [u8; 3]| space == Some(c);
+    let rgb = |x: usize, y: usize| -> Option<[u8; 3]> {
+        let i = y * w + x;
+        let px = screen.rgba.get(i * 4..i * 4 + 4)?;
+        match px == SENTINEL || aside[i] {
+            true => None,
+            false => Some([px[0], px[1], px[2]]),
+        }
+    };
+    let mut counts: std::collections::HashMap<[u8; 3], usize> = Default::default();
+    let mut spaced = false;
+    for y in (0..h).step_by(MASK_STEP) {
+        for x in (0..w).step_by(MASK_STEP) {
+            match rgb(x, y) {
+                Some(c) if is_space(c) => spaced = true,
+                Some(c) => *counts.entry(c).or_default() += 1,
+                None => {}
+            }
+        }
+    }
+    let Some(one) = counts
+        .into_iter()
+        .max_by_key(|&(c, n)| (n, c))
+        .map(|(c, _)| c)
+    else {
+        return Verdict {
+            rule: MAP_CONTENT,
+            value: 0.0,
+            limit: CONTENT_MIN_PCT,
+            pass: !spaced,
+            note: match spaced {
+                true => "space and no globe: no map in view".to_string(),
+                false => "nothing drawn: view_covered judges it".to_string(),
+            },
+        };
+    };
+    let (mut blocks, mut held) = (0usize, 0usize);
+    for by in (0..h).step_by(MASK_BLOCK) {
+        for bx in (0..w).step_by(MASK_BLOCK) {
+            let rows = by..(by + MASK_BLOCK).min(h);
+            let cols = bx..(bx + MASK_BLOCK).min(w);
+            let all_space = rows
+                .clone()
+                .all(|y| cols.clone().all(|x| rgb(x, y).is_some_and(is_space)));
+            if all_space {
+                continue;
+            }
+            blocks += 1;
+            let holds = rows.clone().any(|y| {
+                cols.clone()
+                    .any(|x| rgb(x, y).is_some_and(|c| c != one && !is_space(c)))
+            });
+            held += usize::from(holds);
+        }
+    }
+    let pct = held as f64 * 100.0 / blocks.max(1) as f64;
+    let colour = format!("rgb({}, {}, {})", one[0], one[1], one[2]);
+    let (pass, note) = match scene {
+        Some(s) if pct < CONTENT_MIN_PCT && s.colour == one => {
+            (true, format!("empty scene, {colour}: {}", s.why))
+        }
+        // A one-colour frame over keys that hold nothing (LV-1009) passes
+        // only in the colour of the bare ground the view lies on in the
+        // frame's table ([`bare_ground`]): what the renderer draws there.
+        _ => match (pct < CONTENT_MIN_PCT)
+            .then(|| ground.and_then(Ground::nothing))
+            .flatten()
+        {
+            Some(bare) if bare.colour == one => (
+                true,
+                format!("{}; one colour {colour}, the bare {}", bare.why, bare.kind),
+            ),
+            Some(bare) => (
+                false,
+                format!(
+                    "blocks beside the one colour {colour}, which is not the bare {} rgb({}, {}, {}) where no data lies",
+                    bare.kind, bare.colour[0], bare.colour[1], bare.colour[2]
+                ),
+            ),
+            None => (
+                pct >= CONTENT_MIN_PCT,
+                format!("blocks beside the one colour {colour}"),
+            ),
+        },
+    };
+    Verdict {
+        rule: MAP_CONTENT,
+        value: pct,
+        limit: CONTENT_MIN_PCT,
+        pass,
+        note,
+    }
+}
+
+/// Per cent of a gesture frame's screen that may be bare paper where the
+/// same view at rest shows map content: a strip a pan uncovers before
+/// its tiles land, not an emptied screen.
+pub const BARE_MAX_PCT: f64 = 10.0;
+/// The side in pixels of a [`PaperMask`]'s block.
+pub const MASK_BLOCK: usize = 16;
+/// Every how many pixels, each way, a block is sampled: 4 x 4 samples.
+pub const MASK_STEP: usize = 4;
+/// Samples of 16 that make a block bare paper: names over paper (thin
+/// text, a quarter of a block at most) leave a block paper, so a rest
+/// frame's names, which fade while a finger moves, count as no content
+/// (the first full walk of order 1853 failed five world frames at z5 on
+/// their names alone, 10.1 to 11.4 %).
+pub const MASK_PAPER_SAMPLES: usize = 12;
+
+/// Where a screen shows bare paper (the table's background, the land
+/// where nothing is drawn), one bit per [`MASK_BLOCK`] block: small
+/// enough to keep one per suspect frame of a gesture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperMask {
+    bits: Vec<u64>,
+    len: usize,
+    paper: usize,
+}
+
+impl PaperMask {
+    /// The mask of `screen` against the colour `paper`.
+    pub fn of(screen: &Screen, paper: [u8; 3]) -> Self {
+        Self::of_beneath(screen, paper, &[])
+    }
+
+    /// The mask of a rest frame's `screen` with its shown `names` (in
+    /// frame pixels, the frame's margins `margins`) read as paper: names
+    /// fade by design while a finger moves, so a gesture frame without
+    /// them misses no map (the first full walk of order 1853 failed z5
+    /// world frames on their names alone).
+    pub fn of_rest(
+        screen: &Screen,
+        paper: [u8; 3],
+        names: &[DrawnName],
+        margins: (u32, u32),
+    ) -> Self {
+        let boxes: Vec<Rect> = names
+            .iter()
+            .filter(|n| n.shown && n.alpha > 0)
+            .filter_map(|n| name_box(n, margins))
+            .collect();
+        Self::of_beneath(screen, paper, &boxes)
+    }
+
+    fn of_beneath(screen: &Screen, paper: [u8; 3], names: &[Rect]) -> Self {
+        let (w, h) = (screen.w as usize, screen.h as usize);
+        let mut bits = Vec::new();
+        let (mut len, mut count) = (0usize, 0usize);
+        let under_name = |x: usize, y: usize| {
+            let (x, y) = (x as i32, y as i32);
+            names
+                .iter()
+                .any(|r| r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1)
+        };
+        let at = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            x < w && y < h && (screen.rgba.get(i..i + 3) == Some(&paper[..]) || under_name(x, y))
+        };
+        for by in (0..h).step_by(MASK_BLOCK) {
+            for bx in (0..w).step_by(MASK_BLOCK) {
+                let samples = (0..MASK_BLOCK)
+                    .step_by(MASK_STEP)
+                    .flat_map(|dy| (0..MASK_BLOCK).step_by(MASK_STEP).map(move |dx| (dx, dy)))
+                    .filter(|&(dx, dy)| at(bx + dx, by + dy))
+                    .count();
+                let is = samples >= MASK_PAPER_SAMPLES;
+                if len % 64 == 0 {
+                    bits.push(0);
+                }
+                if is {
+                    if let Some(word) = bits.last_mut() {
+                        *word |= 1 << (len % 64);
+                    }
+                    count += 1;
+                }
+                len += 1;
+            }
+        }
+        Self {
+            bits,
+            len,
+            paper: count,
+        }
+    }
+
+    /// Per cent of the blocks that are paper: an upper bound of
+    /// [`bare_paper`]'s value against any rest frame.
+    pub fn share_pct(&self) -> f64 {
+        self.paper as f64 * 100.0 / self.len.max(1) as f64
+    }
+}
+
+/// [`BARE_PAPER`] for a gesture frame's mask against the mask of the same
+/// view drawn at rest: the per cent of the screen that is paper in the
+/// gesture frame and map content at rest. Masks of different screens
+/// fail outright.
+pub fn bare_paper(moving: &PaperMask, rest: &PaperMask) -> Verdict {
+    if moving.len != rest.len {
+        return Verdict::at_most(
+            BARE_PAPER,
+            100.0,
+            BARE_MAX_PCT,
+            format!("masks of {} and {} samples", moving.len, rest.len),
+        );
+    }
+    let bare: u32 = moving
+        .bits
+        .iter()
+        .zip(&rest.bits)
+        .map(|(m, r)| (m & !r).count_ones())
+        .sum();
+    let pct = f64::from(bare) * 100.0 / moving.len.max(1) as f64;
+    Verdict::at_most(
+        BARE_PAPER,
+        pct,
+        BARE_MAX_PCT,
+        format!(
+            "paper {:.1} % moving, {:.1} % at rest",
+            moving.share_pct(),
+            rest.share_pct()
+        ),
+    )
+}
+
+pub const VIEW_ONLY_BY_INPUT: &str = "view_only_by_input";
+
+/// Held-clock milliseconds a gesture's rest view is asked again with no
+/// input (1819): two minutes, past the window's minute beat that set the
+/// start view again on the desktop of 057b65e07.
+pub const REST_HOLD_MS: u64 = 120_000;
+
+/// Pixels the fitted disk's centre or radius may move between a
+/// gesture's frames at one zoom: the rim's smoothing, nothing a person
+/// sees (order 1818, the wobble item).
+pub const DISK_MAX_PX: f64 = 1.0;
+/// Pixels the ground under a pinch's focus may wander over a zoom
+/// gesture (order 1818, the Morocco-to-Spain jump).
+pub const PLACE_MAX_PX: f64 = 2.0;
 
 /// Per cent of the screen that may be undrawn: a pixel row's worth of
 /// rounding at the edges, nothing a person sees.
@@ -238,7 +907,8 @@ pub const BLANK_MAX_PCT: f64 = 0.5;
 /// smoothing.
 pub const SPACE_MAX_PCT: f64 = 2.0;
 /// Megabytes the live heap may keep after a gesture: the tile cache's
-/// budget ([`loquax::tiles::BUDGET_MB`]) and the names' sprites with it.
+/// budget (at most [`loquax::budget::CACHE_CEILING_MB`], rule 6) and the
+/// names' sprites with it.
 pub const HEAP_KEPT_MAX_MB: f64 = 160.0;
 /// Megabytes the live heap may grow during a gesture: the kept budget
 /// and a few frames of the largest size in flight.
@@ -256,8 +926,14 @@ pub struct FrameFacts<'a> {
     pub names: &'a [DrawnName],
     /// The frame is at rest and its fades are done: the label rules apply.
     pub settled: bool,
-    /// The space colour of the globe in the frame's table.
+    /// The space colour of the globe in the frame's table: not part of
+    /// the map area [`map_content`] measures.
     pub space: [u8; 3],
+    /// The frame's view is a named one-colour scene ([`empty_scene`]).
+    pub scene: Option<EmptyScene<'a>>,
+    /// Where the frame's data lies ([`Ground::of`]), `None` where the
+    /// walk does not know it.
+    pub ground: Option<Ground<'a>>,
 }
 
 /// The map's round buttons on a `w` x `h` screen at `density`, in screen
@@ -357,7 +1033,15 @@ pub fn frame_rules(f: &FrameFacts<'_>) -> Vec<Verdict> {
         0.0,
         String::new(),
     ));
-    if f.settled && f.shown.ok {
+    out.push(map_content(
+        f.screen,
+        f.names,
+        (f.shown.margin_x, f.shown.margin_y),
+        Some(f.space),
+        f.scene.as_ref(),
+        f.ground.as_ref(),
+    ));
+    if f.shown.ok {
         out.extend(label_rules(f));
     }
     if f.shown.turns && f.shown.ok {
@@ -459,13 +1143,8 @@ fn label_rules(f: &FrameFacts<'_>) -> Vec<Verdict> {
             }
         }
     }
-    let stale: Vec<String> = shown
-        .iter()
-        .filter(|(n, _)| !n.shown || n.min_zoom > f.shown.zoom)
-        .map(|(n, _)| format!("{} (z{})", n.text, n.min_zoom))
-        .collect();
     let list = |v: &[&str]| v.join(", ");
-    vec![
+    let mut out = vec![
         Verdict::at_most(
             LABEL_INSIDE_VIEW,
             straddle.len() as f64,
@@ -479,13 +1158,182 @@ fn label_rules(f: &FrameFacts<'_>) -> Vec<Verdict> {
             list(&under),
         ),
         Verdict::at_most(LABEL_OVERLAP, pairs.len() as f64, 0.0, pairs.join(", ")),
-        Verdict::at_most(
+    ];
+    // Only a settled frame owes current names: they fade by design
+    // while the map moves (order 1818 judges the three rules above on
+    // moving frames too).
+    if f.settled {
+        let stale: Vec<String> = shown
+            .iter()
+            .filter(|(n, _)| !n.shown || n.min_zoom > f.shown.zoom)
+            .map(|(n, _)| format!("{} (z{})", n.text, n.min_zoom))
+            .collect();
+        out.push(Verdict::at_most(
             LABEL_CURRENT_ZOOM,
             stale.len() as f64,
             0.0,
             stale.join(", "),
+        ));
+    }
+    out
+}
+
+/// The globe's disk fitted from a frame's own pixels: its centre and
+/// radius in screen pixels, by a least-squares circle (Kåsa) through
+/// the space-to-world boundary, sampled down every column from the top
+/// edge and up from the bottom, and across every row from the left and
+/// right. `None` without enough boundary (no space in view, or no
+/// world).
+pub fn disk_fit(screen: &Screen, space: [u8; 3]) -> Option<(f64, f64, f64)> {
+    let (w, h) = (screen.w as usize, screen.h as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let is_space = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        screen.rgba.get(i..i + 3) == Some(&space[..])
+    };
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for x in 0..w {
+        if is_space(x, 0) {
+            if let Some(y) = (0..h).find(|&y| !is_space(x, y)) {
+                pts.push((x as f64 + 0.5, y as f64));
+            }
+        }
+        if is_space(x, h - 1) {
+            if let Some(y) = (0..h).rev().find(|&y| !is_space(x, y)) {
+                pts.push((x as f64 + 0.5, y as f64 + 1.0));
+            }
+        }
+    }
+    for y in 0..h {
+        if is_space(0, y) {
+            if let Some(x) = (0..w).find(|&x| !is_space(x, y)) {
+                pts.push((x as f64, y as f64 + 0.5));
+            }
+        }
+        if is_space(w - 1, y) {
+            if let Some(x) = (0..w).rev().find(|&x| !is_space(x, y)) {
+                pts.push((x as f64 + 1.0, y as f64 + 0.5));
+            }
+        }
+    }
+    if pts.len() < 20 {
+        return None;
+    }
+    // Kåsa: minimise Σ (x² + y² + D x + E y + F)²; centre (-D/2, -E/2).
+    let n = pts.len() as f64;
+    let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut sxz, mut syz, mut sz) = (0.0, 0.0, 0.0);
+    for &(x, y) in &pts {
+        let z = x * x + y * y;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+        sxz += x * z;
+        syz += y * z;
+        sz += z;
+    }
+    let (a11, a12, a13) = (sxx, sxy, sx);
+    let (a21, a22, a23) = (sxy, syy, sy);
+    let (a31, a32, a33) = (sx, sy, n);
+    let (b1, b2, b3) = (sxz, syz, sz);
+    let det = a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31)
+        + a13 * (a21 * a32 - a22 * a31);
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let d = (b1 * (a22 * a33 - a23 * a32) - a12 * (b2 * a33 - a23 * b3)
+        + a13 * (b2 * a32 - a22 * b3))
+        / det;
+    let e = (a11 * (b2 * a33 - a23 * b3) - b1 * (a21 * a33 - a23 * a31)
+        + a13 * (a21 * b3 - b2 * a31))
+        / det;
+    let f = (a11 * (a22 * b3 - b2 * a32) - a12 * (a21 * b3 - b2 * a31)
+        + b1 * (a21 * a32 - a22 * a31))
+        / det;
+    let (cx, cy) = (d / 2.0, e / 2.0);
+    let r2 = cx * cx + cy * cy + f;
+    if r2 <= 0.0 {
+        return None;
+    }
+    Some((cx, cy, r2.sqrt()))
+}
+
+/// [`GLOBE_DISK_FIXED`]: how far the disk of `now` is from the disk of
+/// the gesture's reference frame at the same zoom, the worst of centre
+/// x, centre y and radius.
+pub fn globe_disk_fixed(now: (f64, f64, f64), reference: (f64, f64, f64)) -> Verdict {
+    let value = (now.0 - reference.0)
+        .abs()
+        .max((now.1 - reference.1).abs())
+        .max((now.2 - reference.2).abs());
+    Verdict::at_most(
+        GLOBE_DISK_FIXED,
+        value,
+        DISK_MAX_PX,
+        format!(
+            "centre ({:.1}, {:.1}) r {:.1}, reference ({:.1}, {:.1}) r {:.1}",
+            now.0, now.1, now.2, reference.0, reference.1, reference.2
         ),
-    ]
+    )
+}
+
+/// [`GLOBE_DISK_FIXED`] for a CENTRED zoom gesture (audit of 1818,
+/// condition 12): the disk grows and shrinks about its centre, so the
+/// radius is free, but the fitted centre holds to the rest frame's
+/// within [`DISK_MAX_PX`]. The note reports both fits, so the row
+/// carries the deviation per gesture frame and size.
+pub fn globe_disk_centred(now: (f64, f64, f64), reference: (f64, f64, f64)) -> Verdict {
+    let value = (now.0 - reference.0).abs().max((now.1 - reference.1).abs());
+    Verdict::at_most(
+        GLOBE_DISK_FIXED,
+        value,
+        DISK_MAX_PX,
+        format!(
+            "zooming: centre ({:.1}, {:.1}) r {:.1}, at rest ({:.1}, {:.1}) r {:.1}",
+            now.0, now.1, now.2, reference.0, reference.1, reference.2
+        ),
+    )
+}
+
+/// [`ZOOM_KEEPS_THE_PLACE`]: how far the ground that started under the
+/// pinch focus is from it in this frame, screen pixels.
+pub fn zoom_keeps_the_place(off: f64, note: String) -> Verdict {
+    Verdict::at_most(ZOOM_KEEPS_THE_PLACE, off, PLACE_MAX_PX, note)
+}
+
+/// [`VIEW_ONLY_BY_INPUT`] (1819): of the frames asked with no input after
+/// a view was left at `start` (a settle's, a rest held for
+/// [`REST_HOLD_MS`], a screen made anew after a rotation), how many showed
+/// another view. The view (its centre and its zoom to the thousandth) is
+/// the user's input's alone: a load landing, a clock's beat, a screen
+/// made anew leave it bit for bit, so the limit is none.
+pub fn view_only_by_input(
+    start: (u32, u32, u32),
+    shown: &[(u32, u32, u32)],
+    held_ms: u64,
+) -> Verdict {
+    let moved: Vec<&(u32, u32, u32)> = shown.iter().filter(|v| **v != start).collect();
+    Verdict::at_most(
+        VIEW_ONLY_BY_INPUT,
+        moved.len() as f64,
+        0.0,
+        format!(
+            "{} frames at rest over {} ms of held clock from x {} y {} z{}; {}",
+            shown.len(),
+            held_ms,
+            start.0,
+            start.1,
+            start.2,
+            match moved.first() {
+                Some(v) => format!("first moved to x {} y {} z{}", v.0, v.1, v.2),
+                None => "none moved".to_string(),
+            }
+        ),
+    )
 }
 
 /// What a gesture measured: its frame times and the live heap.
@@ -516,20 +1364,23 @@ pub fn quantile(ms: &[f64], q: f64) -> f64 {
 /// The gesture rules of the module's list.
 pub fn sequence_rules(p: &Played) -> Vec<Verdict> {
     let mb = |b: usize| b as f64 / (1u64 << 20) as f64;
-    let half = 1000.0 / p.hz.max(1.0) / 2.0;
+    // The gate is half a frame of the display (8.3 ms at 60 Hz, order
+    // 1853), the line the note always named.
+    let whole = 1000.0 / p.hz.max(1.0);
     let p95 = quantile(&p.frame_ms, 0.95);
     let mut out = vec![
         Verdict::at_most(
             FRAME_P95,
             p95,
-            half,
+            whole / 2.0,
             format!(
-                "p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms, {} frames, target {:.0} Hz",
+                "p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms, {} frames, target {:.0} Hz, half frame {:.1} ms",
                 quantile(&p.frame_ms, 0.5),
                 p95,
                 quantile(&p.frame_ms, 1.0),
                 p.frame_ms.len(),
-                p.hz
+                p.hz,
+                whole / 2.0
             ),
         ),
         Verdict::at_most(
@@ -612,7 +1463,19 @@ mod tests {
             name("A", 5, (60, 85, 100, 95)),
             name("B", 3, (60, 120, 100, 130)),
         ];
-        (shown(5), filled(300, 400, [9, 9, 9, 255]), names)
+        (shown(5), lined(filled(300, 400, [9, 9, 9, 255])), names)
+    }
+
+    /// `screen` with a line of another colour down every 16th column:
+    /// map content in every block.
+    fn lined(mut screen: Screen) -> Screen {
+        let w = screen.w as usize;
+        for (i, px) in screen.rgba.chunks_exact_mut(4).enumerate() {
+            if (i % w).is_multiple_of(MASK_BLOCK) {
+                px.copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        screen
     }
 
     fn rules(s: &MapShown, screen: &Screen, names: &[DrawnName]) -> Vec<Verdict> {
@@ -624,6 +1487,8 @@ mod tests {
             names,
             settled: true,
             space: [1, 2, 3],
+            scene: None,
+            ground: None,
         })
     }
 
@@ -631,8 +1496,87 @@ mod tests {
     fn a_clean_frame_passes_every_rule() {
         let (s, screen, names) = clean();
         let v = rules(&s, &screen, &names);
-        assert_eq!(v.len(), 9);
+        assert_eq!(v.len(), 10);
         assert!(v.iter().all(|v| v.pass), "{v:?}");
+    }
+
+    #[test]
+    fn a_frame_of_one_colour_fails_map_content_without_a_rest_frame() {
+        let (s, _, names) = clean();
+        let v = verdict(
+            &rules(&s, &filled(300, 400, [9, 9, 9, 255]), &names),
+            MAP_CONTENT,
+        );
+        assert!(!v.pass && v.value == 0.0, "{v:?}");
+        assert!(v.note.contains("rgb(9, 9, 9)"), "{v:?}");
+    }
+
+    /// A gesture frame: the walk judges each frame of a gesture through
+    /// [`frame_rules`] with `settled: false`
+    /// (`examples/render_walk.rs`, `Walk::judge(.., false, ..)` in the
+    /// gesture loop). `map_content` acts on it as on a settled frame
+    /// (LV-1009, E12).
+    #[test]
+    fn a_blank_gesture_frame_fails_map_content() {
+        let (s, map, names) = clean();
+        let gesture = |screen: &Screen| {
+            frame_rules(&FrameFacts {
+                shown: &s,
+                screen,
+                view: (300, 400),
+                density: 1.0,
+                names: &names,
+                settled: false,
+                space: [1, 2, 3],
+                scene: None,
+                ground: None,
+            })
+        };
+        let blank = gesture(&filled(300, 400, [9, 9, 9, 255]));
+        let v = verdict(&blank, MAP_CONTENT);
+        assert!(!v.pass && v.value == 0.0, "{v:?}");
+        let v = verdict(&gesture(&map), MAP_CONTENT);
+        assert!(v.pass && v.value > 0.0, "{v:?}");
+    }
+
+    #[test]
+    fn a_name_alone_is_not_map_content() {
+        // One name's ink on a blank screen: the name is set aside, the
+        // screen is still one colour. Frame pixels; the margin is 50, 75.
+        let mut screen = filled(300, 400, [9, 9, 9, 255]);
+        for y in 20..30 {
+            for x in 20..90 {
+                let i = (y * 300 + x) * 4;
+                screen.rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let ink = [name("A", 5, (70, 95, 140, 105))];
+        let v = map_content(&screen, &ink, (50, 75), None, None, None);
+        assert!(!v.pass && v.value == 0.0, "{v:?}");
+        let v = map_content(&screen, &[], (50, 75), None, None, None);
+        assert!(v.value > 0.0, "without the name its ink is content: {v:?}");
+    }
+
+    #[test]
+    fn an_empty_scene_passes_only_in_its_own_colour() {
+        let sea = EmptyScene {
+            colour: [160, 204, 230],
+            why: "open sea",
+        };
+        let water = filled(300, 400, [160, 204, 230, 255]);
+        let v = map_content(&water, &[], (0, 0), None, Some(&sea), None);
+        assert!(v.pass && v.note.contains("open sea"), "{v:?}");
+        let paper = filled(300, 400, [247, 243, 239, 255]);
+        let v = map_content(&paper, &[], (0, 0), None, Some(&sea), None);
+        assert!(!v.pass, "a blank of paper at sea still fails: {v:?}");
+        let (_, map, _) = clean();
+        assert!(map_content(&map, &[], (0, 0), None, Some(&sea), None).pass);
+    }
+
+    #[test]
+    fn an_undrawn_screen_is_left_to_view_covered() {
+        let v = map_content(&filled(300, 400, SENTINEL), &[], (0, 0), None, None, None);
+        assert!(v.pass && v.note.contains("view_covered"), "{v:?}");
     }
 
     #[test]
@@ -819,8 +1763,69 @@ mod tests {
             names: &names,
             settled: false,
             space: [1, 2, 3],
+            scene: None,
+            ground: None,
         });
         assert!(v.iter().all(|v| v.rule != LABEL_CURRENT_ZOOM));
+    }
+
+    /// A gesture frame emptied to paper where the rest frame shows the
+    /// map fails [`BARE_PAPER`]; paper the rest frame shows too (a sea
+    /// of nothing at that zoom) does not count, and a thin uncovered
+    /// strip passes (the audit of order 1851: a pan frame nearly blank).
+    #[test]
+    fn a_gesture_frame_of_bare_paper_fails_where_the_rest_has_map() {
+        let paper = [245, 241, 233];
+        let (w, h) = (64u32, 256u32);
+        let screen = |paper_rows: u32| {
+            let mut s = filled(w, h, [200, 180, 160, 255]);
+            for y in 0..paper_rows {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    s.rgba[i..i + 4].copy_from_slice(&[245, 241, 233, 255]);
+                }
+            }
+            s
+        };
+        let rest = PaperMask::of(&screen(0), paper);
+        let blank = PaperMask::of(&screen(h), paper);
+        assert!((blank.share_pct() - 100.0).abs() < 1e-9);
+        let v = bare_paper(&blank, &rest);
+        assert!(!v.pass && (v.value - 100.0).abs() < 1e-9, "{v:?}");
+        // The rest frame is paper there too: nothing is missing.
+        assert!(bare_paper(&blank, &blank).pass);
+        // A strip of one block row of 16 (6 %) uncovered by a pan passes.
+        let strip = PaperMask::of(&screen(16), paper);
+        let v = bare_paper(&strip, &rest);
+        assert!(v.pass && v.value > 0.0, "{v:?}");
+        // Half the screen does not.
+        assert!(!bare_paper(&PaperMask::of(&screen(128), paper), &rest).pass);
+        // Names over paper at rest (a text row through every block,
+        // a quarter of its samples) still leave the rest frame paper.
+        let mut named = screen(h);
+        for y in (0..h).step_by(16) {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                named.rgba[i..i + 4].copy_from_slice(&[40, 40, 40, 255]);
+            }
+        }
+        assert!(bare_paper(&blank, &PaperMask::of(&named, paper)).pass);
+        // Dense names at rest (a whole block of text) are content to
+        // the plain mask but paper beneath their boxes.
+        let mut dense = screen(h);
+        for y in 0..32 {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                dense.rgba[i..i + 4].copy_from_slice(&[40, 40, 40, 255]);
+            }
+        }
+        assert!(!bare_paper(&blank, &PaperMask::of(&dense, paper)).pass);
+        let label = name("Berlin", 5, (0, 0, w as i32, 32));
+        let rest = PaperMask::of_rest(&dense, paper, &[label], (0, 0));
+        assert!(bare_paper(&blank, &rest).pass);
+        // Masks of different screens fail outright.
+        let other = PaperMask::of(&filled(32, 32, [0, 0, 0, 255]), paper);
+        assert!(!bare_paper(&blank, &other).pass);
     }
 
     #[test]
@@ -839,8 +1844,18 @@ mod tests {
         assert_eq!(v.len(), 4);
         assert!(v.iter().all(|v| v.pass), "{v:?}");
         let mut slow = good.clone();
-        slow.frame_ms = vec![9.0; 40];
+        slow.frame_ms = vec![18.0; 40];
         assert!(!verdict(&sequence_rules(&slow), FRAME_P95).pass);
+        // Order 1853: the gate is half a frame (8.3 ms at 60 Hz), the
+        // line the note names; 9 ms fails, 8 ms passes.
+        let mut half = good.clone();
+        half.frame_ms = vec![9.0; 40];
+        let v = verdict(&sequence_rules(&half), FRAME_P95);
+        assert!(!v.pass, "{v:?}");
+        assert!((v.limit - 1000.0 / 120.0).abs() < 1e-9, "{v:?}");
+        assert!(v.note.contains("half frame 8.3 ms"), "{v:?}");
+        half.frame_ms = vec![8.0; 40];
+        assert!(verdict(&sequence_rules(&half), FRAME_P95).pass);
         let mut kept = good.clone();
         kept.heap_end = 300 * mb;
         assert!(!verdict(&sequence_rules(&kept), HEAP_RETURNS).pass);
@@ -850,6 +1865,86 @@ mod tests {
         let mut lost = good;
         lost.moved_px = Some(12.0);
         assert!(!verdict(&sequence_rules(&lost), VIEW_KEPT).pass);
+    }
+
+    /// [`VIEW_ONLY_BY_INPUT`] holds a still view and catches one frame
+    /// whose view moved, by its centre or by a thousandth of zoom.
+    #[test]
+    fn a_view_that_moves_at_rest_turns_the_input_rule_red() {
+        let start = (10, 20, 12_000);
+        let still = view_only_by_input(start, &[start; 13], REST_HOLD_MS);
+        assert!(still.pass, "{still:?}");
+        let mut zoomed = [start; 13];
+        zoomed[7].2 -= 1;
+        let v = view_only_by_input(start, &zoomed, REST_HOLD_MS);
+        assert!(!v.pass && v.value == 1.0, "{v:?}");
+        let mut moved = [start; 13];
+        moved[12].0 += 1;
+        assert!(!view_only_by_input(start, &moved, REST_HOLD_MS).pass);
+        assert!(view_only_by_input(start, &[], 0).pass);
+    }
+
+    /// A disk drawn into space is fitted to within a pixel; the same
+    /// disk three pixels over turns [`GLOBE_DISK_FIXED`] red (order
+    /// 1818, the wobble item's positive control); all world or all
+    /// space fits nothing.
+    #[test]
+    fn the_disk_fit_finds_a_drawn_circle_and_a_shift_turns_the_rule_red() {
+        let space = [1, 2, 3];
+        let disk = |cx: f64, cy: f64, r: f64| {
+            let mut screen = filled(200, 300, [1, 2, 3, 255]);
+            for y in 0..300usize {
+                for x in 0..200usize {
+                    let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+                    if dx * dx + dy * dy <= r * r {
+                        let i = (y * 200 + x) * 4;
+                        screen.rgba[i..i + 4].copy_from_slice(&[9, 9, 9, 255]);
+                    }
+                }
+            }
+            screen
+        };
+        let at = disk_fit(&disk(100.0, 150.0, 90.0), space).expect("a fit");
+        assert!(
+            (at.0 - 100.0).abs() < 0.6 && (at.1 - 150.0).abs() < 0.6 && (at.2 - 90.0).abs() < 1.0,
+            "{at:?}"
+        );
+        let same = disk_fit(&disk(100.0, 150.0, 90.0), space).expect("a fit");
+        assert!(globe_disk_fixed(same, at).pass);
+        let shifted = disk_fit(&disk(103.0, 150.0, 90.0), space).expect("a fit");
+        let v = globe_disk_fixed(shifted, at);
+        assert!(!v.pass && (v.value - 3.0).abs() < 0.5, "{v:?}");
+        assert!(disk_fit(&filled(200, 300, [9, 9, 9, 255]), space).is_none());
+        assert!(disk_fit(&filled(200, 300, [1, 2, 3, 255]), space).is_none());
+    }
+
+    /// The ground under the pinch focus may wander two pixels, no more
+    /// (order 1818, the Morocco-to-Spain jump).
+    #[test]
+    fn the_place_rule_holds_two_pixels() {
+        assert!(zoom_keeps_the_place(1.9, String::new()).pass);
+        assert!(!zoom_keeps_the_place(2.1, String::new()).pass);
+    }
+
+    /// Order 1818: the edge, button and overlap rules judge a moving
+    /// frame too; only the current-zoom rule waits for the settle.
+    #[test]
+    fn a_moving_frame_is_judged_by_edge_button_and_overlap() {
+        let (s, screen, mut names) = clean();
+        names.push(name("Murmansk", 3, (330, 100, 370, 110)));
+        let v = frame_rules(&FrameFacts {
+            shown: &s,
+            screen: &screen,
+            view: (300, 400),
+            density: 1.0,
+            names: &names,
+            settled: false,
+            space: [1, 2, 3],
+            scene: None,
+            ground: None,
+        });
+        assert!(!verdict(&v, LABEL_INSIDE_VIEW).pass);
+        assert!(v.iter().all(|v| v.rule != LABEL_CURRENT_ZOOM));
     }
 
     #[test]

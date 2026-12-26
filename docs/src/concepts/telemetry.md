@@ -22,7 +22,11 @@ reverse.
 Since 2026-10-25 a viewer of ours is a goal (the map, [A messenger whose
 core runs anywhere](handheld-messenger.md)); the wire format stays
 Sideband's regardless, and the collector (#239) is the viewer's data
-source.
+source. Loquax takes a collector's row only for the message's own
+verified source, or, in a copy from a group the reader joined, for the
+member who wrote the copy and is present in its membership (1702,
+1728); rows from any other collector, Sideband's included, are dropped,
+since nothing records who may collect for whom.
 
 ## Where the format comes from, and how far it is settled
 
@@ -551,14 +555,14 @@ their index stamps (there is no re-index).
   destination is impossible without it. There is no broadcast around
   this: the reference's transmit-on-all-interfaces branch
   (`reference/Reticulum/RNS/Transport.py:1177-1182`, our equivalent
-  `send_on_all_interfaces`, `leviculum-core/src/transport.rs:5148`)
+  `send_on_all_interfaces`, `leviculum-core/src/transport.rs#Transport::send_on_all_interfaces`)
   applies to a packet that already exists, and building one required the
   key. So a port either preconfigures the target identity or waits until
   it has heard the target announce.
 - **A path, or a request for one.** `send_to_destination`
-  (`leviculum-core/src/transport.rs:5266`) fails without a path entry.
+  (`leviculum-core/src/transport.rs#Transport::send_to_destination`) fails without a path entry.
   The primitive for obtaining one is `request_path_unthrottled`
-  (`leviculum-core/src/node/mod.rs:4355`), the application's request,
+  (`leviculum-core/src/node/mod.rs#NodeCore::request_path_unthrottled`), the application's request,
   which always leaves; a node with the key but no path asks and waits
   rather than giving up.
 - **An out-of-band trust step at the receiver, in the operator's hands.**

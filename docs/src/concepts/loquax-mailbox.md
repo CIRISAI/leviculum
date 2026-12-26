@@ -20,9 +20,9 @@ This is where a naive design produces a client that silently loses mail,
 and the library has arranged things so that the naive design is the
 default: **nothing syncs unless the application asks**
 (`request_messages_from_propagation_node`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:1576`, and
+`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::deliver_propagated_local`, and
 `next_deadline()` returns `None` outside `PathRequested`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:1292-1303`).
+`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::commit_upload`).
 
 ### When to sync
 
@@ -126,6 +126,13 @@ state in words: "asking the network where the node is", "connecting",
 descriptions are better than NomadNet's terse ones and both are better than
 a bare progress bar.
 
+The line can step back once in a round: when a List or Get answer is lost,
+or its Resource fails, while the round's link is active, the client asks
+for the List again on that link, so the state goes from `Receiving` back to
+`RequestSent` and the line from "downloading" back to "asking what it has"
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
+A second failure in the same round ends it as `TransferFailed`.
+
 **When there is no reachable node**, the line must say which of the several
 different failures happened, because they need different fixes:
 
@@ -171,7 +178,7 @@ TRUSTED** (its `NomadNetworkApp.py`, lines 607-631). columba auto-selects
 the fewest-hops node, full stop. The library's own auto-selection ranks by
 route, hops, peering cost and stamp cost
 (`select_outbound_propagation_node`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:1325-1574`) with no trust
+`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::select_outbound_propagation_node`) with no trust
 input at all, because it has no notion of trust.
 
 Your propagation node sees the *envelope* of every message sent to you: who sent it
@@ -185,7 +192,7 @@ counts, their advertised limits and costs (`PropagationNodeAnnounce`,
 `leviculum-lxmf/src/propagation.rs:520-532`), and require one keystroke to
 accept. Automatic *failover* between nodes the user has already approved is
 fine and the library already does it
-(`leviculum-lxmf/src/router/propagation_runtime.rs:825-846`); automatic
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::tick_outbound`); automatic
 *adoption* of a stranger is not.
 
 **Amended 2026-10-25, Lew.** The paragraph above is superseded: zero-config
@@ -228,13 +235,12 @@ identity does not move onto this device by itself. The run then prints
 The replay is lnsd answering from its cache: a path request from a local
 client for a destination the path table holds is answered with the cached
 announce, sent to the requesting interface alone, and the handler returns
-without forwarding the request (`handle_path_request`,
-`leviculum-core/src/transport.rs:12824`, the local-client arm at
-`:12157-12202`, the send at `:12195`; pinned by
-`test_path_request_from_local_client_returns_cached_announce`, `:30745`,
+without forwarding the request (the local-client cached arm of
+`leviculum-core/src/transport.rs#Transport::handle_path_request`; pinned by
+`leviculum-core/src/transport.rs#test_path_request_from_local_client_returns_cached_announce`,
 which asserts no send to the network interface and no
 broadcast). A table entry whose cached announce was evicted falls through
-and is forwarded (`:12211-12218`), so such an entry costs one request on
+and is forwarded, so such an entry costs one request on
 the network.
 
 Limits, measured and reasoned:
@@ -289,7 +295,7 @@ default for a user who runs two clients on the same identity, because the
 first one to sync takes the mail. This must be a visible setting with the
 consequence spelled out, not a config-file default nobody reads. Loquax
 does not expose it yet: it enables the client with
-`PropagationClientConfig::default()` (`loquax/src/engine.rs:1893`).
+`PropagationClientConfig::default()` (`loquax/src/engine.rs:1964`).
 
 Set to `true`, our client keeps every message on the node. That is a
 deviation from the reference client, whose flag only keeps messages it
@@ -300,7 +306,7 @@ acknowledges every download unconditionally (`LXMRouter.py:1623-1638`,
 acknowledgement (`LXMRouter.py:1508-1519`). So with the reference client
 the flag does not keep a fresh download on the node, and a second client
 would never see it. Ours withholds the acknowledgement as well
-(`leviculum-lxmf/src/router/propagation_runtime.rs:708`). Wire-neutral:
+(`leviculum-lxmf/src/router/propagation_runtime.rs:864`). Wire-neutral:
 the node holds an unacknowledged message until expiry, exactly as for a
 client that drops before acknowledging. The same client does not fetch it
 again, since the message is in its router's store and the next list's
@@ -310,14 +316,39 @@ response (a board's serve limit) lists only the smallest messages, so a
 large backlog of retained mail can push a newer, larger message off the
 list until older ones expire.
 
+### One repeat of a round's List
+
+A round whose List or Get fails on a live link is not given up at once:
+the client sends the round's List once more on the same link, without a
+second identify, and only a second failure in the round ends it as
+`TransferFailed` with the link closed
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
+The failure has three sources: a packet request's timeout, a failed
+response Resource, and a failed request-upload Resource (a Get too large
+for one packet,
+`leviculum-lxmf/src/propagation_client.rs#PropagationTransport::handle_event`).
+The reference client acts on none of them this way: by case it either
+parks the round or tears the link down, as the four-case table in the
+sync paragraph of [the Loquax architecture](loquax-architecture.md)
+shows with its lines. The deviation meets the
+three clauses of the deviation rule. The wire does not change: the repeat
+is the same List request a new round sends. The semantics a Python node
+sees do not change: it answers a List on an identified link as often as it
+is asked, with no per-link state
+(`reference/LXMF/LXMF/LXMRouter.py:1482-1504`). And it improves delivery: on LoRa one
+lost frame ended a whole sync (LV-1254), where the repeat finishes the
+round on the link already paid for.
+
 ### What the client must implement itself
 
 - The sync schedule (there is none in the library).
 - Persistence of known propagation nodes and of the selection, since
   neither is in the router snapshot (`snapshot`,
-  `leviculum-lxmf/src/router.rs:2354-2371`); replay via
+  `leviculum-lxmf/src/router.rs:2404-2421`); replay via
   `restore_known_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:1528`).
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`).
+  The table holds at most `MAX_KNOWN_PROPAGATION_NODES` nodes, and a
+  replay returns `false` when every entry is protected.
 - Re-selection after restart.
 - Proof-of-work for `PropagationStampPending`, off the core lock.
 - Calling `persist()` on `PersistenceRequested`.
@@ -357,7 +388,7 @@ Two further facts a UI must not paper over. `Message::verification` can be
 `Unverified` when the source identity has never been announced to us
 (`leviculum-lxmf/src/message.rs:232-234`), and such messages **are
 delivered to the application anyway**
-(`leviculum-lxmf/src/router.rs:1707-1710`). And the router discards the
+(`leviculum-lxmf/src/router.rs:1757-1760`). And the router discards the
 display name from announces entirely, so **the client must maintain its own
 hash-to-name map** from raw `NodeEvent::AnnounceReceived`.
 
@@ -403,7 +434,7 @@ disappears.**
    `Conversations.py`, lines 2186-2204). The library will tell you: our own
    helper checks `core.storage().get_identity(&peer)` before composing and
    reports which call was skipped rather than timing out later
-   (`leviculum-lxmf-node/src/processor.rs:1294-1303`).
+   (`leviculum-lxmf-node/src/processor.rs:1306-1315`).
 6. **Contact status as persisted state**, columba's `ACTIVE` /
    `PENDING_IDENTITY` / `UNRESOLVED`, rather than a live lookup, so the
    list can be rendered without touching the network.
@@ -504,8 +535,8 @@ census column.
 - **The embedded nodes' transport tables.** A mailbox beside lnsd is a
   local client of its shared instance, and so is every hosted group's
   engine: one node more per group. A local client keeps at most
-  `TableCaps::local_client` (`leviculum-core/src/memory_storage.rs:197`,
-  applied in `client_table_caps`, `leviculum-std/src/driver/builder.rs:1545`):
+  `TableCaps::local_client` (`leviculum-core/src/memory_storage.rs:194`,
+  applied in `client_table_caps`, `leviculum-std/src/driver/builder.rs:1373`):
   2 048 identities and destinations, 1 024 paths, 10 000 packet hashes,
   about 5 MB at the ceiling where the desktop profile allows 180 MB. The
   instance holds the network's tables and answers a client's path
@@ -513,16 +544,17 @@ census column.
   builds through the same place.
 - **Known destinations in memory.** The newest `identity_cap` by announce
   time, at load and after every flush (`newest_known_destinations`,
-  `leviculum-std/src/storage.rs:556`). The file keeps those, and of the
+  `leviculum-std/src/storage.rs:734`). The file keeps those, and of the
   entries only the file holds what the reference's cull would keep
   (pinned, used within 8.75 days, never used but announced within six
-  minutes), at most `identity_cap` of them (order 1749,
+  minutes), at most `identity_cap` of them, every retained (pinned)
+  entry ranked ahead of all others (orders 1749 and 1767,
   `FileKnownDestinationsStore::merge_and_save`); until then it kept every
   destination ever heard, 52 825 in the home node's 9 MB file. A flush
   and a load stream the file entry by entry, so neither holds more than
   the caps in memory, where they held 6.3 times the file. The
   remember stamps a flush folds are held to what the identity table still
-  holds (`leviculum-std/src/storage.rs:1260`): the growth soak found them
+  holds (`leviculum-std/src/storage.rs:1396`): the growth soak found them
   rising 111 kB/min at 40 announces a second, cleared only by the hourly
   flush.
 - **Names heard from strangers.** The newest 4 096 (`HEARD_CAP`,
@@ -546,7 +578,7 @@ census column.
 
 ### The soak
 
-`just mailbox-growth-soak` (`Justfile:2494`) runs the release mailbox
+`just mailbox-growth-soak` (`Justfile#mailbox-growth-soak`) runs the release mailbox
 beside an in-process shared instance that hears new named delivery
 destinations every second, takes a census every ten minutes for two
 hours, and prints the slope of every mailbox column and node table after

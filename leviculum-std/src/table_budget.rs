@@ -1,5 +1,5 @@
-//! What the transport tables may take of the host's RAM (order 1586,
-//! LV-1000).
+//! What the transport tables may take of the memory the process may use
+//! (order 1586, LV-1000; the cgroup limit since LV-1014).
 //!
 //! Every table is a `BoundedMap` (Codeberg #421), but its ceiling was a
 //! profile's, sized for a server that is the only stack on its host: the
@@ -11,7 +11,9 @@
 //! * the ceilings are priced by the bytes each entry costs, the duplicate
 //!   filter and the known destinations memory keeps included
 //!   ([`modelled_bytes`]);
-//! * where the sum exceeds an [`RAM_SHARE_DIVISOR`]th of the host's RAM,
+//! * where the sum exceeds an [`RAM_SHARE_DIVISOR`]th of the memory the
+//!   process may use (`MemTotal`, or its cgroup v2 `memory.max` or
+//!   `memory.high` when lower, [`crate::proc_memory::memory_limit`]),
 //!   every ceiling shrinks by the same factor, none below
 //!   [`MIN_SCALED_CAP`] ([`fit`]);
 //! * a ceiling the config writes (`max_identities`, `path_table_cap`, ...)
@@ -32,8 +34,8 @@ use leviculum_core::constants::TRUNCATED_HASHBYTES;
 use leviculum_core::known_destinations::KnownDestEntry;
 use leviculum_core::memory_storage::TableCaps;
 
-/// The share of the host's RAM every transport table together may take: an
-/// eighth. lnpnd's store index takes a quarter (`store_limit.rs`), and a
+/// The share of the memory the process may use (`MemTotal` or the cgroup
+/// limit) every transport table together may take: an eighth. lnpnd's store index takes a quarter (`store_limit.rs`), and a
 /// host runs a daemon and its clients beside it.
 pub const RAM_SHARE_DIVISOR: u64 = 8;
 
@@ -107,7 +109,8 @@ pub fn budget_bytes(ram_bytes: u64) -> u64 {
 pub struct TableBudget {
     pub caps: TableCaps,
     pub packet_hash_cap: usize,
-    /// The host's RAM, `None` where it cannot be read.
+    /// The memory the process may use (`MemTotal`, or the cgroup limit when
+    /// lower), `None` where it cannot be read.
     pub ram_bytes: Option<u64>,
     /// [`modelled_bytes`] of the profile before it was fitted.
     pub profile_bytes: u64,
@@ -116,7 +119,8 @@ pub struct TableBudget {
 }
 
 impl TableBudget {
-    /// The share of the host's RAM, `None` without a RAM figure.
+    /// The share of the memory the process may use, `None` without a
+    /// memory figure.
     pub fn budget_bytes(&self) -> Option<u64> {
         self.ram_bytes.map(budget_bytes)
     }
@@ -134,9 +138,9 @@ fn shrink(cap: usize, budget: u64, modelled: u64) -> usize {
         .max(MIN_SCALED_CAP.min(cap))
 }
 
-/// Fit `caps` and the duplicate filter's `packet_hash_cap` to the RAM
-/// share of `ram_bytes`: unchanged when they fit or the RAM is unknown,
-/// else every ceiling times `budget / modelled`, none below
+/// Fit `caps` and the duplicate filter's `packet_hash_cap` to the share
+/// of `ram_bytes`: unchanged when they fit or the memory figure is
+/// unknown, else every ceiling times `budget / modelled`, none below
 /// [`MIN_SCALED_CAP`]. `receipt_cap` stays: it is the reference's number,
 /// the same on both sides of the mesh.
 pub fn fit(caps: TableCaps, packet_hash_cap: usize, ram_bytes: Option<u64>) -> TableBudget {

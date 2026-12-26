@@ -25,7 +25,7 @@ impl LinkHandle {
             return Err(Error::NotRunning);
         }
         let ttl_ms = u32::try_from(ttl.as_millis()).unwrap_or(u32::MAX).max(1);
-        crate::driver::dispatch_committed(&self.action_dispatch_tx, || {
+        crate::driver::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             Ok(((), core.send_on_link_timed(&self.link_id, data, ttl_ms)?))
         })

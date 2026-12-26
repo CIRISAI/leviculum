@@ -14,8 +14,10 @@
 //! core so the counterpart on the wire is the genuine Python stack.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use futures::FutureExt;
 use rand_core::OsRng;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -352,6 +354,20 @@ impl PnHost {
 /// store is empty after the confirmed fetch.
 #[tokio::test]
 async fn python_clients_upload_and_drain_through_our_propagation_node() {
+    upload_and_drain(false).await;
+}
+
+/// The drain above, with the reference's own race forced: the recipient
+/// registers its list request only after our response to it was handled,
+/// so the reference drops that response and its sync sits at
+/// `PR_REQUEST_SENT` with no failure (the nightly red of 2026-11-26,
+/// `state 0x4 None`). See `drain_one_message` for the mechanism.
+#[tokio::test]
+async fn the_drain_completes_when_the_reference_drops_a_response_that_beat_its_request() {
+    upload_and_drain(true).await;
+}
+
+async fn upload_and_drain(force_dropped_response: bool) {
     let hub = TestDaemon::start().await.expect("start hub daemon");
     let recipient = TestDaemon::start().await.expect("start recipient daemon");
     recipient
@@ -436,25 +452,24 @@ async fn python_clients_upload_and_drain_through_our_propagation_node() {
     }
 
     // The recipient drains its mailbox: list, fetch, confirm-purge.
-    recipient
-        .lxmf_request_from_propagation_node()
-        .await
-        .expect("recipient sync");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    loop {
-        let (state, last_result) = recipient
-            .lxmf_propagation_transfer_state()
+    if force_dropped_response {
+        recipient
+            .lxmf_hold_request_registration(1)
             .await
-            .expect("transfer state");
-        // PR_COMPLETE = 0x07 (LXMRouter.py:72).
-        if state == 0x07 && last_result == Some(1) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "recipient sync must complete with one message, state {state:#x} {last_result:?}"
+            .expect("hold the list request's registration");
+    }
+    let resyncs = drain_one_message(&mut host, &recipient).await;
+    if force_dropped_response {
+        assert_eq!(
+            recipient
+                .lxmf_held_registrations()
+                .await
+                .expect("held registrations"),
+            vec![true],
+            "the forced race must have happened: our response handled before \
+             the client registered its request"
         );
-        host.pump_until(Duration::from_millis(300), |_| false).await;
+        assert_eq!(resyncs, 1, "one dropped response, one re-sync");
     }
 
     // Delivered, with content intact and a valid signature against the
@@ -479,6 +494,125 @@ async fn python_clients_upload_and_drain_through_our_propagation_node() {
         1,
         "exactly one distinct upload accepted"
     );
+}
+
+/// Drive the recipient's sync until it is `PR_COMPLETE` with one message,
+/// pumping our node in between. Returns how many times it had to sync again.
+///
+/// The reference client can lose our answer for good. `Link.request` sends
+/// the request (`reference/Reticulum/RNS/Link.py:498`) before it registers
+/// the receipt in `link.pending_requests` (`:1389`); a response is handled
+/// on a thread of its own (`:1053-1054`) and dropped when no pending
+/// receipt matches it (`:906-925`). Our node answers on loopback in well
+/// under a millisecond (measured 2026-11-27: the response reached the
+/// client 0.35 ms after it registered the receipt, 0.69 ms after it began
+/// to send), so a client thread that is descheduled
+/// between the two steps loses the response. A packet request's timeout
+/// does nothing then, because `request_timed_out` acts only on a
+/// DELIVERED receipt (`:1426`), and `LXMRouter` stays at
+/// `PR_REQUEST_SENT` without a failure (`reference/LXMF/LXMF/LXMRouter.py`
+/// `:514-520`; `message_get_failed`, `:1651-1654`, is never called). The
+/// nightly of 2026-11-26 failed on exactly that, `state 0x4 None`.
+///
+/// The reference signals nothing, so the drain reads the client's own
+/// state instead: a request id still pending although its response was
+/// already handled was dropped. Only then does it sync again, as a user of
+/// the client would, once per dropped id. A request our node never
+/// answered is not stranded and still fails at the deadline.
+///
+/// A dropped receipt stays in `link.pending_requests` for good, since
+/// `request_timed_out` removes only a DELIVERED one (`Link.py:1426-1429`).
+/// Ids already stranded before this sync belong to an earlier one, so they
+/// are known from the start and never count here, else every later sync
+/// on the same link would sync again for the old loss. The snapshot, and
+/// every later read, covers only the requests that drive a sync: the list
+/// request (`LXMRouter.py:514-519`) and the get request (`:1590-1595`),
+/// the two that carry a response callback. The confirm-purge request of
+/// a finished sync (`:1632-1638`) carries none and is never reported
+/// (`scripts/test_daemon.py`, `lxmf_propagation_stranded`), so a dropped
+/// response to it, which stalls nothing, is never read as a fresh stall,
+/// however late the previous round's confirm response is handled.
+///
+/// A sync the reference never started is not mistaken for a finished one.
+/// With a link that exists but is not ACTIVE,
+/// `request_messages_from_propagation_node` only logs and leaves the
+/// transfer state as it was (`LXMRouter.py:541-542`), which after an
+/// earlier round is that round's `PR_COMPLETE`. Our node is not pumped
+/// while the request call runs, so no sync can have finished by the time
+/// it returns: a state still equal to the previous `PR_COMPLETE` then
+/// fails here with the state and the link status.
+async fn drain_one_message(host: &mut PnHost, recipient: &TestDaemon) -> usize {
+    let mut dropped: std::collections::BTreeSet<String> = recipient
+        .lxmf_propagation_stranded()
+        .await
+        .expect("stranded requests before the sync")
+        .into_iter()
+        .collect();
+    let earlier = dropped.len();
+    let previous = recipient
+        .lxmf_propagation_transfer_state()
+        .await
+        .expect("transfer state before the sync");
+    recipient
+        .lxmf_request_from_propagation_node()
+        .await
+        .expect("recipient sync");
+    let started = recipient
+        .lxmf_propagation_transfer_state()
+        .await
+        .expect("transfer state after the sync request");
+    // PR_COMPLETE = 0x07 (LXMRouter.py:72).
+    if started.0 == 0x07 && started == previous {
+        let link = recipient
+            .lxmf_propagation_link_status()
+            .await
+            .expect("propagation link status");
+        panic!(
+            "the sync never left PR_COMPLETE: state {:#x} {:?} before and after the \
+             request, propagation link status {link:?} (ACTIVE is 0x2)",
+            started.0, started.1
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let (state, last_result) = recipient
+            .lxmf_propagation_transfer_state()
+            .await
+            .expect("transfer state");
+        // PR_COMPLETE = 0x07 (LXMRouter.py:72).
+        if state == 0x07 && last_result == Some(1) {
+            return dropped.len() - earlier;
+        }
+        // PR_REQUEST_SENT = 0x04 (LXMRouter.py:69).
+        if state == 0x04 {
+            let stranded = recipient
+                .lxmf_propagation_stranded()
+                .await
+                .expect("stranded requests");
+            let fresh: Vec<String> = stranded
+                .into_iter()
+                .filter(|id| !dropped.contains(id))
+                .collect();
+            if !fresh.is_empty() {
+                dropped.extend(fresh);
+                recipient
+                    .lxmf_request_from_propagation_node()
+                    .await
+                    .expect("recipient re-sync");
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let link = recipient
+                .lxmf_propagation_link_status()
+                .await
+                .expect("propagation link status");
+            panic!(
+                "recipient sync must complete with one message, state {state:#x} \
+                 {last_result:?}, propagation link status {link:?}"
+            );
+        }
+        host.pump_until(Duration::from_millis(300), |_| false).await;
+    }
 }
 
 /// The reference client collects a mailbox our node can only serve in
@@ -508,6 +642,50 @@ async fn python_clients_upload_and_drain_through_our_propagation_node() {
 /// collected on the next round. This test is that sentence, run.
 #[tokio::test]
 async fn a_python_client_collects_a_capped_mailbox_over_several_rounds() {
+    collect_capped_mailbox(Forced::Nothing).await;
+}
+
+/// The capped collection above, with the reference's own race forced in
+/// round 1: the recipient registers its list request only after our
+/// response to it was handled, so the reference drops that response and
+/// its sync sits at `PR_REQUEST_SENT` with no failure. Unforced, this is
+/// what the harness's `just complete` of 2026-11-27 met ("round 1
+/// delivered nothing: still 0 of 3"). See `drain_one_message`.
+#[tokio::test]
+async fn the_capped_collection_completes_when_the_reference_drops_a_response_that_beat_its_request()
+{
+    collect_capped_mailbox(Forced::DroppedResponse).await;
+}
+
+/// A sync the reference never started fails loudly, with the client's
+/// state, instead of reading the previous round's `PR_COMPLETE` as its own.
+/// Before round 2 the recipient's propagation link is closed but kept, so
+/// `request_messages_from_propagation_node` meets a link that exists and is
+/// not ACTIVE, only logs, and leaves the transfer state at the previous
+/// round's `PR_COMPLETE` (`reference/LXMF/LXMF/LXMRouter.py:541-542`).
+/// The hold on the closed link lasts until the drain has read the state
+/// after its request and the link status, so the panic names the CLOSED
+/// link (`Some(4)`) whenever the reference's `clean_links` runs; the
+/// bridge even runs it right as the request returns, the earliest moment.
+/// See `drain_one_message`.
+#[tokio::test]
+#[should_panic(expected = "before and after the request, propagation link status Some(4)")]
+async fn a_sync_the_reference_never_started_fails_with_the_client_state() {
+    collect_capped_mailbox(Forced::ClosedLinkBeforeRound2).await;
+}
+
+/// What `collect_capped_mailbox` forces on the reference client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Forced {
+    Nothing,
+    /// Round 1's list response is handled before its request is registered.
+    DroppedResponse,
+    /// The propagation link is closed, and kept, before round 2 starts.
+    ClosedLinkBeforeRound2,
+}
+
+async fn collect_capped_mailbox(forced: Forced) {
+    let force_dropped_response = forced == Forced::DroppedResponse;
     const MESSAGES: usize = 3;
 
     let hub = TestDaemon::start().await.expect("start hub daemon");
@@ -590,8 +768,12 @@ async fn a_python_client_collects_a_capped_mailbox_over_several_rounds() {
     host.role.set_serve_cap_bytes(Some(cap));
 
     // Round after round, exactly as the client drives it: each one is
-    // PR_COMPLETE, and each one brings what the cap allowed.
+    // PR_COMPLETE with one message, since the client calls a short answer
+    // a completed sync (LXMRouter.py:1640-1643), not a failure.
+    // `drain_one_message` waits for exactly that, and syncs again only for
+    // a response the reference dropped (its doc has the mechanism).
     let mut rounds = 0usize;
+    let mut resyncs = 0usize;
     let mut received = Vec::new();
     while received.len() < MESSAGES {
         rounds += 1;
@@ -600,35 +782,48 @@ async fn a_python_client_collects_a_capped_mailbox_over_several_rounds() {
             "a capped mailbox must drain in rounds, not spin: {} of {MESSAGES} after {rounds}",
             received.len()
         );
-        recipient
-            .lxmf_request_from_propagation_node()
-            .await
-            .expect("recipient sync");
-        let before = received.len();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-        loop {
-            received = recipient.lxmf_get_received().await.expect("received");
-            if received.len() > before {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "round {rounds} delivered nothing: still {} of {MESSAGES}",
-                received.len()
-            );
-            host.pump_until(Duration::from_millis(300), |_| false).await;
+        if force_dropped_response && rounds == 1 {
+            recipient
+                .lxmf_hold_request_registration(1)
+                .await
+                .expect("hold the list request's registration");
         }
-        // The client calls a short answer a completed sync
-        // (LXMRouter.py:1640-1643), not a failure.
-        let (state, last_result) = recipient
-            .lxmf_propagation_transfer_state()
-            .await
-            .expect("transfer state");
-        assert_eq!(state, 0x07, "PR_COMPLETE after round {rounds}");
+        let hold_link = forced == Forced::ClosedLinkBeforeRound2 && rounds == 2;
+        if hold_link {
+            recipient
+                .lxmf_close_propagation_link()
+                .await
+                .expect("close the recipient's propagation link");
+        }
+        let before = received.len();
+        // The closed link stays held until the drain has read the state
+        // after its request and the link status, so what it reports never
+        // depends on when the reference's clean_links runs. The drain may
+        // panic, so the hold is released on that path too, then the panic
+        // goes on.
+        let drained = AssertUnwindSafe(drain_one_message(&mut host, &recipient))
+            .catch_unwind()
+            .await;
+        if hold_link {
+            let released = recipient.lxmf_release_propagation_link_hold().await;
+            if drained.is_ok() {
+                assert!(
+                    released.expect("release the propagation link hold"),
+                    "the hold set before round 2 must still be in place"
+                );
+            }
+        }
+        resyncs += match drained {
+            Ok(dropped) => dropped,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        // PR_COMPLETE is set after the messages were handed to the
+        // delivery callback (LXMRouter.py:1622-1643), so they are here.
+        received = recipient.lxmf_get_received().await.expect("received");
         assert_eq!(
-            last_result,
-            Some(1),
-            "the cap funds one message per round, and the client says so"
+            received.len(),
+            before + 1,
+            "the cap funds one message per round, and round {rounds} delivered it"
         );
         // Let the confirm-purge round land before the next list.
         host.pump_until(Duration::from_secs(5), |h| {
@@ -641,6 +836,18 @@ async fn a_python_client_collects_a_capped_mailbox_over_several_rounds() {
         rounds > 1,
         "the point of the test is that one round was not enough"
     );
+    if force_dropped_response {
+        assert_eq!(
+            recipient
+                .lxmf_held_registrations()
+                .await
+                .expect("held registrations"),
+            vec![true],
+            "the forced race must have happened: our response handled before \
+             the client registered its request"
+        );
+        assert_eq!(resyncs, 1, "one dropped response, one re-sync");
+    }
     assert_eq!(received.len(), MESSAGES, "every message must arrive");
     let mut contents: Vec<String> = received
         .iter()

@@ -98,7 +98,7 @@ MEMORY
     /* loss is the case it exists for and takes retained RAM with it - and  */
     /* it cannot live in STORE either, because the record log is driven     */
     /* through the SoftDevice's flash API and this write happens BEFORE     */
-    /* `Softdevice::enable`, so that a board dying early on a sagging pack  */
+    /* `Softdevice::try_enable`, so a board dying early on a sagging pack   */
     /* is still counted (the argument in full is in src/boot_count.rs).     */
     /* Two writers with two mechanisms therefore get two regions.           */
     /*                                                                     */
@@ -190,11 +190,11 @@ MEMORY
      * The measured margin is 928 B, less than the usual 0x400, and it
      * does not need to be more: the requirement is a fixed,
      * deterministic property of this exact configuration, re-measured
-     * on every boot — `assert_sd_fits_below_retained` (src/ble/mod.rs)
-     * probes the real config and panics with both values if it does
-     * not fit, and its SD_RAM_FLOOR log line carries the true
-     * requirement. The margin only has to absorb a deliberate config
-     * change, and the boot assert catches one that outgrows it.
+     * on every boot — `Softdevice::try_enable` in `ble::init` judges the
+     * real config against `__sretained` (src/ble/mod.rs), panics with
+     * both values on NoMem, and its SD_RAM_FLOOR log line carries the
+     * true requirement. The margin only has to absorb a deliberate
+     * config change, and that NoMem panic catches one that outgrows it.
      * `src/bin/sd-ram-probe.rs` cases p2c1/p3c1 measure the curve on a
      * spare board.
      *
@@ -237,8 +237,8 @@ MEMORY
      * 0x20000000, well past 0x20010000, on every image since flip-link.
      * The SD's real requirement is the separately probed 0x20005DA0,
      * and the ceiling that matters is ORIGIN(RETAINED) — held at boot by
-     * `assert_sd_fits_below_retained` (src/ble/mod.rs), not by a
-     * magic address up here.
+     * `Softdevice::try_enable` against `__sretained` (src/ble/mod.rs),
+     * which panics on NoMem, not by a magic address up here.
      *
      * What the 2026-05-02 observation was: it was taken at 90534abe
      * (02:24), 48 minutes BEFORE f0930991 (03:12) fixed RawHwRng's
@@ -266,8 +266,8 @@ MEMORY
 /* The retained section itself. NOLOAD: no image content, and neither
  * cortex-m-rt's startup (which touches only .data/.bss) nor the flash
  * image knows it exists — RAM contents ride through resets untouched.
- * `__sretained` is the SD ceiling `assert_sd_fits_below_retained`
- * (src/ble/mod.rs) checks against at boot. */
+ * `__sretained` is the SD ceiling `Softdevice::try_enable` (src/ble/mod.rs)
+ * judges against at boot; a NoMem there panics with both numbers. */
 SECTIONS
 {
     .retained (NOLOAD) : ALIGN(4)

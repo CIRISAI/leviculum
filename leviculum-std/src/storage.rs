@@ -27,7 +27,7 @@ use leviculum_core::Identity;
 use rand_core::RngCore as _;
 
 use crate::error::{Error, Result};
-use crate::file_known_destinations_store::FileKnownDestinationsStore;
+use crate::file_known_destinations_store::{Announced, FileKnownDestinationsStore, NewestRanks};
 use crate::file_packet_hash_store::FilePacketHashStore;
 use crate::file_ratchet_store::FileRatchetStore;
 use crate::known_destinations::{KnownDestEntry, KnownDestUseState, PACKET_HASH_LEN};
@@ -218,6 +218,12 @@ impl Storage {
             }
         }
 
+        // The load decoded the whole file a slice at a time and sorted a
+        // copy of its index; on a node with 180 000 known destinations that
+        // is tens of MB freed just now. Hand it back at once instead of in
+        // ten seconds (1805, docs/src/architecture.md "Memory allocator").
+        leviculum_alloc::release();
+
         Ok(Self {
             base_path,
             inner,
@@ -393,6 +399,130 @@ pub fn create_secret_dir_all(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+/// Would a node build fail on the storage directory `base`? Answers without
+/// writing anything: it creates no directory, mints no identity and leaves
+/// every mode as it found it.
+///
+/// For a caller that asks for the daemon before building and still owes its
+/// operator the permanent fault rather than "no daemon". Each of these is
+/// an [`Error::Storage`]:
+///
+/// - the path, or an ancestor of it, exists and is not a directory;
+/// - the path, or a missing ancestor, is a dangling symlink or a symlink
+///   loop, or `stat` fails on it for any reason other than absence;
+/// - on Linux, the nearest existing directory has been deleted (a relative
+///   path under a removed working directory);
+/// - a directory has to be created and the nearest existing one is not
+///   writable by this process;
+/// - `transport_identity` is missing and the directory is not writable;
+/// - `transport_identity` cannot be read (a directory, no permission), has
+///   the wrong size or is not a key;
+/// - on Unix, a valid `transport_identity` has group or other bits that
+///   `load` could not narrow: another user owns it, or its filesystem is
+///   mounted read-only.
+///
+/// Not covered, because only a real write shows them: a full disk, a quota,
+/// an immutable or append-only file attribute, a filesystem that refuses the
+/// rename or the fsync. Nor a wide key whose narrowing chmod is refused for
+/// a reason the ownership and read-only tests cannot see, such as root on
+/// a root-squashed NFS export or a denial by an LSM (SELinux, AppArmor):
+/// the check passes it and `load` fails.
+///
+/// The other way round, a process that is not euid 0 but holds CAP_FOWNER
+/// is refused a wide key another user owns, although `load` could narrow
+/// it: the owner test asks for euid 0, not for the capability.
+pub fn check_storage_usable(base: &Path) -> Result<()> {
+    let mut existing = base;
+    let found = loop {
+        match std::fs::metadata(existing) {
+            Ok(meta) if meta.is_dir() => break meta,
+            Ok(_) => {
+                return Err(Error::Storage(format!(
+                    "Failed to create storage dir: {} is not a directory",
+                    existing.display()
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // `metadata` follows links: a link to nothing is NotFound
+                // too, and `create_dir_all` cannot create through it.
+                if std::fs::symlink_metadata(existing).is_ok() {
+                    return Err(Error::Storage(format!(
+                        "Failed to create storage dir: {} is a dangling symlink",
+                        existing.display()
+                    )));
+                }
+                existing = match existing.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ if existing != Path::new(".") => Path::new("."),
+                    // Nothing left to walk up to: the working directory
+                    // itself is gone.
+                    _ => {
+                        return Err(Error::Storage(format!(
+                            "Failed to create storage dir: {}: {e}",
+                            base.display()
+                        )))
+                    }
+                };
+            }
+            Err(e) => {
+                return Err(Error::Storage(format!(
+                    "Failed to create storage dir: {}: {e}",
+                    existing.display()
+                )))
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // A removed directory keeps answering `stat` for whoever still holds
+        // it, the working directory included, with no links left.
+        if found.nlink() == 0 {
+            return Err(Error::Storage(format!(
+                "Failed to create storage dir: {} has been deleted",
+                existing.display()
+            )));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = found;
+    if existing == base {
+        let holds_identity = crate::file_identity_store::FileIdentityStore::new(base)
+            .holds_valid_identity()
+            .map_err(|e| Error::Storage(format!("failed to load identity: {e}")))?;
+        if holds_identity {
+            return Ok(());
+        }
+    }
+    if dir_is_writable(existing) {
+        Ok(())
+    } else {
+        Err(Error::Storage(format!(
+            "Failed to create storage dir: {} is not writable",
+            existing.display()
+        )))
+    }
+}
+
+/// Whether this process may create entries in `dir`, as the kernel answers
+/// it (ownership, mode, a read-only mount).
+#[cfg(unix)]
+fn dir_is_writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string that outlives the call,
+    // and `access` keeps no reference to it.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// No `access` here: the build's own write reports a refusal.
+#[cfg(not(unix))]
+fn dir_is_writable(_dir: &Path) -> bool {
+    true
+}
+
 /// `atomic_write` for a secret: the `.tmp` file is created through
 /// [`create_secret_file`], so the mode is set before a byte is written and
 /// the rename carries it into place. The private keys of a node (its
@@ -404,11 +534,31 @@ pub fn create_secret_dir_all(path: &Path) -> std::io::Result<()> {
 /// Unix, the directory entry after it, so a power cut leaves the old key or
 /// the new one, never a short file a loader refuses to start on.
 pub fn atomic_write_secret(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_synced_then_rename(path, data, create_secret_file)
+}
+
+/// Durable atomic write of a file that is no secret: the data goes to a
+/// `.tmp` file beside `path`, reaches the disk, is renamed over `path`, and
+/// on Unix the directory entry is synced after it. A kill or power cut at
+/// any point leaves the old file or the new one, never a short one.
+/// The mailbox move-in writes the `known_destinations` it received through
+/// here (order 1972): a truncated file there made the next flush rewrite it
+/// with nothing the file alone held.
+pub fn atomic_write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_synced_then_rename(path, data, |temp: &Path| std::fs::File::create(temp))
+}
+
+/// The steps both durable writers share; `create` opens the temp file.
+fn write_synced_then_rename(
+    path: &Path,
+    data: &[u8],
+    create: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let temp_path = path.with_extension("tmp");
     {
-        let mut file = create_secret_file(&temp_path)?;
+        let mut file = create(&temp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
     }
@@ -451,6 +601,55 @@ pub fn narrow_secret_mode(path: &Path) -> std::io::Result<bool> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(false)
+}
+
+/// Whether [`narrow_secret_mode`] would succeed on `path`, asked without
+/// changing it: `Ok` for a mode that needs no narrowing or a file this
+/// process may chmod, the reason as an error otherwise. The chmod is refused
+/// when another user owns the file and this process is not root, and on a
+/// filesystem mounted read-only.
+pub(crate) fn check_secret_mode_narrowable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path)?;
+        if meta.mode() & 0o077 == 0 {
+            return Ok(());
+        }
+        let refused = |why: String| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} holds a private key and is mode {:03o}; cannot narrow it to 600: {why}",
+                    path.display(),
+                    meta.mode() & 0o777
+                ),
+            )
+        };
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 && meta.uid() != euid {
+            return Err(refused(format!("owned by uid {}", meta.uid())));
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid
+        // out-pointer; the struct is read only when the call succeeded.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `statvfs` returned 0, so it filled the struct.
+        let flags = unsafe { stat.assume_init() }.f_flag;
+        if flags & libc::ST_RDONLY != 0 {
+            return Err(refused("read-only file system".to_string()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Current Unix timestamp in seconds (f64), matching Python `time.time()`.
@@ -547,6 +746,12 @@ type KnownDestTable = BTreeMap<[u8; TRUNCATED_HASHBYTES], KnownDestEntry>;
 /// identity table beside it stayed at its ceiling. What goes here stays in
 /// the file: the next flush merges it back from disk.
 ///
+/// The rule is the flush's ([`NewestRanks`], which
+/// [`FileKnownDestinationsStore::merge_and_save`] ranks disk-only entries
+/// by): ties at the floor are kept in table order until the cap is met,
+/// and announce times compare by `f64::total_cmp`, so a NaN floor keeps
+/// `cap` entries and not none (order 1972).
+///
 /// +ciris (leviculum#49): a pinned entry (`KnownDestUseState::Retained`) is
 /// kept whatever its age, beside the newest `cap` of the rest. A pin is the
 /// application's word that it needs the identity recallable now (CIRISEdge
@@ -569,27 +774,14 @@ fn newest_by_announce(table: KnownDestTable, cap: usize) -> KnownDestTable {
     if table.len() <= cap {
         return table;
     }
-    if cap == 0 {
-        return KnownDestTable::new();
+    let mut newest = NewestRanks::new(cap);
+    for entry in table.values() {
+        newest.offer(Announced(entry.timestamp));
     }
-    let mut stamps: Vec<f64> = table.values().map(|entry| entry.timestamp).collect();
-    let cut = stamps.len() - cap;
-    stamps.select_nth_unstable_by(cut, f64::total_cmp);
-    let floor = stamps[cut];
-    // Entries at the floor's own time are kept until the cap is met.
-    let mut room = cap - table.values().filter(|e| e.timestamp > floor).count();
+    let mut selection = newest.selection();
     table
         .into_iter()
-        .filter(|(_, entry)| {
-            if entry.timestamp > floor {
-                return true;
-            }
-            if entry.timestamp == floor && room > 0 {
-                room -= 1;
-                return true;
-            }
-            false
-        })
+        .filter(|(_, entry)| selection.take(Announced(entry.timestamp)))
         .collect()
 }
 
@@ -1612,13 +1804,29 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
+    /// Order 1972: the mailbox move-in's writer replaces the file whole and
+    /// leaves no temp file behind; into a directory that is gone it fails
+    /// and leaves nothing either.
+    #[test]
+    fn atomic_write_durable_replaces_the_file_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("known_destinations");
+        std::fs::write(&path, vec![0xAA; 4096]).expect("old file");
+        atomic_write_durable(&path, b"new").expect("written");
+        assert_eq!(std::fs::read(&path).expect("read back"), b"new");
+        assert!(!path.with_extension("tmp").exists(), "no temp file left");
+
+        let gone = dir.path().join("gone").join("known_destinations");
+        assert!(atomic_write_durable(&gone, b"new").is_err());
+        assert!(!gone.exists() && !gone.with_extension("tmp").exists());
+    }
+
     use crate::file_ratchet_store::{RATCHETKEYS_DIR, RATCHETS_DIR};
     use crate::known_destinations::{
         decode_known_destinations, disk_only_entry_is_kept, encode_known_destinations,
         write_known_destination, write_known_destinations_header, KNOWN_DESTINATIONS_FILE,
     };
     use crate::packet_hashlist::{encode_packet_hashlist, PACKET_HASHLIST_FILE};
-    use leviculum_core::known_destinations::KnownDestinationsStore;
 
     // ─── leviculum#49: known-destinations capacity backpressure ─────────
 
@@ -3002,5 +3210,811 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod check_storage_usable_tests {
+    use super::check_storage_usable;
+    use crate::error::Error;
+    use leviculum_core::Identity;
+
+    fn assert_storage_fault(result: crate::error::Result<()>, expected: &str) {
+        match result {
+            Err(Error::Storage(message)) => assert!(
+                message.contains(expected),
+                "expected {expected:?} in: {message}"
+            ),
+            other => panic!("expected a storage fault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_directory_is_usable_and_stays_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("a/b/storage");
+        check_storage_usable(&base).unwrap();
+        assert!(!dir.path().join("a").exists(), "the check created a path");
+    }
+
+    /// A relative path walks up to the working directory and stops there.
+    #[test]
+    fn a_missing_relative_path_is_usable_and_stays_missing() {
+        let top = format!("no-such-storage-{}", std::process::id());
+        check_storage_usable(std::path::Path::new(&top).join("storage").as_path()).unwrap();
+        assert!(!std::path::Path::new(&top).exists());
+    }
+
+    #[test]
+    fn a_file_at_the_path_or_above_it_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("storage");
+        std::fs::write(&file, b"x").unwrap();
+        assert_storage_fault(check_storage_usable(&file), "is not a directory");
+        assert_storage_fault(
+            check_storage_usable(&file.join("below")),
+            "Failed to create storage dir",
+        );
+    }
+
+    #[test]
+    fn a_damaged_identity_is_a_fault_and_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        std::fs::write(&identity, b"short").unwrap();
+        assert_storage_fault(check_storage_usable(dir.path()), "wrong size");
+        assert_eq!(std::fs::read(&identity).unwrap(), b"short");
+    }
+
+    /// `load` narrows a wide mode; the check must not, it writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_valid_identity_passes_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        let key = Identity::generate(&mut rand_core::OsRng)
+            .private_key_bytes()
+            .unwrap();
+        std::fs::write(&identity, key).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o644)).unwrap();
+        check_storage_usable(dir.path()).unwrap();
+        let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// Root passes every `access` check, so this says nothing under root
+    /// (the forge's container) and returns there.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_take_the_identity_is_a_fault() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let in_place = check_storage_usable(&locked);
+        let below = check_storage_usable(&locked.join("storage"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_storage_fault(in_place, "is not writable");
+        assert_storage_fault(below, "is not writable");
+    }
+
+    /// 2071: a dangling symlink is a path the build cannot create, at the
+    /// storage path itself and at a missing ancestor.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_at_the_path_or_above_it_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("storage");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        assert_storage_fault(check_storage_usable(&link), "dangling symlink");
+        assert_storage_fault(
+            check_storage_usable(&link.join("below")),
+            "dangling symlink",
+        );
+        assert!(
+            !dir.path().join("gone").exists(),
+            "the check created a path"
+        );
+    }
+
+    /// 2071: a symlink loop is the same fault.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_at_the_path_or_above_it_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert_storage_fault(check_storage_usable(&a), "Failed to create storage dir");
+        assert_storage_fault(
+            check_storage_usable(&a.join("storage")),
+            "Failed to create storage dir",
+        );
+    }
+
+    /// 2071: a directory where the key belongs is a fault the build hits.
+    #[test]
+    fn a_directory_at_the_identity_path_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("transport_identity")).unwrap();
+        assert_storage_fault(check_storage_usable(dir.path()), "failed to load identity");
+    }
+
+    /// The environment variable that tells a re-executed test binary it is
+    /// the child half of one of the tests below, and where its directory is.
+    #[cfg(target_os = "linux")]
+    const CHILD_DIR: &str = "LEV_STORAGE_CHECK_CHILD_DIR";
+
+    /// The opt-out for a host whose kernel refuses user namespaces (a
+    /// container under the default seccomp profile). Without it such a host
+    /// fails the tests below instead of letting them pass untested (2073).
+    #[cfg(target_os = "linux")]
+    const ALLOW_NO_USERNS: &str = "LEV_ALLOW_NO_USERNS";
+
+    /// The names of the steps a `pre_exec` set-up records in a `SetupStep`,
+    /// by index; 0 means it recorded none, `SETUP_DONE` that every step
+    /// succeeded.
+    #[cfg(target_os = "linux")]
+    const SETUP_STEPS: [&str; 7] = [
+        "the set-up",
+        "unshare",
+        "uid_map",
+        "making / private",
+        "bind",
+        "remount",
+        "set-up done",
+    ];
+
+    /// The index a `pre_exec` set-up records once its last step succeeded:
+    /// an EPERM after it comes from the exec, not from the set-up (2106).
+    #[cfg(target_os = "linux")]
+    const SETUP_DONE: u8 = 6;
+
+    /// One byte of memory shared across the fork, into which a `pre_exec`
+    /// set-up writes the index of the step it is about to take. An error from
+    /// `pre_exec` reaches the parent as a bare errno, so without it the parent
+    /// cannot say which step failed (2104: an EPERM from the remount read as
+    /// "no user namespaces").
+    #[cfg(target_os = "linux")]
+    struct SetupStep(std::ptr::NonNull<u8>);
+
+    // SAFETY: the byte is only ever read and written with volatile single-byte
+    // accesses, and the mapping lives until the last `Arc` drops.
+    #[cfg(target_os = "linux")]
+    unsafe impl Send for SetupStep {}
+    #[cfg(target_os = "linux")]
+    unsafe impl Sync for SetupStep {}
+
+    #[cfg(target_os = "linux")]
+    impl SetupStep {
+        fn new() -> std::io::Result<std::sync::Arc<Self>> {
+            // SAFETY: an anonymous shared mapping of one page, checked below.
+            let page = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    1,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if page == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            let byte = std::ptr::NonNull::new(page.cast::<u8>())
+                .ok_or_else(|| std::io::Error::other("mmap returned null"))?;
+            Ok(std::sync::Arc::new(Self(byte)))
+        }
+
+        /// Record step `index` of `SETUP_STEPS`; async-signal-safe.
+        fn set(&self, index: u8) {
+            // SAFETY: the byte is mapped for the life of `self`.
+            unsafe { std::ptr::write_volatile(self.0.as_ptr(), index) }
+        }
+
+        /// The index last recorded.
+        fn index(&self) -> u8 {
+            // SAFETY: the byte is mapped for the life of `self`.
+            unsafe { std::ptr::read_volatile(self.0.as_ptr()) }
+        }
+
+        fn name(&self) -> &'static str {
+            SETUP_STEPS
+                .get(usize::from(self.index()))
+                .copied()
+                .unwrap_or(SETUP_STEPS[0])
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SetupStep {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made, unmapped once.
+            unsafe { libc::munmap(self.0.as_ptr().cast(), 1) };
+        }
+    }
+
+    /// What `run_child` does when the child's set-up is refused with EPERM.
+    /// Only a namespace set-up may be skipped: a host that refuses user
+    /// namespaces is a real host, but every other set-up (a chdir, an rmdir)
+    /// needs no privilege, and its failure is a defect the opt-out must not
+    /// hide.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum OnSetUpFailure {
+        /// Skip with `Ok(false)` when `ALLOW_NO_USERNS` is 1, else panic.
+        SkipWithOptOut,
+        /// Panic, whatever `ALLOW_NO_USERNS` says.
+        Fail,
+    }
+
+    /// Run the test `name` again in a child process of this test binary,
+    /// with `CHILD_DIR` set to `dir` and `pre_exec` run in the child just
+    /// before the exec. When the kernel refuses what `pre_exec` asks for
+    /// with EPERM the test cannot set up its condition: that panics, naming
+    /// the step `step` recorded, unless `on_failure` allows the skip and
+    /// `ALLOW_NO_USERNS` is set to 1, which skips it with `Ok(false)` and
+    /// says so. Once `step` reads
+    /// `SETUP_DONE` an error is the exec's and comes back as `Err`. A child
+    /// counts as passed only
+    /// when its output shows exactly one test that ran and passed; anything
+    /// else panics with its stdout.
+    #[cfg(target_os = "linux")]
+    fn run_child(
+        name: &str,
+        dir: &std::path::Path,
+        on_failure: OnSetUpFailure,
+        step: Option<&SetupStep>,
+        pre_exec: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> std::io::Result<bool> {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir);
+        // SAFETY: every closure passed here calls only async-signal-safe
+        // libc functions on data prepared before the fork.
+        unsafe { command.pre_exec(pre_exec) };
+        let output = match command.output() {
+            Ok(output) => output,
+            // Every set-up step succeeded: the EPERM is the exec's own, and
+            // naming the last step would blame one that worked (2106).
+            Err(e) if step.is_some_and(|s| s.index() == SETUP_DONE) => return Err(e),
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                let failed = step.map_or(SETUP_STEPS[0], SetupStep::name);
+                let opted_out = std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1");
+                if matches!(on_failure, OnSetUpFailure::SkipWithOptOut) && opted_out {
+                    // Straight to the stream, past libtest's capture, so the
+                    // skip shows in a gate log even when the test passes.
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "SKIPPED {name}: the child's set-up failed at {failed} ({e}); \
+                         {ALLOW_NO_USERNS}=1 allows the skip"
+                    );
+                    return Ok(false);
+                }
+                match on_failure {
+                    OnSetUpFailure::SkipWithOptOut => panic!(
+                        "{name}: the child's set-up failed at {failed} ({e}); \
+                         set {ALLOW_NO_USERNS}=1 to skip it on a host that refuses this step"
+                    ),
+                    OnSetUpFailure::Fail => panic!(
+                        "{name}: the child's set-up failed at {failed} ({e}); \
+                         this set-up needs no privilege and is never skipped"
+                    ),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        println!("RAN {name} in a child process");
+        println!("{stdout}");
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // libtest exits 0 when the name matches no test at all, so the exit
+        // status alone cannot tell a pass from a test that never ran (2076).
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "{name}: the child did not run exactly one test that passed:\n{stdout}"
+        );
+        Ok(true)
+    }
+
+    /// 2076, the positive control for `run_child`: a child run under a name
+    /// that matches no test exits 0 having run nothing, and `run_child` must
+    /// not count that as a pass. A renamed or mistyped test name would
+    /// otherwise keep the namespace tests green while they test nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "the child did not run exactly one test")]
+    fn a_child_that_runs_no_test_is_not_a_pass() {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _ = run_child(
+            "storage::check_storage_usable_tests::no_test_has_this_name_2076",
+            dir.path(),
+            OnSetUpFailure::Fail,
+            None,
+            || Ok(()),
+        );
+    }
+
+    /// A set-up that is not a namespace's fails its test even where
+    /// `ALLOW_NO_USERNS` is 1: the opt-out is for hosts that refuse user
+    /// namespaces, and must not turn a refused chdir into a pass. The child
+    /// half runs with the opt-out set and asks `run_child` for a set-up that
+    /// fails with EPERM; the parent counts the child's verdict.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_set_up_failure_outside_the_namespace_tests_is_never_skipped() {
+        const NAME: &str = "storage::check_storage_usable_tests::\
+                            a_set_up_failure_outside_the_namespace_tests_is_never_skipped";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(
+                std::env::var_os(ALLOW_NO_USERNS).as_deref(),
+                Some(std::ffi::OsStr::new("1")),
+                "the set-up: the child runs with the opt-out"
+            );
+            let dir = std::path::PathBuf::from(dir);
+            let outcome = std::panic::catch_unwind(|| {
+                run_child(
+                    "storage::check_storage_usable_tests::no_test_has_this_name_cleanup_e",
+                    &dir,
+                    OnSetUpFailure::Fail,
+                    None,
+                    || Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                )
+                .map_err(|e| e.to_string())
+            });
+            let message = match outcome {
+                Ok(result) => panic!("a refused set-up was not a failure: {result:?}"),
+                Err(payload) => payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            assert!(
+                message.contains("the child's set-up failed at the set-up")
+                    && message.contains("is never skipped"),
+                "failed for another reason: {message}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir.path())
+            .env(ALLOW_NO_USERNS, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains("test result: ok. 1 passed;"),
+            "the child did not see the refused set-up fail:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIPPED"),
+            "a refused chdir was skipped:\n{text}"
+        );
+    }
+
+    /// The twin of the test above, for the namespace side: a set-up that
+    /// may be skipped is skipped, with a `SKIPPED` line, only when
+    /// `ALLOW_NO_USERNS` is exactly 1, and fails with every other value.
+    /// A host that grants user namespaces never reaches this arm through
+    /// the real namespace tests, and the seccomp check of 2073 runs on
+    /// x86_64 only; this one asks `run_child` for a refused set-up
+    /// directly, so the arm runs on every Linux host (2178).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_namespace_set_up_is_skipped_only_with_the_opt_out() {
+        const NAME: &str = "storage::check_storage_usable_tests::\
+                            a_refused_namespace_set_up_is_skipped_only_with_the_opt_out";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            let opted_out = std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1");
+            let outcome = std::panic::catch_unwind(|| {
+                run_child(
+                    "storage::check_storage_usable_tests::no_test_has_this_name_2178",
+                    &dir,
+                    OnSetUpFailure::SkipWithOptOut,
+                    None,
+                    || Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                )
+                .map_err(|e| e.to_string())
+            });
+            if opted_out {
+                match outcome {
+                    Ok(result) => assert_eq!(
+                        result,
+                        Ok(false),
+                        "an opted-out refused namespace is a skip"
+                    ),
+                    Err(_) => panic!("the opt-out did not skip a refused namespace"),
+                }
+            } else {
+                let message = match outcome {
+                    Ok(result) => panic!("a refused namespace was not a failure: {result:?}"),
+                    Err(payload) => payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                assert!(
+                    message.contains("the child's set-up failed at the set-up")
+                        && message.contains("=1 to skip it"),
+                    "failed for another reason: {message}"
+                );
+            }
+            return;
+        }
+
+        for value in [Some("1"), None, Some("0"), Some("yes")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD_DIR, dir.path())
+                .env_remove(ALLOW_NO_USERNS);
+            if let Some(value) = value {
+                command.env(ALLOW_NO_USERNS, value);
+            }
+            let output = command.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && text.contains("test result: ok. 1 passed;"),
+                "{ALLOW_NO_USERNS}={value:?}: the child did not see what it expects:\n{text}"
+            );
+            assert_eq!(
+                text.contains("SKIPPED"),
+                value == Some("1"),
+                "{ALLOW_NO_USERNS}={value:?}: SKIPPED shows only for the opt-out:\n{text}"
+            );
+        }
+    }
+
+    /// The result of a libc call as an `io::Result`.
+    #[cfg(target_os = "linux")]
+    fn cvt(rc: libc::c_int) -> std::io::Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Write `data` to the file `path`, with nothing but `open`, `write` and
+    /// `close`, for a `pre_exec` closure.
+    #[cfg(target_os = "linux")]
+    fn write_proc_file(path: &std::ffi::CStr, data: &[u8]) -> std::io::Result<()> {
+        // SAFETY: `path` is NUL-terminated and `data` outlives the call.
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = libc::write(fd, data.as_ptr().cast(), data.len());
+            libc::close(fd);
+            if written != data.len() as isize {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// 2071: a valid key with group or other bits that `load` cannot narrow
+    /// makes the build fail, so the check must refuse it too. The child sits
+    /// in its own user and mount namespace with the key's directory bound
+    /// read-only, which is where `narrow_secret_mode`'s chmod fails (EROFS)
+    /// without root and without a second user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wide_key_that_cannot_be_narrowed_is_a_fault() {
+        use crate::file_identity_store::FileIdentityStore;
+        use leviculum_core::identity_store::IdentityStore as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            let load = FileIdentityStore::new(&dir).load();
+            assert!(load.is_err(), "the oracle: load must fail on this key");
+            println!(
+                "load: {}",
+                load.err().map(|e| e.to_string()).unwrap_or_default()
+            );
+            assert_storage_fault(check_storage_usable(&dir), "cannot narrow");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        let key = Identity::generate(&mut rand_core::OsRng)
+            .private_key_bytes()
+            .unwrap();
+        std::fs::write(&identity, key).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (step, pre_exec) = bind_read_only(dir.path());
+        let ran = run_child(
+            "storage::check_storage_usable_tests::a_wide_key_that_cannot_be_narrowed_is_a_fault",
+            dir.path(),
+            OnSetUpFailure::SkipWithOptOut,
+            Some(&step),
+            pre_exec,
+        )
+        .unwrap();
+        if ran {
+            let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644, "the check changed the key's mode");
+        }
+    }
+
+    /// `ST_RELATIME` from the kernel's statfs.h; the libc crate has it for
+    /// glibc but not for musl, the workspace's default target.
+    #[cfg(target_os = "linux")]
+    const ST_RELATIME: libc::c_ulong = 0x1000;
+
+    /// The `MS_*` flags that carry the per-mount flags `statvfs` reports in
+    /// `f_flag`. A remount in a user namespace must keep every flag the
+    /// source mount has locked, or the kernel refuses it with EPERM (2104:
+    /// `/tmp` is a `nosuid,nodev` tmpfs on the coder host).
+    #[cfg(target_os = "linux")]
+    fn locked_mount_flags(f_flag: libc::c_ulong) -> libc::c_ulong {
+        [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            (ST_RELATIME, libc::MS_RELATIME),
+        ]
+        .into_iter()
+        .filter(|(st, _)| f_flag & st != 0)
+        .fold(0, |ms, (_, flag)| ms | flag)
+    }
+
+    /// 2106: each `ST_*` bit maps to its own `MS_*` flag and to nothing
+    /// else; `ST_RDONLY` is not carried (the remount sets `MS_RDONLY`
+    /// itself). The coder host's `/tmp` exercises only NOSUID and NODEV, so
+    /// a wrong pair for the others would pass every other gate here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_locked_flag_maps_to_its_own_mount_flag() {
+        assert_eq!(ST_RELATIME, 0x1000, "the kernel's ST_RELATIME");
+        let pairs = [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            (ST_RELATIME, libc::MS_RELATIME),
+            (libc::ST_RDONLY, 0),
+        ];
+        for (st, ms) in pairs {
+            assert_eq!(locked_mount_flags(st), ms, "ST bit {st:#x}");
+        }
+        assert_eq!(locked_mount_flags(0), 0);
+        let all_st = pairs.iter().fold(0, |acc, (st, _)| acc | st);
+        assert_eq!(
+            locked_mount_flags(all_st),
+            libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC
+                | libc::MS_NOATIME
+                | libc::MS_NODIRATIME
+                | libc::MS_RELATIME
+        );
+    }
+
+    /// 2106: an EPERM that comes after the whole set-up succeeded (from the
+    /// exec itself) is not a set-up failure, so `run_child` must hand it back
+    /// as an error instead of blaming the last step it recorded (the
+    /// remount). The closure runs the real set-up and then fails as an exec
+    /// refused with EPERM would; where the host refuses the namespace and
+    /// the opt-out is set, the set-up skip is the only other answer allowed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_eperm_after_the_set_up_is_not_blamed_on_the_remount() {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (step, mut set_up) = bind_read_only(dir.path());
+        let result = run_child(
+            "storage::check_storage_usable_tests::no_test_has_this_name_2106",
+            dir.path(),
+            OnSetUpFailure::SkipWithOptOut,
+            Some(&step),
+            move || {
+                set_up()?;
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            },
+        );
+        match result {
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}"),
+            Ok(ran) => {
+                assert!(!ran, "the child cannot have run");
+                assert!(
+                    std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1"),
+                    "skipped without the opt-out"
+                );
+            }
+        }
+    }
+
+    /// A `pre_exec` closure that puts the child in its own user and mount
+    /// namespace, mapped to the caller's uid and gid, with `dir` bound
+    /// read-only onto itself and the mount flags of `dir` kept, and the
+    /// `SetupStep` it records each step in.
+    #[cfg(target_os = "linux")]
+    fn bind_read_only(
+        dir: &std::path::Path,
+    ) -> (
+        std::sync::Arc<SetupStep>,
+        impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let uid_map = format!("0 {uid} 1");
+        let gid_map = format!("0 {gid} 1");
+        let target = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        // Taken before the fork: `statvfs` is not async-signal-safe.
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `target` is NUL-terminated and `stat` a valid out-pointer.
+        cvt(unsafe { libc::statvfs(target.as_ptr(), stat.as_mut_ptr()) }).unwrap();
+        // SAFETY: `statvfs` returned 0, so it filled the struct.
+        let kept = locked_mount_flags(unsafe { stat.assume_init() }.f_flag);
+        let step = SetupStep::new().unwrap();
+        let marker = std::sync::Arc::clone(&step);
+        let pre_exec = move || {
+            // SAFETY: only async-signal-safe calls on prepared data.
+            unsafe {
+                marker.set(1);
+                cvt(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                marker.set(2);
+                write_proc_file(c"/proc/self/setgroups", b"deny")?;
+                write_proc_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
+                write_proc_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
+                let none = std::ptr::null();
+                marker.set(3);
+                cvt(libc::mount(
+                    none,
+                    c"/".as_ptr(),
+                    none,
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                ))?;
+                marker.set(4);
+                cvt(libc::mount(
+                    target.as_ptr(),
+                    target.as_ptr(),
+                    none,
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ))?;
+                marker.set(5);
+                cvt(libc::mount(
+                    none,
+                    target.as_ptr(),
+                    none,
+                    libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | kept,
+                    std::ptr::null(),
+                ))?;
+                marker.set(SETUP_DONE);
+            }
+            Ok(())
+        };
+        (step, pre_exec)
+    }
+
+    /// 2073: the twin of the test above. An owner-only key on the same
+    /// read-only bind needs no narrowing, so `load` takes it and the check
+    /// must pass it: a read-only directory alone is no fault.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_narrow_key_on_a_read_only_directory_is_usable() {
+        use crate::file_identity_store::FileIdentityStore;
+        use leviculum_core::identity_store::IdentityStore as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            assert!(
+                std::fs::write(dir.join("probe"), b"x").is_err(),
+                "the set-up: the directory must be read-only"
+            );
+            match FileIdentityStore::new(&dir).load() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the oracle: load must take this key, got none"),
+                Err(e) => panic!("the oracle: load must take this key, got {e}"),
+            }
+            check_storage_usable(&dir).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        let key = Identity::generate(&mut rand_core::OsRng)
+            .private_key_bytes()
+            .unwrap();
+        std::fs::write(&identity, key).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (step, pre_exec) = bind_read_only(dir.path());
+        let ran = run_child(
+            "storage::check_storage_usable_tests::a_narrow_key_on_a_read_only_directory_is_usable",
+            dir.path(),
+            OnSetUpFailure::SkipWithOptOut,
+            Some(&step),
+            pre_exec,
+        )
+        .unwrap();
+        if ran {
+            let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the check changed the key's mode");
+        }
+    }
+
+    /// 2071: a relative path under a working directory that was deleted
+    /// cannot be created; Linux still answers `stat(".")` there, so the walk
+    /// used to call it usable. The child changes into a fresh directory and
+    /// removes it before it runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relative_path_under_a_deleted_working_directory_is_a_fault() {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            let base = std::path::Path::new("rel/storage");
+            assert!(
+                std::fs::create_dir_all(base).is_err(),
+                "the oracle: the build's create_dir_all must fail here"
+            );
+            assert_storage_fault(check_storage_usable(base), "has been deleted");
+            return;
+        }
+
+        let top = tempfile::tempdir().unwrap();
+        let gone = top.path().join("cwd");
+        std::fs::create_dir(&gone).unwrap();
+        let path = std::ffi::CString::new(gone.as_os_str().as_encoded_bytes()).unwrap();
+        let ran = run_child(
+            "storage::check_storage_usable_tests::a_relative_path_under_a_deleted_working_directory_is_a_fault",
+            &gone,
+            OnSetUpFailure::Fail,
+            None,
+            move || {
+                // SAFETY: `path` is NUL-terminated and prepared before fork.
+                unsafe {
+                    cvt(libc::chdir(path.as_ptr()))?;
+                    cvt(libc::rmdir(path.as_ptr()))?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ran, "chdir and rmdir need no privilege");
     }
 }

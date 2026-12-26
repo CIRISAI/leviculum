@@ -12,8 +12,8 @@ pipelines are below them.
 
 | Tier | Name | Trigger | Budget | Test scope |
 |------|------|---------|--------|------------|
-| 0 | `fast` | pre-push hook | ~3 min | fmt + clippy (host + nrf firmware workspace, both BSPs) + the firmware stack-frame gate + rustdoc gate + the [third-party notice guard](concepts/licensing-and-notices.md) + the pre-push guard selftest + workspace lib tests |
-| 1 | `standard` | on demand: `just standard`, once per batch | ~15 min (first run: 20-40 min cold compile) | Tier 0 + every integration-test target in the tree (the ones needing a flag or their own feature set by name, the rest computed by `scripts/standard-integ.sh`) + TCP-hub endurance smoke soak (see [Soak and endurance](soak-and-endurance.md)) + the `status_parity` two-daemon suite + the ignored-test census |
+| 0 | `fast` | pre-push hook | over 25 min warm, most of it the workspace run | fmt + clippy (host + nrf firmware workspace, both BSPs) + the firmware stack-frame gate + rustdoc gate + the [third-party notice guard](concepts/licensing-and-notices.md) + the pre-push guard selftest + the whole `cargo test --workspace`, once (`tmp-leftovers`, manifest gate `workspace-tmp`, about 25 min on the land gate) |
+| 1 | `standard` | on demand: `just standard`, once per batch | about 90 min on the land gate before LV-1125 removed the repeated runs (07aea402, 2026-11-29) | Tier 0 (whose workspace run covers every integration-test target) + what that run cannot: the C API on glibc, the `tui`-feature Loquax suites, the per-package runs of `scripts/standard-integ.sh` + TCP-hub endurance smoke soak (see [Soak and endurance](soak-and-endurance.md)) + the `status_parity` two-daemon suite + the ignored-test census |
 | 2 | `extensive` | on demand: `systemctl --user start leviculum-ci-tier2.service`; scheduled as the tier-2 nightly, 03:37 daily | ~30-90 min | Tier 1 + the periculum `conformance/` and `regression/` corpora (docker) |
 | 3 | `nightly` (the recipe, not the nightly run) | the rig's hourly cadence of targeted hardware scenarios, plus a full run before a release | ~2-6h full | Tier 2 + LNode flash-from-HEAD + the periculum `hardware/` corpus |
 
@@ -86,8 +86,8 @@ by `scripts/ci-gate.sh`, and a clone without submodules (#300). In it
 `just ci-gate` runs fmt, clippy over every target, the workspace lib
 tests, `just build-integ-bins` (the release binaries the `mvr` tests
 spawn), and then `scripts/ci-gate-integ.sh`: every integration-test
-target the tree has, every bin unittest target and the doctests. Out
-of that it leaves exactly what needs a `reference/` submodule at run
+target the tree has, every bin unittest target and the doctests.
+Out of that it leaves exactly what needs a `reference/` submodule at run
 time, because those fail rather than skip without it: three whole
 targets (`rnsd_interop`, `leviculum-lxmf`'s `reference_lock`,
 `loquax`'s `python_interop`) and seven tests by exact name inside `mvr`,
@@ -104,6 +104,51 @@ halves. The citation guard runs in full but
 skips the citations into the absent references and prints how many
 (about 2600). Everything left out runs on the tier-2 nightly with the
 submodules present, which is what the publish gate reads.
+
+Before `just ci-gate`, `scripts/ci-gate.sh` exports
+`LEV_ALLOW_NO_USERNS=1`, unconditionally. Three tests in
+`leviculum-std`'s `storage::check_storage_usable_tests` set up their
+condition in a child process inside its own user and mount namespace,
+with a directory bound read-only onto itself, and the variable can
+skip each of them:
+
+- `a_wide_key_that_cannot_be_narrowed_is_a_fault`,
+- `a_narrow_key_on_a_read_only_directory_is_usable`,
+- `an_eperm_after_the_set_up_is_not_blamed_on_the_remount`, the
+  round-2 proof of order 2106: it runs the whole set-up and then fails
+  the way an exec refused with EPERM would, and passes only if that
+  error comes back as the exec's own and not as a failed set-up step.
+
+Where the kernel refuses any step of that set-up with EPERM
+(`unshare`, writing the `uid_map`, making `/` private, the bind, or the
+read-only remount; a container under the default seccomp profile
+already refuses `unshare`), such a test fails, and its failure line
+names the refused step ("the child's set-up failed at <step>"), unless
+the variable is exactly `1`: then it passes without having tested
+anything and writes a `SKIPPED <name>` line, naming the same step, to
+stderr. For the first two `<name>` is the test itself; for the third it
+is the name its child would run, `no_test_has_this_name_2106`, since
+that child is never meant to reach a test. An EPERM that comes after
+the whole set-up succeeded, from the exec itself, is not a set-up step
+and is never skipped.
+
+A fourth test of the same family,
+`a_relative_path_under_a_deleted_working_directory_is_a_fault`, uses
+no namespace: its child only changes into a fresh directory and
+removes it (`chdir` and `rmdir`, no privilege needed), and the test
+asserts that the child ran, so it is never skipped: where its child
+cannot be set up it fails, with or without the variable.
+
+A namespace test whose child ran prints `RAN <test>`, but to stdout,
+which libtest captures for a passing test, so that line does not
+appear in the forge log; the third test's child never runs, so it
+prints no `RAN` line anywhere. On the forge the only evidence that the
+three namespace tests ran is the absence of a
+`SKIPPED storage::check_storage_usable_tests::` line; the pass/fail
+verdict does not show it. They run in full on the coder host under
+`just complete` (which runs `cargo test --workspace --all-targets`,
+the `leviculum-std` lib tests among them) and in the nightly that runs
+it, neither of which sets the variable.
 
 ## What may be published
 
@@ -460,8 +505,9 @@ just status      # show recent runs across all tiers
 Tier 1 runs in a separate `CARGO_TARGET_DIR` (`~/.cache/leviculum-ci-
 target/`) so it doesn't fight your IDE's `target/` for inkremental
 caches. The first run after `install-ci.sh` compiles the whole
-workspace and all test binaries from scratch — **plan for 20-40
-minutes**. Subsequent runs are incremental, ~5-15 minutes.
+workspace and all test binaries from scratch before any test runs.
+Subsequent runs are incremental, but every Tier 1 run executes the whole
+workspace suite once, about 25 minutes on the land gate.
 
 ## Keeping the build directories bounded
 

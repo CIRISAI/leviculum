@@ -39,13 +39,29 @@ THE ONE WAY IT CAN DIFFER FROM THE BINARY COUNT
 A cfg-gated test. `#[cfg(feature = "x")] #[test] #[ignore]` is one line of
 source either way, so this script always counts it; the binary census counts
 it only when the feature is on in the build it inspects. The same holds for
-`#[cfg(target_os = ...)]` and for a whole `#[cfg(...)] mod tests`. When the two
-disagree for that reason the binary census in `just standard` is right and this
-one is not, and the pin file follows the binary census. That is accepted:
-this gate exists to catch the ordinary case -- a test gaining an #[ignore] --
-minutes after it is written rather than an hour into the land gate, and the
-workspace has no cfg-gated ignored test today (checked 2026-09-23, the two
-censuses agree unit for unit).
+`#[cfg(target_os = ...)]` and for a whole `#[cfg(...)] mod tests`. There is
+no pin that resolves such a disagreement: a pin set to the binary census
+leaves this gate (`check-ignored-source`) red, and a pin set to this count
+leaves the binary census in `just standard` red. The remedy for a test behind
+a default-off feature is to move it into a file that carries its own inner
+`#![cfg(feature = "...")]`, which both censuses leave out (next paragraph).
+The workspace had no cfg-gated ignored test until order 2500 (checked
+2026-09-23, the two censuses agreed unit for unit).
+
+One form of it this script does follow: a FILE whose own inner attribute
+`#![cfg(feature = "x")]` stands at the start of a line, for a feature of its
+package that the default-features workspace build does not switch on (the
+same `enabled_features` arithmetic as for targets below). That file is never
+compiled into the unit the binary census inspects, so its ignored tests are
+not counted. Order 2500, LV-1517: the lock-probe bench
+(`leviculum-std/src/driver/tests/lock_probe_bench.rs`) is ignored so a
+parallel `--features lock-probe` lib run stays green, and it lives in such a
+file. An ignored test behind a feature the default workspace build leaves off
+belongs in a file that carries its own inner `#![cfg(feature = "...")]`, as
+that bench does. Behind an OUTER `#[cfg(feature = "...")]`, which this script
+does not read, it is counted here and not by the binary census: the two
+censuses then disagree and no pin satisfies both gates. `--selftest` runs this
+rule over fixtures (LV-1517).
 
 A whole TARGET behind `required-features` is the same disagreement one level
 up, and that one this script does follow: the binary census builds
@@ -65,6 +81,7 @@ unit, sent the land gate on dcb99b75 red on the pin.
 Usage:
     python3 scripts/check-ignored-counts-source.py           # the gate
     python3 scripts/check-ignored-counts-source.py --print   # the census
+    python3 scripts/check-ignored-counts-source.py --selftest  # the positive control
 """
 
 from __future__ import annotations
@@ -72,8 +89,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,6 +112,7 @@ selector_for = _BINARY.selector_for
 IGNORE_ATTR = re.compile(r"^\s*#\[\s*ignore\b")
 DOC_LINE = re.compile(r"^\s*//[/!](.*)$")
 FENCE = re.compile(r"^\s*(?P<ticks>`{3,})(?P<info>.*)$")
+FILE_FEATURE_CFG = re.compile(r'^#!\[\s*cfg\(\s*feature\s*=\s*"(?P<feature>[^"]+)"\s*\)\s*\]')
 
 
 def cargo_metadata() -> dict:
@@ -152,16 +172,21 @@ def enabled_features(meta: dict) -> dict[str, set[str]]:
     return enabled
 
 
-def targets() -> tuple[list[tuple[Path, Path, bool, str]], dict[Path, str]]:
-    """(module root, src_path, is-crate-root, selector) per target, and the
-    package directory each doc-test unit belongs to. A target the default
-    workspace build does not link carries the selector SKIPPED."""
+def targets() -> tuple[
+    list[tuple[Path, Path, bool, str]], dict[Path, str], dict[Path, set[str]]
+]:
+    """(module root, src_path, is-crate-root, selector) per target, the
+    package directory each doc-test unit belongs to, and the features the
+    default workspace build switches on per package directory. A target the
+    default workspace build does not link carries the selector SKIPPED."""
     meta = cargo_metadata()
     enabled = enabled_features(meta)
     units: list[tuple[Path, Path, bool, str]] = []
     doc_units: dict[Path, str] = {}
+    pkg_features: dict[Path, set[str]] = {}
     for pkg in meta["packages"]:
         pkg_dir = Path(pkg["manifest_path"]).parent
+        pkg_features[pkg_dir] = enabled[pkg["name"]]
         for target in pkg["targets"]:
             if "custom-build" in target["kind"]:
                 continue
@@ -178,7 +203,24 @@ def targets() -> tuple[list[tuple[Path, Path, bool, str]], dict[Path, str]]:
             is_lib = "lib" in target["kind"] or "proc-macro" in target["kind"]
             if is_lib and target.get("doctest", True):
                 doc_units[pkg_dir] = f"-p {pkg['name']} --doc"
-    return units, doc_units
+    return units, doc_units, pkg_features
+
+
+def file_compiled_out(text: str, path: Path, pkg_features: dict[Path, set[str]]) -> bool:
+    """True if the file's own `#![cfg(feature = "x")]` names a feature of its
+    package that the default workspace build leaves off."""
+    pkg_dir = max(
+        (d for d in pkg_features if d in path.parents),
+        key=lambda d: len(d.parts),
+        default=None,
+    )
+    if pkg_dir is None:
+        return False
+    for line in text.splitlines():
+        m = FILE_FEATURE_CFG.match(line)
+        if m and m.group("feature") not in pkg_features[pkg_dir]:
+            return True
+    return False
 
 
 def owner(path: Path, units: list[tuple[Path, Path, bool, str]]) -> str | None:
@@ -223,9 +265,15 @@ def count_file(text: str) -> tuple[int, int]:
     return attrs, fences
 
 
-def census() -> tuple[dict[str, int], list[Path]]:
-    """The source count per unit, and the ignored tests it could not place."""
-    units, doc_units = targets()
+Layout = tuple[
+    list[tuple[Path, Path, bool, str]], dict[Path, str], dict[Path, set[str]]
+]
+
+
+def census(layout: Layout | None = None) -> tuple[dict[str, int], list[Path]]:
+    """The source count per unit, and the ignored tests it could not place.
+    `layout` is what `targets()` returns; the selftest hands in a fixture's."""
+    units, doc_units, pkg_features = layout if layout is not None else targets()
 
     files: set[Path] = set()
     for root, src, _, _ in units:
@@ -238,8 +286,11 @@ def census() -> tuple[dict[str, int], list[Path]]:
     for path in sorted(files):
         if not path.is_file():
             continue
-        attrs, fences = count_file(path.read_text(errors="replace"))
+        text = path.read_text(errors="replace")
+        attrs, fences = count_file(text)
         if not attrs and not fences:
+            continue
+        if file_compiled_out(text, path, pkg_features):
             continue
         selector = owner(path, units)
         if selector is None:
@@ -279,12 +330,83 @@ message, or the #[ignore] comes off and the test rides its suite.
 `python3 scripts/check-ignored-counts.py` in `just standard` asks the built
 test binaries the same question and prints the fuller guidance. This gate is
 that one moved forward to the push, counted from the sources so it needs no
-build; where the two disagree, the binary census is the one the pin follows
-(see this script's header -- a cfg-gated test is the way it can happen).
+build. Where the two disagree over an ignored test behind an OUTER
+`#[cfg(feature = "...")]`, no pin satisfies both: a pin set to the binary
+census leaves this gate red. For a feature the default build leaves off, move
+the test into a file with its own inner `#![cfg(feature = "...")]`, which both
+censuses leave out (see this script's header).
 """
 
 
+# The fixture crate for `--selftest`: one lib, whose default build switches on
+# `on` and leaves `off` off. Each case is one module file with one #[ignore]d
+# test, and whether the census counts it is the verdict under test.
+SELFTEST_TEST = "#[test]\n#[ignore]\nfn t() {}\n"
+SELFTEST_CASES: dict[str, tuple[str, bool]] = {
+    # name: (file text, counted?)
+    "inner cfg on a default-off feature": (
+        '#![cfg(feature = "off")]\n' + SELFTEST_TEST,
+        False,
+    ),
+    "inner cfg on a default-on feature": (
+        '#![cfg(feature = "on")]\n' + SELFTEST_TEST,
+        True,
+    ),
+    "no inner cfg": (SELFTEST_TEST, True),
+    "outer cfg on a default-off feature": (
+        '#[cfg(feature = "off")]\n' + SELFTEST_TEST,
+        True,
+    ),
+    "inner cfg quoted in a //! comment": (
+        '//! #![cfg(feature = "off")]\n//!#![cfg(feature = "off")]\n' + SELFTEST_TEST,
+        True,
+    ),
+}
+
+
+def selftest() -> int:
+    """Run `file_compiled_out` and its use in `census()` over fixtures."""
+    failures: list[str] = []
+    tmp = Path(tempfile.mkdtemp(prefix="ignored-source-selftest-")).resolve()
+    pkg = tmp / "fixture"
+    src = pkg / "src"
+    src.mkdir(parents=True)
+    (src / "lib.rs").write_text("")
+    selector = "-p fixture --lib"
+    layout: Layout = (
+        [(src, src / "lib.rs", True, selector)],
+        {pkg: "-p fixture --doc"},
+        {pkg: {"default", "on"}},
+    )
+    for i, (name, (text, counted)) in enumerate(SELFTEST_CASES.items()):
+        for old in src.glob("case*.rs"):
+            old.unlink()
+        (src / f"case{i}.rs").write_text(text)
+        found = census(layout)[0].get(selector, 0)
+        if found != (1 if counted else 0):
+            want = "counted" if counted else "not counted"
+            failures.append(f"{name}: census found {found}, the test should be {want}")
+
+    outside = tmp / "elsewhere" / "x.rs"
+    if file_compiled_out(SELFTEST_CASES["inner cfg on a default-off feature"][0], outside, layout[2]):
+        failures.append("a path outside every package: file_compiled_out returned True")
+
+    for failure in failures:
+        print(f"[ignored-source] selftest: {failure}", file=sys.stderr)
+    if failures:
+        print(f"[ignored-source] selftest: fixtures kept at {tmp}", file=sys.stderr)
+        return 1
+    shutil.rmtree(tmp)
+    print(
+        f"[ignored-source] selftest: {len(SELFTEST_CASES)} census cases and the "
+        "outside-every-package case behave"
+    )
+    return 0
+
+
 def main() -> int:
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
     counts, unattributed = census()
     pins = read_pins()
 

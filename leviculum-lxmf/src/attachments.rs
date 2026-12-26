@@ -100,7 +100,21 @@ impl MessageAttachments {
 fn decode_files(value: &[u8]) -> Result<Vec<FileAttachment>, AttachmentError> {
     let mut position = 0;
     let count = msgpack::array_len(value, &mut position)?;
-    let mut files = Vec::with_capacity(count);
+    // Bound decoder reservations by the input length (LV-1647): at most
+    // `DECODE_BUDGET` bytes of files.
+    let cap = crate::constants::DECODE_BUDGET / core::mem::size_of::<FileAttachment>();
+    if count > cap {
+        crate::tracing::debug!(
+            event = "LXMF_DECODE_REFUSED",
+            decoder = "files",
+            count = count,
+            cap = cap,
+        );
+        return Err(AttachmentError::InvalidFormat);
+    }
+    // Bound decoder reservations by the input length (LV-1647): an entry
+    // takes at least two input bytes.
+    let mut files = Vec::with_capacity(count.min(value.len().saturating_sub(position) / 2));
     for _ in 0..count {
         if msgpack::array_len(value, &mut position)? != 2 {
             return Err(AttachmentError::InvalidFormat);
@@ -216,5 +230,12 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Bound decoder reservations by the input length (LV-1647).
+    #[test]
+    fn file_decoder_reservation_is_bounded_by_the_input() {
+        let value = vec![0xdd, 0xff, 0xff, 0xff, 0xff];
+        assert!(decode_files(&value).is_err());
     }
 }

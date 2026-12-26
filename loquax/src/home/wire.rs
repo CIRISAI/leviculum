@@ -335,7 +335,17 @@ pub enum Fold {
     /// and no entry over [`BOARD_ENTRY_MAX`], which is a photo or a file
     /// the board neither shows nor holds.
     Board,
+    /// [`Fold::Board`], and a received message the home verified is
+    /// served as [`super::KIND_VOUCHED`] (1744). Said on the wire as the
+    /// board's word and [`VOUCHED_WORD`] after it, which a home from before
+    /// it reads past: such a home serves [`Fold::Board`], every message as
+    /// [`super::KIND_RECEIVED`].
+    BoardVouched,
 }
+
+/// The fourth element of a `/sync` that asks for the home's verdicts
+/// ([`Fold::BoardVouched`]).
+pub const VOUCHED_WORD: &str = "vouched";
 
 /// The kinds a [`Fold::Board`] device keeps: the ones `board::fold` reads
 /// (`loquax/src/home/board.rs`).
@@ -359,7 +369,7 @@ impl Fold {
     pub fn word(self) -> Option<&'static str> {
         match self {
             Self::All => None,
-            Self::Board => Some(FOLD_BOARD),
+            Self::Board | Self::BoardVouched => Some(FOLD_BOARD),
         }
     }
 
@@ -377,6 +387,10 @@ impl Fold {
         match self {
             Self::All => true,
             Self::Board => BOARD_KINDS.contains(&kind) && len <= BOARD_ENTRY_MAX,
+            Self::BoardVouched => {
+                (BOARD_KINDS.contains(&kind) || kind == super::KIND_VOUCHED)
+                    && len <= BOARD_ENTRY_MAX
+            }
         }
     }
 }
@@ -387,11 +401,15 @@ pub fn sync_request_folded(cursor: u64, page_bytes: u64, fold: Fold) -> Vec<u8> 
     let Some(word) = fold.word() else {
         return sync_request_paged(cursor, page_bytes);
     };
+    let vouched = fold == Fold::BoardVouched;
     let mut out = Vec::new();
-    msgpack::array(&mut out, 3);
+    msgpack::array(&mut out, 3 + usize::from(vouched));
     msgpack::uint(&mut out, cursor);
     msgpack::uint(&mut out, page_bytes);
     msgpack::string(&mut out, word);
+    if vouched {
+        msgpack::string(&mut out, VOUCHED_WORD);
+    }
     out
 }
 
@@ -411,6 +429,15 @@ pub fn read_sync_asked(data: &[u8]) -> Result<(u64, Option<u64>, Fold), Malforme
     let fold = match len {
         0..=2 => Fold::All,
         _ => Fold::from_word(msgpack::read_str(data, &mut p)?),
+    };
+    // The home's verdicts (1744), for a board that asks them; a word this
+    // home does not know asks nothing, and neither does a fourth element
+    // that is no word at all (a later board's): the request stays served.
+    let fold = match (fold, len) {
+        (Fold::Board, 4..) if msgpack::read_str(data, &mut p).is_ok_and(|w| w == VOUCHED_WORD) => {
+            Fold::BoardVouched
+        }
+        (fold, _) => fold,
     };
     Ok((cursor, page, fold))
 }
@@ -1594,6 +1621,113 @@ mod tests {
         assert_eq!(
             read_status(&status_answer(Status::Behind)),
             Ok(Status::Behind)
+        );
+    }
+
+    /// Order 1871 (the second auditor): whatever a later or hostile board
+    /// puts as the fourth `/sync` element, the home asks nothing for it
+    /// (the fold stays the board's, never [`Fold::BoardVouched`]) and
+    /// panics nowhere: not on the whole request, and not on any prefix of
+    /// it, which a cut packet would be. Pins existing behaviour: green
+    /// before order 1871 added it (it pins 5aab6c7fb), never red first.
+    #[test]
+    fn audit1871_a_hostile_fourth_sync_element_asks_nothing_and_panics_nowhere() {
+        let fourths: Vec<Vec<u8>> = {
+            let mut list = Vec::new();
+            let mut put = |f: &dyn Fn(&mut Vec<u8>)| {
+                let mut out = Vec::new();
+                f(&mut out);
+                list.push(out);
+            };
+            put(&|o| msgpack::uint(o, 7));
+            put(&|o| msgpack::uint(o, u64::MAX));
+            put(&|o| msgpack::int(o, -1));
+            put(&|o| msgpack::nil(o));
+            put(&|o| msgpack::bool(o, true));
+            put(&|o| msgpack::bin(o, VOUCHED_WORD.as_bytes()));
+            put(&|o| msgpack::string(o, "vouche"));
+            put(&|o| msgpack::string(o, "vouchedx"));
+            put(&|o| msgpack::string(o, "VOUCHED"));
+            put(&|o| msgpack::array(o, 1));
+            put(&|o| {
+                msgpack::array(o, 1);
+                msgpack::string(o, VOUCHED_WORD);
+            });
+            put(&|o| msgpack::map(o, 1));
+            // A string header claiming far more bytes than follow.
+            put(&|o| o.extend_from_slice(&[0xdb, 0xff, 0xff, 0xff, 0xff, b'v']));
+            // An array header claiming four billion elements.
+            put(&|o| o.extend_from_slice(&[0xdd, 0xff, 0xff, 0xff, 0xff]));
+            // Bytes that are no msgpack type at all.
+            put(&|o| o.push(0xc1));
+            // Not valid UTF-8 inside a string.
+            put(&|o| o.extend_from_slice(&[0xa2, 0xff, 0xfe]));
+            // The word cut by its last byte (order 1877): its str header
+            // claims seven bytes and six follow.
+            put(&|o| {
+                let mut word = Vec::new();
+                msgpack::string(&mut word, VOUCHED_WORD);
+                word.pop();
+                o.extend_from_slice(&word);
+            });
+            // Nothing: the array promises a fourth element that never comes.
+            put(&|_| {});
+            list
+        };
+        for (n, fourth) in fourths.iter().enumerate() {
+            for len in [4usize, 5, 0xffff, u32::MAX as usize] {
+                let mut data = Vec::new();
+                msgpack::array(&mut data, len);
+                msgpack::uint(&mut data, 5);
+                msgpack::uint(&mut data, 412);
+                msgpack::string(&mut data, "board");
+                data.extend_from_slice(fourth);
+                let read = read_sync_asked(&data);
+                assert_eq!(
+                    read,
+                    Ok((5, Some(412), Fold::Board)),
+                    "element {n}, len {len}"
+                );
+                for cut in 0..data.len() {
+                    if let Ok((_, _, fold)) = read_sync_asked(&data[..cut]) {
+                        assert_ne!(fold, Fold::BoardVouched, "element {n}, cut {cut}");
+                    }
+                }
+            }
+        }
+        // The positive control: the word itself asks the verdicts.
+        let asked = sync_request_folded(5, 412, Fold::BoardVouched);
+        assert_eq!(
+            read_sync_asked(&asked),
+            Ok((5, Some(412), Fold::BoardVouched))
+        );
+    }
+
+    /// Order 1877 (the second auditor): a str header claiming the seven
+    /// bytes of [`VOUCHED_WORD`] with six following asks nothing, and no
+    /// prefix of the honest vouched request asks the verdicts. Pins
+    /// existing behaviour: green when order 1877 added it, never red first.
+    #[test]
+    fn audit1877_a_cut_vouched_word_asks_nothing() {
+        let mut data = Vec::new();
+        msgpack::array(&mut data, 4);
+        msgpack::uint(&mut data, 5);
+        msgpack::uint(&mut data, 412);
+        msgpack::string(&mut data, "board");
+        let mut word = Vec::new();
+        msgpack::string(&mut word, VOUCHED_WORD);
+        word.pop();
+        data.extend_from_slice(&word);
+        assert_eq!(read_sync_asked(&data), Ok((5, Some(412), Fold::Board)));
+        let full = sync_request_folded(5, 412, Fold::BoardVouched);
+        for cut in 0..full.len() {
+            if let Ok((_, _, fold)) = read_sync_asked(&full[..cut]) {
+                assert_ne!(fold, Fold::BoardVouched, "cut {cut}");
+            }
+        }
+        assert_eq!(
+            read_sync_asked(&full),
+            Ok((5, Some(412), Fold::BoardVouched))
         );
     }
 }

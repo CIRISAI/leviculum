@@ -3,7 +3,7 @@ name = "lnomad"
 # Versioned independently of the leviculum stack — see the note in
 # lblogd/Cargo.toml. A browser's releases track its own UI and rendering
 # work, not the protocol core it happens to be built from.
-version = "0.1.8"
+version = "0.1.9"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -50,6 +50,10 @@ assets = [
     # Rendered from docs/src/man/ by scripts/md2man.py; see lblogd's
     # manifest for why the Markdown under docs/ is the single source.
     ["../target/man/lnomad.1", "usr/share/man/man1/lnomad.1", "644"],
+    # Nessa with the compass (1690): the icon the launcher entry will name
+    # once the GUI lands (docs/src/concepts/lnomad-everywhere.md). Shipped
+    # now so the picture has one home and every package agrees on it.
+    ["../packaging/lnomad/lnomad.png", "usr/share/icons/hicolor/256x256/apps/lnomad.png", "644"],
     # Documented overrides for the two lintian tags that a
     # musl-static binary always trips; the file explains why each
     # is a deliberate deviation rather than a defect.
@@ -73,6 +77,7 @@ default = ["std", "ble", "serial", "i2p", "tui"]
 # lnomad-core-no-std` builds for the firmware triples.
 std = [
     "dep:leviculum-std",
+    "dep:leviculum-alloc",
     "dep:rmpv",
     "dep:tokio",
     "dep:toml",
@@ -109,6 +114,9 @@ tui = [
 gui = ["std", "dep:iced", "dep:leviculum-ui-iced"]
 
 [dependencies]
+# The one allocator of every program (1805, docs/src/architecture.md
+# "Memory allocator"): the binary installs it and starts it first in `main`.
+leviculum-alloc = { path = "../leviculum-alloc", optional = true }
 leviculum-micron = { path = "../leviculum-micron" }
 # Default features off: its `std` half (the terminal editor's table) is
 # lnomad's `std`.

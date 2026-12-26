@@ -5,7 +5,7 @@
 //!   flat geometry behind an index, read in place through a [`Storage`].
 //! - [`mercator`]: Web Mercator between degrees and a 32-bit world
 //!   coordinate.
-//! - [`blend`]: the world view's projection (1710): Equal Earth or the
+//! - [`blend`]: the world view's projection (1710, 1809): the
 //!   orthographic globe at world zooms, blending into Mercator as the
 //!   view zooms in, and the Newton inverse for hits.
 //! - [`viewport`]: centre, zoom, pan, fit, and the tiles a view needs.
@@ -40,6 +40,8 @@
 //!   becomes a height above sea level.
 //! - [`elevation`]: height pieces, ground heights in metres per z12 tile,
 //!   the coarser zooms averaged on the device (1740).
+//! - [`relief`]: the ground relief those heights shade under a view,
+//!   style R′, one parameter set for the whole world (1741).
 //! - [`style`]: the colour tables, `leviculum-mapfill`'s own.
 //!
 //! `no_std` with `alloc`; the feature `std` adds only a [`Storage`] for a
@@ -61,6 +63,8 @@ pub mod declination;
 pub mod draw;
 pub mod elevation;
 pub mod geoid;
+pub mod ground;
+pub mod ground_style;
 pub mod labels;
 pub mod ladder;
 pub mod mercator;
@@ -69,6 +73,7 @@ pub mod pins;
 pub mod pois;
 pub mod profile;
 pub mod region;
+pub mod relief;
 pub mod timezones;
 pub mod viewport;
 

@@ -158,7 +158,8 @@ pub static LOG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// firmware entry point calls `embassy_nrf::init` — which starts RTC1 —
 /// at the start of `main`, before any log call (`bin/solarnode.rs:67`;
 /// on the shared loop `node_loop::enter`, `src/node_loop.rs:187`). The panic handler
-/// (`lib.rs:715`) and the `HardFault` exception (`lib.rs:955`) never log:
+/// (`leviculum-nrf/src/lib.rs#panic_handler::panic`) and the `HardFault`
+/// exception (`leviculum-nrf/src/lib.rs#HardFault`) never log:
 /// both write their evidence to `.uninit` RAM and `sys_reset`, and it is
 /// the NEXT boot that logs it — with its own running clock. There is
 /// therefore no reachable call site where the driver is un-started and no
@@ -222,6 +223,46 @@ pub fn log_fmt_critical(prefix: &str, args: core::fmt::Arguments) {
     LOG_RING.write(bytes);
     PERSISTENT_TAIL.write(bytes);
     LOG_SIGNAL.signal(());
+}
+
+/// This module as a [`leviculum_log_line::facts::LineSink`]: the shared
+/// line shapes (`facts`) carry their route as data, and this carries it
+/// out — [`Route::Critical`](leviculum_log_line::facts::Route::Critical)
+/// onto [`log_fmt_critical`], the gated route onto [`log_fmt`].
+pub struct Lines;
+
+impl leviculum_log_line::facts::LineSink for Lines {
+    fn line(
+        &mut self,
+        route: leviculum_log_line::facts::Route,
+        prefix: &str,
+        args: core::fmt::Arguments,
+    ) {
+        match route {
+            leviculum_log_line::facts::Route::Critical => log_fmt_critical(prefix, args),
+            leviculum_log_line::facts::Route::Gated => log_fmt(prefix, args),
+        }
+    }
+}
+
+/// Install this module as `leviculum-ble-link`'s log sink (1715): the
+/// shared node side of the BLE seam cannot name a family's log, so the
+/// family hands its lines over once at boot. The nRF's install point is
+/// `crate::ble_link::channels`, which every binary calls before any BLE
+/// task runs.
+pub(crate) fn hook_ble_link() {
+    leviculum_ble_link::log::set_sink(ble_link_sink);
+}
+
+fn ble_link_sink(
+    prefix: &str,
+    args: core::fmt::Arguments<'_>,
+    level: leviculum_ble_link::log::Level,
+) {
+    match level {
+        leviculum_ble_link::log::Level::Runtime => log_fmt(prefix, args),
+        leviculum_ble_link::log::Level::Critical => log_fmt_critical(prefix, args),
+    }
 }
 
 /// Display adapter that escapes CR/LF as `\r`/`\n` literals so a
@@ -377,6 +418,15 @@ pub fn open_runtime_drain() {
             "[LOG_GATE] ",
             format_args!("opened, dropped {} runtime lines pre-attach", dropped),
         );
+    }
+}
+
+impl LogRing {
+    /// How many bytes wait for the reader. A binary that resets itself
+    /// (the LFRC reset probe, #359) waits for zero, so its last line leaves.
+    pub fn pending(&self) -> usize {
+        let wp = self.write_pos.load(Ordering::Acquire);
+        wp.wrapping_sub(self.read_pos.load(Ordering::Acquire))
     }
 }
 

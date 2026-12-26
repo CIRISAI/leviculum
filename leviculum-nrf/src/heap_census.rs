@@ -253,7 +253,7 @@ const _: () =
 ///   nothing turns the `/get` into a refusal the client retries
 ///   (`PN_REJECT reason=heap_low via=get`,
 ///   [`leviculum_pn_store::board_answer_get`]). Reserving `need` would
-///   come out of the links: the plan has 16 B of slack, so the 17 248 B
+///   come out of the links: the plan has 8 B of slack, so the 17 256 B
 ///   short are three of the four links with their BLE sessions
 ///   ([`budget_per_link`] + `ble_session` = 6 644 B each), and a board
 ///   PN with one link is no PN (`docs/src/firmware/heap-budget.md`,
@@ -264,7 +264,7 @@ const _: () =
 ///   plan DOES fund, and the floor the role serves to. `need` above
 ///   says what the announced cap costs; this one says what the boot plan
 ///   alone affords, and a `serve_cap` below one stored message
-///   (0 B at the T114's 64 B of slack, #661, #662) means the BOOT plan alone
+///   (0 B at the T114's 8 B of slack, #661, #662) means the BOOT plan alone
 ///   would have the board list mail it will not serve. It is a floor:
 ///   [`live_serve_cap`] raises it to what the heap actually has at
 ///   each `/get`, and only a board whose live heap is also that tight
@@ -476,4 +476,24 @@ const _: () = assert!(
             leviculum_core::embedded_storage::EmbeddedStorage,
         >,
     >() == leviculum_heap_budget::NODE_BOX_BYTES
+);
+
+// The elements a core entry call collects, on the target (LV-1006, order
+// A4): asserted like `LINK_BYTES`, so a change to one of them fails this
+// build until the pinned number moves with it. `QueuedAnnounce`, the cap
+// queue's element, is private to the transport and cannot be named here.
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::transport::Action>()
+        == leviculum_heap_budget::ACTION_BYTES
+);
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::NodeEvent>() == leviculum_heap_budget::NODE_EVENT_BYTES
+);
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::transport::TransportEvent>()
+        == leviculum_heap_budget::TRANSPORT_EVENT_BYTES
+);
+const _: () = assert!(
+    core::mem::size_of::<leviculum_core::ReceivedAnnounce>()
+        == leviculum_heap_budget::RECEIVED_ANNOUNCE_BYTES
 );

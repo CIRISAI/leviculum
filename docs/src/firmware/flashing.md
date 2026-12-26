@@ -68,7 +68,7 @@ Nothing is written before all of that has been shown and confirmed.
 device, and `lnflash` mounts it itself rather than assuming a desktop
 automounter that a headless host does not have. Without root it will
 identify the attached boards and then stop.
-(`lnflash/src/main.rs:44-45`)
+(`lnflash/src/main.rs:50-51`)
 
 **One key press is sometimes unavoidable.** Getting into the bootloader
 by software has to be implemented by whatever firmware is currently
@@ -98,13 +98,13 @@ waits when a board needs the manual double-tap. Radio settings can be
 given at flash time with `--radio-preset` (`eu868`, `us915`, `au915`) or
 the individual `--radio-freq`, `--radio-bw`, `--radio-sf`, `--radio-cr`
 and `--radio-txpower` flags; `--no-radio` leaves the board's stored
-configuration alone. (`lnflash/src/main.rs:54-508`. The board keeps what
+configuration alone. (`lnflash/src/main.rs:60-514`. The board keeps what
 it is given across resets and across the next flash, so this is part of
 the flash rather than a later configuration step.)
 
 The bundle is looked for in this order: `--bundle PATH`, then
 `$LNFLASH_BUNDLE`, then the directory holding the binary, then
-`/usr/share/lnflash`. (`lnflash/src/main.rs:54-57`)
+`/usr/share/lnflash`. (`lnflash/src/main.rs:60-63`)
 
 The full user-facing text ships inside the bundle as its `README`
 (`lnflash/payload/README-bundle.md`), including what the alarming but
@@ -253,7 +253,7 @@ recipes below keeps you safe. The release profile is size-optimized
 is kept in the `.elf` (`strip = "none"`, `debug = true`) for HardFault
 post-mortem analysis, but the UF2 only carries loadable sections, so the
 debug info does not bloat what lands on the device.
-(`leviculum-nrf/Cargo.toml:470-480`)
+(`leviculum-nrf/Cargo.toml:483-493`)
 
 ### The build/flash workflow
 
@@ -261,7 +261,7 @@ The firmware crate `leviculum-nrf` is its own Cargo workspace, separate
 from the repo-root workspace, and is cross-compiled. The flash recipes
 hand the board's binary and features to `scripts/nrf-flash.sh`, which
 runs cargo in `leviculum-nrf` through `scripts/nrf-rustflags.sh`.
-(`Justfile:2214-2217`)
+(`Justfile#flash`)
 
 A plain build (no flash) is:
 
@@ -309,7 +309,7 @@ The **WisMesh Pocket V2 (RAK4631)** running stock Meshtastic has no
 *first* flash needs either `just dfu-rak4631` (a Meshtastic admin
 command, below) or the manual needle double-tap in the hidden pinhole.
 Once our firmware is on the board, subsequent flashes use the touch path
-automatically. (`Justfile:2242-2244`, `Justfile:2334-2343`. See
+automatically. (`Justfile#flash-rak4631`, `Justfile#dfu-rak4631`. See
 [Recovery](recovery.md) for the pinhole detail.)
 
 ## The flash recipes
@@ -329,7 +329,7 @@ against mixed firmware versions. Use this as your default for T114s.
 bash scripts/nrf-flash.sh t114 bsp-t114
 ```
 
-(`Justfile:2218-2220`; rationale `leviculum-nrf/README.md:25`)
+(`Justfile#flash`; rationale `leviculum-nrf/README.md:25`)
 
 ### `just flash-one PORT` — a single T114
 
@@ -347,7 +347,7 @@ Expands to:
 LEVICULUM_FLASH_ONLY=<PORT> bash scripts/nrf-flash.sh t114 bsp-t114
 ```
 
-(`Justfile:2226-2231`; usage forms `leviculum-nrf/README.md:31-36`)
+(`Justfile#flash-one`; usage forms `leviculum-nrf/README.md#build-and-flash`)
 
 ### `just flash-rak4631` — every RAK4631
 
@@ -362,7 +362,7 @@ LEVICULUM_USB_PID=0002 LEVICULUM_BOARD_NAME=RAK4631 \
   bash scripts/nrf-flash.sh rak4631 bsp-rak4631,rak-baseboard
 ```
 
-(`Justfile:2243-2251`)
+(`Justfile#flash-rak4631`)
 
 ### `just flash-rak4631-one PORT` — a single RAK4631
 
@@ -381,7 +381,7 @@ LEVICULUM_FLASH_ONLY=<PORT> LEVICULUM_USB_PID=0002 \
   bash scripts/nrf-flash.sh rak4631 bsp-rak4631,rak-baseboard
 ```
 
-(`Justfile:2253-2257`)
+(`Justfile#flash-rak4631-one`)
 
 ### `just flash-rak4631-pocket` — WisMesh Pocket V2, full baseboard
 
@@ -396,8 +396,8 @@ LEVICULUM_USB_PID=0002 LEVICULUM_BOARD_NAME=RAK4631 \
   bash scripts/nrf-flash.sh rak4631 bsp-rak4631,rak-baseboard
 ```
 
-(`Justfile:2259-2267`; `rak-baseboard` aggregate
-`leviculum-nrf/Cargo.toml:453`)
+(`Justfile#flash-rak4631-pocket`; `rak-baseboard` aggregate
+`leviculum-nrf/Cargo.toml:466`)
 
 ### `just dfu-rak4631 PORT` — DFU entry for stock Meshtastic
 
@@ -419,7 +419,7 @@ Runs:
 meshtastic --port /dev/ttyACM0 --enter-dfu
 ```
 
-(`Justfile:2334-2343`)
+(`Justfile#dfu-rak4631`)
 
 ### SenseCAP T1000-E: serial DFU
 

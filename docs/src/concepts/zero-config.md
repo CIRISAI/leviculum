@@ -7,8 +7,10 @@ This page records the design as decided, the facts it rests on, the
 measurements the cells took before any of it was built, and the order it
 is built in.
 
-Steps 1 to 4 are built (below), and lnsd writes its first-start file
-(open question 1, decided); nothing after them is. Citations into this tree are against
+Steps 1 to 6 are built (below; step 5, serial, is
+`leviculum-std/src/auto_serial.rs`, step 6, Bluetooth, is
+`leviculum-std/src/auto_bluetooth.rs`), and lnsd writes its first-start
+file (open question 1, decided). Citations into this tree are against
 master at the commit that adds the page; citations into the Python
 reference are against the pinned `reference/Reticulum` (1.3.5). The
 cells live in periculum (`regression/`, periculum `cb51b8c`), so they
@@ -62,8 +64,8 @@ transport off, a shared instance named `default`, log level 4,
 - Every interface section carries an origin, `configured` or `default`
   (`InterfaceOrigin`, `leviculum-std/src/config.rs:704`). lnsd logs one
   `IFACE_CONFIG name= type= enabled= origin=` line per section before it
-  builds any (`leviculum-std/src/driver/mod.rs:2689`), and once
-  `CONFIG source=file|default path=` (`leviculum-cli/src/lnsd.rs:229`).
+  builds any (`leviculum-std/src/driver/mod.rs:2509`), and once
+  `CONFIG source=file|default path=` (`leviculum-cli/src/lnsd.rs:223`).
 - `interface_stats` serves the origin as the `origin` key
   (`leviculum-std/src/rpc/handlers.rs:694`), and `lnstatus` prints it,
   behind `--origin`, as an `Origin` line under `Status`. Without the flag
@@ -160,8 +162,9 @@ empty directory, writes RNS's stock file there.
 `leviculum-std/src/auto_layer.rs`), and the medium is one module
 (`leviculum-std/src/auto_servers.rs`):
 
-- **The list.** `SHIPPED_SERVERS`, one entry today,
-  leviculum.network on port 4242. `[auto] server_list = host:port, ...` replaces
+- **The list.** `SHIPPED_SERVERS`, one entry,
+  leviculum.network on port 4242, and it stays one until another
+  operator offers a server. `[auto] server_list = host:port, ...` replaces
   it, and `LEVICULUM_AUTO_SERVERS=host:port,...` in the environment
   replaces both (set but empty is a list of none, which is how every
   periculum subject starts). A pinned list is dialled in its order; the
@@ -284,9 +287,10 @@ marked one not, is the reviewer's.
 
 ## The server list, and what the first entry owes
 
-A start without a file opens two TCP connections to entries drawn at
-random from a list shipped in the binary, each marked `bootstrap_only`
-(`bootstrap_only`, `leviculum-std/src/driver/builder.rs:754`): it exists
+A start without a file opens up to two TCP connections to entries drawn
+at random from a list shipped in the binary (one entry, so one
+connection), each marked `bootstrap_only`
+(`bootstrap_only`, `leviculum-std/src/driver/builder.rs:670`): it exists
 to join the network and is detached once enough discovered connections
 stand. Discovery is already on by default (`default_discover_interfaces`,
 `leviculum-std/src/config.rs:609`); autoconnect is not
@@ -320,12 +324,14 @@ Fail-over, persistence and the log line are built (step 3, 1510), and the
 code dials the entry by default since then. Monitoring and the privacy
 statement are operating duties outside this tree and stay open (the last
 row of the step table); the entry is not announced to users as a default
-before they stand. Further operators join only with their consent.
+before they stand. The list ships this one server until another
+operator offers one, and further operators join only with their
+consent.
 
 ## Serial: LNodes by their name, RNodes by silence, then a probe
 
 **LNodes** need no probe. Our firmware sets its USB manufacturer and
-product strings itself (`leviculum-nrf/src/usb.rs:161-162`), so an LNode
+product strings itself (`leviculum-nrf/src/usb.rs:165-166`), so an LNode
 appears as `/dev/serial/by-id/usb-leviculum_leviculum_<Board>_<Serial>-if02`.
 The string is ours; the test PID beside it (`1209:0001` to `1209:0004`)
 is shared, which is why an own PID (#460) stays wanted but is not a
@@ -364,7 +370,7 @@ clear log line, not a silent skip.
 An attached LNode, and the M9, gets `interface_mode = gateway` on its
 interface: the board behind the line asks paths for itself and only a
 discovering mode looks for them onwards
-(`leviculum-core/src/transport.rs:13246`); in full mode a board's join
+(`leviculum-core/src/transport.rs#Transport::handle_path_request`); in full mode a board's join
 to its home ends in `NoPath` (1439, measured on the bench).
 
 All found boards are attached. Two RNodes on one frequency in one room
@@ -590,7 +596,20 @@ The function is `find_or_start` (`leviculum-std/src/instance.rs`), and
   be the same instance; a config that says `shared_instance_type = tcp` is
   asked on TCP only. Each channel is asked until `FIND_BOUND` (150 ms) has
   passed: a loopback connect is refused at once, so the bound covers only
-  a daemon caught binding.
+  a daemon caught binding. lnstatus in its local modes is the exception (LV-1166; `lnstatus -R`
+  attaches to the data channel anyway and is asked there): it asks
+  the RPC channel `@rns/<instance>/rpc`, on TCP the
+  `instance_control_port` (default 37429), because a connect on the data
+  channel is a program the daemon counts and lnstatus would render itself.
+  One RPC probe is a whole exchange and may take up to `RPC_CLIENT_TIMEOUT`
+  (5 s) against a daemon that accepts and does not answer. While the data
+  channel is bound and the RPC channel is not (rnsd binds RPC only after
+  its interfaces are up, and a daemon whose RPC bind failed stays so),
+  the RPC find misses; before it would start lnsd it asks the data channel
+  once, and a holder there ends the call with an error naming both
+  channels (`InstanceError::RpcSilent`): no second lnsd beside it, and no
+  status rendered after that connect. With `--no-start` the data channel
+  is not asked.
 - **The start**, when nothing answers: `lnsd -c <config_dir>`, with
   `--instance-name <instance>` when the tool asks for a name the config
   does not give (without it the daemon would answer under the config's name

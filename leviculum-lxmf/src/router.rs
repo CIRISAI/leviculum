@@ -41,7 +41,7 @@ use outbound::BuildEpochs;
 pub use outbound::OutboundEntry;
 use propagation_runtime::PropagationRuntime;
 pub use propagation_runtime::{
-    PropagationClientConfig, PropagationClientState, PropagationPathAttempts,
+    PropagationClientConfig, PropagationClientState, PropagationPathAttempts, PropagationStage,
     PropagationSyncResult, PropagationSyncStatus,
 };
 
@@ -381,6 +381,36 @@ pub enum RouterEvent {
     InboundStampPending(InboundStampRequest),
     PropagationStampPending(PropagationStampRequest),
     PropagationSyncState(PropagationSyncStatus),
+    /// One step of a propagation round failed: the cause, as data, where it
+    /// was a `debug!` line before (LV-1412).
+    ///
+    /// The contract: from [`PropagationStage::Identify`] on, a `PropagationError`
+    /// is followed in the SAME output by the end of the round,
+    /// `PropagationSyncState` with [`PropagationClientState::TransferFailed`]. A
+    /// [`PropagationStage::Connect`] error is not a round end: it leaves the
+    /// client in [`PropagationClientState::PathRequested`] with its deadline, and
+    /// the round may still succeed or end in another state (`NoPath` at the
+    /// deadline). A `Connect` error is reported at most once per
+    /// [`PATH_REQUEST_WAIT_MS`] of a wait (order 2631). The error carries the
+    /// cause (the stage), the round end carries the end. An app gives one report
+    /// per round: the end is the report, the cause may refine its words, and it
+    /// belongs to its round alone. A round can also end without an error before
+    /// it (a link that closes under the round), so an app never waits for this
+    /// event to report.
+    ///
+    /// What bounds the number of these events is the oracle's property (v),
+    /// that under a lasting fault the reporting ends; a step that broke it
+    /// for a stage would fill the callers' unbounded buffers (lntd's note
+    /// channel, lnpnd's event sender, loquax's outbox queue; LV-1069), and
+    /// no buffer bound is built for them here.
+    ///
+    /// `error` is the router's own error rather than its text: an app can
+    /// match on it, and [`RouterError`] is `Display` for the one that only
+    /// shows it.
+    PropagationError {
+        stage: PropagationStage,
+        error: RouterError,
+    },
     PropagationSyncComplete(PropagationSyncResult),
     PersistenceRequested,
 }
@@ -774,10 +804,30 @@ impl LxmfRouter {
         Ok(())
     }
 
-    pub fn disable_propagation_client(&mut self) -> Option<PropagationTransport> {
-        self.propagation
-            .take()
-            .map(PropagationRuntime::into_transport)
+    /// Detach the propagation-mailbox client and hand its transport back.
+    ///
+    /// The runtime's Links are closed in core and its requests forgotten
+    /// (audit 2088): a response that arrives late on one of them is dropped,
+    /// also after the transport is enabled again. The returned output carries
+    /// the close frames and must be dispatched like any other.
+    pub fn disable_propagation_client<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+    ) -> Option<(PropagationTransport, RouterOutput)>
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        let mut transport = self.propagation.take()?.into_transport();
+        let core = transport.release(node);
+        Some((
+            transport,
+            RouterOutput {
+                core,
+                events: Vec::new(),
+            },
+        ))
     }
 
     pub fn node(&self) -> &LxmfNode {
@@ -1719,26 +1769,26 @@ impl LxmfRouter {
                 out.push(RouterEvent::InvalidStamp(message.message_id));
             }
             #[cfg(feature = "pow")]
-            if message
-                .stamp
-                .as_ref()
-                .is_none_or(|stamp| stamp.len() != STAMP_SIZE)
-                || self.pending_inbound_stamps.len() >= self.config.max_outbound
             {
-                out.push(RouterEvent::InvalidStamp(message.message_id));
-            } else {
-                let message_id = message.message_id;
-                let stamp: [u8; STAMP_SIZE] = message
+                // The conversion is the length check: a missing stamp or one
+                // of the wrong length yields no array, and only then is the
+                // pending queue's capacity asked.
+                let candidate: Option<[u8; STAMP_SIZE]> = message
                     .stamp
                     .as_deref()
-                    .and_then(|stamp| stamp.try_into().ok())
-                    .expect("stamp length was checked above");
-                self.pending_inbound_stamps.push_back((message, now_unix));
-                out.push(RouterEvent::InboundStampPending(InboundStampRequest {
-                    message_id,
-                    stamp,
-                    target_cost: self.config.inbound_stamp_cost.unwrap_or(0),
-                }));
+                    .and_then(|stamp| stamp.try_into().ok());
+                match candidate {
+                    Some(stamp) if self.pending_inbound_stamps.len() < self.config.max_outbound => {
+                        let message_id = message.message_id;
+                        self.pending_inbound_stamps.push_back((message, now_unix));
+                        out.push(RouterEvent::InboundStampPending(InboundStampRequest {
+                            message_id,
+                            stamp,
+                            target_cost: self.config.inbound_stamp_cost.unwrap_or(0),
+                        }));
+                    }
+                    _ => out.push(RouterEvent::InvalidStamp(message.message_id)),
+                }
             }
         } else {
             self.accept_inbound(message, now_unix, out);
@@ -4493,6 +4543,100 @@ mod persistence_tests {
                 .and_then(|prepared| prepared.stamp),
             Some([0x93; STAMP_SIZE])
         );
+    }
+
+    /// LV-1546: a candidate stamp carried into the inbound stamp gate,
+    /// returned with the events the gate emitted.
+    #[cfg(feature = "pow")]
+    fn audit1546_gate(
+        stamp: Option<Vec<u8>>,
+        max_outbound: usize,
+    ) -> (LxmfRouter, Vec<RouterEvent>, [u8; 32]) {
+        let mut router = router(RouterConfig {
+            enforce_stamps: true,
+            inbound_stamp_cost: Some(8),
+            max_outbound,
+            ..RouterConfig::default()
+        });
+        let remote = identity_from(46);
+        let mut incoming = Message::create(
+            router.node.delivery_destination_hash().into_bytes(),
+            [0x46; 16],
+            &remote,
+            TEST_WALL_UNIX as f64,
+            b"audit 1546".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            DeliveryMethod::Direct,
+        )
+        .expect("incoming message");
+        incoming.stamp = stamp;
+        let message_id = incoming.message_id;
+        let mut events = Vec::new();
+        router.handle_inbound_message(incoming, wall(1.0), &mut events);
+        (router, events, message_id)
+    }
+
+    #[cfg(feature = "pow")]
+    #[test]
+    fn audit1546_a_stamp_of_the_wrong_length_is_invalid() {
+        for stamp in [
+            None,
+            Some(vec![0x95; STAMP_SIZE - 1]),
+            Some(vec![0x95; STAMP_SIZE + 1]),
+        ] {
+            let (router, events, message_id) = audit1546_gate(stamp, 256);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(
+                events[0],
+                RouterEvent::InvalidStamp(id) if id == message_id
+            ));
+            assert!(router.pending_inbound_stamps.is_empty());
+        }
+    }
+
+    #[cfg(feature = "pow")]
+    #[test]
+    fn audit1546_a_stamp_of_the_right_length_is_pending() {
+        let (router, events, message_id) = audit1546_gate(Some(vec![0x96; STAMP_SIZE]), 256);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let RouterEvent::InboundStampPending(request) = &events[0] else {
+            panic!("expected a pending stamp, got {events:?}");
+        };
+        assert_eq!(request.message_id, message_id);
+        assert_eq!(request.stamp, [0x96; STAMP_SIZE]);
+        assert_eq!(request.target_cost, 8);
+        assert_eq!(router.pending_inbound_stamps.len(), 1);
+        assert_eq!(router.pending_inbound_stamps[0].0.message_id, message_id);
+    }
+
+    #[cfg(feature = "pow")]
+    #[test]
+    fn audit1546_a_full_pending_queue_makes_the_stamp_invalid() {
+        let (mut router, events, _) = audit1546_gate(Some(vec![0x97; STAMP_SIZE]), 1);
+        assert!(matches!(events[..], [RouterEvent::InboundStampPending(_)]));
+        let remote = identity_from(47);
+        let mut second = Message::create(
+            router.node.delivery_destination_hash().into_bytes(),
+            [0x47; 16],
+            &remote,
+            TEST_WALL_UNIX as f64,
+            b"audit 1546 second".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            DeliveryMethod::Direct,
+        )
+        .expect("second message");
+        second.stamp = Some(vec![0x98; STAMP_SIZE]);
+        let second_id = second.message_id;
+        let mut events = Vec::new();
+        router.handle_inbound_message(second, wall(2.0), &mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            events[0],
+            RouterEvent::InvalidStamp(id) if id == second_id
+        ));
+        assert_eq!(router.pending_inbound_stamps.len(), 1);
     }
 
     #[cfg(feature = "pow")]

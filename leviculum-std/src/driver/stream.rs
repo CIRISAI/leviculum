@@ -96,7 +96,7 @@ impl LinkHandle {
             return Err(Error::NotRunning);
         }
 
-        super::dispatch_committed(&self.action_dispatch_tx, || {
+        super::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             Ok(((), core.send_on_link(&self.link_id, data)?))
         })
@@ -114,7 +114,7 @@ impl LinkHandle {
                 return Err(Error::NotRunning);
             }
 
-            let result = super::dispatch_committed(&self.action_dispatch_tx, || {
+            let result = super::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
                 let mut core = self.inner.lock_recover();
                 Ok(((), core.send_on_link(&self.link_id, data)?))
             })
@@ -147,7 +147,7 @@ impl LinkHandle {
         // Marked closed only once the call returns: an abort while it waits
         // for room in the dispatch channel leaves the link open in the core,
         // and the handle has to agree.
-        let result = super::dispatch_committed(&self.action_dispatch_tx, || {
+        let result = super::dispatch_committed(&self.action_dispatch_tx, &self.inner, || {
             let mut core = self.inner.lock_recover();
             Ok(((), core.close_link(&self.link_id)))
         })

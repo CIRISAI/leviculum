@@ -19,7 +19,7 @@
 //! For one inbound link packet the core emits `LinkProofRequested` first
 //! and `LinkDataReceived` second, from the same
 //! `handle_plain_data_packet` call
-//! (`leviculum-core/src/node/link_management.rs:1562-1590`). The engine
+//! (`leviculum-core/src/node/link_management.rs#NodeCore::handle_data_proof`). The engine
 //! therefore queues the proof hash per link and pops it when the matching
 //! data event is processed; per-link FIFO order is the emission order.
 
@@ -3451,6 +3451,178 @@ mod tests {
         assert_eq!(evicted, vec![1], "one displaced message, one operator line");
     }
 
+    #[test]
+    fn audit_short_bodied_sync_from_a_validated_peer_is_throttled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let (mut engine, _events) = engine_with(Vec::new(), None);
+        let start_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, start_ms);
+        let mut ready = match std::mem::replace(&mut engine.state, State::Failed) {
+            State::Ready(ready) => ready,
+            _ => panic!("engine must be ready"),
+        };
+
+        // Positive control: a valid batch is stored, its sender not throttled.
+        let good_link = LinkId::new([0x41; 16]);
+        let good_peer = [0x23u8; 16];
+        ready.peering.validate_link_for_tests(good_link, good_peer);
+        let good = leviculum_lxmf::PeerSyncEnvelope {
+            timestamp: 1.0,
+            messages: vec![synced_message(0x01), synced_message(0x03)],
+        }
+        .encode();
+        let mut out = TickOutput::empty();
+        engine.on_inbound_resource_completed(&mut ready, &core, &good_link, &good);
+        absorb(&mut engine, &mut ready, &mut core, &mut out);
+        assert_eq!(ready.node.store().count().unwrap_or(0), 2);
+        assert!(!ready
+            .peering
+            .is_throttled_for_tests(&good_peer, unix_secs()));
+
+        for (seed, count) in [(0x42u8, 3usize), (0x43, 1)] {
+            let link_id = LinkId::new([seed; 16]);
+            let peer = [seed.wrapping_add(0x20); 16];
+            ready.peering.validate_link_for_tests(link_id, peer);
+            let short = leviculum_lxmf::PeerSyncEnvelope {
+                timestamp: 1.0,
+                messages: vec![vec![0x5a; 40]; count],
+            }
+            .encode();
+            engine.on_inbound_resource_completed(&mut ready, &core, &link_id, &short);
+            absorb(&mut engine, &mut ready, &mut core, &mut out);
+            assert!(
+                ready.peering.is_throttled_for_tests(&peer, unix_secs()),
+                "a validated peer syncing {count} undersized message(s) must be throttled"
+            );
+        }
+        engine.state = State::Ready(ready);
+    }
+
+    #[test]
+    fn audit_mixed_sync_batch_keeps_its_valid_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let (mut engine, _events) = engine_with(Vec::new(), None);
+        let start_ms = core.now_ms();
+        let _ = engine.on_tick(&mut core, start_ms);
+        let mut ready = match std::mem::replace(&mut engine.state, State::Failed) {
+            State::Ready(ready) => ready,
+            _ => panic!("engine must be ready"),
+        };
+        let link_id = LinkId::new([0x42; 16]);
+        let peer = [0x24u8; 16];
+        ready.peering.validate_link_for_tests(link_id, peer);
+        let mixed = leviculum_lxmf::PeerSyncEnvelope {
+            timestamp: 1.0,
+            messages: vec![
+                synced_message(0x01),
+                vec![0x5a; 4],
+                vec![0x5b; 4],
+                vec![0x5c; 4],
+            ],
+        }
+        .encode();
+        let mut out = TickOutput::empty();
+        engine.on_inbound_resource_completed(&mut ready, &core, &link_id, &mixed);
+        absorb(&mut engine, &mut ready, &mut core, &mut out);
+        let stored = ready.node.store().count().unwrap_or(0);
+        let throttled = ready.peering.is_throttled_for_tests(&peer, unix_secs());
+        engine.state = State::Ready(ready);
+        assert_eq!(stored, 1, "the valid message of the batch must be stored");
+        assert!(throttled, "the invalid ones must throttle the sender");
+    }
+
+    /// Bound decoder reservations by the input length (LV-1647): a
+    /// one-message batch from a validated peer releases its inbound-sync
+    /// slot and throttles its sender. The slot is observed through the
+    /// `max_inbound_syncs` gate of another peer's `/offer`.
+    #[test]
+    fn decoder_bound_releases_the_inbound_sync_slot() {
+        use leviculum_lxmf::OfferResponse;
+
+        let server_dir = tempfile::tempdir().expect("tempdir");
+        let client_dir = tempfile::tempdir().expect("tempdir");
+        let mut server = core(server_dir.path());
+        let mut client = core(client_dir.path());
+        let identity = leviculum_std::generate_identity();
+        let signing_key = identity.ed25519_verifying().to_bytes();
+        let (mut engine, _events) = Engine::new(EngineConfig {
+            identity,
+            node_config: cost_free(),
+            store: MemoryPropagationStore::new(64_000),
+            announce_interval_secs: 3600,
+            announce_delay_secs: 0,
+            announce_at_start: true,
+            peering: PeeringConfig {
+                max_inbound_syncs: 1,
+                ..PeeringConfig::default()
+            },
+            peer_store: Box::new(MemoryPeerStore::default()),
+            control_allowed: Vec::new(),
+            auth_allowed: None,
+            mailbox: None,
+            store_limit_bytes: 64_000,
+            delivery_limit_kb: 1000,
+        });
+        let start = server.now_ms();
+        let _ = engine.on_tick(&mut server, start);
+        let destination_hash = match &engine.state {
+            State::Ready(ready) => ready.destination_hash,
+            _ => panic!("engine must be ready"),
+        };
+        let other = identified_link(
+            &mut engine,
+            &mut server,
+            &mut client,
+            destination_hash,
+            &signing_key,
+            &leviculum_std::generate_identity(),
+        );
+        let mut ready = match std::mem::replace(&mut engine.state, State::Failed) {
+            State::Ready(ready) => ready,
+            _ => panic!("engine must be ready"),
+        };
+
+        let link_id = LinkId::new([0x43; 16]);
+        let peer = [0x63u8; 16];
+        ready.peering.validate_link_for_tests(link_id, peer);
+        ready
+            .peering
+            .on_inbound_resource_accepted(&server, &link_id);
+        // Positive control: the slot is taken, another peer's offer waits.
+        let response =
+            ready
+                .peering
+                .answer_offer_request(&mut server, &ready.node, &other, &[], false);
+        assert_eq!(
+            OfferResponse::decode(&response).ok(),
+            Some(OfferResponse::Error(PeerError::Throttled)),
+            "the taken slot must hold another peer back, or the test proves nothing"
+        );
+
+        let short = leviculum_lxmf::PeerSyncEnvelope {
+            timestamp: 1.0,
+            messages: vec![vec![0x5a; 40]],
+        }
+        .encode();
+        let mut out = TickOutput::empty();
+        engine.on_inbound_resource_completed(&mut ready, &server, &link_id, &short);
+        absorb(&mut engine, &mut ready, &mut server, &mut out);
+        let throttled = ready.peering.is_throttled_for_tests(&peer, unix_secs());
+        let response =
+            ready
+                .peering
+                .answer_offer_request(&mut server, &ready.node, &other, &[], false);
+        engine.state = State::Ready(ready);
+        assert!(throttled, "the sender must be throttled");
+        assert_eq!(
+            OfferResponse::decode(&response).ok(),
+            Some(OfferResponse::Error(PeerError::InvalidData)),
+            "the slot must be free again: the gate lets the offer through to its body"
+        );
+    }
+
     /// Order 1295: a store holding more expired messages than one slice
     /// drains them a slice per hook, each slice on the operator line, and
     /// the hook asks to come back at the poll interval rather than a
@@ -4630,6 +4802,9 @@ mod tests {
             messages: vec![message],
         }
         .encode();
+        // The throttle stamps its own clock read, somewhere between these
+        // two: its end lies in `before + T ..= after + T`.
+        let before = unix_secs();
         let (_, out) = client
             .send_resource(&link_id, &upload, None, false)
             .expect("advertise");
@@ -4648,7 +4823,7 @@ mod tests {
             )),
             "the placeholder stamp must fail validation, or the test proves nothing"
         );
-        let now = unix_secs();
+        let after = unix_secs();
 
         // The same identity comes back on a fresh link and offers.
         engine.state = State::Ready(ready);
@@ -4681,13 +4856,13 @@ mod tests {
         assert!(
             ready
                 .peering
-                .is_throttled_for_tests(&remote_hash, now + PN_STAMP_THROTTLE_SECS - 1),
+                .is_throttled_for_tests(&remote_hash, before + PN_STAMP_THROTTLE_SECS - 1),
             "the throttle must last PN_STAMP_THROTTLE"
         );
         assert!(
             !ready
                 .peering
-                .is_throttled_for_tests(&remote_hash, now + PN_STAMP_THROTTLE_SECS + 1),
+                .is_throttled_for_tests(&remote_hash, after + PN_STAMP_THROTTLE_SECS),
             "and no longer"
         );
     }

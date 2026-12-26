@@ -12,7 +12,7 @@
 //! |---|---|
 //! | `start` | [`Start`] |
 //! | `command` | [`Request`], tagged by `t`: `open`, `close`, `send`, `react`, `reply`, `forward`, `delete`, `used`, `pull`, `front`, `link`, `unlink`, `notnow`, `rename`, `relink`, `share`, `addcontact`, `draft`, `stage`, `unstage`, `sheet`, `fix`, `nofix`, `sharefix`, `startshare`, `stopshare`, `record`, `recording`, `browse`, `rooms` |
-//! | `query` | [`Query`], tagged by `t`: `conversations`, `messages`, `info`, `recents`, `suggest`, `contact`, `links`, `run`, `friends`, `shared`, `profile`, `lxma`, `mapregions`, `maptheme`, `mapfling`, `staged`, `bar`, `shares`, `recording`, `linkdevice`, `linked`, `browse`, `rooms`, `people` |
+//! | `query` | [`Query`], tagged by `t`: `conversations`, `messages`, `info`, `recents`, `suggest`, `contact`, `links`, `run`, `friends`, `shared`, `profile`, `lxma`, `mapregions`, `maptheme`, `mapfling`, `maprelief`, `staged`, `bar`, `shares`, `recording`, `linkdevice`, `linked`, `browse`, `rooms`, `people` |
 //! | `renderMapInto` | [`MapRequest`], and the Bitmap to draw into (null for a prefetch) |
 //!
 //! Rust to Java:
@@ -21,7 +21,7 @@
 //! |---|---|
 //! | `start` | [`Started`] |
 //! | `command` | [`Done`] |
-//! | `query` | [`Conversations`], [`Messages`], [`Info`], [`Recents`], [`Suggestions`], [`Addresses`], [`Links`], [`Run`], [`Friends`], [`Shared`], [`Profile`], [`Lxma`], [`MapRegions`], [`MapThemeChoice`], [`MapFlingChoice`] or [`ReceiptsChoice`], or [`Done`] with the error |
+//! | `query` | [`Conversations`], [`Messages`], [`Info`], [`Recents`], [`Suggestions`], [`Addresses`], [`Links`], [`Run`], [`Friends`], [`Shared`], [`Profile`], [`Lxma`], [`MapRegions`], [`MapThemeChoice`], [`MapFlingChoice`], [`MapReliefChoice`] or [`ReceiptsChoice`], or [`Done`] with the error |
 //! | `nextEvent` | [`Event`], tagged by `t`: `changed`, `notice`, `sync`, `link`, `stopped`; none when the wait ran out |
 //! | `renderMapInto` | [`MapShown`]; its `w` times `h` RGBA pixels are in the Bitmap |
 //!
@@ -90,7 +90,8 @@
 //! and both pages showed their empty defaults; those fields are gone. No
 //! new version: an app that sent them got nothing but the error, and the
 //! frame's own fields are unchanged. The Advanced page's switch of the
-//! map's fling (1188) is [`Query::MapFling`] with its [`MapFlingChoice`];
+//! map's fling (1188) is [`Query::MapFling`] with its [`MapFlingChoice`],
+//! the relief switch (1863) [`Query::MapRelief`] with its [`MapReliefChoice`];
 //! the frame says the choice as `fling`, and how far its view may still
 //! move north and south before the world's edge as `room_north` and
 //! `room_south`, which a coast stops at. An older app reads none of them.
@@ -166,6 +167,10 @@
 //! Explore (1578) came within version 1 too: [`Request::Explore`] and
 //! [`Query::Explore`] with its [`ExploreScreen`]. An older app sends
 //! neither and keeps its Browse and Rooms buttons.
+//! The loader's next retry (1821) came within version 1 too:
+//! [`MapShown::retry_in_ms`]. An older app never sees a box wait — it
+//! stops asking for frames and a failed box retries only on the next
+//! touch, which is what 1821 fixed.
 
 use serde::{Deserialize, Serialize};
 
@@ -859,6 +864,12 @@ pub enum Query {
         #[serde(default)]
         set: Option<bool>,
     },
+    /// The Advanced page's relief switch (1863): `set` stored as the
+    /// config's `map_relief` when given, the choice in force answered.
+    MapRelief {
+        #[serde(default)]
+        set: Option<bool>,
+    },
     /// The Advanced page's public rooms' hub (1577): `set` chosen when
     /// given (`none`, or a hub's address, shipped or pasted), the choice
     /// in force answered as [`RoomsHubChoice`].
@@ -1157,6 +1168,16 @@ pub struct MapFlingChoice {
     pub v: u32,
     pub ok: bool,
     pub fling: bool,
+}
+
+/// What [`Query::MapRelief`] answers: whether the map lays the ground
+/// relief under the light map (on unless the config's `map_relief` says
+/// off, 1863).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapReliefChoice {
+    pub v: u32,
+    pub ok: bool,
+    pub relief: bool,
 }
 
 /// What [`Query::Receipts`] answers: whether this phone sends read
@@ -2859,6 +2880,23 @@ pub struct MapRequest {
     pub pan_x: i32,
     #[serde(default)]
     pub pan_y: i32,
+    /// The pan's fraction beyond the whole pixels above, thousandths of
+    /// a pixel: on a turning frame the ground held is the one drawn at
+    /// (about + pan), and re-picking it on a whole-pixel grid walked the
+    /// held ground half a pixel a frame — a seed the zoom then magnified
+    /// to thousands of pixels at street level (order 1833). Flat frames
+    /// ignore it; a whole-pixel pan stays whole.
+    #[serde(default)]
+    pub pan_x_milli: i32,
+    #[serde(default)]
+    pub pan_y_milli: i32,
+    /// The pan is a pointer's gesture: in a blended view the ground
+    /// drawn under (about + pan) follows the pointer to the about point
+    /// (order 1833). Without it the pan is the fling's coast or a
+    /// programmatic move and keeps the whole-pixel Mercator contract
+    /// the room accounting rests on.
+    #[serde(default)]
+    pub pan_about: bool,
     /// Zooms by this many steps about the pixel `(about_x, about_y)` of the
     /// view, after the pan.
     #[serde(default)]
@@ -2872,6 +2910,17 @@ pub struct MapRequest {
     pub about_x: i32,
     #[serde(default)]
     pub about_y: i32,
+    /// The about point's fraction beyond the whole pixels above,
+    /// thousandths of a pixel (order 1840): the fingers' focal point is
+    /// rarely on a whole pixel, and on the globe a zoom about the rounded
+    /// pixel is not the zoom Java shows about the fingers (the turn that
+    /// holds the ground changes the foreshortening there), a seed of a
+    /// hundredth of a pixel an event that the pinch magnified to 2.3 km
+    /// at 51 N from a half-pixel focus. Absent from an older app: zero.
+    #[serde(default)]
+    pub about_x_milli: i32,
+    #[serde(default)]
+    pub about_y_milli: i32,
     /// A tap at this pixel of the last frame: the pin there is selected
     /// and named.
     #[serde(default)]
@@ -3044,7 +3093,7 @@ pub struct MapShown {
     pub max_zoom: u8,
     /// The shallowest zoom the view may show, thousandths (1796): where the
     /// world at its smallest fills the screen, the globe's disk its
-    /// shorter side and Equal Earth its width. A pinch stops here.
+    /// shorter side. A pinch stops here.
     #[serde(default)]
     pub min_zoom_milli: u32,
     pub selected: Option<String>,
@@ -3115,6 +3164,27 @@ pub struct MapShown {
     /// turned. An older core sends none, false, and the app slides it.
     #[serde(default)]
     pub turns: bool,
+    /// Where the ground the request's gesture held — the ground drawn
+    /// under `(about_x + pan_x, about_y + pan_y)` of the LAST frame —
+    /// sits in THIS frame's view, millionths of a pixel: present on a
+    /// turning frame that absorbed a pan or a zoom. A moving frame is
+    /// drawn at the tile step's zoom, not the asked one, and on the
+    /// globe the app cannot reconstruct the leftover transform from
+    /// Mercator numbers as it does flat, so it anchors the leftover at
+    /// this point (order 1833, `MapView.place`); a coarser anchor seeded
+    /// what the zoom magnifies. Absent when the focus is off the world.
+    #[serde(default)]
+    pub held_x_micro: Option<i64>,
+    #[serde(default)]
+    pub held_y_micro: Option<i64>,
+    /// The frame is drawn blended (`t < 1`): its picture is not
+    /// Mercator, so the app's flat leftover arithmetic does not apply to
+    /// it and the anchor above is the only sound reconstruction (order
+    /// 1833). Since the globe is the only world view (1809) a blended
+    /// frame is one the drag turns, so this says what `turns` says; the
+    /// app reads this one for the anchor.
+    #[serde(default)]
+    pub blended: bool,
     /// How many view pixels the view's centre may still move north, and
     /// south, before the view is held at the world's edge (1131, 1188):
     /// what a coast may travel. x has no edge, the world goes round.
@@ -3127,10 +3197,23 @@ pub struct MapShown {
     /// area the view left, which the chip does not name.
     #[serde(default)]
     pub loading_here: bool,
+    /// What of the view is still to come, in one line in the phone's
+    /// language (1812): how far it loads, that no data came for a while,
+    /// when a failed area tries again, offline. The map shows where in
+    /// the picture; the chip says this line in place of "Loading the map
+    /// of this area". Absent when all of the view is there.
+    #[serde(default)]
+    pub load_line: Option<String>,
     /// The frame shows tiles of a region still arriving (1291): ask again
     /// in [`FILLING_MS`], when more of it may be there.
     #[serde(default)]
     pub filling: bool,
+    /// A box failed and waits to retry (1821): milliseconds until the
+    /// loader's next own move, absent when none waits. The app posts a
+    /// frame for that instant, so a box that failed at rest is retried
+    /// with no touch and the view fills once the source answers.
+    #[serde(default)]
+    pub retry_in_ms: Option<u64>,
     /// The tracks' time window the frame drew (1385): `now` for the
     /// current movement, else the window's word.
     #[serde(default)]

@@ -2927,3 +2927,45 @@ fn a_heap_that_funds_no_message_refuses_the_get_and_the_next_one_is_served() {
     };
     assert_eq!(plan.served_ids(), ids);
 }
+
+/// LV-1546: the scan hands out each valid record's key, read right after
+/// the record's two-byte length, at the offset the log wrote it,
+/// purged records included, and nothing else.
+#[test]
+fn audit1546_a_scan_visits_each_valid_key_as_before() {
+    block_on(async {
+        let mut log = fresh(SECTORS).await;
+        for n in 0..9u32 {
+            log.append(&key(n), 2000 + n, 1, &msg_body(n as u8, FIELD_BODY))
+                .await
+                .unwrap();
+        }
+        let mut fifth = None;
+        log.for_each(|r| {
+            if r.key == key(5) {
+                fifth = Some(*r);
+            }
+        })
+        .await
+        .unwrap();
+        log.purge(&fifth.unwrap()).await.unwrap();
+
+        let mut from_log: Vec<([u8; KEY_LEN], u32, bool)> = Vec::new();
+        log.for_each_seq(|_, r| from_log.push((r.key, r.offset, r.is_live())))
+            .await
+            .unwrap();
+
+        let region = log.flash_mut().bytes();
+        let mut from_scan: Vec<([u8; KEY_LEN], u32, bool)> = Vec::new();
+        scan(region, |r| {
+            let at = r.offset as usize;
+            assert_eq!(&region[at + 2..at + 2 + KEY_LEN], &r.key[..]);
+            from_scan.push((*r.key, r.offset, r.live));
+        });
+
+        assert_eq!(from_scan.len(), 9);
+        assert_eq!(from_log, from_scan);
+        let keys: Vec<[u8; KEY_LEN]> = from_scan.iter().map(|v| v.0).collect();
+        assert_eq!(keys, (0..9).map(key).collect::<Vec<_>>());
+    });
+}

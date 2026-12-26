@@ -10,6 +10,24 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.36.0+ciris.1] — CIRIS fork
+
+### Changed
+
+- **Caught up with upstream** to `ae42f2bb3` (24 December 2026), 1,157 commits
+  past the last merge; their entries are under *Unreleased* below. For a host
+  the ones that show:
+  - A client of a shared instance watches where the daemon routes its
+    destinations and announces again when a path is not its own. Never for a
+    destination that is not announced (#47).
+  - What a returned interface or peer is owed goes out over several calls
+    instead of one, so many destinations no longer hold the event loop.
+  - The driver takes the core's next deadline from every output, and a refused
+    call still hands it over.
+  - The processes use the mimalloc allocator (`leviculum-alloc`).
+- The event loop keeps what this fork adds to it: access-code rotation, the
+  per-peer circuit breaker, off-lock assembly, direct links and bulk streams.
+
 ## [0.35.0+ciris.8] — CIRIS fork
 
 ### Added
@@ -2244,6 +2262,14 @@ Toolchain: Rust 1.97.1
 
 ### Added
 
+- loquax map loading in place (#232, 1812): every area of the map's view
+  whose data is still to come shows it in the picture, on the window and
+  the phone: moving blue stripes and a bar filled to the bytes arrived
+  while it loads, grey while it waits its turn, red when it failed, amber
+  when no data came for ten seconds; data already there stays bare. One
+  translated line says how far ("Loading the map · 42 %"), when a failed
+  area tries again (the window offers "Try now"), or offline, in place of
+  "Loading the map of this area"; the terminal's title carries it.
 - I2P (#99, #284, 1576): lnsd's `I2PInterface` now makes the destination
   the reference makes, Ed25519 instead of i2pd's DSA-SHA1 default, and keeps
   its key under the reference's file name, so rnsd and lnsd on one config
@@ -2744,6 +2770,24 @@ Toolchain: Rust 1.97.1
 
 ### Changed
 
+- loquax track colours (#232, 1938): the orange of a peer's track is
+  `#d06400`, 3.32:1 against the light map's land where `#e07000` stood at
+  2.82:1; every light hue now holds 3:1 there and on the labels' white.
+  The peer colours of order 1693 on pins, names and avatars stay taken
+  back (d792e141f, order 1859): the window colours a pin only while its
+  peer has a track, and the chosen pin stays red.
+
+- One allocator for every program (1805): every binary, the one-shot tools
+  and lnflash included, runs on mimalloc v3 through the new crate
+  `leviculum-alloc`, with transparent huge pages off at compile time, a
+  thread that hands freed memory back once a second, and an immediate
+  release after the `known_destinations` load and flush, whose spike now
+  returns in 0.1 s instead of 10 to 20 s. The `alloc-mimalloc` features of
+  lnsd and lnpnd and the `LEVICULUM_ALLOC=system` package builds are gone.
+  The arm64 and armhf musl binaries link with rust-lld and Rust's own musl,
+  so the C code in them (SQLite, libdbus) no longer calls Zig's malloc;
+  `scripts/check-allocator.py` holds every binary to the rule.
+
 - `lnflash` asks nothing (#476, 1573): starting it flashes every board it
   recognises. The overwrite question is gone; the radio is estimated
   (stored settings other than the shipped eu868 are kept, otherwise the
@@ -3052,6 +3096,24 @@ Toolchain: Rust 1.97.1
   cancellation path passes a fresh `StampCancel::new()`.
 
 ### Fixed
+
+- The opt-in `adaptive` resource receive-window policy
+  (`LEVICULUM_RESOURCE_WINDOW_POLICY=adaptive`, #85) no longer grows its
+  window to 10 at SF10-like rates, where its large rounds wedged the
+  half-duplex rig: it now caps window_max at 4 while the latest
+  first-part rate is below 1000 B/s, and a part timeout under the cap
+  (also one in the very first window, before any round completed) no
+  longer shrinks the window below it. The cap follows each first-part
+  sample: the first one at or above the threshold lifts it back to the
+  tier the round goodput earned (10, or 75 once the fast tier opened), so
+  one delayed first part no longer pins the transfer at 4. Above the
+  threshold it keeps the PythonLike growth and the window_max-preserving
+  timeout, and window_min never ends up above the window.
+  The default stays `current` until a rig A/B shows `adaptive` reliable.
+
+- leviculum-map-tool ground cut (#232, 1938): a TIFF input whose image
+  directory sits at the end of the file and is cut inside its last entry
+  is refused as a short directory; the reader panicked on it.
 
 - A board no longer loses a frame whose preamble begins inside the last
   detector horizon of a pre-transmit listening window (#466): the

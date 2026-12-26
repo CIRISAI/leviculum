@@ -78,12 +78,12 @@ Transport nodes rate-limit the announces they rebroadcast. With
 transport enabled and the interface leaving the keys unset, the target
 is 3600 s with a grace of 5 (`Interface.py:89-91`, applied at
 `Reticulum.py:830-833`; ours are `DEFAULT_AR_TARGET` and
-`DEFAULT_AR_GRACE`, `leviculum-core/src/transport.rs:231-235`). Each
+`DEFAULT_AR_GRACE`, `leviculum-core/src/transport.rs:279-283`). Each
 announce that arrives sooner than the target after the last one passed
 counts a violation, one that arrives later forgives one, and a sixth
 outstanding violation blocks rebroadcast until the last passed announce
 plus the target (`Transport.py:1853-1865`, ours `update_announce_rate`,
-`leviculum-core/src/transport.rs:15177-15209`). Worked through for the
+`leviculum-core/src/transport.rs#Transport::update_announce_rate`). Worked through for the
 300 s moving cadence: the first six announces, over 25 minutes, are
 rebroadcast by each transit node; after that about one in thirteen is,
 one every 65 minutes. The tracker's own neighbours hear every announce;
@@ -97,7 +97,7 @@ announces.
 The user switches with the long press ([One button](one-button.md)). The
 mode persists in flash across reboot and power-off. The default is Mesh,
 and `lnflash` sets the default at flash time the way it sets the
-propagation node's stamp cost (`lnflash/src/main.rs:177`).
+propagation node's stamp cost (`lnflash/src/main.rs:183`).
 
 Decided 2026-10-25 (Lew): the 8 s press puts the board to sleep in
 either mode, and a press wakes it ([One button](one-button.md)). A

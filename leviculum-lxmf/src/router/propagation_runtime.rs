@@ -150,12 +150,23 @@ struct MailboxSync {
     /// When the path request is repeated if no path has turned up. Read only
     /// in [`PropagationClientState::PathRequested`], which sets it.
     next_path_request_ms: Option<u64>,
+    /// The earliest time a dial for this wait may be repeated, set only by a
+    /// tick dial the link cap refused (order 2631); a dial refused in
+    /// `handle_event` leaves it alone. A value that has passed while no link
+    /// can be built is dropped by the tick (audit 2632): a stale throttle
+    /// throttles nothing, must not feed the deadline, and a path that
+    /// returns is dialled at once.
+    next_dial_ms: Option<u64>,
     /// Path requests this drain has sent.
     path_requests: u32,
     /// When the first of them went out; `None` if the drain needed none.
     path_started_ms: Option<u64>,
     /// When the path phase ended, by a path or by its deadline.
     path_ended_ms: Option<u64>,
+    /// Whether this round has already sent its List again after a List or
+    /// Get request failed on the live link (LV-1254). Bounds the repeat to
+    /// one per round.
+    list_repeated: bool,
 }
 
 impl Default for MailboxSync {
@@ -169,9 +180,11 @@ impl Default for MailboxSync {
             duplicates: 0,
             path_deadline_ms: None,
             next_path_request_ms: None,
+            next_dial_ms: None,
             path_requests: 0,
             path_started_ms: None,
             path_ended_ms: None,
+            list_repeated: false,
         }
     }
 }
@@ -193,13 +206,24 @@ pub(super) struct PropagationRuntime {
 
 impl PropagationRuntime {
     pub(super) fn new(transport: PropagationTransport, config: PropagationClientConfig) -> Self {
-        Self {
+        let mut runtime = Self {
             transport,
             config,
             outbound_node: None,
             outbound_pinned: false,
             client: MailboxSync::default(),
-        }
+        };
+        // A transport handed back by `disable_propagation_client` still
+        // names the old runtime's selection.
+        runtime.set_outbound_node(None);
+        runtime
+    }
+
+    /// The one place the outbound node changes (order 2042): the transport
+    /// keeps the selected node out of its known table's eviction.
+    fn set_outbound_node(&mut self, destination: Option<DestinationHash>) {
+        self.outbound_node = destination;
+        self.transport.set_selected(destination);
     }
 
     pub(super) fn into_transport(self) -> PropagationTransport {
@@ -305,15 +329,67 @@ impl PropagationRuntime {
             destination_hash, ..
         } = event
         {
+            // Only when the transport above started the link: a path whose
+            // identity was evicted in the same batch starts none (order
+            // 2081), and the wait keeps its deadline instead of sitting in
+            // LinkEstablishing with no link and no clock.
             if self.outbound_node.as_ref() == Some(destination_hash)
                 && self.client.state == PropagationClientState::PathRequested
+                && PropagationTransport::can_connect(node, destination_hash)
             {
                 self.client.path_deadline_ms = None;
                 self.set_state(PropagationClientState::LinkEstablishing, &mut output);
             }
         }
+        // An error behind the link ends the round instead of leaving
+        // `handle_event` (LV-1412): the output written before it (the
+        // `LinkEstablished` status, a download's `MessageReceived`) reaches
+        // the caller, the error reaches the app as `PropagationError`, and
+        // the round ends in `TransferFailed` at once. Without this the state
+        // would stay where the error left it until a `LinkClosed` came; the
+        // other arms that end a round on their own (a failed List repeat, a
+        // second lost answer, an undecodable answer, the peer's error answer,
+        // `handle_remote_error`) set `TransferFailed` (or `NoIdentity`,
+        // `NoAccess`) themselves. The batch's later events are still handled:
+        // the only batches with more than one event start with `UploadFailed`,
+        // whose arm cannot fail, and a `LinkClosed` after the round ended changes nothing.
+        //
+        // An `Err` comes only from the three arms with a `?` (see
+        // `error_stage`), and only while a round runs: the identify and the
+        // List request in `LinkEstablished`, which `begin_list_request` sets
+        // before them, the get request and the acknowledgement in
+        // `RequestSent` or `Receiving`, the states a List or Get request is
+        // pending in. Every call that gives a round up while an answer may
+        // be queued (`cancel_propagation_node_requests`, a change of the
+        // outbound node, a new `request_messages_from_propagation_node` over
+        // a running round, and the failure arms) goes through
+        // `cancel_outbound_link`, and `PropagationTransport::cancel` forgets
+        // the requests pending on that link, so their answers no longer
+        // reach this loop (audit 2503).
         for event in transport.events {
-            self.handle_transport_event(router, node, event, now_unix, &mut output)?;
+            let stage = error_stage(&event);
+            if let Err(error) =
+                self.handle_transport_event(router, node, event, now_unix, &mut output)
+            {
+                let stage = stage.unwrap_or_else(|| {
+                    debug_assert!(false, "an arm without a `?` returned {error:?}");
+                    PropagationStage::Identify
+                });
+                debug_assert!(
+                    matches!(
+                        self.client.state,
+                        PropagationClientState::LinkEstablished
+                            | PropagationClientState::RequestSent
+                            | PropagationClientState::Receiving
+                    ),
+                    "{stage:?} failed in {:?}",
+                    self.client.state
+                );
+                output
+                    .events
+                    .push(RouterEvent::PropagationError { stage, error });
+                self.set_state(PropagationClientState::TransferFailed, &mut output);
+            }
         }
         Ok(output)
     }
@@ -334,8 +410,12 @@ impl PropagationRuntime {
         match event {
             PropagationTransportEvent::NodeAnnounced(known) => {
                 let destination = known.destination;
+                // The same rule as the `PathFound` arm: the announce may
+                // have been followed by an eviction of its identity in the
+                // same batch, and then no link was started (order 2081).
                 if self.outbound_node == Some(destination)
                     && self.client.state == PropagationClientState::PathRequested
+                    && PropagationTransport::can_connect(node, &destination)
                 {
                     self.client.path_deadline_ms = None;
                     self.set_state(PropagationClientState::LinkEstablishing, output);
@@ -381,11 +461,70 @@ impl PropagationRuntime {
                     // Python does not wait for the purge response.
                 }
             },
-            PropagationTransportEvent::RequestTimedOut { kind, .. } => {
+            PropagationTransportEvent::RequestTimedOut { kind, link_id } => {
                 if matches!(
                     kind,
                     PropagationRequestKind::List | PropagationRequestKind::Get
                 ) {
+                    // One failed List or Get does not end the round
+                    // (LV-1254): the node is asked for its List again on the
+                    // same link, once per round. Python's failure path is
+                    // `request_timed_out`, which acts only on a receipt in
+                    // DELIVERED (`reference/Reticulum/RNS/Link.py:1425-1434`);
+                    // its failed callback `message_get_failed` tears the link
+                    // down (`reference/LXMF/LXMF/LXMRouter.py:1651-1654`).
+                    // Python per case, and where this event comes from here:
+                    // (a) packet request, the answer never comes: Python
+                    //   parks, the receipt is still SENT
+                    //   (`reference/Reticulum/RNS/Link.py:1356-1358`,
+                    //   `reference/Reticulum/RNS/Link.py:1373`); here the
+                    //   core's request timer;
+                    // (b) packet request, the response Resource fails: Python
+                    //   parks, the receipt is RECEIVING
+                    //   (`reference/Reticulum/RNS/Link.py:1437-1440`,
+                    //   `reference/Reticulum/RNS/Link.py:956-960`), save an
+                    //   over-size Resource, which the Resource layer tears
+                    //   down (`reference/Reticulum/RNS/Resource.py:1081-1084`);
+                    //   here the core's reconciliation of Resource outcomes;
+                    // (c) request sent as a Resource, uploaded, then the
+                    //   answer fails: Python tears down if no response
+                    //   Resource started, the receipt being DELIVERED
+                    //   (`reference/Reticulum/RNS/Link.py:1392-1401`,
+                    //   `reference/Reticulum/RNS/Link.py:1415-1420`), and
+                    //   parks as in (b) if one started; here the core's timer
+                    //   armed at the upload's end, or the reconciliation;
+                    // (d) the upload Resource fails: Python tears down
+                    //   (`reference/Reticulum/RNS/Link.py:1402-1410`); here the
+                    //   reconciliation or `PropagationTransport::handle_event`
+                    //   on `ResourceFailed { is_sender: true }`.
+                    // All four take the same single repeat here. It is an
+                    // ordinary List request, as a second round sends it, so
+                    // the wire does not change. A repeat that cannot be
+                    // submitted ends the round like a second failure, and
+                    // like it returns `Ok`. The output written into
+                    // `output` would survive an `Err` (the loop in
+                    // `handle_event` keeps it), but `error_stage` has no
+                    // stage for this arm: an `Err` would stop a debug build
+                    // at the loop's assert and report a made-up stage in a
+                    // release build. The submit error goes to the log
+                    // instead.
+                    let live = self.active_link() == Some(link_id)
+                        && node.link(&link_id).is_some_and(|link| link.is_active());
+                    if live && !self.client.list_repeated {
+                        self.client.list_repeated = true;
+                        self.client.progress = 0.0;
+                        self.client.transfer_size = None;
+                        if let Err(_error) = self.submit_list_request(node, link_id, output) {
+                            crate::tracing::debug!(
+                                "LXMF_PN_LIST_REPEAT_FAILED link={} error={}",
+                                crate::tracing::Short(link_id.as_ref()),
+                                _error,
+                            );
+                            self.set_state(PropagationClientState::TransferFailed, output);
+                            self.cancel_outbound_link(node, output);
+                        }
+                        return Ok(());
+                    }
                     self.set_state(PropagationClientState::TransferFailed, output);
                     self.cancel_outbound_link(node, output);
                 } else if kind == PropagationRequestKind::Acknowledge {
@@ -573,6 +712,23 @@ impl PropagationRuntime {
         self.client.path_deadline_ms = None;
         self.set_state(PropagationClientState::LinkEstablished, output);
         output.core.merge(self.transport.identify(node, link_id)?);
+        self.submit_list_request(node, link_id, output)
+    }
+
+    /// Sends the round's List on an identified link. A repeat after a lost
+    /// answer comes here directly: the link is identified already, and a
+    /// second identify would only cost airtime.
+    fn submit_list_request<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        link_id: LinkId,
+        output: &mut RouterOutput,
+    ) -> Result<(), RouterError>
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
         let request = MessageGetRequest::list().encode()?;
         output.core.merge(self.transport.submit_mailbox_request(
             node,
@@ -825,6 +981,82 @@ impl PropagationRuntime {
             .push(RouterEvent::PropagationSyncState(self.sync_status()));
     }
 
+    /// End the path wait into `LinkEstablishing` only when the transport
+    /// holds a pending or active link to `destination`; returns whether it
+    /// entered. Entering without a link held would strand the client: no
+    /// `LinkClosed` ever comes for a link that was never started (audit
+    /// 2613, finding 1), so a refused dial leaves the wait as it is.
+    fn enter_link_establishing_if_linked(
+        &mut self,
+        now_ms: u64,
+        destination: &DestinationHash,
+        output: &mut RouterOutput,
+    ) -> bool {
+        if !self.transport.has_link_to(destination) {
+            return false;
+        }
+        self.client.path_deadline_ms = None;
+        self.client.path_ended_ms = Some(now_ms);
+        self.set_state(PropagationClientState::LinkEstablishing, output);
+        true
+    }
+
+    /// Dial the node for the round: `ensure_link`, its core output merged on
+    /// `Ok`. A refusal (the link cap) does not leave this call as an `Err`:
+    /// it is pushed as one [`RouterEvent::PropagationError`] with
+    /// [`PropagationStage::Connect`], and the next dial and path-request
+    /// repeat of this wait are both moved to now plus
+    /// [`PATH_REQUEST_WAIT_MS`](super::PATH_REQUEST_WAIT_MS), so the wait
+    /// redials and reports at most once per path-request wait (order 2631,
+    /// audit 2615). The state follows the link actually held
+    /// ([`Self::enter_link_establishing_if_linked`]).
+    fn dial_for_round<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        destination: DestinationHash,
+        output: &mut RouterOutput,
+    ) where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        match self.transport.ensure_link(node, destination) {
+            Ok(ensured) => output.core.merge(ensured.core),
+            Err(error) => {
+                let now_ms = node.now_ms();
+                if self.client.next_dial_ms.is_none_or(|due| now_ms >= due) {
+                    output.events.push(RouterEvent::PropagationError {
+                        stage: PropagationStage::Connect,
+                        error: error.into(),
+                    });
+                    let again = now_ms.saturating_add(super::PATH_REQUEST_WAIT_MS);
+                    self.client.next_dial_ms = Some(again);
+                    self.client.next_path_request_ms = Some(again);
+                }
+            }
+        }
+        self.enter_link_establishing_if_linked(node.now_ms(), &destination, output);
+    }
+
+    /// End the path wait in [`PropagationClientState::NoPath`]: its deadline
+    /// passed without a usable link, by the clock alone or through a dial
+    /// the link cap refused at or after it (audit 2632).
+    fn end_wait_no_path<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        destination: DestinationHash,
+        output: &mut RouterOutput,
+    ) where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        self.client.path_deadline_ms = None;
+        self.client.path_ended_ms = Some(node.now_ms());
+        output.core.merge(self.transport.cancel(node, destination));
+        self.set_state(PropagationClientState::NoPath, output);
+    }
+
     /// Advances the path wait without blocking an executor or event loop.
     pub(super) fn tick_client<R, C, S>(
         &mut self,
@@ -843,27 +1075,44 @@ impl PropagationRuntime {
             self.set_state(PropagationClientState::Failed, &mut output);
             return Ok(output);
         };
-        if node.has_path(&destination) {
-            self.client.path_deadline_ms = None;
-            self.client.path_ended_ms = Some(node.now_ms());
-            self.set_state(PropagationClientState::LinkEstablishing, &mut output);
-            output
-                .core
-                .merge(self.transport.ensure_link(node, destination)?.core);
+        let now_ms = node.now_ms();
+        if PropagationTransport::can_connect(node, &destination)
+            && self.client.next_dial_ms.is_none_or(|due| now_ms >= due)
+        {
+            self.dial_for_round(node, destination, &mut output);
+            if self.client.state == PropagationClientState::PathRequested {
+                // The dial was refused. At or past the path deadline the
+                // wait ends now: left in `PathRequested`, its expired
+                // deadline would ask the host straight back (audit 2632).
+                if self
+                    .client
+                    .path_deadline_ms
+                    .is_some_and(|deadline| now_ms >= deadline)
+                {
+                    self.end_wait_no_path(node, destination, &mut output);
+                } else {
+                    output.core.next_deadline_ms = self.next_deadline();
+                }
+            }
         } else if self
             .client
             .path_deadline_ms
-            .is_some_and(|deadline| node.now_ms() >= deadline)
+            .is_some_and(|deadline| now_ms >= deadline)
         {
-            self.client.path_deadline_ms = None;
-            self.client.path_ended_ms = Some(node.now_ms());
-            output.core.merge(self.transport.cancel(node, destination));
-            self.set_state(PropagationClientState::NoPath, &mut output);
+            self.end_wait_no_path(node, destination, &mut output);
         } else {
+            // No link can be built now, or the dial is throttled. A dial
+            // throttle that has passed throttles nothing: drop it, so it
+            // cannot feed the deadline while the path or identity is gone,
+            // and a path that returns is dialled on the next tick at once
+            // (audit 2632).
+            if self.client.next_dial_ms.is_some_and(|due| now_ms >= due) {
+                self.client.next_dial_ms = None;
+            }
             if self
                 .client
                 .next_path_request_ms
-                .is_some_and(|due| node.now_ms() >= due)
+                .is_some_and(|due| now_ms >= due)
             {
                 // Unthrottled: the core's per-destination interval (20 s) is
                 // longer than this whole window, so the plain call would drop
@@ -894,45 +1143,9 @@ impl PropagationRuntime {
         S: Storage,
     {
         let mut output = RouterOutput::default();
-        output.core.merge(self.refresh_orphaned_nodes(node));
         output.merge(self.tick_client(node)?);
         output.merge(self.tick_outbound(router, node, now_unix)?);
         Ok(output)
-    }
-
-    /// Request a fresh announce for propagation metadata whose corresponding
-    /// Core identity or cached announce is missing, then immediately forget the
-    /// orphan. Python's `Identity.known_destinations` stores the key and
-    /// app-data atomically, so it cannot retain this inconsistent state.
-    /// Removing it after emitting the request restores that invariant and makes
-    /// recovery one-shot; a later verified propagation announce recreates the
-    /// entry through `PropagationTransport::remember_announce`.
-    fn refresh_orphaned_nodes<R, C, S>(&mut self, node: &mut NodeCore<R, C, S>) -> TickOutput
-    where
-        R: CryptoRngCore,
-        C: Clock,
-        S: Storage,
-    {
-        let orphaned = self
-            .transport
-            .known_nodes()
-            .filter(|known| {
-                node.storage()
-                    .get_identity(known.destination.as_bytes())
-                    .is_none()
-                    || node
-                        .storage()
-                        .get_announce_cache(known.destination.as_bytes())
-                        .is_none()
-            })
-            .map(|known| known.destination)
-            .collect::<Vec<_>>();
-        let mut output = TickOutput::default();
-        for destination in orphaned {
-            output.merge(node.request_path_unthrottled(&destination));
-            self.transport.forget_known_node(&destination);
-        }
-        output
     }
 
     fn tick_outbound<R, C, S>(
@@ -976,8 +1189,18 @@ impl PropagationRuntime {
         // (`:1461-1470`). The reference never switches nodes by itself at
         // all (`outbound_propagation_node` is set only by its caller,
         // `:412`), so the next tick moving on is still the deviation it was.
+        //
+        // Order 2081: "reachable" is a node a link can be built to, a path
+        // AND the identity that signs its proofs. The core keeps a path whose
+        // identity the table evicted (and a relay's cached answer brings the
+        // key back without moving the path), so a node with a path alone is
+        // left as well. An alternative a link can be built to wins over one
+        // with a path alone; while the current node still has its path, only
+        // such an alternative is taken, so two nodes without keys are never
+        // swapped for each other tick after tick.
+        let current_has_path = node.hops_to(&propagation_node).is_some();
         if !self.outbound_pinned
-            && node.hops_to(&propagation_node).is_none()
+            && !PropagationTransport::can_connect(node, &propagation_node)
             && !sync_is_active(self.client.state)
         {
             if let Some(alternative) = self
@@ -985,19 +1208,27 @@ impl PropagationRuntime {
                 .known_nodes()
                 .filter(|known| known.destination != propagation_node && known.announce.enabled)
                 .filter_map(|known| {
-                    node.hops_to(&known.destination).map(|hops| {
-                        (
-                            hops,
-                            known.announce.peering_cost,
-                            known.announce.stamp_cost,
-                            known.destination,
-                        )
-                    })
+                    let linkable = PropagationTransport::can_connect(node, &known.destination);
+                    node.hops_to(&known.destination)
+                        .filter(|_| linkable || !current_has_path)
+                        .map(|hops| {
+                            (
+                                !linkable,
+                                hops,
+                                known.announce.peering_cost,
+                                known.announce.stamp_cost,
+                                known.destination,
+                            )
+                        })
                 })
                 .min()
-                .map(|(_, _, _, destination)| destination)
+                .map(|(_, _, _, _, destination)| destination)
             {
-                self.outbound_node = Some(alternative);
+                // As the caller-driven switch does: a link the old node
+                // still wanted would keep it out of the known table's
+                // eviction after nobody selects it (audit 2078).
+                self.cancel_outbound_link(node, &mut output);
+                self.set_outbound_node(Some(alternative));
                 self.client = MailboxSync::default();
                 propagation_node = alternative;
                 for entry in router
@@ -1099,15 +1330,15 @@ impl PropagationRuntime {
         if target_cost.is_none() {
             // A legacy snapshot can contain a path without the corresponding
             // signed announce/app-data. A path response normally replays the
-            // cached announce, but Core will correctly reject that replay while
-            // the old route and random blob are still installed. Expire only
-            // this incomplete route before requesting it again so the response
-            // can be validated as the replacement path and repopulate the
-            // propagation metadata. Never weaken global replay protection.
-            if self.transport.known_node(&propagation_node).is_none()
-                && node.hops_to(&propagation_node).is_some()
-            {
-                node.remove_path(propagation_node.as_bytes());
+            // cached announce, and while the old route and random blob are
+            // still installed the core refuses that replay as a route and
+            // emits no announce event for it; it keeps only the key (order
+            // 2087). The metadata rides on the event, so expire only this
+            // incomplete route before requesting it again: the response is
+            // then taken as the replacement path, and its event repopulates
+            // the propagation metadata. Never weaken global replay protection.
+            if self.transport.known_node(&propagation_node).is_none() {
+                PropagationTransport::expire_path_for_cached_answer(node, &propagation_node);
             }
             let mut exhausted = false;
             if let Some(entry) = router.outbound.get_mut(&message_id) {
@@ -1293,13 +1524,14 @@ impl PropagationRuntime {
         if self.client.state != PropagationClientState::PathRequested {
             return None;
         }
-        match (
+        [
             self.client.path_deadline_ms,
             self.client.next_path_request_ms,
-        ) {
-            (Some(deadline), Some(repeat)) => Some(deadline.min(repeat)),
-            (deadline, repeat) => deadline.or(repeat),
-        }
+            self.client.next_dial_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -1409,7 +1641,7 @@ impl LxmfRouter {
             let changed = propagation.outbound_node != destination;
             if changed {
                 propagation.cancel_outbound_link(node, &mut output);
-                propagation.outbound_node = destination;
+                propagation.set_outbound_node(destination);
                 propagation.client = MailboxSync::default();
             }
             changed
@@ -1518,6 +1750,11 @@ impl LxmfRouter {
             .flat_map(|runtime| runtime.transport.known_nodes())
     }
 
+    /// Returns whether the announced node is known afterwards: false
+    /// without a propagation client, for an announce that is not a valid
+    /// propagation node announce, or when the known node table is full of
+    /// protected nodes (the selected node and nodes with a wanted, pending
+    /// or active link) and the new node is therefore not stored.
     pub fn restore_propagation_announce(&mut self, announce: &ReceivedAnnounce) -> bool {
         self.propagation
             .as_mut()
@@ -1525,12 +1762,13 @@ impl LxmfRouter {
             .is_some()
     }
 
+    /// Returns whether the node is known afterwards: false without a
+    /// propagation client, or when the table is full of protected nodes.
     pub fn restore_known_propagation_node(&mut self, known: KnownPropagationNode) -> bool {
         let Some(runtime) = self.propagation.as_mut() else {
             return false;
         };
-        runtime.transport.restore_known_node(known);
-        true
+        runtime.transport.restore_known_node(known)
     }
 
     pub fn retain_known_propagation_nodes(&mut self, destinations: &BTreeSet<DestinationHash>) {
@@ -1632,7 +1870,7 @@ impl LxmfRouter {
             .filter(|link_id| node.link(link_id).is_some_and(|link| link.is_active()));
         if let Some(link_id) = active_link {
             propagation.begin_list_request(node, link_id, &mut output)?;
-        } else if node.has_path(&destination) {
+        } else if PropagationTransport::can_connect(node, &destination) {
             propagation.set_state(PropagationClientState::LinkEstablishing, &mut output);
             output
                 .core
@@ -1723,6 +1961,43 @@ where
     router.insert_bounded_id(transient_id, now_unix, true);
     router.handle_inbound_message(message, now_unix, &mut output.events);
     Ok(false)
+}
+
+/// Where on the propagation client's path an error happened, as
+/// [`RouterEvent::PropagationError`] names it. The stages are the sites the
+/// LV-1412 oracle forces (`propagation_error_oracle.rs`); a later step that
+/// reports an error at another site adds its stage here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropagationStage {
+    /// Opening the link to the propagation node.
+    Connect,
+    /// Identifying ourselves on the link that came up.
+    Identify,
+    /// Asking the node for the messages it holds for us.
+    GetRequest,
+    /// Telling the node which messages we now hold.
+    Acknowledge,
+}
+
+/// The stage an `Err` of `handle_transport_event` for `event` happened in.
+/// Read off the arm, not off the client state: a Get answer that fits one
+/// packet arrives in `RequestSent` (`RequestProgress` comes only with a
+/// Resource), the state a failed get request leaves too. Only these arms
+/// have a `?`: the link coming up reaches the identify in
+/// `begin_list_request`, the List answer the get request in
+/// `handle_list_response`, the Get answer the acknowledgement in
+/// `handle_get_response`. `None` for every other arm.
+fn error_stage(event: &PropagationTransportEvent) -> Option<PropagationStage> {
+    match event {
+        PropagationTransportEvent::NodeAnnounced(_)
+        | PropagationTransportEvent::LinkEstablished { .. } => Some(PropagationStage::Identify),
+        PropagationTransportEvent::ResponseReceived { kind, .. } => match kind {
+            PropagationRequestKind::List => Some(PropagationStage::GetRequest),
+            PropagationRequestKind::Get => Some(PropagationStage::Acknowledge),
+            PropagationRequestKind::Acknowledge => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
