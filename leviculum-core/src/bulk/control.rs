@@ -220,6 +220,10 @@ pub(super) struct Control {
     /// The best rate before the running round, and how many rounds it stood.
     best: f64,
     flat: u32,
+    /// Whether anything was measured since startup began while there was more
+    /// to send. If not, the rate says how much there was to send, and the path
+    /// may carry any amount more.
+    loaded: bool,
     startup_window: f64,
     startup_pace: f64,
     empty_window: f64,
@@ -260,6 +264,7 @@ impl Control {
             hold_rounds: 6,
             best: 0.0,
             flat: 0,
+            loaded: false,
             startup_window: (FIRST_WINDOW_PACKETS * packet) as f64,
             // Nothing measured: the first window goes out as over a short
             // round trip.
@@ -396,21 +401,16 @@ impl Control {
     fn window_with(&self, queue_us: f64) -> u64 {
         let least = (WINDOW_MIN_PACKETS * self.packet) as f64;
         let (Some(rate), Some(path)) = (self.rate(), self.on_the_path()) else {
-            return self.startup_window as u64;
+            return self.startup_window.max(self.first_window()) as u64;
         };
         // The same for everybody, the crumb keeps a small flow from starving
         // beside a big one.
         let queue = rate * queue_us / 1e6 + self.crumb();
         let window = match self.mode {
-            Mode::Startup => {
-                let first = match self.gives_way() {
-                    true => WINDOW_MIN_PACKETS,
-                    false => FIRST_WINDOW_PACKETS,
-                };
-                self.startup_window
-                    .min(STARTUP_WINDOW * path + queue)
-                    .max((first * self.packet) as f64)
-            }
+            Mode::Startup => self
+                .startup_window
+                .min(STARTUP_WINDOW * path + queue)
+                .max(self.first_window()),
             Mode::Empty => self.empty_window,
             Mode::Probe => (path + queue)
                 .max(self.probe_gain * path + self.crumb())
@@ -418,6 +418,15 @@ impl Control {
             Mode::Drain | Mode::Hold => (path + queue).min(self.flight_cap),
         };
         window.max(least) as u64
+    }
+
+    /// What goes into a path of which little is known.
+    fn first_window(&self) -> f64 {
+        let packets = match self.gives_way() {
+            true => WINDOW_MIN_PACKETS,
+            false => FIRST_WINDOW_PACKETS,
+        };
+        (packets * self.packet) as f64
     }
 
     fn crumb(&self) -> f64 {
@@ -468,6 +477,7 @@ impl Control {
         if let Some((rate, held_back)) = ack.rate.filter(|_| shows) {
             round.rate = round.rate.max(rate);
             round.held_back |= held_back;
+            self.loaded |= !held_back;
             // Held back, the measurement says what was offered, not what the
             // path takes: it only counts when it is higher anyway.
             if !held_back || rate > self.rates[0].max(self.rates[1]) {
@@ -559,9 +569,11 @@ impl Control {
             Mode::Startup => {
                 let rate = self.rate().unwrap_or(0.0);
                 self.startup_window = self.on_the_path().unwrap_or(0.0);
-                self.startup_pace = STARTUP_GAIN * rate;
+                let first = self.first_window() * 1e6 / self.rest_us.max(1.0);
+                self.startup_pace = STARTUP_GAIN * rate.max(first);
                 self.best = rate;
                 self.flat = 0;
+                self.loaded = false;
                 self.cut_from = 0.0;
                 // What stood in the queue lately was somebody else's.
                 self.queued_us = 0.0;
@@ -621,7 +633,8 @@ impl Control {
         self.rounds_here += 1;
         let queued = self.queued_us(round);
         let overloaded = self.overloaded(round);
-        if !round.held_back {
+        // A round that measured nothing does not say that nothing grew.
+        if !round.held_back && round.rate > 0.0 {
             let now = self.rates[0].max(self.rates[1]);
             let growth = match self.mode {
                 Mode::Startup => STARTUP_GROWTH,
@@ -713,7 +726,10 @@ impl Control {
         let turn = (self.rest_us as u64).max(STEP_MIN_US);
         match self.mode {
             Mode::Startup => {
-                if self.queued_us > self.startup_queue_us() {
+                // As long as it sends only little, the queue is somebody
+                // else's, and does not end this unless that goes first.
+                let ours = self.loaded || self.gives_way();
+                if ours && self.queued_us > self.startup_queue_us() {
                     self.enter(Mode::Drain, now);
                 }
             }

@@ -1602,7 +1602,11 @@ impl Session {
             let sending = sent_at.saturating_sub(mark.first_sent_at);
             let acking = now.saturating_sub(mark.delivered_at);
             let took = sending.max(acking);
-            if took > 0 && took >= self.control.min_rtt_us().unwrap_or(0) {
+            // In less than a round trip nothing can be measured. This one
+            // counts as well, or a path that gets quicker would never be.
+            let least = self.latest_rtt_us as u64;
+            let least = least.min(self.control.min_rtt_us().unwrap_or(least));
+            if took > 0 && took >= least {
                 let bytes = (self.delivered - mark.delivered) as f64;
                 ack.rate = Some((bytes * 1e6 / took as f64, mark.held_back));
             }

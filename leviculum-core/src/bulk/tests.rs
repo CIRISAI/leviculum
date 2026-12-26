@@ -750,6 +750,50 @@ fn small_things_between_do_not_slow_what_follows() {
     }
 }
 
+/// Hosts that just began to talk answer quicker each time. That each round
+/// trip is the shortest so far does not make the path a slow one.
+#[test]
+fn a_path_that_gets_quicker_is_not_taken_for_slow() {
+    for (packet, bytes) in [(PACKET, 1_000), (PACKET, 20_000), (16_000, 20_000)] {
+        let way = Way::new(100.0, 9.0, 500.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        cut_packets(&mut w, packet);
+        // Hosts greet each other before they open a stream.
+        w.wake(0, 0);
+        let sent = pictures(&mut w, 0, 25_000, SEC, bytes);
+        for n in 0..200 {
+            w.run_until_us(n * 5_000);
+            for way in &mut w.ways {
+                way.delay_us = (9_000.0 * 0.9f64.powi(n as i32)).max(100.0);
+            }
+        }
+        w.run_until_us(3 * SEC);
+        let took = waits(&w, 0, &sent);
+        assert!(took.1 < 12.0, "{bytes} in packets of {packet}: {took:?} ms");
+    }
+}
+
+/// Small things say how much there was to send, not what the path carries.
+/// With a file of somebody else's in its queue the first large picture still
+/// goes as fast as on a new link.
+#[test]
+fn small_things_do_not_slow_the_first_large_one() {
+    for bytes in [300, 3_000] {
+        let way = Way::new(100.0, 10.0, 500.0);
+        let mut w = World::new(both(way), 2, Config::default(), 3);
+        w.node = vec![0, 1, 0, 2];
+        cut_packets(&mut w, 16_000);
+        w.wake(0, 0);
+        w.send(2, 0, FILE, 3);
+        pictures(&mut w, 0, SEC, 3 * SEC, bytes);
+        let sent = pictures(&mut w, 0, 3 * SEC, 4 * SEC, 160_000);
+        w.run_until_us(6 * SEC);
+        // Alone each takes 23 ms.
+        let took = waits(&w, 0, &sent);
+        assert!(took.1 < 70.0, "after {bytes} bytes at a time: {took:?} ms");
+    }
+}
+
 /// More streams than the peer takes at a time: the rest wait their turn,
 /// also when the word that it takes more is lost.
 #[test]
