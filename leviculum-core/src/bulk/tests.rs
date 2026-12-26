@@ -2042,6 +2042,7 @@ fn an_acknowledgement_said_again_is_cheap() {
     let now = 2 * SEC + 1000;
     let a = &mut w.hosts[0].session;
     let newest = a.stats().sent_packets - 1;
+    let out = a.stats().in_flight / PACKET as u64;
     let mut number = 1 << 20;
     let mut took = |first, last, times| {
         number += 1;
@@ -2054,7 +2055,9 @@ fn an_acknowledgement_said_again_is_cheap() {
         assert_eq!(a.handle(ack, now), Taken::Fresh);
         start.elapsed()
     };
-    let (from, to) = (newest - 7_000, newest - 1_000);
+    // Nothing is heard of the ones before.
+    let (from, to) = (newest - out / 4 * 3, newest - out / 4);
+    assert!(out / 8 > 2 * 256, "{out} packets are out");
     let once = took(from, to, 1);
     for n in (to + 2..newest).step_by(2) {
         took(n, n, 1);
