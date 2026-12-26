@@ -380,9 +380,12 @@ async fn a_config_file_sets_it() {
         pair.carries(negotiated).await;
     }
     let dir = tempfile::tempdir().unwrap();
-    let small = "    type = TCPServerInterface\n    listen_port = 0\n    fixed_mtu = 499\n";
-    let said = refusal(file(&dir, small)).await;
-    assert!(said.contains("'Fast'"), "it names the section: {said}");
+    for kind in ["TCPServerInterface", "WebSocketServerInterface"] {
+        let small = format!("    type = {kind}\n    listen_port = 0\n    fixed_mtu = 499\n");
+        let said = refusal(file(&dir, &small)).await;
+        assert!(said.contains("'Fast'"), "it names the section: {said}");
+        assert!(said.contains("not 499"), "{kind}: {said}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

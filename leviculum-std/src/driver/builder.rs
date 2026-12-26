@@ -744,9 +744,9 @@ impl ReticulumNodeBuilder {
         self
     }
 
-    /// +ciris (leviculum#81): give the TCP client or server added last this MTU
-    /// in bytes, in place of 16384. Equivalent to `fixed_mtu` in its config
-    /// section ([`InterfaceConfig::hw_mtu`]).
+    /// +ciris (leviculum#81): give the TCP or WebSocket client or server added
+    /// last this MTU in bytes, in place of 16384. Equivalent to `fixed_mtu` in
+    /// its config section ([`InterfaceConfig::hw_mtu`]).
     ///
     /// A link takes the smallest MTU on its way. So 500 at one end gives it the
     /// packet sizes of a radio link, for a test on loopback, while a larger one
@@ -1246,10 +1246,9 @@ impl ReticulumNodeBuilder {
         // +ciris (leviculum#81): refused here, before the start. A client of a
         // shared instance starts none of them.
         if self.connect_instance_name.is_none() {
-            for tcp in interfaces.iter().filter(|i| i.enabled) {
-                if tcp.interface_type.starts_with("TCP") {
-                    super::interface_build::hw_mtu_config(tcp)?;
-                }
+            use super::interface_build::{hw_mtu_config, takes_hw_mtu};
+            for interface in interfaces.iter().filter(|i| i.enabled && takes_hw_mtu(i)) {
+                hw_mtu_config(interface)?;
             }
         }
 

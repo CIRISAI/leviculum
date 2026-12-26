@@ -35,7 +35,7 @@ mod rnode_multi;
 #[cfg(feature = "serial")]
 mod serial;
 mod tcp;
-pub(super) use tcp::hw_mtu_config;
+pub(super) use tcp::{hw_mtu_config, takes_hw_mtu};
 mod udp;
 
 /// Shared wiring the per-type builders need, so they do not depend on the
@@ -139,10 +139,10 @@ pub(super) fn build_interface(
             )));
         }
     }
-    if config.hw_mtu.is_some() && !config.interface_type.starts_with("TCP") {
+    if config.hw_mtu.is_some() && !takes_hw_mtu(config) {
         // Not an error: the reference ignores the key here.
         tracing::warn!(
-            "interface '{}': fixed_mtu is for TCP interfaces, a {} keeps its own MTU",
+            "interface '{}': fixed_mtu is for TCP and WebSocket interfaces, a {} keeps its own MTU",
             config.name,
             config.interface_type
         );

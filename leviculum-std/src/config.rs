@@ -1273,8 +1273,8 @@ pub struct InterfaceConfig {
     /// `target_host`, `target_port`, `path` and `tls`. No reference key.
     #[serde(default, alias = "url")]
     pub websocket_url: Option<String>,
-    /// +ciris (leviculum#81): the largest packet of a TCP client or server in
-    /// bytes, 500 to 524288, config key `fixed_mtu`. Absent is 16384. A link is
+    /// +ciris (leviculum#81): the largest packet of a TCP or WebSocket client or
+    /// server in bytes, 500 to 524288, config key `fixed_mtu`. Absent is 16384. A link is
     /// negotiated down to the smallest MTU on its way; a longer packet from the
     /// peer is dropped. The reference has the key on a client alone, and no
     /// upper end.

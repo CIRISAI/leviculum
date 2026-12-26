@@ -237,7 +237,13 @@ pub(super) fn liveness_config(config: &InterfaceConfig) -> Result<TcpLiveness, E
     .map_err(|detail| Error::Config(format!("interface '{}': {detail}", config.name)))
 }
 
-/// +ciris (leviculum#81): the MTU of a TCP client or server.
+/// +ciris (leviculum#81): whether `fixed_mtu` sets this interface's MTU.
+pub(in crate::driver) fn takes_hw_mtu(config: &InterfaceConfig) -> bool {
+    let kind = config.interface_type.as_str();
+    kind.starts_with("TCP") || kind.starts_with("WebSocket")
+}
+
+/// +ciris (leviculum#81): the MTU of a TCP or WebSocket client or server.
 pub(in crate::driver) fn hw_mtu_config(config: &InterfaceConfig) -> Result<u32, Error> {
     let hw_mtu = config.hw_mtu.unwrap_or(TCP_HW_MTU);
     if !(MTU as u32..=MAX_TCP_HW_MTU).contains(&hw_mtu) {
