@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use leviculum_std::bulk::{BulkError, BulkReader, BULK_META_MAX};
+use leviculum_std::bulk::{BulkError, BulkReader, BulkStats, BULK_META_MAX};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "support/port_alloc.rs"]
@@ -311,7 +311,10 @@ async fn a_closed_link_ends_its_streams() {
     let mut taken = within("next", incoming.next()).await.unwrap();
     // All but the end is there.
     let sent = Instant::now();
-    while b.bulk_stats(link).unwrap().delivered_bytes < data.len() as u64 {
+    // Delivered counts whole packets, so it passes the stream's length early.
+    let on_the_way =
+        |stats: BulkStats| stats.delivered_bytes < data.len() as u64 || stats.in_flight > 0;
+    while on_the_way(b.bulk_stats(link).unwrap()) {
         assert!(sent.elapsed() < LIMIT);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
