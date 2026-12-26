@@ -65,7 +65,7 @@ by content, not just extension (`config.rs:662-689`):
 In practice your `config` file uses the Python INI form shown
 throughout this page. Boolean values accept `Yes`, `yes`, `True`,
 `true`, `1`, `on` (and their false counterparts); anything else is an
-error naming the key, as in rnsd (`ini_config.rs:1174-1194`).
+error naming the key, as in rnsd (`ini_config.rs:1177-1197`).
 
 ## A file with a syntax error is refused
 
@@ -123,11 +123,11 @@ Core daemon settings. Every key below is parsed in
 | `mgmt_announce_interval_secs` | u64 (sec) | `7200` | Seconds between this node's management announces, its `rnstransport.probe` and remote-management destinations. Leviculum-only; for test rooms that need a probe destination to re-announce within minutes, a field node keeps the default. Below `5` the config is refused with the key named. (`config.rs:187-195`, `319-325`; `ini_config.rs:603-613`) |
 | `path_choice` | `hops`/`hops_and_loss` | per medium | How competing copies of one announce emission are ranked (Codeberg #230). Absent, each interface runs its medium's default: `hops_and_loss` on the radio interfaces (RNode, its multi vports and hot-plugged radios, BLE), where the direct link is priced at the bidirectional ETX its announce re-hear ratio implies, so a clean two-hop route beats a direct link that loses more than about 29 % of announces; `hops`, fewest hops wins as in `rnsd`, on TCP, UDP, I2P, local IPC, serial, KISS, pipe and AutoInterface. Set, the value applies to every interface. An unrecognised value keeps the medium defaults. Leviculum-only, `rnsd` ignores it. Measured on the emulated three-node room with 50 % loss on the direct pair and a clean relay: 8 of 8 probes with the evidence rule against 5 of 8 with hop count, whose route flapped between one and two hops (2026-10-06, periculum `pathchoice_loss50_announce_{lnsd,etx}`). See [Path choice and Python neighbours](#path-choice-and-python-neighbours). |
 | `storage_profile` | `desktop`/`compact` | `desktop` | Transport-table sizing profile (Codeberg #421). `compact` is sized to leave a Raspberry Pi Zero 2W (512 MB shared with the GPU, no swap) usable. Whichever profile, its ceilings are fitted to an eighth of the memory the process may use (`MemTotal`, or the smallest cgroup v2 `memory.max` or `memory.high` on its path when that is lower, LV-1014), all by one factor and none below 256, priced per entry at an upper bound of what it costs; a ceiling set by one of the keys below is kept as written, with a warning at start when the result asks for more than that share (order 1586). A node attached to a shared instance, such as lnpnd or Loquax, keeps `TableCaps::local_client()` at most whatever this file says (2 048 identities and destinations, 1 024 paths, order 1585): a path it no longer holds is one path request the instance answers from its own table. An unrecognised value keeps `desktop`. (`leviculum-std/src/table_budget.rs`; `config.rs`, `profile_caps`; `ini_config.rs`, `storage_profile`) |
-| `path_table_cap` | usize | profile | Maximum `path_table` entries, and with them `path_states`, `path_requests` and `discovery_path_requests`. Desktop `32768`, compact `8192`. The path table expires after seven days, so on a node up less than a week this is its only bound. (`config.rs:206-213`; `ini_config.rs:545-547`) |
-| `reverse_table_cap` | usize | profile | Maximum `reverse_table` entries. Desktop `200000`, compact `16384`. Entries expire after 8 minutes, so the working size is forwarding rate times that window; a field node measured 73 901. (`config.rs:214-221`; `ini_config.rs:548-550`) |
-| `link_table_cap` | usize | profile | Maximum `link_table` entries — links this node routes for, not its own (that is `max_links`). Desktop `8192`, compact `1024`. (`config.rs:222-229`; `ini_config.rs:551-553`) |
-| `announce_table_cap` | usize | profile | Maximum `announce_table` entries, the pending-rebroadcast queue. Each holds a full copy of an announce packet. Desktop `16384`, compact `2048`. (`config.rs:230-236`; `ini_config.rs:554-556`) |
-| `destination_cap` | usize | profile | Maximum entries in the destination-keyed tables: `announce_cache`, `announce_rate_table`, `known_ratchets`, `known_dest_use`. Desktop `50000`, compact `4096`. One key for four tables because they share one population. (`config.rs:237-247`; `ini_config.rs:557-559`) |
+| `path_table_cap` | usize | profile | Maximum `path_table` entries, and with them `path_states`, `path_requests` and `discovery_path_requests`. Desktop `32768`, compact `8192`. The path table expires after seven days, so on a node up less than a week this is its only bound. (`config.rs:206-213`; `ini_config.rs:546-548`) |
+| `reverse_table_cap` | usize | profile | Maximum `reverse_table` entries. Desktop `200000`, compact `16384`. Entries expire after 8 minutes, so the working size is forwarding rate times that window; a field node measured 73 901. (`config.rs:214-221`; `ini_config.rs:549-551`) |
+| `link_table_cap` | usize | profile | Maximum `link_table` entries — links this node routes for, not its own (that is `max_links`). Desktop `8192`, compact `1024`. (`config.rs:222-229`; `ini_config.rs:552-554`) |
+| `announce_table_cap` | usize | profile | Maximum `announce_table` entries, the pending-rebroadcast queue. Each holds a full copy of an announce packet. Desktop `16384`, compact `2048`. (`config.rs:230-236`; `ini_config.rs:555-557`) |
+| `destination_cap` | usize | profile | Maximum entries in the destination-keyed tables: `announce_cache`, `announce_rate_table`, `known_ratchets`, `known_dest_use`. Desktop `50000`, compact `4096`. One key for four tables because they share one population. (`config.rs:237-247`; `ini_config.rs:558-560`) |
 | `max_identities` | usize | profile | Maximum `known_identities` entries, the public keys of remote destinations this node has heard announce (Codeberg #464). Desktop `50000`, compact `1000`. About 550 bytes an entry, the most expensive table per entry. Below `1` the config is refused with the key named. |
 | `max_packet_hashes` | usize | `100000` | Packet hashes the duplicate filter remembers across its two generations; each rotates at half this (Codeberg #464). A lower value forgets a packet sooner, so a late copy over a slow path is forwarded once more instead of dropped. Below `2` the config is refused with the key named. |
 | `max_known_destinations` | usize | profile | The #464 name for the `destination_cap` ceiling: desktop `50000`, compact `4096`. Setting it beside `destination_cap` is refused, so no reader has to guess which won. Below `1` the config is refused with the key named. |
@@ -159,7 +159,7 @@ and are best set in a TOML config or left at their defaults.
 everywhere: `lnsd --storage`, then the config key, then
 `<config_dir>/storage` (Python's only choice, `Reticulum.py:246`). The
 client tools resolve it the same way (`resolve_storage_path`,
-`config.rs:1710`), so `lnstatus`, `lncp`, `lnpath` and `lnprobe` open the
+`config.rs:1718`), so `lnstatus`, `lncp`, `lnpath` and `lnprobe` open the
 same directory as the daemon and derive the same RPC authkey from its
 `transport_identity`. Point the key at an external disk and nothing else
 has to be told about it — but note that `--storage` moves the daemon
@@ -339,7 +339,7 @@ supported-type filter (`interface_type` (`ini_config.rs:335-361`)):
 `BackboneInterface` and `BackboneClientInterface` are accepted too:
 they are wire-identical to TCP and are mapped onto the TCP interface at
 parse time, as Python does (`normalize_backbone_interface`
-(`ini_config.rs:1116-1153`)). An interface of any other type is skipped
+(`ini_config.rs:1126-1156`)). An interface of any other type is skipped
 with a log line (`tracing::warn` (`ini_config.rs:351-356`)), not an
 error.
 
@@ -352,11 +352,11 @@ is `InterfaceConfig` (`config.rs:18-510`).
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `type` | string | (required) | Interface type, one of the twelve above. (`type` (`ini_config.rs:796`)) |
-| `enabled` | bool | `true` | Bring this interface up; the legacy spelling `interface_enabled` is honoured too. (`enabled` (`ini_config.rs:800`); `InterfaceConfig::enabled` (`config.rs:788-790`)) |
-| `outgoing` | bool | `true` | Allow sending outgoing packets. (`outgoing` (`ini_config.rs:801`); `InterfaceConfig::outgoing` (`config.rs:798-800`)) |
-| `bitrate` | u64 (bps) | per type | Override the interface's own bitrate figure, which feeds announce bandwidth capping and timing. Values below `MINIMUM_BITRATE` (`leviculum-core/src/constants.rs#MINIMUM_BITRATE`), 5 bps, are ignored. (`bitrate` (`ini_config.rs:858-864`); `InterfaceConfig::bitrate` (`config.rs:801-806`)) |
-| `buffer_size` | usize | per type | Channel buffer size. (`buffer_size` (`ini_config.rs:902`); `InterfaceConfig::buffer_size` (`config.rs:967-968`)) |
+| `type` | string | (required) | Interface type, one of the twelve above. (`type` (`ini_config.rs:797`)) |
+| `enabled` | bool | `true` | Bring this interface up; the legacy spelling `interface_enabled` is honoured too. (`enabled` (`ini_config.rs:801`); `InterfaceConfig::enabled` (`config.rs:788-790`)) |
+| `outgoing` | bool | `true` | Allow sending outgoing packets. (`outgoing` (`ini_config.rs:802`); `InterfaceConfig::outgoing` (`config.rs:810-812`)) |
+| `bitrate` | u64 (bps) | per type | Override the interface's own bitrate figure, which feeds announce bandwidth capping and timing. Values below `MINIMUM_BITRATE` (`leviculum-core/src/constants.rs#MINIMUM_BITRATE`), 5 bps, are ignored. (`bitrate` (`ini_config.rs:859-865`); `InterfaceConfig::bitrate` (`config.rs:801-806`)) |
+| `buffer_size` | usize | per type | Channel buffer size. (`buffer_size` (`ini_config.rs:903`); `InterfaceConfig::buffer_size` (`config.rs:979-980`)) |
 
 ### TCP server (`TCPServerInterface`)
 

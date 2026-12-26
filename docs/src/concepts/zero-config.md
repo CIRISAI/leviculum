@@ -45,7 +45,7 @@ start moved.
 ## Step 1, as built
 
 Without a `config` file lnsd now runs the file rnsd would have written,
-from memory (`load_or_default`, `leviculum-std/src/config.rs:1619`). The
+from memory (`load_or_default`, `leviculum-std/src/config.rs:1627`). The
 text is `RNSD_DEFAULT_CONFIG` (`leviculum-std/src/config.rs:761`): not
 the template literal of `Reticulum.py:1860` but what ConfigObj makes of
 it on `write()`, which indents every key by two spaces and drops the
@@ -53,7 +53,7 @@ last empty line. Captured from the vendored ConfigObj of the pinned
 reference, 4013 bytes. Two tests hold it: its lines are the template's
 lines, and, where `python3` runs, the template through the reference's
 own ConfigObj is byte for byte the same file. lnsd parses it with its
-own INI reader (`rnsd_default`, `leviculum-std/src/config.rs:1605`), so
+own INI reader (`rnsd_default`, `leviculum-std/src/config.rs:1613`), so
 what it runs and what rnsd would write cannot drift apart. It means:
 transport off, a shared instance named `default`, log level 4,
 `discover_interfaces` at lnsd's default, and one AutoInterface,
@@ -64,7 +64,7 @@ transport off, a shared instance named `default`, log level 4,
 - Every interface section carries an origin, `configured` or `default`
   (`InterfaceOrigin`, `leviculum-std/src/config.rs:704`). lnsd logs one
   `IFACE_CONFIG name= type= enabled= origin=` line per section before it
-  builds any (`leviculum-std/src/driver/mod.rs:2509`), and once
+  builds any (`leviculum-std/src/driver/mod.rs:2740`), and once
   `CONFIG source=file|default path=` (`leviculum-cli/src/lnsd.rs:223`).
 - `interface_stats` serves the origin as the `origin` key
   (`leviculum-std/src/rpc/handlers.rs:694`), and `lnstatus` prints it,
@@ -290,7 +290,7 @@ marked one not, is the reviewer's.
 A start without a file opens up to two TCP connections to entries drawn
 at random from a list shipped in the binary (one entry, so one
 connection), each marked `bootstrap_only`
-(`bootstrap_only`, `leviculum-std/src/driver/builder.rs:670`): it exists
+(`bootstrap_only`, `leviculum-std/src/driver/builder.rs:776`): it exists
 to join the network and is detached once enough discovered connections
 stand. Discovery is already on by default (`default_discover_interfaces`,
 `leviculum-std/src/config.rs:609`); autoconnect is not

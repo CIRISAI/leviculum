@@ -882,7 +882,9 @@ fn retained_disk_only_entries_outrank_newer_used_ones_at_the_cap() {
     let mut on_disk: Vec<([u8; 16], Value)> = Vec::new();
     // The newest `cap`, which the load takes into memory.
     for i in 0..cap {
-        on_disk.push((dest(i, 0x40), entry(&key, now - i as f64, Use::Never)));
+        // +ciris (leviculum#49): pinned, as the load takes pins first and
+        // would leave none of those below on disk only.
+        on_disk.push((dest(i, 0x40), entry(&key, now - i as f64, Use::Retained)));
     }
     // Used an hour ago, announced after every pin: kept by the cull.
     for i in 0..cap {
@@ -935,7 +937,9 @@ fn pins_first_then_the_newest_of_the_rest_fill_the_cap() {
     let day = 86_400.0;
     let mut on_disk: Vec<([u8; 16], Value)> = Vec::new();
     for i in 0..cap {
-        on_disk.push((dest(i, 0x50), entry(&key, now - i as f64, Use::Never)));
+        // +ciris (leviculum#49): pinned, as the load takes pins first and
+        // would leave none of those below on disk only.
+        on_disk.push((dest(i, 0x50), entry(&key, now - i as f64, Use::Retained)));
     }
     // Used ones oldest first in the file, so the selection has to replace.
     for i in 0..cap {
@@ -1027,7 +1031,9 @@ fn audit2_nan_announced_pins_do_not_abandon_the_flush() {
     let now = now_secs();
     let mut on_disk: Vec<([u8; 16], Value)> = Vec::new();
     for i in 0..cap {
-        on_disk.push((dest(i, 0x60), entry(&key, now - i as f64, Use::Never)));
+        // +ciris (leviculum#49): pinned, as the load takes pins first and
+        // would leave none of those below on disk only.
+        on_disk.push((dest(i, 0x60), entry(&key, now - i as f64, Use::Retained)));
     }
     let negative_nan = -f64::NAN;
     assert!(negative_nan.is_nan() && negative_nan.is_sign_negative());

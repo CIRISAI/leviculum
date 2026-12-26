@@ -34,6 +34,36 @@ const SHAPES: &[(&str, bool)] = &[
 /// File, field, and why it stays.
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "leviculum-core/src/bulk/ranges.rs",
+        "all",
+        "the ranges of packet numbers seen, merged as they grow",
+    ),
+    (
+        "leviculum-core/src/bulk/session.rs",
+        "data",
+        "what a stream has out, by its place in the stream",
+    ),
+    (
+        "leviculum-core/src/bulk/session.rs",
+        "early",
+        "what came ahead of a gap, by its place in the stream",
+    ),
+    (
+        "leviculum-core/src/bulk/session.rs",
+        "sends",
+        "the open streams by their number, served in turn",
+    ),
+    (
+        "leviculum-core/src/bulk/session.rs",
+        "recvs",
+        "the open streams by their number",
+    ),
+    (
+        "leviculum-core/src/bulk/sim.rs",
+        "got",
+        "the test network's own record of what arrived",
+    ),
+    (
         "leviculum-core/src/node/mod.rs",
         "by_order",
         "a work queue: finished transfers wait here, and none is dropped for another",

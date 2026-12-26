@@ -244,7 +244,7 @@ interface the request came in on
 path response needs the filter too.
 
 The core can already announce on one interface,
-`announce_destination_on_interface` (`leviculum-core/src/node/mod.rs:1028`).
+`announce_destination_on_interface` (`leviculum-core/src/node/mod.rs:1189`).
 The path response filter and the one-hour fallback are new. Planned
 (slice H3).
 
@@ -274,7 +274,7 @@ path a newer emission still wins
 announcing host's clock in whole seconds inside the random hash
 (`reference/Reticulum/RNS/Destination.py:282`). Ours keeps the same rule
 and lets the same emission over fewer hops win a tie
-(`leviculum-core/src/transport.rs:7812-7815`). Hops only decide between
+(`leviculum-core/src/transport.rs:7920-7923`). Hops only decide between
 copies of the same emission. Two homes on one segment therefore flap by
 recency and by their hosts' clocks, which `loquax_homes_flap` shows.
 Hence decision (d).

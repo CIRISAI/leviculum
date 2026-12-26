@@ -123,6 +123,42 @@ const NO_DEADLINE: &[(&str, &str)] = &[
         "sets how a future advertisement is answered; the link's resource \
          deadlines are untouched",
     ),
+    (
+        "start_shared",
+        "+ciris: what `start` does, through a shared handle; the same reason",
+    ),
+    (
+        "link_count_check",
+        "+ciris: reads one count; the `load` is of an atomic counter, not a core method",
+    ),
+    (
+        "publish_metrics",
+        "+ciris: reads snapshots; the `load` is of an atomic counter, not a core method",
+    ),
+    (
+        "ifac_install_next",
+        "+ciris: changes which access codes are accepted; no deadline is theirs",
+    ),
+    (
+        "ifac_activate_next",
+        "+ciris: changes the access code packets go out with; no deadline is its",
+    ),
+    (
+        "ifac_seal_rotation",
+        "+ciris: drops an old access code; no deadline is its",
+    ),
+    (
+        "set_direct_link_escalation",
+        "+ciris: how far a later punch may go; the sessions' deadlines stay",
+    ),
+    (
+        "set_direct_link_retry",
+        "+ciris: off drops the times of the retries, on sets none",
+    ),
+    (
+        "note_peer_evidence",
+        "+ciris: the time of the last authenticated packet, which only keeps a Channel from giving up; link_next_deadline does not read it",
+    ),
 ];
 
 /// A method of an `impl ReticulumNode` block.
@@ -372,7 +408,12 @@ fn unwoken_reach(
         return reach;
     }
     let flat: String = method.body.split_whitespace().collect();
-    if flat.contains("dispatch_committed(") || flat.contains("self.action_dispatch_tx.wake(") {
+    // +ciris (leviculum#90): the sender belongs to one run of the node, so here
+    // it is behind an accessor.
+    if flat.contains("dispatch_committed(")
+        || flat.contains("self.action_dispatch_tx.wake(")
+        || flat.contains("self.action_dispatch_tx().wake(")
+    {
         return reach;
     }
     let calls = calls(&flat);

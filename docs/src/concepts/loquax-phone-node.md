@@ -74,7 +74,7 @@ its medium. For the phone that means the following:
 
 | Medium | Android API | Thread or callback owner | Standby cost |
 |---|---|---|---|
-| TCP | `INTERNET`, already declared (`loquax-android/android/AndroidManifest.xml:11`); Rust sockets work directly | the existing TCP interface's tokio task, unchanged | keepalive probes; the levers in [tier P](loquax-phone-power.md), `tcp_keepalive_idle_secs` (`leviculum-std/src/interfaces/tcp.rs:78`) among them |
+| TCP | `INTERNET`, already declared (`loquax-android/android/AndroidManifest.xml:11`); Rust sockets work directly | the existing TCP interface's tokio task, unchanged | keepalive probes; the levers in [tier P](loquax-phone-power.md), `tcp_keepalive_idle_secs` (`leviculum-std/src/interfaces/tcp.rs:97`) among them |
 | WiFi AutoInterface | IPv6 link-local multicast, `WifiManager.MulticastLock` (`CHANGE_WIFI_MULTICAST_STATE`); NICs found by `enumerate_nics` (`leviculum-std/src/interfaces/auto_interface/mod.rs:171`), group joined by `join_multicast_v6` (`leviculum-std/src/interfaces/auto_interface/mod.rs:429`) | the AutoInterface's own task; Java only acquires and releases the lock when the interface asks for it, through a handle | high. It announces every `ANNOUNCE_INTERVAL_SECS` (1.6 s, `leviculum-std/src/interfaces/auto_interface/mod.rs:32` from `ANNOUNCE_INTERVAL_MS` (`leviculum-core/src/auto_wire.rs:37`), the reference's `AutoInterface.py:62`), and while the lock is held the WiFi multicast filter is off, so any LAN multicast can wake the device (assumption) |
 | BLE, central and peripheral | `BluetoothLeScanner`, `BluetoothLeAdvertiser`, `BluetoothGattServer`; `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT` (Android 12 and later) | the binder threads deliver GATT callbacks to Java, which hands each event over JNI into a channel. A Rust orchestrator task owns all link state, as on the host | scanning dominates; the levers are the scan mode (`SCAN_MODE_LOW_POWER` against `LOW_LATENCY`) and stopping scans once enough peers are linked (assumption, to be measured) |
 | USB OTG serial to an RNode | `UsbManager`, a device filter, the host permission dialog, a USB serial driver for CDC-ACM and the common bridges | Java opens the device and hands it over. Rust reads and writes it, either through the file descriptor from `UsbDeviceConnection.getFileDescriptor()` or through a JNI byte pipe around the bulk endpoints when the bridge needs a control setup | the RNode draws from the phone during continuous LoRa receive (assumption: tens of mA), and the held device keeps the USB host controller awake |
@@ -86,7 +86,7 @@ What already fits the seam:
   case: a host that never sees `/dev/ttyACM*`, Android named. The phone
   supplies `open`. The KISS detection and configuration, the airtime
   bucket and the reconnect loop stay the host RNode interface's own, and
-  `spawn_rnode_channel_interface` (`leviculum-std/src/driver/mod.rs:2870`)
+  `spawn_rnode_channel_interface` (`leviculum-std/src/driver/mod.rs:3320`)
   hot-plugs the radio when the cable goes in.
 - **BLE needs a second carrier binding, not a second interface.** The
   host BLE interface is split into a pure half, `links` (admission,

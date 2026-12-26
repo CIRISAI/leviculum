@@ -4249,7 +4249,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             if self
                 .destinations
                 .contains_key(&crate::destination::DestinationHash::new(*hash))
-                || self.transport.is_never_announced(hash) // +ciris (leviculum#47)
+                || self.transport.is_never_announced(hash)
+            // +ciris (leviculum#47)
             {
                 continue;
             }

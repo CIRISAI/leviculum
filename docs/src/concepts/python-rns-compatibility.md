@@ -118,13 +118,13 @@ grounds: an application pinned it, it was used within
 `UNUSED_DESTINATION_LINGER` — 6 minutes
 (`reference/Reticulum/RNS/Identity.py:349-352`, the two timeouts at
 `Transport.py:91-92`). We implement the first two and not the third
-(`leviculum-core/src/memory_storage.rs:1452`): our announce cache stores
+(`leviculum-core/src/memory_storage.rs:1489`): our announce cache stores
 the raw announce, not the moment we heard it, so there is no age to
 compare against. The third arm only ever protects a destination nothing
 has asked about, so dropping it a few minutes early costs a path request
 rather than a fact, and clause 3 of the rule is satisfied by the smaller
 resident set. `EmbeddedStorage` goes one further and implements only the
-first (`leviculum-core/src/embedded_storage.rs:1113`), because a board
+first (`leviculum-core/src/embedded_storage.rs:1117`), because a board
 tracks no use-state at all.
 
 ### Pinned deviation: the file keeps at most `identity_cap` entries it alone holds
@@ -165,7 +165,7 @@ Leviculum defaults it **off** on dial-out point-to-point links —
 `TCPClientInterface`, `BackboneClientInterface`, `UDPInterface`, and an
 `I2PInterface` without `connectable` — and leaves it **on** everywhere
 else, including every listener
-(`ingress_control_default_for_type`, `leviculum-std/src/config.rs:1474`).
+(`ingress_control_default_for_type`, `leviculum-std/src/config.rs:1482`).
 
 Against the rule: the flag decides only whether *we* hold incoming
 announces, so no wire byte and no behaviour a peer observes changes
@@ -361,13 +361,13 @@ The reference behaves this way on every forwarding path:
 Loop-freedom never came from interface suppression. It comes from
 transport_id addressing (only the addressed relay processes a Type2
 transport packet), the hop-count limit, and packet-hash dedup —
-`has_packet_hash` (`leviculum-core/src/transport.rs:4744`) drops a
+`has_packet_hash` (`leviculum-core/src/transport.rs:4817`) drops a
 repeated copy, `add_packet_hash`
-(`leviculum-core/src/transport.rs:4798`) records it.
+(`leviculum-core/src/transport.rs:4871`) records it.
 
 The forwarding decision lives in the media-agnostic core
 (`forward_on_interface_from`,
-`leviculum-core/src/transport.rs:10021`). Whether the relayed echo
+`leviculum-core/src/transport.rs:10211`). Whether the relayed echo
 needs TX spacing on a half-duplex channel is the interface's business
 — see [Interface Isolation](interface-isolation.md).
 

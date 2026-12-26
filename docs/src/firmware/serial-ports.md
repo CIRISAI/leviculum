@@ -199,7 +199,7 @@ implements no RNode KISS command set — there is no `CMD_DETECT`,
 > `SerialInterface` honours [the LoRa keys] too and configures the
 > attached LNode's radio over the serial port — the LNode frames HDLC,
 > so it cannot be driven by the KISS-framed `RNodeInterface`.
-> (`docs/src/guide/configuration.md:611-620`)
+> (`docs/src/guide/configuration.md:630-639`)
 
 ```ini
 [interfaces]
@@ -258,7 +258,7 @@ writes a frame it has started to its end
 that still tears frames this way: under rnsd, restart rnsd between
 deposits. `lnsd`'s reader drops the one torn frame too, but stays in
 phase, because a flag on an empty buffer starts a frame
-(`leviculum-core/src/framing/hdlc.rs:313`; the mvr
+(`leviculum-core/src/framing/hdlc.rs:385`; the mvr
 `a_frame_torn_by_a_gap_leaves_the_serial_decoder_in_phase` holds it).
 
 After editing `/etc/reticulum/config`, restart the daemon so it picks up
@@ -288,7 +288,7 @@ lnstest diag --config /etc/reticulum
 
 A standalone LNode answers probes on one destination,
 `rnstransport.probe`, and announces it 15 s after boot and then every
-2 hours (`schedule_initial_mgmt_announce`, `leviculum-core/src/node/mod.rs:880`;
+2 hours (`schedule_initial_mgmt_announce`, `leviculum-core/src/node/mod.rs:1041`;
 `MGMT_ANNOUNCE_INTERVAL_MS`, `leviculum-core/src/constants.rs#MGMT_ANNOUNCE_INTERVAL_MS`).
 The hash is carried in the announce itself, but it is also printed on
 the debug port — the `probe=` field of the `[IDENTITY]` banner, repeated
