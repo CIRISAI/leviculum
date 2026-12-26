@@ -96,6 +96,17 @@ async fn a_file_crosses_an_interface_with_an_access_code() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_crosses_a_websocket() {
+    a_file_crosses(Path::WebSocket, 6_000_001).await;
+}
+
+/// Its packets fill the interface's MTU, and the access code comes on top.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_crosses_a_websocket_with_an_access_code() {
+    a_file_crosses(Path::CodedWebSocket, 1_000_001).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_crosses_a_relay() {
     a_file_crosses(Path::Relayed, 6_000_001).await;
 }
@@ -211,6 +222,23 @@ async fn each_end_learns_how_the_other_ended_a_stream() {
         assert_eq!(error, Some(BulkError::Reset(code.unwrap_or(0))));
         assert_eq!(taken.chunk().await.unwrap(), None, "and nothing after it");
     }
+
+    // It gives up after all: the end was handed over, and it takes too long.
+    let mut stream = within("open", b.open_bulk(link, b"late")).await.unwrap();
+    stream.write(vec![0; 64 << 20]).await.unwrap();
+    let whole = tokio::time::timeout(Duration::from_millis(300), stream.shutdown());
+    assert!(whole.await.is_err(), "nobody reads it");
+    let mut taken = within("next", incoming.next()).await.unwrap();
+    stream.reset(44);
+    let error = within("the news", async {
+        loop {
+            match taken.chunk().await {
+                Ok(Some(_)) => {}
+                other => return other.err(),
+            }
+        }
+    });
+    assert_eq!(error.await, Some(BulkError::Reset(44)));
 
     // The reader wants no more.
     for code in [Some(43), None] {

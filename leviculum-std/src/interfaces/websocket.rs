@@ -15,11 +15,11 @@
 //! - [`SUBPROTOCOL_RAW`] (`rns.raw`): one Reticulum packet (as the transport
 //!   hands it to an interface, IFAC included when configured) is one
 //!   **binary** message, unchanged, with no HDLC or KISS inside. A message
-//!   longer than [`WS_HW_MTU`] ends the connection (close code 1009).
+//!   longer than the MTU and an access code ends the connection (close code 1009).
 //! - [`SUBPROTOCOL_HDLC`] (`rns.hdlc`): the binary messages are a byte
 //!   stream carrying the TCP interface's HDLC framing. Message boundaries
 //!   mean nothing: a frame may span messages and a message may hold several
-//!   frames. A frame longer than [`WS_HW_MTU`] is discarded, as on TCP.
+//!   frames. A longer frame is discarded, as on TCP.
 //!
 //! In both, a **text** message ends the connection with close code 1003
 //! (unsupported data): a peer that sends text is not speaking this protocol,
@@ -42,20 +42,21 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
 use super::tcp::{
-    apply_liveness_options, reconnect_delay, should_log_failure, TcpLiveness, TCP_BITRATE_GUESS,
-    TCP_HW_MTU,
+    apply_liveness_options, max_frame, reconnect_delay, should_log_failure, Outbox, TcpLiveness,
+    TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
 };
 use super::tcp_admission::{
     effective_total_cap, fd_usage, open_fds, raise_nofile_limit, AcceptBackoff, Admission,
@@ -65,12 +66,8 @@ use super::{
     IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket, ReadySignal,
 };
 use crate::sync_ext::MutexRecover;
-use leviculum_core::framing::hdlc::{frame, DeframeResult, Deframer};
+use leviculum_core::framing::hdlc::{append_frame, DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
-
-/// The hardware MTU a WebSocket interface signals, and the largest message
-/// it accepts: the TCP interface's, since both run over one TCP stream.
-pub(crate) const WS_HW_MTU: u32 = TCP_HW_MTU;
 
 /// Interval between the pings each side sends. A reverse proxy closes a
 /// WebSocket that carries nothing for its read timeout (nginx: 60 s), and a
@@ -84,15 +81,13 @@ pub(crate) const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Bound on the opening handshake (the HTTP upgrade, and TLS for `wss://`).
 pub(crate) const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a peer that did something wrong is told so.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The subprotocol of one packet per binary message.
 pub const SUBPROTOCOL_RAW: &str = "rns.raw";
 /// The subprotocol of an HDLC byte stream over binary messages.
 pub const SUBPROTOCOL_HDLC: &str = "rns.hdlc";
-
-/// The largest message the WebSocket layer takes. Raw framing checks its own
-/// bound ([`WS_HW_MTU`]) on top; an HDLC message is stream bytes and may
-/// carry several escaped frames, so the layer's bound is wider.
-const WS_MAX_MESSAGE: usize = 4 * WS_HW_MTU as usize;
 
 /// How packets sit in the binary messages of one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -140,19 +135,27 @@ fn pick_framing(offer: Option<&str>) -> Option<WsFraming> {
     offer?.split(',').find_map(WsFraming::from_subprotocol)
 }
 
-/// The WebSocket layer's limits.
-fn ws_config() -> WebSocketConfig {
+/// The longest message an `rns.hdlc` peer is sent. A version before
+/// 0.35.0+ciris.8 closes the connection on a longer one.
+const HDLC_MESSAGE: usize = 4 * TCP_HW_MTU as usize;
+
+/// The WebSocket layer's limits. Raw framing checks its own bound (the MTU)
+/// on top; an HDLC message is stream bytes and may carry several escaped
+/// frames, so the layer's bound is wider.
+fn ws_config(hw_mtu: u32) -> WebSocketConfig {
+    let largest = (4 * hw_mtu as usize).max(HDLC_MESSAGE);
     WebSocketConfig::default()
-        .max_message_size(Some(WS_MAX_MESSAGE))
-        .max_frame_size(Some(WS_MAX_MESSAGE))
+        .read_buffer_size(READ_BUFFER)
+        .max_message_size(Some(largest))
+        .max_frame_size(Some(largest))
 }
 
-fn interface_info(id: InterfaceId, name: String) -> InterfaceInfo {
+fn interface_info(id: InterfaceId, name: String, hw_mtu: u32) -> InterfaceInfo {
     InterfaceInfo {
         transit: true,
         id,
         name,
-        hw_mtu: Some(WS_HW_MTU),
+        hw_mtu: Some(hw_mtu),
         is_local_client: false,
         bitrate: None,
         announce_cap_bitrate: None,
@@ -297,32 +300,172 @@ impl Drop for WsLease {
     }
 }
 
+/// How far writing may get ahead of reading. An end whose writes never wait
+/// would else never read. It does not look after every write either: with
+/// nothing there, a look costs as much as a full read ([`READ_BUFFER`]).
+const WRITE_AHEAD: usize = 256 * 1024;
+
+/// What the WebSocket layer reads at once. It clears the whole buffer for each
+/// read, so its default of 128 KiB costs more than the reads it saves.
+const READ_BUFFER: usize = 64 * 1024;
+
+/// What happened on the socket.
+enum Io {
+    /// Everything handed over is written.
+    Written(Result<(), WsError>),
+    /// A message came in, or the stream ended.
+    Read(Option<Result<Message, WsError>>),
+}
+
+/// An open connection and where its two directions stand.
+struct Conn<S> {
+    ws: WebSocketStream<S>,
+    /// It holds something that is not written yet.
+    writing: bool,
+    /// By how many bytes writing is ahead of reading.
+    ahead: usize,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    fn new(ws: WebSocketStream<S>) -> Self {
+        Self {
+            ws,
+            writing: false,
+            ahead: 0,
+        }
+    }
+
+    /// Go on with both directions until one has something to report: write
+    /// what is handed over, and read when that has to wait. From
+    /// [`WRITE_AHEAD`] on reading goes first, until it has caught up or there
+    /// is nothing to read.
+    async fn go_on(&mut self) -> Io {
+        std::future::poll_fn(|cx| {
+            let read_first = self.ahead >= WRITE_AHEAD;
+            if read_first {
+                if let Poll::Ready(read) = self.poll_read(cx) {
+                    return Poll::Ready(read);
+                }
+            }
+            if self.writing {
+                if let Poll::Ready(done) = self.ws.poll_flush_unpin(cx) {
+                    self.writing = false;
+                    return Poll::Ready(Io::Written(done));
+                }
+            }
+            if read_first {
+                return Poll::Pending;
+            }
+            self.poll_read(cx)
+        })
+        .await
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Io> {
+        let read = self.ws.poll_next_unpin(cx);
+        self.ahead = match &read {
+            Poll::Ready(Some(Ok(message))) => self.ahead.saturating_sub(message.len()),
+            _ => 0,
+        };
+        read.map(Io::Read)
+    }
+
+    /// Hand over a message. It goes into the connection's own buffer, which
+    /// has no bound but ours, so there is no readiness to ask for first.
+    fn send(&mut self, message: Message) -> Result<(), WsError> {
+        self.writing = true;
+        self.ahead += message.len();
+        self.ws.start_send_unpin(message)
+    }
+
+    /// Hand over the packets `outbox` has taken, about one write's worth. The
+    /// rest stays for the next turn, or for the next connection.
+    fn send_packets(
+        &mut self,
+        outbox: &mut Outbox,
+        framing: WsFraming,
+        counters: &InterfaceCounters,
+    ) -> Result<(), WsError> {
+        let mut send = |bytes: Bytes| {
+            // Counted before the write, as on TCP (Codeberg #389).
+            counters
+                .tx_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.send(Message::Binary(bytes))
+        };
+        let mut handed = 0;
+        let mut frames = Vec::new();
+        while handed < WRITE_BUFFER_LEN {
+            let Some(packet) = outbox.taken.pop_front() else {
+                break;
+            };
+            handed += packet.data.len();
+            match framing {
+                WsFraming::Raw => send(Bytes::from_owner(packet.data))?,
+                WsFraming::Hdlc => append_frame(&packet.data, &mut frames),
+            }
+        }
+        // Message boundaries mean nothing in `rns.hdlc`; their size does.
+        let mut frames = Bytes::from(frames);
+        while !frames.is_empty() {
+            send(frames.split_to(frames.len().min(HDLC_MESSAGE)))?;
+        }
+        Ok(())
+    }
+
+    /// Close without waiting for the peer: it may be gone, and what comes next
+    /// (a new connection, or a newcomer's) should not wait for it.
+    fn close_now(&mut self) {
+        let _ = self.ws.close(None).now_or_never();
+    }
+
+    /// Tell the peer what it did wrong, and read on until it has closed, for
+    /// as long as [`WS_CLOSE_TIMEOUT`]: a connection closed with data unread
+    /// is reset, and the peer may never see why.
+    async fn close_saying(&mut self, code: CloseCode, reason: &'static str) {
+        let why = CloseFrame {
+            code,
+            reason: reason.into(),
+        };
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, async {
+            if self.ws.close(Some(why)).await.is_ok() {
+                while let Some(Ok(_)) = self.ws.next().await {}
+            }
+        })
+        .await;
+    }
+}
+
 /// Serve one open WebSocket: packets in both directions until it ends.
 ///
-/// Returns the `outgoing_rx` so the client's reconnect loop reuses it on the
-/// next connection, as the TCP client does.
+/// It never waits for a write (+ciris), as the TCP interface does not: two
+/// ends sending hard would each wait for the other to read. Whatever the
+/// event loop has queued goes out in one write.
+///
+/// `outbox` outlives the connection: what it had not begun with is there for
+/// the client's next one.
 #[allow(clippy::too_many_arguments)]
 async fn ws_interface_task<S>(
     name: String,
     ws: WebSocketStream<S>,
     incoming_tx: mpsc::Sender<IncomingPacket>,
-    mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
+    outbox: &mut Outbox,
     counters: Arc<InterfaceCounters>,
     honour_kick: bool,
     lease: Option<WsLease>,
     mut close: Option<oneshot::Receiver<()>>,
     framing: WsFraming,
-) -> (mpsc::Receiver<OutgoingPacket>, ServeEnd)
+    hw_mtu: u32,
+) -> ServeEnd
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut sink, mut stream) = ws.split();
+    let mut conn = Conn::new(ws);
     let mut spoken = false;
-    // `rns.hdlc` only: the TCP interface's deframer, bounded the same way,
-    // and the buffer each outgoing frame is built in.
-    let mut deframer =
-        (framing == WsFraming::Hdlc).then(|| Deframer::with_max_frame(WS_HW_MTU as usize));
-    let mut frame_buf = Vec::new();
+    let max_packet = max_frame(hw_mtu);
+    // `rns.hdlc` only: the TCP interface's deframer, bounded the same way.
+    let mut deframer = (framing == WsFraming::Hdlc).then(|| Deframer::with_max_frame(max_packet));
+    let mut batch: Vec<OutgoingPacket> = Vec::new();
     let mut last_rx = Instant::now();
     let mut ping = tokio::time::interval_at(
         tokio::time::Instant::now() + WS_PING_INTERVAL,
@@ -331,11 +474,18 @@ where
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        // At first this is what an earlier connection left behind.
+        if !conn.writing && !outbox.taken.is_empty() {
+            if let Err(e) = conn.send_packets(outbox, framing, &counters) {
+                tracing::debug!("WebSocket interface {} write error: {}", name, e);
+                return ServeEnd::Lost;
+            }
+        }
         tokio::select! {
             _ = counters.reconnect_kicked(), if honour_kick => {
                 tracing::debug!("WebSocket interface {} dropped on host request", name);
-                let _ = sink.close().await;
-                return (outgoing_rx, ServeEnd::Kicked);
+                conn.close_now();
+                return ServeEnd::Kicked;
             }
             // The listener's admission tracker closed this connection as
             // silent, or to make room for a newcomer.
@@ -348,108 +498,92 @@ where
                 }
             } => {
                 tracing::debug!("WebSocket interface {} closed by admission control", name);
-                let _ = sink.close().await;
-                return (outgoing_rx, ServeEnd::Lost);
+                conn.close_now();
+                return ServeEnd::Lost;
             }
             _ = ping.tick() => {
                 if last_rx.elapsed() >= WS_IDLE_TIMEOUT {
                     tracing::debug!(
                         "WebSocket interface {} silent for {:?}, dropped", name, last_rx.elapsed());
-                    return (outgoing_rx, ServeEnd::Lost);
+                    return ServeEnd::Lost;
                 }
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
-                    return (outgoing_rx, ServeEnd::Lost);
+                if conn.send(Message::Ping(Bytes::new())).is_err() {
+                    return ServeEnd::Lost;
                 }
             }
-            msg = stream.next() => {
-                let msg = match msg {
-                    Some(Ok(msg)) => msg,
-                    Some(Err(e)) => {
-                        tracing::debug!("WebSocket interface {} read error: {}", name, e);
-                        return (outgoing_rx, ServeEnd::Lost);
+            io = conn.go_on() => {
+                let message = match io {
+                    Io::Written(Ok(())) => continue,
+                    Io::Read(Some(Ok(message))) => message,
+                    Io::Written(Err(e)) | Io::Read(Some(Err(e))) => {
+                        tracing::debug!("WebSocket interface {} error: {}", name, e);
+                        return ServeEnd::Lost;
                     }
-                    None => {
+                    Io::Read(None) => {
                         tracing::debug!("WebSocket interface {} disconnected", name);
-                        return (outgoing_rx, ServeEnd::Lost);
+                        return ServeEnd::Lost;
                     }
                 };
                 last_rx = Instant::now();
-                match msg {
-                    Message::Binary(data) => {
-                        counters.rx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        let packets: Vec<Vec<u8>> = match deframer.as_mut() {
-                            None if data.len() > WS_HW_MTU as usize => {
-                                tracing::debug!(
-                                    "WebSocket interface {}: {} byte message exceeds HW_MTU, closing",
-                                    name, data.len());
-                                let _ = sink.send(Message::Close(Some(CloseFrame {
-                                    code: CloseCode::Size,
-                                    reason: "message exceeds HW_MTU".into(),
-                                }))).await;
-                                return (outgoing_rx, ServeEnd::Lost);
-                            }
-                            None => vec![data.to_vec()],
-                            Some(d) => d
-                                .process(&data)
-                                .into_iter()
-                                .filter_map(|r| match r {
-                                    DeframeResult::Frame(f) => Some(f),
-                                    _ => None,
-                                })
-                                .collect(),
-                        };
-                        if !packets.is_empty() {
-                            if let Some(l) = lease.as_ref().filter(|_| !spoken) {
-                                // Spoken once is spoken for good, as on TCP.
-                                l.tracker.lock_recover().mark_spoken(l.id);
-                                spoken = true;
-                            }
-                        }
-                        for data in packets {
-                            let packet = IncomingPacket { data, peer: None, radio: None };
-                            if incoming_tx.send(packet).await.is_err() {
-                                return (outgoing_rx, ServeEnd::Lost);
-                            }
-                        }
-                    }
+                let data = match message {
+                    Message::Binary(data) => data,
                     Message::Text(_) => {
                         tracing::debug!(
                             "WebSocket interface {}: text message, closing (1003)", name);
-                        let _ = sink.send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Unsupported,
-                            reason: "binary messages only".into(),
-                        }))).await;
-                        return (outgoing_rx, ServeEnd::Lost);
+                        conn.close_saying(CloseCode::Unsupported, "binary messages only").await;
+                        return ServeEnd::Lost;
                     }
                     Message::Close(_) => {
                         tracing::debug!("WebSocket interface {} closed by peer", name);
-                        return (outgoing_rx, ServeEnd::Lost);
+                        // The answer is ready; it only has to get out.
+                        let _ = conn.ws.flush().now_or_never();
+                        return ServeEnd::Lost;
                     }
                     // Pings are answered by the WebSocket layer; a pong and a
                     // ping only prove the peer alive.
-                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                };
+                counters.rx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                let packets: Vec<Vec<u8>> = match deframer.as_mut() {
+                    None if data.len() > max_packet => {
+                        tracing::debug!(
+                            "WebSocket interface {}: {} byte message exceeds HW_MTU, closing",
+                            name, data.len());
+                        conn.close_saying(CloseCode::Size, "message exceeds HW_MTU").await;
+                        return ServeEnd::Lost;
+                    }
+                    None => vec![data.into()],
+                    Some(d) => d
+                        .process(&data)
+                        .into_iter()
+                        .filter_map(|r| match r {
+                            DeframeResult::Frame(f) => Some(f),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                if !packets.is_empty() {
+                    if let Some(l) = lease.as_ref().filter(|_| !spoken) {
+                        // Spoken once is spoken for good, as on TCP.
+                        l.tracker.lock_recover().mark_spoken(l.id);
+                        spoken = true;
+                    }
+                }
+                for data in packets {
+                    let packet = IncomingPacket { data, peer: None, radio: None };
+                    if incoming_tx.send(packet).await.is_err() {
+                        return ServeEnd::Lost;
+                    }
                 }
             }
-            pkt = outgoing_rx.recv() => {
-                let Some(pkt) = pkt else {
+            taken = outbox.queued.recv_many(&mut batch, WRITE_BATCH), if !conn.writing => {
+                if taken == 0 {
                     tracing::debug!("WebSocket interface {} outgoing channel closed", name);
-                    let _ = sink.close().await;
-                    return (outgoing_rx, ServeEnd::Lost);
-                };
-                counters.made_room();
-                let bytes = match framing {
-                    WsFraming::Raw => Bytes::copy_from_slice(&pkt.data),
-                    WsFraming::Hdlc => {
-                        frame(&pkt.data, &mut frame_buf);
-                        Bytes::copy_from_slice(&frame_buf)
-                    }
-                };
-                // Counted before the write, as on TCP (Codeberg #389).
-                counters.tx_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                if let Err(e) = sink.send(Message::Binary(bytes)).await {
-                    tracing::debug!("WebSocket interface {} write error: {}", name, e);
-                    return (outgoing_rx, ServeEnd::Lost);
+                    conn.close_now();
+                    return ServeEnd::Lost;
                 }
+                outbox.taken.extend(batch.drain(..));
+                counters.made_room();
             }
         }
     }
@@ -474,6 +608,8 @@ pub(crate) struct WsServerConfig {
     pub announce_rate: (Option<u32>, Option<u32>, Option<u32>),
     pub admission: AdmissionConfig,
     pub liveness: TcpLiveness,
+    /// The MTU links over it are offered, as a TCP server's (leviculum#81).
+    pub hw_mtu: u32,
 }
 
 /// How often the accept loop looks for connections past the silent timeout.
@@ -505,6 +641,7 @@ pub(crate) fn spawn_ws_server(config: WsServerConfig) -> Result<SocketAddr, io::
         announce_rate,
         admission,
         liveness,
+        hw_mtu,
     } = config;
 
     let nofile = raise_nofile_limit();
@@ -545,7 +682,7 @@ pub(crate) fn spawn_ws_server(config: WsServerConfig) -> Result<SocketAddr, io::
                 parent: None,
             },
             bitrate: TCP_BITRATE_GUESS,
-            hw_mtu: WS_HW_MTU as i64,
+            hw_mtu: hw_mtu as i64,
             mode,
             announce_rate,
             ifac_size_bits: ifac.as_ref().map(|c| (c.ifac_size() * 8) as i64),
@@ -567,6 +704,7 @@ pub(crate) fn spawn_ws_server(config: WsServerConfig) -> Result<SocketAddr, io::
         ingress_control,
         listener_id,
         inventory,
+        hw_mtu,
     });
 
     tokio::spawn(async move {
@@ -646,6 +784,7 @@ struct ChildTemplate {
     ingress_control: bool,
     listener_id: usize,
     inventory: SharedInventory,
+    hw_mtu: u32,
 }
 
 /// One admitted connection: the opening handshake, then its interface. The
@@ -683,7 +822,11 @@ async fn serve_accepted(
         };
     let handshake = tokio::time::timeout(
         WS_HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config())),
+        tokio_tungstenite::accept_hdr_async_with_config(
+            stream,
+            callback,
+            Some(ws_config(child.hw_mtu)),
+        ),
     );
     let ws = tokio::select! {
         result = handshake => match result {
@@ -725,7 +868,7 @@ async fn serve_accepted(
     let (outgoing_tx, outgoing_rx) = mpsc::channel(child.buffer_size);
     let counters = Arc::new(InterfaceCounters::new());
     counters.remote.set(peer);
-    let mut info = interface_info(id, name.clone());
+    let mut info = interface_info(id, name.clone(), child.hw_mtu);
     info.ifac = child.ifac.clone();
     info.mode = child.mode;
     info.transit = child.transit;
@@ -751,16 +894,17 @@ async fn serve_accepted(
     if child.new_interface_tx.send(handle).await.is_err() {
         return;
     }
-    let _ = ws_interface_task(
+    ws_interface_task(
         name,
         ws,
         incoming_tx,
-        outgoing_rx,
+        &mut Outbox::new(outgoing_rx),
         counters,
         false,
         Some(lease),
         Some(close),
         framing,
+        child.hw_mtu,
     )
     .await;
 }
@@ -826,10 +970,16 @@ pub(crate) struct WsClientConfig {
     pub reconnect_max_interval: Duration,
     pub connect_timeout: Duration,
     pub reconnect_notify: Option<mpsc::Sender<InterfaceId>>,
+    /// Told of every connect, the first one too: the node then tells the peer
+    /// which client this is, and the peer keeps the paths behind it (a
+    /// tunnel), as for [`super::tcp::TcpClientConfig::tunnel_notify`].
+    pub tunnel_notify: Option<mpsc::Sender<InterfaceId>>,
     pub outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
     pub liveness: TcpLiveness,
     /// The framing this client asks for; it names it in the handshake.
     pub framing: WsFraming,
+    /// The MTU links over it are offered, as a TCP client's (leviculum#81).
+    pub hw_mtu: u32,
 }
 
 /// Spawn a WebSocket client that dials in the background and redials when
@@ -842,7 +992,7 @@ pub(crate) fn spawn_ws_client_with_reconnect(config: WsClientConfig) -> Interfac
     let counters = Arc::new(InterfaceCounters::new());
     counters.set_online(false);
     let ready = ReadySignal::new();
-    let info = interface_info(config.id, config.name.clone());
+    let info = interface_info(config.id, config.name.clone(), config.hw_mtu);
     let task_counters = Arc::clone(&counters);
     let task_ready = Arc::clone(&ready);
     tokio::spawn(ws_client_reconnect_loop(
@@ -924,7 +1074,7 @@ async fn ws_dial(
         tokio_tungstenite::client_async_tls_with_config(
             request,
             stream,
-            Some(ws_config()),
+            Some(ws_config(config.hw_mtu)),
             Some(connector.clone()),
         ),
     )
@@ -937,7 +1087,7 @@ async fn ws_dial(
 async fn ws_client_reconnect_loop(
     config: WsClientConfig,
     incoming_tx: mpsc::Sender<IncomingPacket>,
-    mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
+    outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     counters: Arc<InterfaceCounters>,
     ready: Arc<ReadySignal>,
 ) {
@@ -956,6 +1106,7 @@ async fn ws_client_reconnect_loop(
     let mut attempt = 0u64;
     let mut stood: Option<Duration> = None;
     let mut has_connected_before = false;
+    let mut outbox = Outbox::new(outgoing_rx);
     counters.enable_reconnect();
     loop {
         counters.set_online(false);
@@ -973,20 +1124,23 @@ async fn ws_client_reconnect_loop(
                         let _ = notify.try_send(config.id);
                     }
                 }
+                if let Some(ref notify) = config.tunnel_notify {
+                    let _ = notify.try_send(config.id);
+                }
                 let served = std::time::Instant::now();
-                let (rx, end) = ws_interface_task(
+                let end = ws_interface_task(
                     name.clone(),
                     ws,
                     incoming_tx.clone(),
-                    outgoing_rx,
+                    &mut outbox,
                     Arc::clone(&counters),
                     true,
                     None,
                     None,
                     config.framing,
+                    config.hw_mtu,
                 )
                 .await;
-                outgoing_rx = rx;
                 stood = Some(served.elapsed());
                 match end {
                     ServeEnd::Lost => tracing::warn!("{}: connection lost, will reconnect", name),
@@ -1097,6 +1251,269 @@ mod tests {
         );
         assert_eq!(WsFraming::from_config("HDLC"), Some(WsFraming::Hdlc));
         assert_eq!(WsFraming::from_config("kiss"), None);
+    }
+
+    /// One end of a connection over `io`: its task, what goes in, and what
+    /// comes out.
+    async fn end(
+        io: tokio::io::DuplexStream,
+        role: tokio_tungstenite::tungstenite::protocol::Role,
+        framing: WsFraming,
+        hw_mtu: u32,
+    ) -> (mpsc::Sender<OutgoingPacket>, mpsc::Receiver<IncomingPacket>) {
+        let ws = WebSocketStream::from_raw_socket(io, role, Some(ws_config(hw_mtu))).await;
+        let (in_tx, in_rx) = mpsc::channel(1_000);
+        let (out_tx, out_rx) = mpsc::channel(1_000);
+        tokio::spawn(async move {
+            let mut outbox = Outbox::new(out_rx);
+            let counters = Arc::new(InterfaceCounters::new());
+            ws_interface_task(
+                "test".into(),
+                ws,
+                in_tx,
+                &mut outbox,
+                counters,
+                false,
+                None,
+                None,
+                framing,
+                hw_mtu,
+            )
+            .await;
+        });
+        (out_tx, in_rx)
+    }
+
+    /// Both ends have much more to send than the connection holds, before
+    /// either has read a byte. An end that waits for its write to get
+    /// through waits for the other to read, which waits for its own.
+    #[tokio::test]
+    async fn two_ends_that_send_hard_do_not_wait_for_each_other() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const PACKETS: usize = 300;
+        for framing in [WsFraming::Raw, WsFraming::Hdlc] {
+            let (a, b) = tokio::io::duplex(16 * 1024);
+            let mut ends = [
+                end(a, Role::Client, framing, 16_384).await,
+                end(b, Role::Server, framing, 16_384).await,
+            ];
+            let packet = |n: usize| -> Arc<[u8]> { vec![(n % 251) as u8; 8_000 + n].into() };
+            for n in 0..PACKETS {
+                for (out, _) in &ends {
+                    out.try_send(OutgoingPacket {
+                        data: packet(n),
+                        ..Default::default()
+                    })
+                    .expect("room in the queue");
+                }
+            }
+            for (_, received) in &mut ends {
+                for n in 0..PACKETS {
+                    let got = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
+                    let got = got.unwrap_or_else(|_| panic!("{framing:?}: stuck at packet {n}"));
+                    assert_eq!(got.expect("the connection lives").data, *packet(n));
+                }
+            }
+        }
+    }
+
+    /// A connection that ends with packets waiting: the next one sends what it
+    /// had not begun with, in order, to the last.
+    #[tokio::test]
+    async fn what_a_lost_connection_did_not_send_goes_over_the_next() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const PACKETS: u16 = 200;
+        let (out_tx, out_rx) = mpsc::channel(1_000);
+        for n in 0..PACKETS {
+            let mut data = vec![0; 8_000];
+            data[..2].copy_from_slice(&n.to_be_bytes());
+            out_tx
+                .try_send(OutgoingPacket {
+                    data: data.into(),
+                    ..Default::default()
+                })
+                .expect("room in the queue");
+        }
+        let mut outbox = Outbox::new(out_rx);
+        let (in_tx, _in_rx) = mpsc::channel(1);
+        let limits = Some(ws_config(16_384));
+
+        // The first peer takes nothing, and goes.
+        let (ours, theirs) = tokio::io::duplex(4 * 1024);
+        let ws = WebSocketStream::from_raw_socket(ours, Role::Client, limits).await;
+        let (_, end) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(theirs);
+            },
+            ws_interface_task(
+                "first".into(),
+                ws,
+                in_tx.clone(),
+                &mut outbox,
+                Arc::new(InterfaceCounters::new()),
+                true,
+                None,
+                None,
+                WsFraming::Raw,
+                16_384,
+            )
+        );
+        assert!(matches!(end, ServeEnd::Lost));
+
+        let (ours, theirs) = tokio::io::duplex(1024 * 1024);
+        let ws = WebSocketStream::from_raw_socket(ours, Role::Client, limits).await;
+        let mut peer = WebSocketStream::from_raw_socket(theirs, Role::Server, limits).await;
+        drop(out_tx);
+        let mut got = Vec::new();
+        let (_, _) = tokio::join!(
+            async {
+                while let Some(Ok(message)) = peer.next().await {
+                    if let Message::Binary(data) = message {
+                        got.push(u16::from_be_bytes([data[0], data[1]]));
+                    }
+                }
+            },
+            ws_interface_task(
+                "second".into(),
+                ws,
+                in_tx,
+                &mut outbox,
+                Arc::new(InterfaceCounters::new()),
+                true,
+                None,
+                None,
+                WsFraming::Raw,
+                16_384,
+            )
+        );
+        // What the first had handed over is lost with it: one write's worth.
+        let first = PACKETS - got.len() as u16;
+        assert!(first <= 9, "the first connection took {first} with it");
+        assert_eq!(got, (first..PACKETS).collect::<Vec<_>>());
+    }
+
+    /// An `rns.hdlc` peer before 0.35.0+ciris.8 takes no message over 64 KiB,
+    /// however much this end has to send.
+    #[tokio::test]
+    async fn an_hdlc_message_is_no_longer_than_an_older_peer_takes() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const PACKETS: usize = 40;
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let (out, _in) = end(a, Role::Client, WsFraming::Hdlc, 16_384).await;
+        // Every byte is escaped: a frame is twice its packet.
+        for _ in 0..PACKETS {
+            out.try_send(OutgoingPacket {
+                data: vec![0x7E; 16_384].into(),
+                ..Default::default()
+            })
+            .expect("room in the queue");
+        }
+        drop(out);
+        let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let mut deframer = Deframer::with_max_frame(16_384);
+        let (mut longest, mut packets) = (0, 0);
+        while let Some(Ok(message)) = peer.next().await {
+            if let Message::Binary(data) = message {
+                longest = longest.max(data.len());
+                packets += deframer
+                    .process(&data)
+                    .iter()
+                    .filter(|r| matches!(r, DeframeResult::Frame(f) if f.len() == 16_384))
+                    .count();
+            }
+        }
+        assert_eq!(packets, PACKETS);
+        assert!(longest <= 65_536, "{longest} bytes in one message");
+    }
+
+    /// An end whose writes never have to wait still reads at the pace it is
+    /// sent to.
+    #[tokio::test]
+    async fn an_end_that_sends_hard_reads_as_much_as_it_writes() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const TOTAL: usize = 4_000_000;
+        const PACKET: usize = 1_000;
+        let (a, b) = tokio::io::duplex(2 * TOTAL);
+        let limits = Some(ws_config(16_384));
+        let mut ours = Conn::new(WebSocketStream::from_raw_socket(a, Role::Client, limits).await);
+        let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, limits).await;
+        for _ in 0..TOTAL / PACKET {
+            let packet = Message::Binary(vec![1; PACKET].into());
+            peer.send(packet).await.expect("room in the connection");
+        }
+        let (_out, out_rx) = mpsc::channel(1);
+        let mut outbox = Outbox::new(out_rx);
+        let counters = InterfaceCounters::new();
+        let mut read = 0;
+        while (counters.tx_bytes.load(Ordering::Relaxed) as usize) < TOTAL {
+            outbox.taken.extend((0..64).map(|_| OutgoingPacket {
+                data: vec![2; PACKET].into(),
+                ..Default::default()
+            }));
+            ours.send_packets(&mut outbox, WsFraming::Raw, &counters)
+                .expect("handed over");
+            loop {
+                match ours.go_on().await {
+                    Io::Written(done) => break done.expect("room in the connection"),
+                    Io::Read(Some(Ok(message))) => read += message.len(),
+                    Io::Read(other) => panic!("{other:?}"),
+                }
+            }
+            // Now and then the runtime makes it yield, and what it was behind
+            // by is forgotten: twice as far behind is the most.
+            let wrote = counters.tx_bytes.load(Ordering::Relaxed) as usize;
+            assert!(
+                read + 2 * WRITE_AHEAD + 64 * PACKET >= wrote,
+                "read {read} of {wrote}"
+            );
+        }
+    }
+
+    /// The peer that closes gets its answer: without one it sees the
+    /// connection as lost, and not as closed. The WebSocket layer sends the
+    /// answer with the next read, and there is none.
+    #[tokio::test]
+    async fn a_close_is_answered() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        for before in [0, 20] {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            for _ in 0..before {
+                let packet = Message::Binary(vec![1; 100].into());
+                peer.feed(packet).await.expect("room in the connection");
+            }
+            peer.close(None).await.expect("the close goes out");
+            let (_out, _in) = end(a, Role::Client, WsFraming::Raw, 16_384).await;
+            let answer = tokio::time::timeout(Duration::from_secs(5), peer.next()).await;
+            assert!(
+                matches!(answer, Ok(Some(Ok(Message::Close(_))))),
+                "{answer:?} after {before} packets"
+            );
+        }
+    }
+
+    /// What a peer did wrong reaches it although it goes on sending: a
+    /// connection closed with data unread is reset, on some systems before the
+    /// peer has read the reason.
+    #[tokio::test]
+    async fn a_peer_that_sends_text_is_told_why_and_not_cut_off() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (_out, _in) = end(a, Role::Server, WsFraming::Raw, 16_384).await;
+        let mut peer = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        peer.send(Message::Text("hello".into())).await.unwrap();
+        for _ in 0..200 {
+            let packet = Message::Binary(vec![1; 10_000].into());
+            peer.send(packet).await.expect("the other end reads on");
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(5), peer.next()).await;
+        match answer {
+            Ok(Some(Ok(Message::Close(Some(frame))))) => {
+                assert_eq!(frame.code, CloseCode::Unsupported)
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

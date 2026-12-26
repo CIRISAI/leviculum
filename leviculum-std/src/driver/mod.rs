@@ -1037,6 +1037,12 @@ fn tcp_client_tunnel_hash(idx: usize) -> [u8; 32] {
     leviculum_core::crypto::full_hash(format!("tcp_client_{idx}").as_bytes())
 }
 
+/// +ciris (#109): the same for the WebSocket client at `idx`.
+#[cfg(feature = "websocket")]
+fn ws_client_tunnel_hash(idx: usize) -> [u8; 32] {
+    leviculum_core::crypto::full_hash(format!("ws_client_{idx}").as_bytes())
+}
+
 fn register_interface_config(core: &mut StdNodeCore, idx: usize, iface_config: &InterfaceConfig) {
     if iface_config.interface_type == "TCPServerInterface" {
         return; // IFAC passed to spawn_tcp_server in initialize_interfaces
@@ -1052,6 +1058,10 @@ fn register_interface_config(core: &mut StdNodeCore, idx: usize, iface_config: &
     // the driver; transport treats the hash as opaque bytes.
     if iface_config.interface_type == "TCPClientInterface" {
         core.register_tunnel_interface(idx, tcp_client_tunnel_hash(idx));
+    }
+    #[cfg(feature = "websocket")]
+    if iface_config.interface_type == interface_build::websocket::WS_CLIENT_TYPE {
+        core.register_tunnel_interface(idx, ws_client_tunnel_hash(idx));
     }
     if let Some(ifac) = build_ifac_config(iface_config) {
         core.set_ifac_config(idx, ifac);

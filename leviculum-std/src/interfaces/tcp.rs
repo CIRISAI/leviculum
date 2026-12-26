@@ -73,7 +73,7 @@ pub(crate) const MAX_TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(i64::MAX)
 /// top of the packet the MTU counts. The reference allows for it too
 /// (`HW_MTU + ifac_size`, `check_frame_len` of 1.5.2). Without that room every
 /// full packet is lost where there is one.
-const fn max_frame(hw_mtu: u32) -> usize {
+pub(super) const fn max_frame(hw_mtu: u32) -> usize {
     hw_mtu as usize + ED25519_SIGNATURE_SIZE
 }
 
@@ -501,10 +501,10 @@ const READ_BUFFER_LEN: usize = 64 * 1024;
 
 /// About how much one write carries: whatever is queued, framed until this
 /// is reached.
-const WRITE_BUFFER_LEN: usize = 64 * 1024;
+pub(super) const WRITE_BUFFER_LEN: usize = 64 * 1024;
 
 /// The most packets taken from the event loop's queue at a time.
-const WRITE_BATCH: usize = 32;
+pub(super) const WRITE_BATCH: usize = 32;
 
 thread_local! {
     static READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1715,13 +1715,13 @@ async fn socks5_connect(
 /// what the event loop queued, and in front of it what a connection took from
 /// that queue. A lost connection costs the frame it was in the middle of; the
 /// ones it had not begun are here for the next.
-struct Outbox {
-    queued: mpsc::Receiver<OutgoingPacket>,
-    taken: VecDeque<OutgoingPacket>,
+pub(super) struct Outbox {
+    pub(super) queued: mpsc::Receiver<OutgoingPacket>,
+    pub(super) taken: VecDeque<OutgoingPacket>,
 }
 
 impl Outbox {
-    fn new(queued: mpsc::Receiver<OutgoingPacket>) -> Self {
+    pub(super) fn new(queued: mpsc::Receiver<OutgoingPacket>) -> Self {
         Outbox {
             queued,
             taken: VecDeque::new(),

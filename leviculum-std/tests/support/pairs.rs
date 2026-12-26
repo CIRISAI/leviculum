@@ -10,6 +10,7 @@ use std::time::Duration;
 use leviculum_core::direct_link::ProbeProtocol;
 use leviculum_core::node::DirectLinkPolicy;
 use leviculum_core::{Destination, DestinationHash, DestinationType, Direction, Identity, LinkId};
+use leviculum_std::config::InterfaceConfig;
 use leviculum_std::direct_link::DirectLinkSettings;
 use leviculum_std::driver::{LinkHandle, ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
@@ -31,6 +32,10 @@ pub enum Path {
     /// The same with an access code on the interface: every packet passes
     /// through the node to get it on or off.
     Coded,
+    /// b dials a's WebSocket server.
+    WebSocket,
+    /// The same with an access code on the interface.
+    CodedWebSocket,
     /// Both dial a transport node.
     Relayed,
     /// Over the transport node until a punch, then between their own UDP
@@ -114,6 +119,36 @@ impl Pair {
                 let a = start(end().add_tcp_server_ifac(LOOPBACK_ANY_PORT, code.0, code.1, code.2));
                 let a = a.await;
                 let b = start(end().add_tcp_client_ifac(a.addr(), code.0, code.1, code.2)).await;
+                (a, b, None)
+            }
+            Path::WebSocket => {
+                let a = start(end().add_websocket_server(LOOPBACK_ANY_PORT)).await;
+                let url = format!("ws://{}/", a.node.websocket_listen_addrs()[0]);
+                let b = start(end().add_websocket_interface(url)).await;
+                (a, b, None)
+            }
+            Path::CodedWebSocket => {
+                let coded = |kind: &str| InterfaceConfig {
+                    name: "pairs".to_string(),
+                    interface_type: format!("WebSocket{kind}Interface"),
+                    networkname: Some("pairs".to_string()),
+                    passphrase: Some("an access code".to_string()),
+                    ifac_size: Some(16),
+                    ..Default::default()
+                };
+                let a = start(end().add_interface_config(InterfaceConfig {
+                    listen_ip: Some("127.0.0.1".to_string()),
+                    listen_port: Some(0),
+                    ..coded("Server")
+                }))
+                .await;
+                let to = a.node.websocket_listen_addrs()[0];
+                let b = start(end().add_interface_config(InterfaceConfig {
+                    target_host: Some(to.ip().to_string()),
+                    target_port: Some(to.port()),
+                    ..coded("Client")
+                }))
+                .await;
                 (a, b, None)
             }
             Path::Relayed | Path::Direct => {

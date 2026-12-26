@@ -20,7 +20,7 @@ use crate::sync_ext::MutexRecover;
 use leviculum_core::transport::InterfaceId;
 
 use super::super::{build_announce_rate_config, build_ifac_config, ReticulumNode};
-use super::tcp::{admission_config, liveness_config};
+use super::tcp::{admission_config, hw_mtu_config, liveness_config};
 use super::{Built, InterfaceBuildCtx};
 
 /// The config type of a WebSocket listener.
@@ -67,9 +67,11 @@ pub(super) fn build_client(
         reconnect_max_interval: DEFAULT_RECONNECT_MAX_INTERVAL,
         connect_timeout: DEFAULT_TCP_CONNECT_TIMEOUT,
         reconnect_notify: Some(ctx.reconnect_tx.clone()),
+        tunnel_notify: Some(ctx.tunnel_notify_tx.clone()),
         outbound_socket_hook: ctx.outbound_socket_hook.clone(),
         liveness: liveness_config(config)?,
         framing,
+        hw_mtu: hw_mtu_config(config)?,
     });
     if !config.name.is_empty() {
         ctx.inventory.lock_recover().add_spawned(
@@ -139,6 +141,7 @@ pub(super) fn build_server(
         ),
         admission: admission_config(config)?,
         liveness: liveness_config(config)?,
+        hw_mtu: hw_mtu_config(config)?,
     })?;
     Ok(Built::SelfManaged)
 }

@@ -20,7 +20,8 @@ git tag, not the version string. -->
   cores), where a resource carries 0.3 to 0.5. `ReticulumNode::open_bulk`,
   `open_bulk_with_priority`, `bulk_incoming`, `bulk_stats`, `set_bulk_memory`;
   `BulkWriter`, `BulkReader`. Both ends need this version. See *Bulk streams*
-  in the book.
+  in the book, and *Edge: pictures and files on streams* for how a call uses
+  them.
 - **Bounded tables for hosts** (#124): `leviculum_core::bounded_map` offers
   `BoundedMap` with rules, `ExpiringMap`, `LruMap` and `RateWindow`. The node's
   own tables hold each key once: a path table entry takes 154 bytes instead of
@@ -41,6 +42,9 @@ git tag, not the version string. -->
   `propose_direct_link_via`; the configured ones stay the default.
 - **A TCP interface takes an MTU of its own** (#81), 500 to 524288 bytes:
   `fixed_mtu` in the config, `InterfaceConfig::hw_mtu`, `interface_hw_mtu()`.
+- **A WebSocket interface takes an MTU too**: `fixed_mtu`, as on TCP. The
+  benchmark has WebSocket rows, and the example `bulk_websocket` sends a file
+  over one.
 - **Port mapping finds the router on iPhones**, and a host can name it while
   the node runs: `ReticulumNode::set_port_mapping_gateway` (#125).
 
@@ -61,6 +65,16 @@ git tag, not the version string. -->
   Channel message back delivered it to the application as the peer's. Each end
   now marks its packets in the IV and refuses its own. The wire format stays;
   only a peer with this version is protected.
+- **A WebSocket under full load loses no datagrams.** A third of those sent at
+  full speed over loopback were lost; now none are. The interface writes what is
+  queued at once instead of one packet at a time, reads while a write waits (two
+  ends that both sent hard could wait for each other for good), and keeps what
+  is queued when its connection ends.
+- **A full-size message gets across a WebSocket with an access code.** The
+  receiver closed the connection.
+- **The paths behind a WebSocket client come back with its connection.** After a
+  reconnect the server had none of them until their next announces, or for about
+  five seconds where somebody asked.
 - **A full-size message gets across a TCP interface with an access code**
   (#81). The receiver dropped it as oversized; the receiving end needs this
   version.
