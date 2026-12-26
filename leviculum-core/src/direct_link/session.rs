@@ -331,6 +331,8 @@ pub struct Session {
     /// +ciris (leviculum#107): the path MTU the peer's COMPLETE carried;
     /// `None` from a peer that predates the field.
     peer_mtu: Option<u32>,
+    /// +ciris (leviculum#133): the peer's COMPLETE takes a path MTU later.
+    peer_takes_path_mtu: bool,
     /// +ciris: the ports the peer predicts its NAT maps toward this node,
     /// on its public IP; punched beside its advertised address.
     peer_predicted: Vec<u16>,
@@ -381,6 +383,7 @@ impl Session {
             host_payload: None,
             own_mtu: None,
             peer_mtu: None,
+            peer_takes_path_mtu: false,
             peer_predicted: Vec::new(),
             peer_birthday: false,
             own_birthday: false,
@@ -430,6 +433,7 @@ impl Session {
             host_payload: None,
             own_mtu: None,
             peer_mtu: None,
+            peer_takes_path_mtu: false,
             peer_predicted: Vec::new(),
             peer_birthday: false,
             own_birthday: false,
@@ -826,13 +830,31 @@ impl Session {
                 alloc::vec![Step::Failed(Failure::Rejected(*reason))]
             }
             // +ciris (leviculum#89): the peer's half of the two-sided commit.
-            (_, Phase::Punching, Signal::Complete { mtu, .. }) if self.commit => {
+            (
+                _,
+                Phase::Punching,
+                Signal::Complete {
+                    mtu,
+                    takes_path_mtu,
+                    ..
+                },
+            ) if self.commit => {
                 self.peer_committed = true;
                 self.peer_mtu = *mtu;
+                self.peer_takes_path_mtu = *takes_path_mtu;
                 Vec::new()
             }
-            (_, Phase::Committing, Signal::Complete { mtu, .. }) => {
+            (
+                _,
+                Phase::Committing,
+                Signal::Complete {
+                    mtu,
+                    takes_path_mtu,
+                    ..
+                },
+            ) => {
                 self.peer_mtu = *mtu;
+                self.peer_takes_path_mtu = *takes_path_mtu;
                 self.enter(Phase::Connected, now_ms);
                 alloc::vec![Step::Established]
             }
@@ -874,6 +896,7 @@ impl Session {
             let complete = Step::Send(Signal::Complete {
                 session: self.id,
                 mtu: path_mtu,
+                takes_path_mtu: path_mtu.is_some(),
             });
             if self.peer_committed {
                 self.enter(Phase::Connected, now_ms);
@@ -947,6 +970,14 @@ impl Session {
     /// [`super::DIRECT_LINK_MTU`], which is what such a peer lowers to.
     pub fn move_mtu(&self) -> u32 {
         agreed_move_mtu(self.commit.then_some(self.own_mtu).flatten(), self.peer_mtu)
+    }
+
+    /// +ciris (leviculum#133): the path MTUs of both COMPLETEs, this side's
+    /// and the peer's, when each side takes a larger one later.
+    pub(crate) fn path_mtus(&self) -> Option<(u32, u32)> {
+        let own = self.own_complete_mtu()?;
+        let peer = self.peer_mtu.filter(|_| self.peer_takes_path_mtu)?;
+        Some((own, peer))
     }
 
     /// +ciris (leviculum#107 with review pass 5 item 1): the path MTU this

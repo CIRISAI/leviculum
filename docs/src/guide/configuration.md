@@ -824,6 +824,14 @@ the relay, which repeats what was still unproven. A relay forgets a link it has
 carried nothing for in 15 minutes, so a link on its direct path sends it a
 keepalive every two minutes.
 
+A link on its direct path is at the MTU that the path carries both ways: up to
+1400 bytes, and no more than the link had on its relay. The path is measured
+before the link moves. Where it does not answer in time, because it is slow or
+busy right then, the link moves at 500 bytes. It is then asked again after 5 s,
+30 s, 2 minutes, 10 minutes and half an hour, and both ends raise the link when
+it answers, if both run a leviculum that knows how. So read the link's MDU
+(`link_mdu`) when you cut something to it, and do not remember it.
+
 The route to the peer's destination that was learned over the direct path goes
 with it. The link does not need one, but before you open another link, ask for
 the route again (`wait_for_path`).

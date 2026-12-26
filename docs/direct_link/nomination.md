@@ -108,6 +108,29 @@ first there is nothing to reconcile. Against an OLD peer they agree whenever
 the side whose wait runs out runs this code; when the old side times out
 silently, they disagree, as they do today: no new side can see that.
 
+## The link MTU after the move (leviculum#133)
+
+A path that did not answer the MTU probe in time is held to 500 bytes, though it
+may carry 1400. So the punched interface goes on asking it, and an answer that
+was only late counts too. When an end hears more of its path than its COMPLETE
+said, it tells the peer (MSGTYPE `0xFE05`, the session and the size), and each
+end sets its link to the smaller of the two paths, never past the MTU the link
+had on its relay: what is on its way when the link goes back must fit there.
+
+The two ends do this one trip apart, which is safe because a receiver derives
+nothing from its own MTU but the part size of a resource, and that it reads from
+the advertisement (`t` bytes in `n` parts) and the first part instead. An older
+peer does derive it. So a COMPLETE says whether its sender takes this (`"u"`),
+and a peer that does not say so is told nothing and keeps the MTU both COMPLETEs
+agreed.
+
+An end whose punched interface goes down while it waits for the peer's COMPLETE
+sends a REJECT, as one whose wait runs out does: the peer may have moved on this
+end's COMPLETE already. It follows the peer's MTU the same way.
+
+The TLA+ model ends at the COMPLETEs. What comes after it is explored over the
+real state machine, in `leviculum-core/src/node/mvr_direct_mtu.rs`.
+
 ## Nomination and the birthday hand-off: one rule
 
 The birthday sockets open while the session socket's own punches are not

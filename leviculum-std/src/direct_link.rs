@@ -38,7 +38,7 @@ use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::error::Error;
@@ -3570,7 +3570,8 @@ fn mtu_probe_end(
 /// the punch's window. `None` when none was acked: a path that drops
 /// datagrams near 1400 (WireGuard, IPsec, some APNs, 464XLAT) while the
 /// small punch frames pass, or a peer that predates probes. The interface
-/// then signals no MTU and links born on it hold the base 500.
+/// then signals no MTU and links born on it hold the base 500, unless
+/// [`ask_path_mtu`] hears more of the path later.
 ///
 /// Answers the peer's probes and punches throughout, and keeps ordinary
 /// datagrams the peer sends meanwhile in `early`, as [`punch`] does.
@@ -3651,6 +3652,90 @@ pub(crate) async fn probe_path_mtu(
                             early.push(frame.to_vec());
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// +ciris (leviculum#133): when a direct interface asks its path for the sizes
+/// it is not known to carry, from when it came up. The probe before it had what
+/// the punch left of its window, and on a line that was slow or busy right then,
+/// or lost what it was sent, that is too little. A few times and ever further
+/// apart: a path that drops a size goes on dropping it.
+const PATH_ASKED_AT: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+    Duration::from_secs(1_800),
+];
+/// And how long a size has to be answered before the next smaller one is asked
+/// for.
+const PATH_ANSWER: Duration = Duration::from_secs(3);
+
+/// What it takes to ask the path of a direct interface.
+struct PathAsk {
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    session: SessionId,
+    token: [u8; 32],
+    /// What the path is known to carry.
+    known: u32,
+    /// The largest size acked, as the interface's task hears it; closed when
+    /// that ends.
+    acked: watch::Receiver<u32>,
+    rounds: &'static [Duration],
+    answer: Duration,
+}
+
+/// +ciris (leviculum#133): ask the path of the direct interface
+/// `interface_index` until it is known to carry the largest size, or the
+/// interface is gone, and report each larger one it is found to carry. The link
+/// is in use by now and nothing waits for the answer, so one datagram goes out
+/// at a time, the largest first. An answer to [`probe_path_mtu`] that comes
+/// after that gave up counts too.
+async fn ask_path_mtu(ask: PathAsk, interface_index: usize, outcomes: mpsc::Sender<Outcome>) {
+    let PathAsk {
+        socket,
+        peer,
+        session,
+        token,
+        mut known,
+        mut acked,
+        rounds,
+        answer,
+    } = ask;
+    let up = tokio::time::Instant::now();
+    let to = on_socket(&socket, peer);
+    let mut asks = std::collections::VecDeque::new();
+    for round in rounds {
+        for (size, nth) in wire::MTU_PROBE_STEPS.into_iter().zip(0..) {
+            asks.push_back((up + *round + answer * nth, size));
+        }
+    }
+    while known < wire::MTU_PROBE_STEPS[0] {
+        let next = asks.front().copied();
+        tokio::select! {
+            more = async { acked.wait_for(|size| *size > known).await.map(|size| *size) } => {
+                let Ok(size) = more else {
+                    return;
+                };
+                known = size;
+                let found = Outcome::PathMtu { interface_index, mtu: size };
+                if outcomes.send(found).await.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep_until(next.map_or(up, |(at, _)| at)), if next.is_some() => {
+                asks.pop_front();
+                let size = next.map_or(0, |(_, size)| size);
+                if size > known && socket.writable().await.is_ok() {
+                    // Not to be fragmented, this datagram alone: the link goes
+                    // on sending beside it.
+                    let fragmenting = pmtu::dont_fragment(&socket);
+                    let _ = socket.try_send_to(&wire::mtu_probe_frame(&session, &token, size), to);
+                    pmtu::restore(&socket, fragmenting);
                 }
             }
         }
@@ -4125,6 +4210,9 @@ pub(crate) enum Outcome {
         /// +ciris: what this side's punch sent beyond plain punches.
         counts: leviculum_core::direct_link::PunchCounts,
     },
+    /// +ciris (leviculum#133): the path of a direct interface carries more
+    /// than it was registered with.
+    PathMtu { interface_index: usize, mtu: u32 },
 }
 
 /// +ciris: what a punch job says about escalation and settling, as the
@@ -4161,6 +4249,9 @@ pub(crate) struct DirectLinkRuntime {
     tasks: HashMap<SessionId, AbortHandle>,
     /// Direct interfaces sent for registration, not yet registered.
     registering: HashMap<InterfaceId, SessionId>,
+    /// +ciris (leviculum#133): those of them whose path is to be asked again
+    /// what it carries.
+    asking: HashMap<InterfaceId, PathAsk>,
     /// Live direct interfaces' I/O tasks, by interface index.
     interfaces: HashMap<usize, AbortHandle>,
     /// Repeats of a new direct interface's announces, due at the instant
@@ -4225,6 +4316,7 @@ impl DirectLinkRuntime {
             tokens: HashMap::new(),
             tasks: HashMap::new(),
             registering: HashMap::new(),
+            asking: HashMap::new(),
             interfaces: HashMap::new(),
             reannounce: Vec::new(),
             timing: DirectUdpTiming::default(),
@@ -4531,6 +4623,7 @@ impl DirectLinkRuntime {
                 if self.peers.remove(&interface_index).is_some() {
                     self.peers_changed(None);
                 }
+                self.asking.remove(&InterfaceId(interface_index));
                 // +ciris (gap 1): its router mapping goes with it.
                 self.iface_mappings.remove(&interface_index);
             }
@@ -5006,8 +5099,25 @@ impl DirectLinkRuntime {
         } else {
             self.timing
         };
-        let (handle, task) =
-            spawn_direct_udp_interface(id, socket, peer, session, token, early, timing, hw_mtu);
+        let known = hw_mtu.unwrap_or(leviculum_core::constants::MTU as u32);
+        let (acked_tx, acked) = watch::channel(known);
+        // A peer without sequenced keepalives does not answer these either.
+        if timing.sequenced && known < wire::MTU_PROBE_STEPS[0] {
+            let ask = PathAsk {
+                socket: Arc::clone(&socket),
+                peer: canonical(peer),
+                session,
+                token,
+                known,
+                acked,
+                rounds: &PATH_ASKED_AT,
+                answer: PATH_ANSWER,
+            };
+            self.asking.insert(id, ask);
+        }
+        let (handle, task) = spawn_direct_udp_interface(
+            id, socket, peer, session, token, early, timing, hw_mtu, acked_tx,
+        );
         self.registering.insert(id, session);
         self.interfaces.insert(id.0, task);
         // +ciris (leviculum#100): a new peer for the NAT probe.
@@ -5023,6 +5133,11 @@ impl DirectLinkRuntime {
         let now = std::time::Instant::now();
         for delay in REANNOUNCE_AFTER {
             self.reannounce.push((now + delay, id.0));
+        }
+        // From here on: what the node hears of the path must follow the
+        // interface's registration.
+        if let Some(ask) = self.asking.remove(&id) {
+            tokio::spawn(ask_path_mtu(ask, id.0, self.outcomes.clone()));
         }
         Some(session)
     }
@@ -5052,6 +5167,7 @@ impl DirectLinkRuntime {
         self.interfaces.remove(&id.0);
         self.iface_mappings.remove(&id.0);
         self.registering.remove(&id);
+        self.asking.remove(&id);
         self.reannounce.retain(|(_, index)| *index != id.0);
         if self.peers.remove(&id.0).is_some() {
             self.peers_changed(None);
@@ -5295,6 +5411,7 @@ mod tests {
                 Vec::new(),
                 timing,
                 None,
+                watch::channel(0).0,
             );
             let seen = ask_nat(&fresh, iface_addr, true, 1).await;
             if answer_probes {
@@ -5358,6 +5475,7 @@ mod tests {
                 Vec::new(),
                 DirectUdpTiming::default(),
                 None,
+                watch::channel(0).0,
             );
             tasks.push((_h, task));
         }
@@ -7443,6 +7561,149 @@ mod tests {
                 "{rate} bytes a second, {delay_ms} ms each way"
             );
         }
+    }
+
+    /// Two direct interfaces over a path that carries datagrams of at most
+    /// `carries` bytes each way, and one of them asking it in quick rounds.
+    struct Asked {
+        carries: Arc<std::sync::atomic::AtomicUsize>,
+        /// How many datagrams over 1,000 bytes came to the path.
+        large: Arc<std::sync::atomic::AtomicUsize>,
+        found: mpsc::Receiver<Outcome>,
+        asking: tokio::task::JoinHandle<()>,
+        interfaces: [(InterfaceHandle, AbortOnDrop); 2],
+        _path: AbortOnDrop,
+    }
+
+    async fn asked(carries: usize, rounds: &'static [Duration]) -> Asked {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (a, b) = (loopback().await, loopback().await);
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let middle = loopback().await;
+        let path = middle.local_addr().unwrap();
+        let [limit, large] = [carries, 0].map(|n| Arc::new(std::sync::atomic::AtomicUsize::new(n)));
+        let (most, seen) = (Arc::clone(&limit), Arc::clone(&large));
+        let carrying = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            while let Ok((len, src)) = middle.recv_from(&mut buf).await {
+                seen.fetch_add(usize::from(len > 1_000), Relaxed);
+                if len > most.load(Relaxed) {
+                    continue;
+                }
+                let to = if src == a_addr { b_addr } else { a_addr };
+                let _ = middle.send_to(&buf[..len], to).await;
+            }
+        });
+        let (session, token) = ([5u8; 16], [6u8; 32]);
+        let (acked_tx, acked) = watch::channel(500);
+        let interface = |id, socket: &Arc<UdpSocket>, acked| {
+            let (handle, task) = spawn_direct_udp_interface(
+                InterfaceId(id),
+                Arc::clone(socket),
+                path,
+                session,
+                token,
+                Vec::new(),
+                DirectUdpTiming::fast(),
+                None,
+                acked,
+            );
+            (handle, AbortOnDrop(task))
+        };
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        let interfaces = [
+            interface(1, &a, acked_tx),
+            interface(2, &b, watch::channel(500).0),
+        ];
+        let ask = PathAsk {
+            socket: a,
+            peer: path,
+            session,
+            token,
+            known: 500,
+            acked,
+            rounds,
+            answer: Duration::from_millis(40),
+        };
+        let (outcomes, found) = mpsc::channel(8);
+        Asked {
+            carries: limit,
+            large,
+            found,
+            asking: tokio::spawn(ask_path_mtu(ask, 1, outcomes)),
+            interfaces,
+            _path: AbortOnDrop(carrying.abort_handle()),
+        }
+    }
+
+    impl Asked {
+        /// The next size reported, or `None` once nothing is any more.
+        async fn next(&mut self) -> Option<u32> {
+            let found = tokio::time::timeout(Duration::from_secs(5), self.found.recv());
+            match found.await.expect("in time") {
+                Some(Outcome::PathMtu {
+                    interface_index: 1,
+                    mtu,
+                }) => Some(mtu),
+                None => None,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// +ciris (leviculum#133): a path that lost what the probe sent, or was not
+    /// quick enough, is asked again, up to the largest size, and no further.
+    #[tokio::test]
+    async fn a_direct_interface_asks_its_path_again() {
+        const ROUNDS: [Duration; 3] = [
+            Duration::from_millis(50),
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+        ];
+        let mut path = asked(1_300, &ROUNDS).await;
+        assert_eq!(path.next().await, Some(1_280), "the first round");
+        path.carries
+            .store(1_500, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(path.next().await, Some(1_400), "the second");
+        assert_eq!(path.next().await, None, "and that is all");
+        let large = path.large.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(large, 3, "one at a time, and none it carries already");
+        path.asking.await.unwrap();
+    }
+
+    /// An answer that comes when nobody asks any more is as good.
+    #[tokio::test]
+    async fn an_answer_to_the_probe_that_comes_late_counts() {
+        let mut path = asked(1_500, &[]).await;
+        let probe = wire::mtu_probe_frame(&[5; 16], &[6; 32], 1_400);
+        let probe = crate::interfaces::OutgoingPacket {
+            data: probe.into(),
+            high_priority: false,
+            peer: None,
+            ph: None,
+        };
+        path.interfaces[0].0.outgoing.send(probe).await.unwrap();
+        assert_eq!(path.next().await, Some(1_400));
+    }
+
+    /// Would catch: an MTU raised on a path that drops the size, or a path
+    /// asked for as long as it lasts.
+    #[tokio::test]
+    async fn a_path_that_drops_large_datagrams_is_left_alone_in_the_end() {
+        const ROUNDS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(250)];
+        let mut path = asked(1_000, &ROUNDS).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let large = path.large.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(large, 6, "three sizes, twice");
+        assert!(path.found.try_recv().is_err());
+        assert!(!path.asking.is_finished(), "an answer may be on its way");
+        // The interface goes, and what asked its path with it.
+        let [a, _b] = path.interfaces;
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(5), path.asking)
+            .await
+            .expect("ends with the interface")
+            .unwrap();
     }
 
     /// Would catch: a probe that runs past the punch's window, on which every

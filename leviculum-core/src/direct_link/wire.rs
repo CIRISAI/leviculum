@@ -36,10 +36,14 @@ pub const MSG_UPGRADE_READY: u16 = 0xFE03;
 /// for the session that made the link direct, its sender's word that it went
 /// back to the relay (leviculum#131).
 pub const MSG_UPGRADE_COMPLETE: u16 = 0xFE04;
+/// +ciris (leviculum#133): either end to the other, on a link that is direct:
+/// the path from the sender turned out to carry more than its COMPLETE said.
+/// Sent only to a peer whose COMPLETE said that it takes it.
+pub const MSG_UPGRADE_PATH_MTU: u16 = 0xFE05;
 
 /// Whether a channel MSGTYPE belongs to the direct-link upgrade.
 pub fn is_signal_msgtype(msgtype: u16) -> bool {
-    (MSG_UPGRADE_REQUEST..=MSG_UPGRADE_COMPLETE).contains(&msgtype)
+    (MSG_UPGRADE_REQUEST..=MSG_UPGRADE_PATH_MTU).contains(&msgtype)
 }
 
 /// The responder's policy refused the upgrade.
@@ -179,7 +183,7 @@ impl ProbeProtocol {
 /// Why a signal body did not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
-    /// The MSGTYPE is not one of the five upgrade signals.
+    /// The MSGTYPE is not one of the upgrade signals.
     UnknownMsgtype,
     /// The body is not a map carrying the fields this signal requires.
     Malformed,
@@ -278,6 +282,16 @@ pub enum Signal {
         /// `None` is what every older peer sends: the link moves at
         /// [`super::DIRECT_LINK_MTU`], as before.
         mtu: Option<u32>,
+        /// +ciris (leviculum#133, `"u"`): the sender takes a [`Self::PathMtu`]
+        /// later, and until then a resource cut for any size the path may
+        /// turn out to carry.
+        takes_path_mtu: bool,
+    },
+    /// +ciris (leviculum#133): the path from the sender carries `mtu`, which
+    /// it did not know when it sent its COMPLETE.
+    PathMtu {
+        session: SessionId,
+        mtu: u32,
     },
 }
 
@@ -330,6 +344,7 @@ impl Signal {
             Signal::Reject { .. } => MSG_UPGRADE_REJECT,
             Signal::Ready { .. } => MSG_UPGRADE_READY,
             Signal::Complete { .. } => MSG_UPGRADE_COMPLETE,
+            Signal::PathMtu { .. } => MSG_UPGRADE_PATH_MTU,
         }
     }
 
@@ -340,7 +355,8 @@ impl Signal {
             | Signal::Accept { session }
             | Signal::Reject { session, .. }
             | Signal::Ready { session, .. }
-            | Signal::Complete { session, .. } => session,
+            | Signal::Complete { session, .. }
+            | Signal::PathMtu { session, .. } => session,
         }
     }
 
@@ -408,10 +424,23 @@ impl Signal {
                 msgpack::write_fixmap_header(&mut buf, 1);
                 write_session(&mut buf, session);
             }
-            Signal::Complete { session, mtu } => {
-                msgpack::write_fixmap_header(&mut buf, 1 + u8::from(mtu.is_some()));
+            Signal::Complete {
+                session,
+                mtu,
+                takes_path_mtu,
+            } => {
+                msgpack::write_fixmap_header(
+                    &mut buf,
+                    1 + u8::from(mtu.is_some()) + u8::from(*takes_path_mtu),
+                );
                 write_session(&mut buf, session);
                 write_path_mtu(&mut buf, *mtu);
+                write_flag(&mut buf, "u", *takes_path_mtu);
+            }
+            Signal::PathMtu { session, mtu } => {
+                msgpack::write_fixmap_header(&mut buf, 2);
+                write_session(&mut buf, session);
+                write_path_mtu(&mut buf, Some(*mtu));
             }
             Signal::Reject { session, reason } => {
                 msgpack::write_fixmap_header(&mut buf, 2);
@@ -509,9 +538,14 @@ impl Signal {
                 responder_reachable: fields.reachable,
                 responder_reverses: fields.reverses,
             },
+            MSG_UPGRADE_PATH_MTU => Signal::PathMtu {
+                session,
+                mtu: fields.mtu.ok_or(WireError::Malformed)?,
+            },
             _ => Signal::Complete {
                 session,
                 mtu: fields.mtu,
+                takes_path_mtu: fields.takes_path_mtu,
             },
         };
         Ok(signal)
@@ -530,6 +564,7 @@ struct Fields {
     commit: bool,
     host_payload: Option<Vec<u8>>,
     mtu: Option<u32>,
+    takes_path_mtu: bool,
     predicted: Vec<u16>,
     birthday: bool,
     nominate: bool,
@@ -575,6 +610,7 @@ impl Fields {
                     fields.host_payload = Some(bin.to_vec());
                 }
                 b"m" => fields.mtu = read_path_mtu(data, &mut pos)?,
+                b"u" => fields.takes_path_mtu = msgpack::read_bool(data, &mut pos)?,
                 _ => msgpack::skip_msgpack_value(data, &mut pos)?,
             }
         }
@@ -1393,6 +1429,7 @@ mod tests {
                 Signal::Complete {
                     session: SESSION,
                     mtu: None,
+                    takes_path_mtu: false,
                 },
                 "81a173c41011111111111111111111111111111111",
             ),
@@ -1709,12 +1746,12 @@ mod tests {
     }
 
     #[test]
-    fn msgtype_range_is_exactly_the_five_signals() {
+    fn msgtype_range_is_exactly_the_six_signals() {
         assert!(!is_signal_msgtype(0xFDFF));
-        for t in 0xFE00..=0xFE04 {
+        for t in 0xFE00..=0xFE05 {
             assert!(is_signal_msgtype(t));
         }
-        assert!(!is_signal_msgtype(0xFE05));
+        assert!(!is_signal_msgtype(0xFE06));
         // The Buffer system's stream message stays outside the range.
         assert!(!is_signal_msgtype(0xFF00));
     }
@@ -1877,6 +1914,7 @@ mod tests {
         let signal = Signal::Complete {
             session: SESSION,
             mtu: Some(1280),
+            takes_path_mtu: false,
         };
         let golden = hex("82a173c41011111111111111111111111111111111a16dcd0500");
         assert_eq!(signal.encode(), golden);
@@ -1902,7 +1940,8 @@ mod tests {
                 Signal::decode(MSG_UPGRADE_COMPLETE, &body),
                 Ok(Signal::Complete {
                     session: SESSION,
-                    mtu: None
+                    mtu: None,
+                    takes_path_mtu: false,
                 })
             );
             assert_eq!(
@@ -1910,6 +1949,35 @@ mod tests {
                 Ok(Signal::Accept { session: SESSION })
             );
         }
+    }
+
+    /// +ciris (leviculum#133): a COMPLETE that takes a later path MTU is the
+    /// one with the probed MTU plus one key, which an older leviculum skips,
+    /// and the later MTU is a signal of its own that names no less than both.
+    #[test]
+    fn a_later_path_mtu_is_offered_in_the_complete_and_told_on_its_own() {
+        let offer = Signal::Complete {
+            session: SESSION,
+            mtu: Some(500),
+            takes_path_mtu: true,
+        };
+        let golden = hex("83a173c41011111111111111111111111111111111a16dcd01f4a175c3");
+        assert_eq!(offer.encode(), golden);
+        assert_eq!(Signal::decode(MSG_UPGRADE_COMPLETE, &golden), Ok(offer));
+
+        let later = Signal::PathMtu {
+            session: SESSION,
+            mtu: 1400,
+        };
+        let golden = hex("82a173c41011111111111111111111111111111111a16dcd0578");
+        assert_eq!(later.encode(), golden);
+        assert_eq!(later.msgtype(), 0xFE05);
+        assert_eq!(Signal::decode(MSG_UPGRADE_PATH_MTU, &golden), Ok(later));
+        let without = hex("81a173c41011111111111111111111111111111111");
+        assert_eq!(
+            Signal::decode(MSG_UPGRADE_PATH_MTU, &without),
+            Err(WireError::Malformed)
+        );
     }
 
     /// +ciris (pair agreement): "n" travels in REQUEST and READY when set,

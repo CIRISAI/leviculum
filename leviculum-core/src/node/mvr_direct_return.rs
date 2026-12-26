@@ -18,7 +18,9 @@ use std::vec::Vec;
 
 use rand_core::OsRng;
 
-use super::mvr_direct_link::{a_public, add_direct_iface, add_iface, b_public, facilitator, Node};
+use super::mvr_direct_link::{
+    a_public, add_direct_iface_at, add_iface, b_public, facilitator, Node,
+};
 use crate::destination::{Destination, DestinationType, Direction};
 use crate::direct_link::wire::SessionId;
 use crate::direct_link::ProbeProtocol;
@@ -53,13 +55,13 @@ const MTU_PROBE_MS: u64 = 600;
 const LATE_MS: u64 = 11_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Who {
+pub(super) enum Who {
     A = 0,
     B = 1,
 }
 
 impl Who {
-    fn other(self) -> Who {
+    pub(super) fn other(self) -> Who {
         match self {
             Who::A => Who::B,
             Who::B => Who::A,
@@ -67,7 +69,7 @@ impl Who {
     }
 }
 
-const BOTH: [Who; 2] = [Who::A, Who::B];
+pub(super) const BOTH: [Who; 2] = [Who::A, Who::B];
 
 /// What crosses a path.
 #[derive(Clone)]
@@ -96,7 +98,7 @@ struct InFlight {
 
 /// What happens to one relay packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Fate {
+pub(super) enum Fate {
     Late,
     Lost,
 }
@@ -122,15 +124,22 @@ struct Punching {
     early: Vec<Vec<u8>>,
 }
 
-struct End {
-    node: Node,
+pub(super) struct End {
+    pub(super) node: Node,
     mesh: usize,
     next_poll: u64,
     direct: Vec<DirectIface>,
     punching: Option<Punching>,
+    /// What the path from here carries, and what the MTU probe finds of it.
+    pub(super) carries: usize,
+    pub(super) finds: Option<u32>,
+    /// How long after the interface is up the path shows that it carries more,
+    /// and how much; and for which interface and until when that is due.
+    pub(super) shows: Option<(u64, u32)>,
+    showing: Option<(u64, usize, u32)>,
     /// A facilitator probe's answer, due then.
     probed: Option<(u64, SessionId)>,
-    events: Vec<(u64, NodeEvent)>,
+    pub(super) events: Vec<(u64, NodeEvent)>,
     /// The host's next call is a proposal; and what became of its last.
     proposes: bool,
     refused: Option<String>,
@@ -149,11 +158,11 @@ struct Relay {
     next_poll: u64,
 }
 
-struct World {
-    now: u64,
+pub(super) struct World {
+    pub(super) now: u64,
     ends: [End; 2],
     relay: Option<Relay>,
-    link: LinkId,
+    pub(super) link: LinkId,
     flight: Vec<InFlight>,
     order: u64,
     /// One-way delays.
@@ -166,11 +175,13 @@ struct World {
     direct_dead: [Option<SessionId>; 2],
     /// Relay packets are counted while this is set, and what happens to the
     /// n-th.
-    counted: Option<usize>,
-    fates: Vec<(usize, Fate)>,
+    pub(super) counted: Option<usize>,
+    pub(super) fates: Vec<(usize, Fate)>,
     /// How often each end says something, or not at all: a message and a
     /// datagram.
-    say_every: Option<u64>,
+    pub(super) say_every: Option<u64>,
+    /// Packets a direct path was given that it does not carry.
+    pub(super) oversize: Vec<(Who, usize)>,
     /// What the relay carried, and to whom, while it is recorded.
     record: Option<Vec<(Who, Vec<u8>)>>,
     /// This end is from before leviculum#122: on the direct path it gives the
@@ -181,7 +192,7 @@ struct World {
 }
 
 impl World {
-    fn new(relay_ms: u64, direct_ms: u64) -> Self {
+    pub(super) fn new(relay_ms: u64, direct_ms: u64) -> Self {
         let identity = Identity::generate(&mut OsRng);
         let signing_key = identity.ed25519_verifying().to_bytes();
         let mut dest = Destination::new(
@@ -213,6 +224,10 @@ impl World {
                 next_poll: TEST_TIME_MS,
                 direct: Vec::new(),
                 punching: None,
+                carries: usize::MAX,
+                finds: Some(crate::direct_link::DIRECT_LINK_MTU),
+                shows: None,
+                showing: None,
                 probed: None,
                 events: Vec::new(),
                 proposes: false,
@@ -240,6 +255,7 @@ impl World {
             counted: None,
             fates: Vec::new(),
             say_every: None,
+            oversize: Vec::new(),
             record: None,
             no_refresh: None,
             again: None,
@@ -290,15 +306,15 @@ impl World {
         world
     }
 
-    fn end(&self, who: Who) -> &End {
+    pub(super) fn end(&self, who: Who) -> &End {
         &self.ends[who as usize]
     }
 
-    fn end_mut(&mut self, who: Who) -> &mut End {
+    pub(super) fn end_mut(&mut self, who: Who) -> &mut End {
         &mut self.ends[who as usize]
     }
 
-    fn is_direct(&self, who: Who) -> bool {
+    pub(super) fn is_direct(&self, who: Who) -> bool {
         self.end(who)
             .node
             .direct_link_interface(&self.link)
@@ -366,6 +382,12 @@ impl World {
     fn over_the_direct_path(&mut self, from: Who, session: SessionId, wire: Wire) {
         if self.direct_dead[from as usize] == Some(session) {
             return;
+        }
+        if let Wire::Packet(data) = &wire {
+            if data.len() > self.end(from).carries {
+                self.oversize.push((from, data.len()));
+                return;
+            }
         }
         self.put(
             self.now + self.direct_ms,
@@ -498,6 +520,13 @@ impl World {
         }
     }
 
+    /// This end's direct interface goes down, whatever it is there for.
+    pub(super) fn lose_direct(&mut self, who: Who) {
+        if !self.end(who).direct.is_empty() {
+            self.interface_gone(who, 0);
+        }
+    }
+
     /// The direct interface at `at` of this end's list is gone.
     fn interface_gone(&mut self, who: Who, at: usize) {
         let end = self.end_mut(who);
@@ -521,6 +550,10 @@ impl World {
             self.absorb(who, out);
         }
         self.drive_punch(who);
+        if let Some((_, index, mtu)) = self.end_mut(who).showing.take_if(|(at, ..)| *at <= now) {
+            let out = self.end_mut(who).node.direct_link_path_carries(index, mtu);
+            self.absorb(who, out);
+        }
         while let Some(at) = self
             .end(who)
             .direct
@@ -586,7 +619,8 @@ impl World {
             } else {
                 "B_direct"
             };
-            let index = add_direct_iface(&mut end.node, name);
+            let index = add_direct_iface_at(&mut end.node, name, end.finds);
+            end.showing = end.shows.map(|(after, mtu)| (now + after, index, mtu));
             end.direct.push(DirectIface {
                 index,
                 session,
@@ -626,6 +660,7 @@ impl World {
             [
                 Some(end.next_poll),
                 end.probed.map(|(at, _)| at),
+                end.showing.map(|(at, ..)| at),
                 self.say_every.map(|_| end.next_say),
             ]
             .into_iter()
@@ -658,7 +693,7 @@ impl World {
         }
     }
 
-    fn run_until(&mut self, until: u64) {
+    pub(super) fn run_until(&mut self, until: u64) {
         loop {
             let next = self.next_event();
             if next > until {
@@ -679,12 +714,12 @@ impl World {
         }
     }
 
-    fn run(&mut self, ms: u64) {
+    pub(super) fn run(&mut self, ms: u64) {
         self.run_until(self.now + ms);
     }
 
     /// The host of `who` calls into its node.
-    fn act(&mut self, who: Who, call: impl FnOnce(&mut Node, &LinkId) -> TickOutput) {
+    pub(super) fn act(&mut self, who: Who, call: impl FnOnce(&mut Node, &LinkId) -> TickOutput) {
         let link = self.link;
         let out = call(&mut self.end_mut(who).node, &link);
         self.absorb(who, out);
@@ -699,7 +734,7 @@ impl World {
     // ─── what a run is made of ───────────────────────────────────────────
 
     /// The host of `who` proposes a direct path.
-    fn propose(&mut self, who: Who) {
+    pub(super) fn propose(&mut self, who: Who) {
         let link = self.link;
         match self.end_mut(who).node.propose_direct_link(&link) {
             Ok(out) => {
@@ -724,13 +759,13 @@ impl World {
         None
     }
 
-    fn upgrade(&mut self) -> Option<u64> {
+    pub(super) fn upgrade(&mut self) -> Option<u64> {
         self.upgrade_by(Who::A)
     }
 
     /// What is wrong with the link as a carrier of messages: closed, or not
     /// everything said was heard, once and in order.
-    fn not_carried(&self) -> Vec<String> {
+    pub(super) fn not_carried(&self) -> Vec<String> {
         let mut wrong: Vec<String> = self.closed().into_iter().collect();
         for who in BOTH {
             let (heard, said) = (&self.end(who).heard, self.end(who.other()).said);
@@ -750,7 +785,7 @@ impl World {
             .collect()
     }
 
-    fn closed(&self) -> Option<String> {
+    pub(super) fn closed(&self) -> Option<String> {
         BOTH.iter().find_map(|who| {
             self.end(*who).events.iter().find_map(|(at, e)| match e {
                 NodeEvent::LinkClosed { reason, .. } => {
@@ -1043,7 +1078,7 @@ fn next_upgrade(world: &mut World) -> Vec<String> {
 }
 
 /// Every choice of a fate for up to `most` of the relay packets `among`.
-fn choices(among: core::ops::Range<usize>, most: usize) -> Vec<Vec<(usize, Fate)>> {
+pub(super) fn choices(among: core::ops::Range<usize>, most: usize) -> Vec<Vec<(usize, Fate)>> {
     let mut all = std::vec![Vec::new()];
     let mut from = 0;
     for _ in 0..most {

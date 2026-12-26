@@ -221,7 +221,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             Signal::Ready { .. } => ("READY", known),
             Signal::Complete { .. } => ("COMPLETE", known),
             Signal::Accept { .. } => ("ACCEPT", known),
-            Signal::Reject { .. } | Signal::Request { .. } => return,
+            Signal::Reject { .. } | Signal::Request { .. } | Signal::PathMtu { .. } => return,
         };
         let hash = self.direct_link_peer_hash(link_id);
         let note = self.direct_links.nat.note(&session);

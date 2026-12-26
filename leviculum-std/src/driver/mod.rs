@@ -6197,6 +6197,10 @@ async fn run_event_loop(
                     Outcome::Punched { session, peer: None, counts, .. } => {
                         Some(inner.lock_recover().direct_link_punched_counted(&session, None, counts))
                     }
+                    // +ciris (leviculum#133): a direct path shows it carries more.
+                    Outcome::PathMtu { interface_index, mtu } => {
+                        Some(inner.lock_recover().direct_link_path_carries(interface_index, mtu))
+                    }
                 };
                 if let Some(output) = output {
                     dispatch_here!(output);

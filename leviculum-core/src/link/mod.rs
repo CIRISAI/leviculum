@@ -1431,6 +1431,13 @@ impl Link {
         }
     }
 
+    /// Raise the link MTU to `to` if it is below it (+ciris, leviculum#133:
+    /// the direct path the link was lowered for turned out to carry more).
+    /// The caller keeps it at or under what the link had on its relay.
+    pub(crate) fn raise_mtu(&mut self, to: u32) {
+        self.negotiated_mtu = self.negotiated_mtu.max(to);
+    }
+
     /// Get the negotiated link MTU
     ///
     /// Returns the MTU established during link handshake via signaling bytes.

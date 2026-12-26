@@ -1049,10 +1049,16 @@ fn to_hex(b: &[u8]) -> String {
 /// What else becomes of it a test changes while the path runs.
 #[derive(Clone)]
 struct Path {
-    /// Datagrams over this many bytes are dropped (leviculum#107).
+    /// Datagrams over this many bytes are dropped (leviculum#107), and how
+    /// many were.
     mtu: Arc<AtomicUsize>,
-    /// Everything takes this long, one way.
+    too_large: Arc<AtomicUsize>,
+    /// Everything takes this long, one way,
     delay_ms: Arc<AtomicU64>,
+    /// but datagrams under so many bytes (leviculum#133).
+    delayed_from: Arc<AtomicUsize>,
+    /// How many bytes a second each way carries (leviculum#133).
+    rate: Arc<AtomicU64>,
     holes: Arc<Mutex<Vec<Hole>>>,
 }
 
@@ -1070,7 +1076,10 @@ impl Path {
     fn new() -> Self {
         Path {
             mtu: Arc::new(AtomicUsize::new(usize::MAX)),
+            too_large: Arc::default(),
             delay_ms: Arc::default(),
+            delayed_from: Arc::default(),
+            rate: Arc::new(AtomicU64::new(u64::MAX)),
             holes: Arc::default(),
         }
     }
@@ -1082,20 +1091,32 @@ impl Path {
 
     async fn carry(self, to: Hole) {
         let mut buf = vec![0u8; 65_535];
+        let mut free = tokio::time::Instant::now();
         while let Ok((len, from)) = to.proxy.recv_from(&mut buf).await {
             let Some(via) = self.hole(from) else {
                 continue;
             };
-            if len > self.mtu.load(Ordering::Relaxed) || via.mute.load(Ordering::Relaxed) {
+            if len > self.mtu.load(Ordering::Relaxed) {
+                self.too_large.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let delay = Duration::from_millis(self.delay_ms.load(Ordering::Relaxed));
-            if delay.is_zero() {
+            if via.mute.load(Ordering::Relaxed) {
+                continue;
+            }
+            let now = tokio::time::Instant::now();
+            let rate = self.rate.load(Ordering::Relaxed);
+            free = free.max(now) + Duration::from_micros(len as u64 * 1_000_000 / rate);
+            let delay = match self.delayed_from.load(Ordering::Relaxed) {
+                from if len < from => 0,
+                _ => self.delay_ms.load(Ordering::Relaxed),
+            };
+            let at = free + Duration::from_millis(delay);
+            if at <= now {
                 let _ = via.proxy.send_to(&buf[..len], to.owner).await;
             } else {
                 let (datagram, owner) = (buf[..len].to_vec(), to.owner);
                 tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep_until(at).await;
                     let _ = via.proxy.send_to(&datagram, owner).await;
                 });
             }
@@ -1547,4 +1568,116 @@ async fn a_link_outlives_its_direct_path_and_takes_the_next_one() {
         a_link_outlives_the_path(&["a"], 0),
         a_link_outlives_the_path(&["b"], 100),
     );
+}
+
+/// +ciris (leviculum#133): the path is `during` the punch what makes the link
+/// move at 500: a full datagram does not come through, or its answer comes after
+/// the probe gave up. On the path as it is `after`, the link is at `expect`
+/// `within` so many seconds.
+async fn the_mtu_comes_to(
+    expect: u32,
+    within: u64,
+    case: &str,
+    during: impl Fn(&Path),
+    after: impl Fn(&Path),
+) {
+    let tcp_port = next_port();
+    let _t = transport_node(tcp_port, next_port()).await;
+    let path = Path::new();
+    during(&path);
+    let facilitator = path.facilitator("either").await;
+    let (_, mut a, mut b, link_id, _handle, hash) =
+        linked_through_relay(accepter(), Some((tcp_port, facilitator))).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+    let mtus = || [&a.node, &b.node].map(|node| node.link_negotiated_mtu(&link_id));
+    assert_eq!(mtus(), [Some(500); 2], "{case}: not known at the move");
+    after(&path);
+    let asked = path.too_large.load(Ordering::Relaxed) + 2 * 3;
+    let window = Duration::from_secs(within);
+    if expect == 500 {
+        let all = || path.too_large.load(Ordering::Relaxed) >= asked;
+        assert!(until(window, all).await, "{case}: asked for each size");
+    } else {
+        until(window, || mtus() == [Some(expect); 2]).await;
+    }
+    assert_eq!(mtus(), [Some(expect); 2], "{case}");
+    let full = vec![0x5Au8; expect as usize - 100];
+    b.node
+        .link_handle(&link_id)
+        .send(&full)
+        .await
+        .expect("send");
+    a.node
+        .link_handle(&link_id)
+        .send(&full)
+        .await
+        .expect("send");
+    for side in [&mut a, &mut b] {
+        let whole =
+            |ev: &NodeEvent| matches!(ev, NodeEvent::MessageReceived { data, .. } if *data == full);
+        assert!(
+            next_event(&mut side.rx, Duration::from_secs(8), whole)
+                .await
+                .is_some(),
+            "{case}: a message of that size arrives"
+        );
+    }
+    assert!(b.node.direct_link_interface(&link_id).is_some(), "{case}");
+}
+
+/// +ciris (leviculum#133): see [`the_mtu_comes_to`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_whose_size_was_not_known_is_asked_again() {
+    if has_global_ipv6() {
+        eprintln!("skipped: a global IPv6 host candidate would bypass the path");
+        return;
+    }
+    tokio::join!(
+        the_mtu_comes_to(
+            1400,
+            20,
+            "lost at first",
+            |path| path.mtu.store(1000, Ordering::Relaxed),
+            |path| path.mtu.store(usize::MAX, Ordering::Relaxed),
+        ),
+        the_mtu_comes_to(
+            1400,
+            // Before the path is asked again.
+            4,
+            "answered late",
+            |path| {
+                path.delayed_from.store(1000, Ordering::Relaxed);
+                path.delay_ms.store(3_300, Ordering::Relaxed);
+            },
+            |path| path.delay_ms.store(0, Ordering::Relaxed),
+        ),
+        the_mtu_comes_to(
+            500,
+            20,
+            "never carried",
+            |path| path.mtu.store(1000, Ordering::Relaxed),
+            |_| {},
+        ),
+    );
+}
+
+/// +ciris (leviculum#133): the line of the report, 200 kbit/s and 600 ms there
+/// and back: the link moves at 1400 at both ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_over_a_slow_line_moves_at_1400() {
+    if has_global_ipv6() {
+        eprintln!("skipped: a global IPv6 host candidate would bypass the path");
+        return;
+    }
+    let tcp_port = next_port();
+    let _t = transport_node(tcp_port, next_port()).await;
+    let path = Path::new();
+    path.rate.store(25_000, Ordering::Relaxed);
+    path.delay_ms.store(300, Ordering::Relaxed);
+    let facilitator = path.facilitator("either").await;
+    let (_, mut a, mut b, link_id, _handle, hash) =
+        linked_through_relay(accepter(), Some((tcp_port, facilitator))).await;
+    upgrade(&mut a, &mut b, &link_id, &hash).await;
+    assert_eq!(b.node.link_negotiated_mtu(&link_id), Some(1400), "B");
+    assert_eq!(a.node.link_negotiated_mtu(&link_id), Some(1400), "A");
 }

@@ -3485,7 +3485,7 @@ pub(super) fn add_direct_iface(node: &mut Node, name: &'static str) -> usize {
 
 /// [`add_direct_iface`] on a path the probe found carrying `mtu`; `None`
 /// when no probe step was acked, so the interface signals no MTU.
-fn add_direct_iface_at(node: &mut Node, name: &'static str, mtu: Option<u32>) -> usize {
+pub(super) fn add_direct_iface_at(node: &mut Node, name: &'static str, mtu: Option<u32>) -> usize {
     let idx = add_iface(node, name);
     if let Some(mtu) = mtu {
         node.set_interface_hw_mtu(idx, mtu);

@@ -13,8 +13,8 @@
 //! The wire protocol is rns-rs's "DirectLink" (`docs/direct-link-protocol.md`
 //! in lelloman/rns-rs), implemented here independently so a leviculum node
 //! can upgrade a link to an rns-rs node and use an rns-rs facilitator. The
-//! signals are channel system messages (MSGTYPE `0xFE00..=0xFE04`), so they
-//! change no Reticulum packet format.
+//! signals are channel system messages (MSGTYPE `0xFE00..=0xFE04`, and `0xFE05`
+//! between two leviculum nodes), so they change no Reticulum packet format.
 //!
 //! **Only propose to a peer known to speak this.** A Python RNS peer proves
 //! the channel packet carrying a REQUEST and then fails to construct the

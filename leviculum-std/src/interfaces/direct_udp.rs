@@ -40,7 +40,7 @@ use leviculum_core::direct_link::wire::{self, PunchKind, SessionId};
 use leviculum_core::direct_link::DIRECT_LINK_MTU;
 use leviculum_core::transport::InterfaceId;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::{IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket};
@@ -118,7 +118,8 @@ impl Default for DirectUdpTiming {
 ///
 /// Returns the handle for the event loop and an abort handle for the I/O
 /// task; aborting it drops the incoming channel, which the loop reads as the
-/// interface disconnecting.
+/// interface disconnecting. The task puts the largest path MTU probe it hears
+/// acked into `acked` (+ciris, leviculum#133), and drops it when it ends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_direct_udp_interface(
     id: InterfaceId,
@@ -129,6 +130,7 @@ pub(crate) fn spawn_direct_udp_interface(
     early: Vec<Vec<u8>>,
     timing: DirectUdpTiming,
     hw_mtu: Option<u32>,
+    acked: watch::Sender<u32>,
 ) -> (InterfaceHandle, tokio::task::AbortHandle) {
     let name = format!(
         "DirectPeer/{}",
@@ -152,6 +154,7 @@ pub(crate) fn spawn_direct_udp_interface(
         incoming_tx,
         outgoing_rx,
         Arc::clone(&counters),
+        acked,
     ));
 
     let handle = InterfaceHandle {
@@ -169,7 +172,8 @@ pub(crate) fn spawn_direct_udp_interface(
             // A link that moves here is lowered by both ends to the smaller
             // of their probes' finds, carried in their COMPLETEs
             // (leviculum#107); with a peer that does not send one, to
-            // `DIRECT_LINK_MTU` as before.
+            // `DIRECT_LINK_MTU` as before. Raised in the node when the path
+            // shows more later (leviculum#133).
             hw_mtu: hw_mtu.map(|m| m.min(DIRECT_LINK_MTU)),
             is_local_client: false,
             bitrate: None,
@@ -209,6 +213,7 @@ async fn direct_io_task(
     incoming_tx: mpsc::Sender<IncomingPacket>,
     mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     counters: Arc<InterfaceCounters>,
+    acked: watch::Sender<u32>,
 ) {
     // What the peer sent while this end was still punching comes first.
     for data in early {
@@ -287,6 +292,13 @@ async fn direct_io_task(
                         if kind == PunchKind::Punch && seq != wire::KEEPALIVE_SEQ {
                             let ack = wire::punch_frame(PunchKind::Ack, &session, &token, seq);
                             let _ = socket.send_to(&ack, send_to).await;
+                        }
+                        // +ciris (leviculum#133): one of this end's own probes
+                        // of the path's MTU, now or from before.
+                        if let (PunchKind::Ack, Some(size)) =
+                            (kind, wire::mtu_probe_acked_size(seq))
+                        {
+                            acked.send_if_modified(|most| size > core::mem::replace(most, size.max(*most)));
                         }
                     }
                     continue;
