@@ -219,11 +219,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .is_ok(),
             None => {
                 let routed = self.transport.send_to_destination(dest, packet).is_ok();
-                if routed {
-                    self.direct_link_dialled(link_id, dest); // (leviculum#136)
-                } else {
+                if !routed {
                     self.send_link_request_broadcast(packet);
                 }
+                self.direct_link_dialled(link_id, routed.then_some(dest)); // (leviculum#136)
                 routed
             }
         }

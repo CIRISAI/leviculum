@@ -505,8 +505,8 @@ enum Unowned {
 pub(super) enum DialledOver {
     /// The one on this interface: the request went there.
     Path(usize),
-    /// One that has been given up. The request goes out again as soon as there
-    /// is a route.
+    /// One that has been given up. The request goes out again, once, as soon as
+    /// there is a route.
     GivenUp,
 }
 
@@ -2924,14 +2924,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         })
     }
 
-    /// +ciris (leviculum#136): the request of `link_id` went where the path
-    /// table sends what is for `dest`.
+    /// +ciris (leviculum#136): the request of `link_id` is out. It went where the
+    /// path table sends what is for `dest`, or everywhere, and either way it now
+    /// waits for its answer.
     pub(super) fn direct_link_dialled(
         &mut self,
         link_id: &LinkId,
-        dest: &[u8; TRUNCATED_HASHBYTES],
+        dest: Option<&[u8; TRUNCATED_HASHBYTES]>,
     ) {
-        let over = self.transport.path(dest).map(|path| path.interface_index);
+        let path = dest.and_then(|dest| self.transport.path(dest));
+        let over = path.map(|path| path.interface_index);
         let over = over.filter(|index| self.direct_links.has_interface(*index));
         if let Some(retry) = self.link_retry_state.get_mut(link_id) {
             retry.over = over.map(DialledOver::Path);

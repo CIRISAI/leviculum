@@ -86,15 +86,16 @@ fn talk(ends: [&Arc<Lane>; 2]) -> Vec<BulkReader> {
     came
 }
 
-/// Ask once, as somebody who has not asked before. The test asks again by
-/// itself, so there is nobody to wake.
-/// Who polls. `Waker::noop()` could be one and the same for all of them.
+/// Who asks. The test asks again by itself, so nobody needs waking.
 struct Somebody;
 
+// `Waker::noop()` can be one and the same for all who ask.
+#[expect(clippy::manual_noop_waker)]
 impl Wake for Somebody {
     fn wake(self: Arc<Self>) {}
 }
 
+/// Ask once, as somebody who has not asked before.
 fn poll<T>(future: impl Future<Output = T>) -> Poll<T> {
     let waker = Waker::from(Arc::new(Somebody));
     std::pin::pin!(future).poll(&mut Context::from_waker(&waker))

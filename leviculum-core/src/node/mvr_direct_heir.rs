@@ -464,6 +464,27 @@ fn a_dial_over_a_path_that_ends_goes_another_way() {
     holds(timings(Scene::Loses, &dials));
 }
 
+/// leviculum#136: such a dial goes out again once and then waits for its answer,
+/// also where the other way has no room for it at that moment, as a radio
+/// often has not. It is broadcast then, and used to spend all its tries at once.
+#[test]
+fn a_dial_that_lost_its_path_goes_out_again_once() {
+    let on_the_relay = [0, 10_000].map(|busy_ms| {
+        let (mut world, dests) = punched(75, 20);
+        world.run(3_000);
+        dial(&mut world, &dests, Who::A);
+        world.counted = Some(0);
+        let until = world.now + busy_ms;
+        let a = world.end_mut(Who::A);
+        a.node.set_interface_next_slot_ms(a.mesh, until);
+        world.lose_direct(Who::A);
+        world.run(50);
+        world.counted.unwrap()
+    });
+    // The first link goes back as well.
+    assert_eq!(on_the_relay, [3, 3]);
+}
+
 /// leviculum#136: the route over a direct path takes the place of the relay's,
 /// and goes with the path. Both ends have the relay's again then, and a link
 /// dialled later is up after three trips over the relay. Before, its request

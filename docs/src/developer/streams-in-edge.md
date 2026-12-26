@@ -2,7 +2,7 @@
 
 For whoever works on CIRISEdge: what `0.35.0+ciris.8` offers a call, where it
 goes in Edge's code, and what is still missing for a call with many people.
-Edge's files are named as they are in `c170d113` (`video/47.9.0`).
+Edge's files are named as they are in Edge 47.9.0.
 
 ## What gets better
 
