@@ -37,6 +37,8 @@ git tag, not the version string. -->
 - **Refuse a link request before the proof** (#79): `set_link_admission`, by
   destination, interface, hops, direct path and remote address;
   `link_refusals()` counts them.
+- **A direct-link proposal can name its facilitator** (#87):
+  `propose_direct_link_via`; the configured ones stay the default.
 - **A TCP interface takes an MTU of its own** (#81), 500 to 524288 bytes:
   `fixed_mtu` in the config, `InterfaceConfig::hw_mtu`, `interface_hw_mtu()`.
 - **Port mapping finds the router on iPhones**, and a host can name it while
@@ -68,6 +70,20 @@ git tag, not the version string. -->
 - **A named shared instance on Windows whose port the system has reserved**
   listens on a second port, where clients look next (#110, #117). A daemon that
   cannot open its RPC channel no longer starts.
+- **A packet that is only late on the relay no longer ends a good direct path**
+  (#131): a link goes back when its peer says it did, or when the direct path
+  is silent.
+- **A link whose direct path dies goes back to its relay** with everything it
+  had out instead of closing, and a link that was direct for more than 15
+  minutes still finds its relay (#122). `punch-probe dial` records every
+  attempt with its reason.
+- **A direct path whose size could not be measured while it was punched is
+  asked again later**, and both ends raise the link's MTU to what it carries
+  (#133). `NodeCore::direct_link_path_carries`.
+- **When no facilitator answers**, a direct link can still be made over IPv6 or
+  a port a router opened, and otherwise fails at once; IPv6 is preferred where
+  both ends have it (#121). The addresses of every interface are offered to the
+  peer, VPN and second networks included.
 - A TCP interface no longer waits for a write, which let two ends that both
   sent hard wait for each other.
 - An egress pump whose runtime ended is replaced.
