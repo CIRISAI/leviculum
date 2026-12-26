@@ -5241,6 +5241,12 @@ impl DirectLinkRuntime {
         Some(handle)
     }
 
+    /// Whether the interface is one [`Self::interface_for`] built, asked before
+    /// it is [`registered`](Self::registered).
+    pub(crate) fn has_built(&self, id: InterfaceId) -> bool {
+        self.registering.contains_key(&id)
+    }
+
     /// A handle just got registered; if it was a direct interface, the
     /// session it belongs to.
     pub(crate) fn registered(&mut self, id: InterfaceId) -> Option<SessionId> {

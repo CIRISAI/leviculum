@@ -1844,6 +1844,8 @@ pub struct ReticulumNode {
     start_time: std::time::Instant,
     /// Shared interface I/O counters, populated by the event loop.
     iface_stats_map: InterfaceStatsMap,
+    /// +ciris (leviculum#111).
+    wire_totals: Arc<wire_totals::WireTotals>,
     /// Per-packet radio readings by packet hash, filled by the event loop
     /// and read by the RPC server's `packet_rssi` family.
     radio_cache: crate::rpc::radio_cache::SharedPacketRadioCache,
@@ -2033,6 +2035,7 @@ impl ReticulumNode {
             shared_instance_transport: Default::default(),
             start_time: std::time::Instant::now(),
             iface_stats_map: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            wire_totals: Default::default(),
             radio_cache: crate::rpc::radio_cache::shared(),
             inventory: crate::interfaces::inventory::InterfaceInventory::shared(),
             goodbyes: crate::interfaces::RadioGoodbyes::new(),
@@ -2420,6 +2423,8 @@ impl ReticulumNode {
                         }
                     }
                     stats.insert(handle.info.id.0, Arc::clone(&handle.counters));
+                    let kind = handle.info.kind; // +ciris (leviculum#111)
+                    self.wire_totals.add(kind, false, &handle.counters);
                     ready.insert(handle.info.id.0, Arc::clone(&handle.ready));
                 }
             }
@@ -2481,6 +2486,7 @@ impl ReticulumNode {
             _ => None,
         };
         let iface_stats_map = Arc::clone(&self.iface_stats_map);
+        let wire_totals = Arc::clone(&self.wire_totals);
         let radio_cache = Arc::clone(&self.radio_cache);
         let inventory = Arc::clone(&self.inventory);
         let local_client_count = Arc::clone(&self.local_client_count);
@@ -2623,6 +2629,7 @@ impl ReticulumNode {
                     commit_gate,
                 },
                 iface_stats_map,
+                wire_totals,
                 radio_cache,
                 inventory,
                 local_client_count,
@@ -5775,6 +5782,7 @@ async fn run_event_loop(
     mut registry: InterfaceRegistry,
     channels: EventLoopChannels,
     iface_stats_map: InterfaceStatsMap,
+    wire_totals: Arc<wire_totals::WireTotals>,
     radio_cache: crate::rpc::radio_cache::SharedPacketRadioCache,
     inventory: crate::interfaces::inventory::SharedInventory,
     local_client_count: Arc<AtomicUsize>,
@@ -7107,6 +7115,8 @@ async fn run_event_loop(
                     let mut stats = iface_stats_map.lock_recover();
                     stats.insert(iface_idx, Arc::clone(&handle.counters));
                 }
+                let direct = direct_links.has_built(handle.info.id);
+                wire_totals.add(handle.info.kind, direct, &handle.counters); // +ciris (leviculum#111)
                 registry.register(handle);
                 registry.mark_masked(&ifac_configs); // +ciris
 
@@ -9377,6 +9387,8 @@ mod egress; // +ciris egress scheduler API, own file so no cited line moves
 mod lifecycle;
 mod link_admission; // +ciris leviculum#79, own file so no cited line moves
 mod relay_route; // +ciris leviculum#91, own file so no cited line moves
+mod wire_totals; // +ciris leviculum#111, own file so no cited line moves
+pub use wire_totals::WireTotal;
 mod wire_id; // CIRISVerify#309, kept in its own file so no cited line moves // leviculum#90: what a run owns, restartable through &self
 pub(crate) use lifecycle::TrafficCounter as TrafficCounterHandle;
 /// How long `stop` waits for the node's runtime to drop its tasks, and with
@@ -13268,6 +13280,7 @@ mod tests {
                 commit_gate: Arc::new(Mutex::new(())),
             },
             Arc::new(Mutex::new(BTreeMap::new())),
+            Default::default(),
             crate::rpc::radio_cache::shared(),
             crate::interfaces::inventory::InterfaceInventory::shared(),
             Arc::new(AtomicUsize::new(0)),
@@ -16080,6 +16093,44 @@ mod tests {
                 "round {round}: the new interface carried the destination's announce {count} times"
             );
         }
+    }
+
+    /// +ciris (leviculum#111): a host that looks now and then misses nothing
+    /// that a connection moved before it closed.
+    #[tokio::test]
+    async fn a_closed_connection_stays_in_the_totals() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let node = |name| ReticulumNodeBuilder::new().storage_path(storage.path().join(name));
+        let server = node("server").add_tcp_server("127.0.0.1:0".parse().expect("address"));
+        let mut server = server.build().await.expect("build");
+        server.start().await.expect("start");
+        let mut moved = 0;
+        for round in 0..2 {
+            let client = node("client").add_tcp_client(server.tcp_listen_addrs()[0]);
+            let mut client = client.build().await.expect("build");
+            client.start().await.expect("start");
+            // It says something on connecting.
+            let received = || {
+                let totals = server.wire_totals();
+                let tcp = totals.iter().filter(|total| total.kind.as_str() == "tcp");
+                tcp.map(|total| total.rx_bytes).sum::<u64>()
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while received() <= moved {
+                let now = tokio::time::Instant::now();
+                assert!(now < deadline, "round {round}: nothing counted");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            client.stop().await.expect("stop");
+            while !server.interface_stats().is_empty() {
+                let now = tokio::time::Instant::now();
+                assert!(now < deadline, "round {round}: still listed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(received() > moved, "round {round}: forgotten");
+            moved = received();
+        }
+        server.stop().await.expect("stop");
     }
 
     /// The core takes a tunnel only on a connection to one peer, and only the

@@ -112,7 +112,7 @@ pub use driver::{
     Completion, CompletionError, EventReceiver, EventTap, FilteredEventTap,
     InterfaceStatusSnapshot, LinkEstablishedFuture, LinkHandle, PacketSender, PlaneStats,
     RequestResponseFuture, ResourceSentFuture, ResourceSentInfo, ResponseInfo, ReticulumNode,
-    ReticulumNodeBuilder, TapEvent, DEFAULT_EVENT_TAP_CAPACITY,
+    ReticulumNodeBuilder, TapEvent, WireTotal, DEFAULT_EVENT_TAP_CAPACITY,
 };
 pub use error::{Error, Result};
 pub use file_lxmf_store::FileLxmfStorage;

@@ -12,6 +12,14 @@ git tag, not the version string. -->
 
 ## [0.36.0+ciris.1] — CIRIS fork
 
+### Added
+
+- **What a node moved over each medium** (#111): `ReticulumNode::wire_totals()`
+  gives the bytes received and sent by medium since the node was built, direct
+  paths apart. `interface_stats` lists the interfaces there are, so what one
+  moved between the last look at it and its end showed nowhere; here interfaces
+  that are gone stay counted.
+
 ### Changed
 
 - **Caught up with upstream** to `ae42f2bb3` (24 December 2026), 1,157 commits
