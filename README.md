@@ -14,7 +14,7 @@ relay for others without reading what it carries.
 
 | | |
 |---|---|
-| [Bulk streams](docs/src/concepts/bulk-streams.md) | Reliable, ordered byte streams over a link, thousands side by side, with priorities. For files, and for the pictures of a video call. |
+| [Bulk streams](docs/src/concepts/bulk-streams.md) | Reliable, ordered byte streams over a link, up to a thousand side by side, with priorities. For files, and for the pictures of a video call. |
 | [Direct links](docs/src/concepts/direct-links.md) | A relayed link moves to a direct UDP path between the two nodes, through their NATs, and back if that path dies. |
 | [WebSocket](docs/src/concepts/websocket-interface.md) | Listen and dial over `ws://`, dial `wss://`. As fast as TCP, and it passes where only web traffic does. |
 | [Port mapping](docs/src/concepts/port-mapping.md) | Asks the router to forward the listening ports (PCP, NAT-PMP, UPnP). On by default; `port_mapping = no` turns it off. |

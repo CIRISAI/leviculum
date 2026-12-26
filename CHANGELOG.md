@@ -93,6 +93,8 @@ git tag, not the version string. -->
 - **A named shared instance on Windows whose port the system has reserved**
   listens on a second port, where clients look next (#110, #117). A daemon that
   cannot open its RPC channel no longer starts.
+- **A peer cannot confirm larger packets than a link asked for.** It could name
+  up to 2 MB, and both ends' buffers follow that number.
 - **A packet that is only late on the relay no longer ends a good direct path**
   (#131): a link goes back when its peer says it did, or when the direct path
   is silent.

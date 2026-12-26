@@ -1968,6 +1968,220 @@ fn a_peer_that_breaks_the_rules_is_told_so() {
     }
 }
 
+/// An answer that does not fit into the packets of a link is not tried without
+/// end.
+#[test]
+fn an_answer_that_does_not_fit_is_dropped() {
+    let mut buf = [0; 15];
+    let mut b = Session::new(false, Config::default(), buf.len(), 2);
+    let p = packet(0, 1 << 61, |w| {
+        assert!(w.control(&Frame::Traffic { sends: 0, gets: 0 }));
+        assert!(w.control(&Frame::Hello {
+            version: 2,
+            max_data: 0,
+            max_stream_data: 0,
+            max_streams: 0,
+        }));
+    });
+    assert_eq!(b.handle(p, 0), Taken::Fresh);
+    for now in [0, SEC] {
+        let sent = (0..10).take_while(|_| b.poll(now, &mut buf).is_some());
+        assert!(sent.count() < 3);
+        assert!(!b.is_due(now) && b.next_timeout().is_none_or(|at| at > now));
+    }
+}
+
+/// A window grows with what a peer sends, not with what it leaves out: a byte
+/// at the end of what each stream may have is a byte. Nor is it a reason to
+/// give a waiting reader room beyond the windows.
+#[test]
+fn what_is_left_out_makes_no_room() {
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    let window = Config::default().first_window;
+    let ends = [window, window / 2];
+    for (n, end) in (0..).zip(ends) {
+        let p = packet(0, n, |w| w.stream(n << 1, end - 1, 1, false, |b| b.fill(1)));
+        assert_eq!(b.handle(p, n * SEC), Taken::Fresh);
+        assert_eq!(b.window_wanted(), None);
+    }
+    assert_eq!(b.failure(), None);
+    assert_eq!(b.starved([0]), None);
+}
+
+/// A peer that writes a little at a time to a reader that is slow: whatever its
+/// pieces, they take little more than their bytes.
+#[test]
+fn small_pieces_are_kept_together() {
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    let mut at = 0;
+    for n in 0..40_000 {
+        let p = packet(0, n, |w| w.stream(0, at, 20, false, |b| b.fill(n as u8)));
+        assert_eq!(b.handle(p, n), Taken::Fresh);
+        assert_eq!(b.failure(), None, "after {at} bytes");
+        at += 20;
+    }
+    assert!(b.held() as u64 <= at * 5 / 4, "{} for {at}", b.held());
+    let mut read = 0;
+    while let Read::Chunk(chunk) = b.read(0) {
+        assert!(chunk.iter().all(|byte| {
+            read += 1;
+            *byte == ((read - 1) / 20) as u8
+        }));
+    }
+    assert_eq!((read, b.held()), (at, 0));
+}
+
+/// Hearing again what is known costs next to nothing, however many packets it
+/// is about, and also after a peer that named every second one of them.
+#[test]
+fn an_acknowledgement_said_again_is_cheap() {
+    let way = Way::new(1000.0, 50.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, u64::MAX >> 8, 1);
+    w.run_until_us(2 * SEC);
+    let now = 2 * SEC + 1000;
+    let a = &mut w.hosts[0].session;
+    let newest = a.stats().sent_packets - 1;
+    let mut number = 1 << 20;
+    let mut took = |first, last, times| {
+        number += 1;
+        let ack = packet(1, number, |w| {
+            for _ in 0..times {
+                assert!(w.ack(0, [(first, last)].into_iter()));
+            }
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(a.handle(ack, now), Taken::Fresh);
+        start.elapsed()
+    };
+    let (from, to) = (newest - 7_000, newest - 1_000);
+    let once = took(from, to, 1);
+    for n in (to + 2..newest).step_by(2) {
+        took(n, n, 1);
+    }
+    let mut again = || {
+        (0..10)
+            .map(|_| took(from, to, 100))
+            .sum::<std::time::Duration>()
+    };
+    let again = (0..5).map(|_| again()).min().unwrap();
+    assert!(again < once, "{once:?} the first time, 1000 more {again:?}");
+}
+
+/// A piece of a stream that came with much else in its packet does not keep
+/// the whole packet.
+#[test]
+fn what_lies_unread_takes_little_more_than_its_bytes() {
+    for len in (1..PACKET - 20).step_by(9) {
+        let mut b = Session::new(false, Config::default(), PACKET, 2);
+        let p = packet(0, 0, |w| w.stream(0, 0, len, false, |b| b.fill(1)));
+        assert_eq!(b.handle(p, 0), Taken::Fresh);
+        assert_eq!(b.failure(), None);
+        assert!(b.held() <= len + len / 7 + 130, "{} for {len}", b.held());
+    }
+}
+
+/// What a peer gave up is counted once. Bytes of it that were overtaken by the
+/// word that it is over neither end the reader's stream in silence nor cost the
+/// session any of what it may take.
+#[test]
+fn what_comes_behind_a_reset_costs_nothing() {
+    let window = FIRST_CREDIT;
+    let config = Config {
+        first_window: window,
+        window,
+        ..Config::default()
+    };
+    let mut b = Session::new(false, config, PACKET, 2);
+    let mut number = 0;
+    let mut take = |b: &mut Session, write: &dyn Fn(&mut Writer<'_>)| {
+        assert_eq!(b.handle(packet(0, number, write), number), Taken::Fresh);
+        assert_eq!(b.failure(), None, "at packet {number}");
+        number += 1;
+    };
+    let rounds = 80;
+    for id in (0..rounds).map(|n| n << 1) {
+        take(&mut b, &|w| w.stream(id, 0, 500, false, |b| b.fill(1)));
+        let (code, size) = (1, 1_000);
+        take(&mut b, &|w| {
+            assert!(w.control(&Frame::Reset { id, code, size }))
+        });
+        let held = b.held();
+        take(&mut b, &|w| w.stream(id, 500, 500, false, |b| b.fill(1)));
+        assert_eq!(b.held(), held, "nobody will read it");
+        assert_eq!(b.read(id), Read::Reset(1));
+        assert_eq!(b.held(), 0);
+    }
+    // All of the session's window but the quarter it says nothing of.
+    let mut left = window + window / 2 - window / 4;
+    for id in [rounds, rounds + 1].map(|n| n << 1) {
+        for at in (0..window)
+            .step_by(1_000)
+            .take_while(|at| at + 1_000 <= window)
+        {
+            if left >= 1_000 {
+                left -= 1_000;
+                take(&mut b, &|w| w.stream(id, at, 1_000, false, |b| b.fill(1)));
+            }
+        }
+    }
+    assert!(left < 1_000);
+}
+
+/// A host that is asked for many files at once by a peer that then takes none
+/// holds little of each.
+#[test]
+fn many_streams_share_what_is_written_ahead() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let hello = Frame::Hello {
+        version: 1,
+        max_data: 0,
+        max_stream_data: 0,
+        max_streams: 1_000,
+    };
+    a.handle(packet(1, 0, |w| assert!(w.control(&hello))), 0);
+    let mut written = 0;
+    let mut write = |a: &mut Session, id: u64| {
+        let room = a.room(id).unwrap();
+        a.write(id, vec![5; room as usize]);
+        written += room;
+        room
+    };
+    let first = a.open(1, 0).unwrap();
+    let alone = write(&mut a, first);
+    assert!(alone >= 200_000, "{alone}");
+    for _ in 0..500 {
+        let id = a.open(1, 0).unwrap();
+        // Enough to go on with.
+        assert!(write(&mut a, id) >= 10_000);
+    }
+    assert!(written < 10_000_000, "{written} bytes");
+}
+
+/// Packets that each leave one out are not answered one by one: an answer to
+/// each would be several times what they take.
+#[test]
+fn gaps_draw_no_flood_of_answers() {
+    for finished in [false, true] {
+        let mut b = Session::new(false, Config::default(), PACKET, 2);
+        let mut buf = [0u8; PACKET];
+        let mut answers = 0;
+        for n in 0..1_000u64 {
+            let now = n * 500;
+            let p = packet(0, 2 * n, |w| match finished {
+                true => w.stream(n << 1, 0, 1, true, |b| b.fill(1)),
+                false => assert!(w.control(&Frame::Ping)),
+            });
+            assert_eq!(b.handle(p, now), Taken::Fresh);
+            while let Some(packet) = b.poll(now, &mut buf) {
+                answers += u32::from(packet.quiet);
+            }
+        }
+        // In half a second.
+        assert!((50..150).contains(&answers), "{answers}");
+    }
+}
+
 /// Pieces far smaller than their packets, or that overlap each other, are
 /// charged for what they hold, not for what they add.
 #[test]
@@ -1986,9 +2200,14 @@ fn crumbs_cannot_fill_the_memory() {
         if b.failure().is_some() {
             break;
         }
-        assert!(b.held() as u64 <= 2 * b.promised() + FIRST_CREDIT);
+        assert!(b.held() as u64 <= b.promised() * 3 / 2 + FIRST_CREDIT);
+        // The least a piece on its own can take: the place in a tree that is
+        // half full, and the smallest piece of memory there is.
+        assert!(b.held() as u64 >= (number + 1) * 120);
     }
     assert!(matches!(b.failure(), Some(Failure::Broken(_))));
+    // One that has ended, for whatever reason, has nothing to give.
+    assert_eq!(b.starved([0]), None);
 }
 
 /// A peer that goes on sending and acknowledges nothing, or only what this end

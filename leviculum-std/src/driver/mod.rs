@@ -7950,13 +7950,18 @@ fn dispatch_output(
     // whole-transfer event rather than slices.
     output.events = assembler.process(std::mem::take(&mut output.events));
     if let Some(egress) = registry.egress() {
-        // +ciris: a closed link's egress hint goes with it.
+        // +ciris: a closed link's egress hint goes with it, and streams make
+        // room for a call.
         for ev in &output.events {
-            if let NodeEvent::LinkClosed { link_id, .. } = ev {
-                egress.forget_link(link_id.as_bytes());
-                if let Some(bulk) = registry.bulk() {
-                    bulk.link_closed(link_id);
+            match (ev, registry.bulk()) {
+                (NodeEvent::LinkClosed { link_id, .. }, bulk) => {
+                    egress.forget_link(link_id.as_bytes());
+                    if let Some(bulk) = bulk {
+                        bulk.link_closed(link_id);
+                    }
                 }
+                (NodeEvent::LinkDatagramReceived { .. }, Some(bulk)) => bulk.heard_call(),
+                _ => {}
             }
         }
     }

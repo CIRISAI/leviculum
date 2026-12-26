@@ -70,32 +70,19 @@ impl BulkLane {
     }
 }
 
-/// Whether a raw packet is a link's data with this context, under an open
-/// header: no access code, and not on its way through a transport node by path.
-fn is_link_data(raw: &[u8], context: PacketContext) -> bool {
-    let Some(header) = raw.first_chunk::<BULK_HEADER_LEN>() else {
-        return false;
-    };
-    header[BULK_HEADER_LEN - 1] == context.to_byte()
-        && PacketFlags::from_byte(header[0]).is_ok_and(|flags| {
-            !flags.ifac_flag
-                && flags.header_type == HeaderType::Type1
-                && flags.dest_type == DestinationType::Link
-                && flags.packet_type == PacketType::Data
-        })
-}
-
 /// The link a raw packet belongs to if it is a bulk packet whose token begins
-/// at [`BULK_HEADER_LEN`]; others come through the node.
+/// at [`BULK_HEADER_LEN`]; others come through the node. Those have an access
+/// code, or are on their way through a transport node by path.
 pub fn bulk_link_of(raw: &[u8]) -> Option<LinkId> {
-    let id = raw.get(2..)?.first_chunk::<TRUNCATED_HASHBYTES>()?;
-    is_link_data(raw, PacketContext::Bulk).then(|| LinkId::new(*id))
-}
-
-/// Whether a raw packet is an unordered datagram of some link
-/// ([`crate::link::datagram`]): what a call is made of.
-pub fn is_link_datagram(raw: &[u8]) -> bool {
-    is_link_data(raw, PacketContext::Datagram)
+    let header = raw.first_chunk::<BULK_HEADER_LEN>()?;
+    let id = header[2..].first_chunk::<TRUNCATED_HASHBYTES>()?;
+    let flags = PacketFlags::from_byte(header[0]).ok()?;
+    let is_bulk = header[BULK_HEADER_LEN - 1] == PacketContext::Bulk.to_byte()
+        && !flags.ifac_flag
+        && flags.header_type == HeaderType::Type1
+        && flags.dest_type == DestinationType::Link
+        && flags.packet_type == PacketType::Data;
+    is_bulk.then(|| LinkId::new(*id))
 }
 
 /// Where a link's packets go at the moment.

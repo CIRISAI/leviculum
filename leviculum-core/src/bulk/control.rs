@@ -75,6 +75,9 @@ const ANSWERS: f64 = 8.0;
 const ANSWER_PAUSE_MIN_US: f64 = 1_000.0;
 pub(super) const ANSWER_PAUSE_MAX_US: u64 = 5_000;
 pub(super) const ANSWER_PACKETS_MAX: u32 = 32;
+/// About what an answer takes that names all the gaps it can. News are worth
+/// one at once if as much came since the last.
+pub(super) const ANSWER_BYTES: u64 = 400;
 
 /// How long an end lets pass between two acknowledgements when a round trip
 /// takes `rtt_us`. Each takes room on the way back, and for most who download
@@ -87,6 +90,13 @@ pub(super) fn answer_pause_us(rtt_us: f64) -> u64 {
     }
     let pause = (rtt_us / ANSWERS).max(ANSWER_PAUSE_MIN_US) as u64;
     pause.min(ANSWER_PAUSE_MAX_US)
+}
+
+/// The same when there is news, a packet that is missing or late or an end,
+/// and less than [`ANSWER_BYTES`] came: a peer could have an answer to each of
+/// its smallest packets, ten times as large.
+pub(super) fn news_pause_us(rtt_us: f64) -> u64 {
+    ((rtt_us / ANSWERS) as u64).min(ANSWER_PAUSE_MAX_US)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

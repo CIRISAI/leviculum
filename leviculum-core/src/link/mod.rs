@@ -527,7 +527,8 @@ pub struct Link {
     /// Whether compression is enabled for this link
     compression_enabled: bool,
     /// Negotiated link MTU from signaling bytes (default: base protocol MTU).
-    /// Set during link establishment from the peer's signaling bytes.
+    /// Set during link establishment from the peer's signaling bytes; until
+    /// then it is what this end asked for.
     /// Removed when link is closed.
     negotiated_mtu: u32,
     /// Handshake phase (pending outgoing, pending incoming, or established)
@@ -2342,6 +2343,14 @@ impl Link {
         // enforced here, at the one place that number enters (Codeberg #392).
         // The caller closes the link on this error, the same way it does for
         // a proof that fails to verify.
+        //
+        // +ciris: and one above, what this end asked for: buffers are made for
+        // what the link's packets can be. Direct interfaces may have had copies
+        // of the request that asked for more (leviculum#104).
+        let asked = self.negotiated_mtu.max(crate::direct_link::DIRECT_LINK_MTU);
+        if confirmed_mtu > asked {
+            return Err(LinkError::InvalidProof);
+        }
         let adopted_mtu = if confirmed_mtu == 0 {
             MTU as u32
         } else {
@@ -2428,8 +2437,8 @@ impl Link {
         use crate::destination::DestinationType;
         use crate::packet::{HeaderType, PacketContext, PacketFlags, PacketType, TransportType};
 
-        let mtu = hw_mtu.unwrap_or(MTU as u32);
-        let request_data = self.create_link_request_with_mtu(mtu, MODE_AES256_CBC);
+        self.negotiated_mtu = hw_mtu.unwrap_or(MTU as u32);
+        let request_data = self.create_link_request_with_mtu(self.negotiated_mtu, MODE_AES256_CBC);
 
         // Build flags
         let flags = PacketFlags {
@@ -2514,8 +2523,8 @@ impl Link {
             return self.build_link_request_packet(hw_mtu);
         };
 
-        let mtu = hw_mtu.unwrap_or(MTU as u32);
-        let request_data = self.create_link_request_with_mtu(mtu, MODE_AES256_CBC);
+        self.negotiated_mtu = hw_mtu.unwrap_or(MTU as u32);
+        let request_data = self.create_link_request_with_mtu(self.negotiated_mtu, MODE_AES256_CBC);
 
         // Build flags for HEADER_2 with transport routing
         // Type2=1 (bit 6), Transport=1 (bit 4), Single=1 (bits 3-2), LinkReq=2 (bits 1-0)

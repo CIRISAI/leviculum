@@ -118,6 +118,36 @@ async fn a_file_crosses_a_direct_path() {
     a_file_crosses(Path::Direct, 6_000_001).await;
 }
 
+/// Whoever sees a link's packets knows its id. That is not enough to begin a
+/// session on it, which takes memory: only the peer can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_begins_no_session() {
+    let pair = Pair::new(Path::Tcp).await;
+    let mut incoming = pair.a.node.bulk_incoming();
+    let mut stranger = tokio::net::TcpStream::connect(pair.a.node.tcp_listen_addrs()[0])
+        .await
+        .expect("connect");
+    let mut framed = Vec::new();
+    for seed in 0..5 {
+        let mut packet = vec![0x0c, 0];
+        packet.extend(pair.link.as_bytes());
+        packet.push(0xf1);
+        packet.extend(bytes(80, seed));
+        leviculum_core::framing::hdlc::frame(&packet, &mut framed);
+        stranger.write_all(&framed).await.expect("write");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(pair.a.node.bulk_stats(&pair.link), None);
+
+    let mut stream = pair.b.node.open_bulk(&pair.link, b"").await.expect("open");
+    stream.write(vec![7; 1000]).await.expect("write");
+    let send = stream.finish();
+    let take = async { whole(incoming.next().await.expect("a stream")).await };
+    let (sent, got) = within("a stream", async { tokio::join!(send, take) }).await;
+    assert_eq!((sent, got.len()), (Ok(()), 1000));
+    assert!(pair.a.node.bulk_stats(&pair.link).is_some());
+}
+
 /// Both ends, more streams than are open at a time, and every size a packet
 /// boundary could trip over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

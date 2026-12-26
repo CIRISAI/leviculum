@@ -4,6 +4,7 @@
 //! All cryptography happens here, outside every lock. The session's lock is
 //! held while it takes in a batch and writes the next one.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, TryLockError};
 use std::time::Duration;
@@ -40,6 +41,13 @@ const REPORT_EVERY: Duration = Duration::from_secs(1);
 const ROOM_WAIT: Duration = Duration::from_millis(1);
 /// How long to wait for an interface to come back.
 const GONE_WAIT: Duration = Duration::from_millis(50);
+
+thread_local! {
+    /// Room for a batch of packets, each built in place. All sessions of a
+    /// thread take turns with it: a megabyte or more is too much for each of
+    /// ten thousand links.
+    static PLAIN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Run `lane`'s session until its link closes.
 pub(super) async fn run(hub: Arc<Hub>, lane: Arc<Lane>, actions: ActionTx) {
@@ -97,8 +105,6 @@ struct Worker {
     desk: Arc<Desk>,
     left: Vec<Left>,
     arrived: VecDeque<Inbound>,
-    /// Room for a batch of packets, each built in place.
-    plain: Vec<u8>,
     lens: Vec<Packet>,
     /// Sealed packets that wait for the interface, and ones that only
     /// acknowledge, which go ahead.
@@ -122,7 +128,6 @@ impl Worker {
             desk: Desk::new(Arc::clone(&lane.wake)),
             left: Vec::new(),
             arrived: VecDeque::new(),
-            plain: Vec::new(),
             lens: Vec::with_capacity(BATCH),
             leaving: VecDeque::with_capacity(BATCH),
             answers: VecDeque::new(),
@@ -157,10 +162,11 @@ impl Worker {
             Err(TryLockError::Poisoned(core)) => core.into_inner(),
             Err(TryLockError::WouldBlock) => return,
         };
-        let route = core.bulk_route(&self.lane.wire_id);
+        let route = Hub::route(&core, &self.lane.wire_id);
         drop(core);
         self.route_at = Some(Instant::now());
-        // Without a link the news is on its way to the inbox.
+        // Without a link the news is on its way to the inbox. No link's
+        // packets become too small for streams.
         let Some(route) = route else {
             return;
         };
@@ -198,6 +204,7 @@ impl Worker {
         let mut happened = Happened::default();
         let mdu = self.route.mdu;
         let stride = BULK_HEADER_LEN + token_len(mdu);
+        let mut plain = PLAIN.take();
         let next = {
             let mut state = self.lane.state();
             let now = self.lane.now_us();
@@ -234,8 +241,10 @@ impl Worker {
                     }
                     state.session.on_timeout(now);
                 }
-                self.plain.resize(BATCH * stride, 0);
-                for room in self.plain.chunks_exact_mut(stride) {
+                if plain.len() < BATCH * stride {
+                    plain.resize(BATCH * stride, 0);
+                }
+                for room in plain.chunks_exact_mut(stride).take(BATCH) {
                     let room = &mut room[BULK_HEADER_LEN + IV..][..mdu];
                     match state.session.poll(now, room) {
                         Some(packet) => self.lens.push(packet),
@@ -268,13 +277,14 @@ impl Worker {
             let stream = BulkReader::new(Arc::clone(&self.lane), arrival);
             self.hub.deliver(stream);
         }
-        self.seal(stride, room.is_some());
+        self.seal(&mut plain, stride, room.is_some());
+        PLAIN.set(plain);
         next
     }
 
     /// Seal the batch in `plain` and queue it. `tells`: the session waits to
     /// hear when it left.
-    fn seal(&mut self, stride: usize, tells: bool) {
+    fn seal(&mut self, plain: &mut [u8], stride: usize, tells: bool) {
         if self.lens.is_empty() {
             return;
         }
@@ -283,7 +293,7 @@ impl Worker {
         let ivs = &mut ivs[..self.lens.len() * IV];
         rand_core::OsRng.fill_bytes(ivs);
         let mut tokens = Vec::with_capacity(self.lens.len());
-        let rooms = self.plain.chunks_exact_mut(stride);
+        let rooms = plain.chunks_exact_mut(stride);
         for ((room, iv), packet) in rooms.zip(ivs.chunks_exact(IV)).zip(&self.lens) {
             let (header, token) = room.split_at_mut(BULK_HEADER_LEN);
             header.copy_from_slice(&self.lane.header);
@@ -295,7 +305,7 @@ impl Worker {
         }
         debug_assert_eq!(tokens.len(), self.lens.len());
         self.lane.cipher.seal(&mut tokens);
-        for (room, packet) in self.plain.chunks_exact(stride).zip(self.lens.drain(..)) {
+        for (room, packet) in plain.chunks_exact(stride).zip(self.lens.drain(..)) {
             let sealed = StreamPacket {
                 data: Arc::from(&room[..BULK_HEADER_LEN + token_len(packet.len)]),
                 number: (tells && !packet.quiet).then_some(packet.number),
@@ -450,8 +460,30 @@ mod tests {
     use leviculum_core::bulk::Config;
     use tokio::sync::mpsc;
 
-    use super::super::tests::{hub, lane};
+    use super::super::tests::{hub, lane, open};
+    use super::super::BulkOptions;
     use super::*;
+
+    /// What a session builds its packets in is its thread's: ten thousand
+    /// links with a megabyte each would be too much.
+    #[tokio::test]
+    async fn sessions_take_turns_with_the_room_for_packets() {
+        let (_storage, hub) = hub();
+        let (tx, _node) = mpsc::channel(1);
+        let mut workers = Vec::new();
+        let mut rooms = Vec::new();
+        for _ in 0..3 {
+            let lane = lane(true, Config::default());
+            assert!(open(&lane, b"", BulkOptions::new()).is_pending());
+            let mut worker = Worker::new(Arc::clone(&hub), lane, ActionTx::detached(tx.clone()));
+            worker.turn();
+            assert_eq!(worker.leaving.len() + worker.answers.len(), 1);
+            workers.push(worker);
+            rooms.push(PLAIN.with_borrow(|room| (room.as_ptr(), room.len())));
+        }
+        assert!(rooms[0].1 >= BATCH * workers[0].route.mdu);
+        assert!(rooms.iter().all(|room| *room == rooms[0]));
+    }
 
     /// A session whose packets wait in the node's queue hears of each when it
     /// leaves. It has to hear as well of one that never gets there, or it would

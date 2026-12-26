@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Config, Session};
@@ -46,7 +46,8 @@ pub(super) fn lane(first: bool, config: Config) -> Arc<Lane> {
     };
     let session = Session::new(first, config, MDU, 1 + u64::from(first));
     let answer = Duration::from_secs(4);
-    Arc::new(Lane::new(1, link, route, session, Share::alone(), answer))
+    let share = Share::alone(session.promised());
+    Arc::new(Lane::new(1, link, route, session, share, answer))
 }
 
 /// Pass what each has to say to the other, until neither has said anything
@@ -87,11 +88,23 @@ fn talk(ends: [&Arc<Lane>; 2]) -> Vec<BulkReader> {
 
 /// Ask once, as somebody who has not asked before. The test asks again by
 /// itself, so there is nobody to wake.
-fn poll<T>(future: impl Future<Output = T>) -> Poll<T> {
-    std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+/// Who polls. `Waker::noop()` could be one and the same for all of them.
+struct Somebody;
+
+impl Wake for Somebody {
+    fn wake(self: Arc<Self>) {}
 }
 
-fn open(lane: &Arc<Lane>, meta: &[u8], options: BulkOptions) -> Poll<Result<u64, BulkError>> {
+fn poll<T>(future: impl Future<Output = T>) -> Poll<T> {
+    let waker = Waker::from(Arc::new(Somebody));
+    std::pin::pin!(future).poll(&mut Context::from_waker(&waker))
+}
+
+pub(super) fn open(
+    lane: &Arc<Lane>,
+    meta: &[u8],
+    options: BulkOptions,
+) -> Poll<Result<u64, BulkError>> {
     let by = options.within.map(|time| Instant::now() + time);
     poll(async {
         let writer = BulkWriter::open(Arc::clone(lane), meta, options, by).await?;
@@ -173,6 +186,59 @@ fn a_name_gets_past_a_stream_that_lies_unread() {
     let second = talk(both);
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].meta(), b"second");
+}
+
+/// What a closed link has brought and nobody has read yet takes memory, and
+/// the next link gets that much less. It comes back as it is read or given up.
+#[test]
+fn what_lies_unread_of_a_closed_link_is_counted() {
+    let ends = small();
+    let [a, b] = &ends;
+    for _ in 0..3 {
+        let Poll::Ready(Ok(id)) = open(a, b"", BulkOptions::new()) else {
+            panic!("no stream");
+        };
+        a.write(id, vec![5; 40_000]);
+        a.finish(id);
+    }
+    let mut came = talk([a, b]);
+    assert_eq!(came.len(), 3);
+    let promised = b.promised();
+    b.close(BulkError::LinkClosed, true);
+    let held = b.promised();
+    assert!(held >= 120_000 && held < promised, "{held} of {promised}");
+    let read = poll(came.remove(0).read_all(usize::MAX));
+    assert_eq!(read, Poll::Ready(Ok(Some(vec![5; 40_000]))));
+    assert!((80_000..held - 40_000 + 1_000).contains(&b.promised()));
+    came.pop();
+    assert!((40_000..held - 80_000 + 1_000).contains(&b.promised()));
+    came.pop();
+    assert_eq!(b.promised(), 0);
+}
+
+/// A session that a peer has broken needs no memory either, and forgets who
+/// read from it.
+#[test]
+fn a_broken_session_gives_everything_back() {
+    let ends = small();
+    let [a, b] = &ends;
+    let Poll::Ready(Ok(id)) = open(a, b"", BulkOptions::new()) else {
+        panic!("no stream");
+    };
+    a.write(id, vec![5; 40_000]);
+    let mut came = talk([a, b]);
+    assert!(b.promised() >= 150_000);
+    // Stops a stream that b never opened.
+    let broken = vec![0, 0x3f, 0x09, 0x21, 0];
+    b.state().session.handle(broken, b.now_us());
+    talk([a, b]);
+    assert_eq!(b.promised(), 0);
+    // What the reader had with the name, and no more.
+    let first = poll(came[0].chunk());
+    assert!(matches!(first, Poll::Ready(Ok(Some(chunk))) if chunk.len() < MDU));
+    let read = poll(came[0].chunk());
+    assert!(matches!(read, Poll::Ready(Err(BulkError::Failed(_)))));
+    assert_eq!(b.readers(), 0);
 }
 
 /// Who waits for a stream to open is told when his time is over, by the

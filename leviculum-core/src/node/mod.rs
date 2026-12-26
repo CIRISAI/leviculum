@@ -15259,7 +15259,7 @@ pub use crate::link::datagram::{DatagramStats, ReplayWindow, WindowVerdict};
 pub use datagram::{datagram_sink_reserve_for, DATAGRAM_SINK_RESERVE};
 // Bulk packets handled by the host (+ciris).
 mod bulk;
-pub use bulk::{bulk_link_of, is_link_datagram};
+pub use bulk::bulk_link_of;
 pub use bulk::{BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN};
 #[cfg(test)]
 mod mvr_bulk_lane;

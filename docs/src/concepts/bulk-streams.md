@@ -73,6 +73,8 @@ let mut stream = node.open_bulk_with(&link, &header, picture).await?;
   one interface to another, the session measures the new path and sends there
   what the old one lost.
 - **A closed link ends its streams** with `LinkClosed`, also for whoever waits.
+  A link that runs over a TCP or WebSocket connection ends with it. When that is
+  back, open a new link and send again what was cut off.
 
 `write` can be cancelled: what it had not taken is not sent. After a cancelled
 `finish` the stream goes on to its end all the same. To be able to take that
@@ -140,17 +142,19 @@ steps while pictures arrive in time.
 | Streams at a time, on a link and in one direction | 1,024; `open_bulk` waits for one to end |
 | Metadata | 65,535 bytes |
 | Unread bytes of a stream | 1 MiB to begin with, up to 32 MiB as the node's memory allows |
-| Taken from a writer ahead of the path | 256 KiB to 32 MiB, four times what the path holds |
+| Taken from a link's writers ahead of the path | 256 KiB to 32 MiB, four times what the path holds, and 16 KiB for each stream at least |
 | First answer of a peer | 8 round trips, 4 to 30 s; then `Unsupported`, and not asked again for a minute |
 
 - Both ends need this version.
 - A link whose first hop is a radio or a serial line takes no streams: a resource
-  gets through, and shares the air.
+  gets through, and shares the air. Nor does one with packets of less than 128
+  bytes.
 - On an interface with an access code each packet goes through the node, which
   signs it. That is correct and slow, and the priorities count within the link
   only.
-- Memory is promised before it is used. With many links on long fast paths, set
-  `set_bulk_memory` to what the machine has.
+- Memory is promised before it is used. One link gets half of it at the most,
+  two a third each, so there is some left for the next. With many links on long
+  fast paths, set `set_bulk_memory` to what the machine has.
 
 ## Security
 
@@ -165,7 +169,12 @@ What a session makes sure of itself:
   known by the role in it, one that comes twice by its number.
 - What a peer can make a node hold is bounded, in bytes and in pieces: what was
   not promised is an error that ends the session, and tiny pieces count with
-  their overhead. A name counts until its stream has been taken.
+  their overhead. A name counts until its stream has been taken, and what lies
+  unread of a closed link until it is read or dropped.
+- What a peer can make a node do is bounded by what it sends. Gaps draw one
+  answer for each 400 bytes, and an answer heard again costs next to nothing.
+- A stranger's packet begins no session: the first one is opened with the link's
+  key before anything is set up for it.
 - Whatever a peer sends is parsed as a whole or not at all. A broken rule ends
   the link's session, not the link.
 - What a peer says about its own traffic decides how much room this end leaves

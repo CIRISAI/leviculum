@@ -228,7 +228,7 @@ impl Lane {
         let mut happened = Happened::default();
         let mut state = self.state();
         state.ended = Some(why);
-        state.share.give_back();
+        state.let_go();
         state.wake_all(&mut happened);
         drop(state);
         happened.wakers.into_iter().for_each(Waker::wake);
@@ -401,11 +401,13 @@ impl Lane {
                     break Poll::Ready(Err(BulkError::Reset(code)));
                 }
                 Read::Gone => {
+                    state.readers.remove(&id);
                     let why = state.over().unwrap_or(BulkError::LinkClosed);
                     break Poll::Ready(Err(why));
                 }
             }
         };
+        state.let_go();
         self.nudge(&state);
         found
     }
@@ -425,6 +427,7 @@ impl Lane {
         let mut state = self.state();
         state.readers.remove(&id);
         state.session.stop(id, code);
+        state.let_go();
         self.nudge(&state);
     }
 }
@@ -481,6 +484,9 @@ impl State {
     /// nobody can take it: unless others are there to be taken first, which
     /// makes room as well.
     pub(super) fn relieve(&mut self) {
+        if self.over().is_some() {
+            return self.let_go();
+        }
         let left = self.session.relief();
         self.share.shrink(self.relieved.saturating_sub(left));
         self.relieved = left;
@@ -491,6 +497,14 @@ impl State {
         if let Some(bytes) = wanted.filter(|bytes| self.share.grow(*bytes)) {
             self.session.relieve(bytes);
             self.relieved += bytes;
+        }
+    }
+
+    /// Once nothing more can come, the session needs memory for no more than
+    /// what lies here unread.
+    fn let_go(&mut self) {
+        if self.over().is_some() {
+            self.share.keep(self.session.held() as u64);
         }
     }
 
@@ -543,6 +557,7 @@ impl State {
             false => self.answer_by.is_some_and(|by| now >= by),
         };
         if self.over().is_some() {
+            self.let_go();
             self.wake_all(happened);
         } else {
             let over = |o: &mut Opener| decided || o.by.is_some_and(|by| now >= by);
@@ -623,4 +638,17 @@ pub(super) fn head(meta: &[u8]) -> Result<Vec<u8>, BulkError> {
     let len = u16::try_from(meta.len()).map_err(|_| BulkError::MetaTooLong)?;
     debug_assert!(meta.len() <= BULK_META_MAX);
     Ok([&len.to_be_bytes()[..], meta].concat())
+}
+
+#[cfg(test)]
+impl Lane {
+    /// What the node has promised to hold, or holds.
+    pub(super) fn promised(&self) -> u64 {
+        self.state().share.promised()
+    }
+
+    /// How many streams the lane has a reader's entry for.
+    pub(super) fn readers(&self) -> usize {
+        self.state().readers.len()
+    }
 }
