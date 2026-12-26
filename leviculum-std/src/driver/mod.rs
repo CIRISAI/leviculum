@@ -3151,32 +3151,28 @@ impl ReticulumNode {
     /// several nodes in one process sum and a replacement node carries on.
     /// Takes the core lock once for all core snapshots.
     pub fn publish_metrics(&self) {
-        let (lifecycle, census, transport, known_evictions, heap) = {
+        use leviculum_core::traits::Storage as _;
+        let mirror = self.completions.established_len();
+        let mirror_alarms = &self.plane_counters.mirror_alarms;
+        let mirror_alarms = mirror_alarms.load(std::sync::atomic::Ordering::Relaxed);
+        let plane = self.plane_stats();
+        let snapshot = {
             let core = self.inner.lock_recover();
-            (
-                core.link_lifecycle(),
-                core.link_census(),
-                core.transport_stats(),
-                core.storage().identity_evictions(),
-                core.heap_census(),
-            )
+            crate::telemetry::Snapshot {
+                lifecycle: core.link_lifecycle(),
+                census: core.link_census(),
+                mirror,
+                mirror_alarms,
+                transport: core.transport_stats(),
+                known_evictions: core.storage().identity_evictions(),
+                tables: core.storage().collection_counts(),
+                refused_as_destination: core.link_refusals(),
+                refused_as_relay: core.forward_refusals(),
+                plane,
+                heap: core.heap_census(),
+            }
         };
-        crate::telemetry::record(
-            &crate::telemetry::Snapshot {
-                lifecycle,
-                census,
-                mirror: self.completions.established_len(),
-                mirror_alarms: self
-                    .plane_counters
-                    .mirror_alarms
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                transport,
-                known_evictions,
-                plane: self.plane_stats(),
-                heap,
-            },
-            &mut self.metrics_baseline.lock_recover(),
-        );
+        crate::telemetry::record(&snapshot, &mut self.metrics_baseline.lock_recover());
     }
 
     /// Live links by role, overall and per destination (CIRISEdge#819,

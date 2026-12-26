@@ -25,12 +25,14 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
-use crate::bounded_map::BoundedMap;
+use crate::bounded_map::{BoundedMap, LruMap};
 use crate::constants::{
     HASHLIST_MAXSIZE, KNOWN_DEST_USED_LINGER_MS, MAX_PATH_REQUEST_TAGS, MAX_RATE_TIMESTAMPS,
     RATCHET_SIZE, RECEIPT_RETENTION_MS, TRUNCATED_HASHBYTES,
 };
+use crate::due::{pause_after_ms, Due};
 use crate::identity::Identity;
 use crate::storage_census::CollectionCount;
 use crate::storage_types::{
@@ -74,6 +76,7 @@ const COMPACT_IDENTITY_CAP: usize = 1_000;
 /// | `discovery_path_requests` | 50 | 32 768 → 1.6 MB | 8 192 → 0.4 MB |
 /// | `reverse_table` | 77 | 200 000 → 15.4 MB | 16 384 → 1.3 MB |
 /// | `link_table` | 154 | 8 192 → 1.3 MB | 1 024 → 0.2 MB |
+/// | `half_open_links` | 154 | 1 024 → 0.2 MB | 128 → 0.0 MB |
 /// | `announce_table` | 314 (200 B packet) | 16 384 → 5.1 MB | 2 048 → 0.6 MB |
 /// | `announce_cache` | 261 (200 B packet) | 50 000 → 13.1 MB | 4 096 → 1.1 MB |
 /// | `announce_rate_table` | 93 (no announce times) | 50 000 → 4.7 MB | 4 096 → 0.4 MB |
@@ -103,6 +106,8 @@ const COMPACT_IDENTITY_CAP: usize = 1_000;
 ///   node we run has held. Its expiry is seven days, so on any node up for
 ///   less than a week the size ceiling is the only one there is.
 /// * `link_table` 8 192 is 9× the 892 links the same measurement saw.
+///   `half_open_links` is an eighth of it: a request waits for its proof for a
+///   minute or so, a link lives for as long as it is used.
 /// * the destination-keyed tables take `known_identities`' existing 50 000,
 ///   because they are keyed by the same set of remote destinations.
 /// * `receipts` 1 024 is Python's `Transport.MAX_RECEIPTS` (Transport.py:95),
@@ -120,7 +125,7 @@ pub struct TableCaps {
     pub path_cap: usize,
     /// `reverse_table`.
     pub reverse_cap: usize,
-    /// `link_table`.
+    /// `link_table`, and `half_open_links` an eighth of it.
     pub link_cap: usize,
     /// `announce_table`, the pending-rebroadcast queue.
     pub announce_cap: usize,
@@ -274,6 +279,15 @@ struct RateSlot {
     timestamps: VecDeque<u64>,
 }
 
+/// The last moment a receipt stays: up to its timeout while it waits for a
+/// proof, and [`RECEIPT_RETENTION_MS`] longer once its outcome is known.
+fn receipt_stays_until(receipt: &PacketReceipt) -> u64 {
+    let known = receipt.status != ReceiptStatus::Sent;
+    let more = if known { RECEIPT_RETENTION_MS } else { 0 };
+    let stays = receipt.timeout_ms.saturating_add(more);
+    receipt.sent_at_ms.saturating_add(stays)
+}
+
 /// The rows of a listing by key, whatever order the table holds them in. The
 /// order shows: in an RPC table, in the events a sweep raises, and in which of
 /// several announces or path requests goes out first.
@@ -288,6 +302,32 @@ fn sorted<'a, K: Ord + Copy + 'a>(keys: impl Iterator<Item = &'a K>) -> Vec<K> {
     let mut keys: Vec<K> = keys.copied().collect();
     keys.sort_unstable();
     keys
+}
+
+/// The places for links whose proof has not passed, beside `link_cap` for
+/// those whose proof has. An eighth is more than the busiest node measured has
+/// links in all; sixteen is for one with hardly any room.
+fn half_open_cap(link_cap: usize) -> usize {
+    (link_cap / 8).max(16)
+}
+
+/// Take in a link's entry. In a full table the interface that asked for the
+/// most links makes the room.
+fn admit_link(
+    table: &mut LruMap<[u8; TRUNCATED_HASHBYTES], LinkEntry>,
+    link_id: [u8; TRUNCATED_HASHBYTES],
+    entry: LinkEntry,
+) {
+    if table.len() == table.capacity() && !table.contains_key(&link_id) {
+        let asked_on = |e: &LinkEntry| e.received_interface_index;
+        let mut sides: Vec<usize> = table.iter().map(|(_, e)| asked_on(e)).collect();
+        sides.sort_unstable();
+        let most = sides.chunk_by(|a, b| a == b).max_by_key(|side| side.len());
+        if let Some(&[side, ..]) = most {
+            table.evict_lru_where(|_, e| asked_on(e) == side);
+        }
+    }
+    table.insert(link_id, entry);
 }
 
 /// Departed interfaces whose reverse entries may wait for the next cull
@@ -324,6 +364,8 @@ pub struct MemoryStorage {
     /// day expiry never fires on a node up for less than a week, so this
     /// ceiling is usually the only one acting.
     path_table: BoundedMap<[u8; TRUNCATED_HASHBYTES], PathEntry>,
+    /// Up to when no path runs out.
+    path_due: Due,
     /// Per-path quality state.
     ///
     /// **Eviction: oldest first.** Bounded by `path_cap` because
@@ -361,18 +403,32 @@ pub struct MemoryStorage {
     /// operation pays one (#715).
     #[cfg(test)]
     pub(crate) reverse_sweeps: usize,
+    /// Entries looked at to see what has run out, counted so a test can pin
+    /// what a packet and a timer cost (+ciris leviculum#48).
+    #[cfg(test)]
+    pub(crate) looked_at: Cell<usize>,
 
     // Link table
-    /// Links routed through this node.
+    /// Links routed through this node whose proof has passed.
     ///
-    /// **Eviction: unvalidated first, then oldest.** Not plain FIFO, because
-    /// dropping a live link's entry breaks that link, while an unvalidated
-    /// entry is a link request whose proof has not arrived and may never —
-    /// which is also the shape of a flood. So an overflow drops the oldest
-    /// unvalidated entry it can find and only falls back to the oldest
-    /// validated one when every candidate is live. Pinned by
-    /// `link_table_prefers_unvalidated_entries_on_overflow`.
-    link_table: BoundedMap<[u8; TRUNCATED_HASHBYTES], LinkEntry>,
+    /// **Eviction: of the interface that asked for the most, the one unused
+    /// for longest** (+ciris leviculum#48). Dropping an entry breaks its link,
+    /// so whoever fills the table pays for it, with the link that is most
+    /// likely over. The same order says which entry runs out first. Pinned by
+    /// `whoever_asks_for_the_most_links_makes_the_room`.
+    link_table: LruMap<[u8; TRUNCATED_HASHBYTES], LinkEntry>,
+    /// Links asked for whose proof has not passed yet (+ciris leviculum#48).
+    ///
+    /// A request takes one small packet from anyone, and nobody has to answer
+    /// it. In one table with the others, 8 192 of them left 63 live links of
+    /// any number. Here they have an eighth of its places and cost no live
+    /// link one.
+    ///
+    /// **Eviction: the oldest of the interface that asked for the most**, so
+    /// that a flood pushes out its own.
+    half_open_links: LruMap<[u8; TRUNCATED_HASHBYTES], LinkEntry>,
+    /// Up to when none of those runs out.
+    half_open_due: Due,
 
     // Announce table
     /// Announces queued for rebroadcast.
@@ -384,6 +440,8 @@ pub struct MemoryStorage {
     /// queue, so oldest-first also drops the entry most likely to have
     /// missed its retransmit window already.
     announce_table: BoundedMap<[u8; TRUNCATED_HASHBYTES], AnnounceEntry>,
+    /// Up to when none of them has to go out.
+    announce_due: Cell<Due>,
     /// Raw announce bytes, re-sent to answer a path request.
     ///
     /// **Eviction: oldest unretained first, then oldest.** Not plain FIFO: a
@@ -418,6 +476,8 @@ pub struct MemoryStorage {
     /// `check_timeout()`). Pinned by
     /// `receipts_evict_terminal_first_and_cull_pending_with_a_timeout`.
     receipts: BoundedMap<[u8; TRUNCATED_HASHBYTES], PacketReceipt>,
+    /// Up to when none of them runs out.
+    receipt_due: Due,
     /// Pending receipts dropped by a size overflow, waiting to be reported as
     /// timeouts by the next `expire_receipts`. Bounded by `receipt_cap`: a
     /// caller that never sweeps must not grow this instead of the table.
@@ -541,16 +601,23 @@ impl MemoryStorage {
             packet_cache: BTreeSet::new(),
             packet_cache_prev: BTreeSet::new(),
             path_table: BoundedMap::new(caps.path_cap),
+            path_due: Due::NEVER,
             path_states: BoundedMap::new(caps.path_cap),
             reverse_table: BoundedMap::new(caps.reverse_cap),
             departed_reverse_ifaces: BTreeSet::new(),
             #[cfg(test)]
             reverse_sweeps: 0,
-            link_table: BoundedMap::new(caps.link_cap),
+            #[cfg(test)]
+            looked_at: Cell::new(0),
+            link_table: LruMap::new(caps.link_cap),
+            half_open_links: LruMap::new(half_open_cap(caps.link_cap)),
+            half_open_due: Due::NEVER,
             announce_table: BoundedMap::new(caps.announce_cap),
+            announce_due: Cell::new(Due::NEVER),
             announce_cache: BoundedMap::new(caps.destination_cap),
             announce_rate_table: BoundedMap::new(caps.destination_cap),
             receipts: BoundedMap::new(caps.receipt_cap),
+            receipt_due: Due::NEVER,
             culled_receipts: VecDeque::new(),
             path_requests: BoundedMap::new(caps.path_cap),
             path_request_tags: BoundedMap::new(MAX_PATH_REQUEST_TAGS),
@@ -612,14 +679,25 @@ impl MemoryStorage {
         self.path_request_tags.len()
     }
 
-    /// Number of link table entries
+    /// Number of link table entries, half-open ones included
     pub fn link_entry_count(&self) -> usize {
+        self.link_table.len() + self.half_open_links.len()
+    }
+
+    /// Number of links routed through this node whose proof has passed
+    pub fn validated_link_entry_count(&self) -> usize {
         self.link_table.len()
     }
 
-    /// Iterate over all link table entry values
-    pub fn link_entry_values(&self) -> impl Iterator<Item = &LinkEntry> {
-        self.link_table.values()
+    /// See `looked_at`.
+    fn look_at(&self, _entries: usize) {
+        #[cfg(test)]
+        self.looked_at.set(self.looked_at.get() + _entries);
+    }
+
+    /// Every link table entry, half-open ones included.
+    fn all_link_entries(&self) -> impl Iterator<Item = (&[u8; TRUNCATED_HASHBYTES], &LinkEntry)> {
+        self.link_table.iter().chain(self.half_open_links.iter())
     }
 
     /// Clear all packet hashes (test convenience)
@@ -656,14 +734,19 @@ impl MemoryStorage {
         self.packet_cache.clear();
         self.packet_cache_prev.clear();
         self.path_table.clear();
+        self.path_due = Due::NEVER;
         self.path_states.clear();
         self.reverse_table.clear();
         self.departed_reverse_ifaces.clear();
         self.link_table.clear();
+        self.half_open_links.clear();
+        self.half_open_due = Due::NEVER;
         self.announce_table.clear();
+        self.announce_due.set(Due::NEVER);
         self.announce_cache.clear();
         self.announce_rate_table.clear();
         self.receipts.clear();
+        self.receipt_due = Due::NEVER;
         self.culled_receipts.clear();
         self.path_requests.clear();
         self.path_request_tags.clear();
@@ -818,20 +901,25 @@ impl MemoryStorage {
             n, raw, est
         );
 
-        // link_table: BoundedMap<[u8; 16], LinkEntry>.
+        // link_table and half_open_links: LruMap<[u8; 16], LinkEntry>.
         // `peer_signing_key` is an Option<[u8; 32]> stored INLINE, so it
         // costs the same whether or not a proof ever arrived; the old model
         // added it conditionally and under-priced every unvalidated link.
-        let n = self.link_table.len();
-        let raw = (n * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<LinkEntry>()))
-            as u64;
-        let est = held_bytes(&self.link_table, raw);
-        total += est;
-        let _ = writeln!(
-            s,
-            "link_table: {} entries, raw {} bytes, estimated {} bytes (allocated)",
-            n, raw, est
-        );
+        let tables = [
+            ("link_table", &self.link_table),
+            ("half_open_links", &self.half_open_links),
+        ];
+        for (name, table) in tables {
+            let n = table.len();
+            let entry = HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<LinkEntry>();
+            let raw = (n * entry) as u64;
+            let est = table.heap_bytes() as u64;
+            total += est;
+            let _ = writeln!(
+                s,
+                "{name}: {n} entries, raw {raw} bytes, estimated {est} bytes (allocated)",
+            );
+        }
 
         // announce_table: BoundedMap<[u8; 16], AnnounceEntry>. The
         // `raw_packet` heap is the second full copy of the announce beside
@@ -1097,6 +1185,7 @@ impl Storage for MemoryStorage {
     }
 
     fn set_path(&mut self, dest_hash: [u8; TRUNCATED_HASHBYTES], entry: PathEntry) {
+        self.path_due.note(entry.expires_ms);
         self.path_table.insert(dest_hash, entry);
     }
 
@@ -1109,21 +1198,31 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_paths(&mut self, now_ms: u64) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+        if !self.path_due.has_passed(now_ms) {
+            return Vec::new();
+        }
+        self.look_at(self.path_table.len());
+        // Whoever announces a thousand destinations a millisecond apart has
+        // them run out that far apart.
+        let next_look_ms = now_ms + pause_after_ms(self.path_table.len());
+        let mut due = Due::NEVER;
         let mut expired = Vec::new();
         self.path_table.retain(|hash, entry| {
             if entry.expires_ms < now_ms {
                 expired.push(*hash);
                 false
             } else {
+                due.note(entry.expires_ms.max(next_look_ms));
                 true
             }
         });
+        self.path_due = due;
         expired.sort_unstable();
         expired
     }
 
     fn earliest_path_expiry(&self) -> Option<u64> {
-        self.path_table.values().map(|e| e.expires_ms).min()
+        self.path_due.time()
     }
 
     fn path_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], PathEntry)> {
@@ -1177,29 +1276,40 @@ impl Storage for MemoryStorage {
 
     // Link Table
     fn get_link_entry(&self, link_id: &[u8; TRUNCATED_HASHBYTES]) -> Option<&LinkEntry> {
-        self.link_table.get(link_id)
+        self.link_table
+            .peek(link_id)
+            .or_else(|| self.half_open_links.peek(link_id))
     }
 
     fn get_link_entry_mut(
         &mut self,
         link_id: &[u8; TRUNCATED_HASHBYTES],
     ) -> Option<&mut LinkEntry> {
-        self.link_table.get_mut(link_id)
+        let live = self.link_table.get_mut(link_id);
+        live.or_else(|| self.half_open_links.get_mut(link_id))
     }
 
     fn set_link_entry(&mut self, link_id: [u8; TRUNCATED_HASHBYTES], entry: LinkEntry) {
-        // An overflow drops a half-open link request before it breaks a live
-        // link; see the field's eviction note.
-        self.link_table
-            .insert_preferring(link_id, entry, |_, e| !e.validated);
+        if entry.validated {
+            self.half_open_links.remove(&link_id);
+            admit_link(&mut self.link_table, link_id, entry);
+        } else {
+            self.link_table.remove(&link_id);
+            self.half_open_due.note(entry.proof_timeout_ms);
+            admit_link(&mut self.half_open_links, link_id, entry);
+        }
     }
 
     fn link_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], LinkEntry)> {
-        by_key(self.link_table.iter().map(|(k, v)| (*k, v.clone())))
+        by_key(self.all_link_entries().map(|(k, v)| (*k, v.clone())))
+    }
+
+    fn for_each_link_entry(&self, f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &LinkEntry)) {
+        self.all_link_entries().for_each(|(k, v)| f(k, v));
     }
 
     fn link_entry_count(&self) -> usize {
-        self.link_table.len()
+        self.link_table.len() + self.half_open_links.len()
     }
 
     // Announce Table
@@ -1211,10 +1321,16 @@ impl Storage for MemoryStorage {
         &mut self,
         dest_hash: &[u8; TRUNCATED_HASHBYTES],
     ) -> Option<&mut AnnounceEntry> {
-        self.announce_table.get_mut(dest_hash)
+        let entry = self.announce_table.get_mut(dest_hash)?;
+        // It may be told to go out earlier.
+        self.announce_due.set(Due::UNKNOWN);
+        Some(entry)
     }
 
     fn set_announce(&mut self, dest_hash: [u8; TRUNCATED_HASHBYTES], entry: AnnounceEntry) {
+        if let Some(at_ms) = entry.retransmit_at_ms {
+            self.announce_due.get_mut().note(at_ms);
+        }
         self.announce_table.insert(dest_hash, entry);
     }
 
@@ -1227,9 +1343,23 @@ impl Storage for MemoryStorage {
     }
 
     fn for_each_announce(&self, f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &AnnounceEntry)) {
+        self.look_at(self.announce_table.len());
         for (key, entry) in self.announce_table.iter() {
             f(key, entry);
         }
+    }
+
+    fn earliest_announce_deadline(&self, now_ms: u64) -> Option<u64> {
+        if self.announce_due.get().has_come(now_ms) {
+            let mut due = Due::NEVER;
+            self.for_each_announce(&mut |_, entry| {
+                if let Some(at_ms) = entry.retransmit_at_ms {
+                    due.note(at_ms);
+                }
+            });
+            self.announce_due.set(due);
+        }
+        self.announce_due.get().time()
     }
 
     // Announce Cache
@@ -1309,13 +1439,15 @@ impl Storage for MemoryStorage {
     }
 
     fn set_receipt(&mut self, hash: [u8; TRUNCATED_HASHBYTES], receipt: PacketReceipt) {
+        self.receipt_due.note(receipt_stays_until(&receipt));
         // Terminal receipts are only serving out their retention grace, so
         // they go before a pending one; a pending one that has to go is
         // parked for the next sweep to report as a timeout, which is what
-        // Python does at Transport.py:558-561.
+        // Python does at Transport.py:558-561. A sender whose packets nobody
+        // proves has a table full of pending ones, so few are asked about.
         let culled = self
             .receipts
-            .insert_preferring(hash, receipt, |_, r| r.status != ReceiptStatus::Sent);
+            .insert_preferring_among(64, hash, receipt, |_, r| r.status != ReceiptStatus::Sent);
         if let Some((_, dropped)) = culled {
             if dropped.status == ReceiptStatus::Sent {
                 if self.culled_receipts.len() >= self.caps.receipt_cap {
@@ -1395,6 +1527,11 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_receipts(&mut self, now_ms: u64) -> Vec<PacketReceipt> {
+        if self.culled_receipts.is_empty() && !self.receipt_due.has_passed(now_ms) {
+            return Vec::new();
+        }
+        self.look_at(self.receipts.len());
+        let mut due = Due::NEVER;
         let mut expired = Vec::new();
         self.receipts.retain(|hash, receipt| {
             if receipt.status == ReceiptStatus::Sent && receipt.is_expired(now_ms) {
@@ -1412,9 +1549,11 @@ impl Storage for MemoryStorage {
                 // timeout (Codeberg #275).
                 false
             } else {
+                due.note(receipt_stays_until(receipt));
                 true
             }
         });
+        self.receipt_due = due;
         // Pending receipts a size overflow had to cull owe their sender a
         // timeout, and this sweep is what delivers it.
         let culled = self.culled_receipts.drain(..);
@@ -1427,24 +1566,31 @@ impl Storage for MemoryStorage {
         now_ms: u64,
         link_timeout_ms: u64,
     ) -> Vec<([u8; TRUNCATED_HASHBYTES], LinkEntry)> {
-        let mut expired = Vec::new();
-        self.link_table.retain(|hash, entry| {
-            let is_expired = if entry.validated {
-                now_ms.saturating_sub(entry.timestamp_ms) > link_timeout_ms
-            } else {
-                now_ms > entry.proof_timeout_ms
-            };
-            if is_expired {
-                expired.push((*hash, entry.clone()));
-                false
-            } else {
-                true
-            }
-        });
+        // The one unused for longest is the first to run out.
+        let idle = |e: &LinkEntry| now_ms.saturating_sub(e.timestamp_ms);
+        let live = self
+            .link_table
+            .pop_lru_while(|_, e| idle(e) > link_timeout_ms);
+        let mut expired: Vec<_> = live.collect();
+        if self.half_open_due.has_passed(now_ms) {
+            self.look_at(self.half_open_links.len());
+            let mut due = Due::NEVER;
+            self.half_open_links.retain(|hash, entry| {
+                let stays = now_ms <= entry.proof_timeout_ms;
+                if stays {
+                    due.note(entry.proof_timeout_ms);
+                } else {
+                    expired.push((*hash, entry.clone()));
+                }
+                stays
+            });
+            self.half_open_due = due;
+        }
         by_key(expired)
     }
 
     fn clean_stale_path_metadata(&mut self) {
+        self.look_at(self.path_states.len() + self.announce_rate_table.len());
         self.path_states
             .retain(|hash, _| self.path_table.contains_key(hash));
         self.announce_rate_table
@@ -1557,16 +1703,18 @@ impl Storage for MemoryStorage {
         iface_index: usize,
     ) -> Vec<([u8; TRUNCATED_HASHBYTES], LinkEntry)> {
         let mut removed = Vec::new();
-        self.link_table.retain(|hash, entry| {
-            if entry.received_interface_index == iface_index
-                || entry.next_hop_interface_index == iface_index
-            {
-                removed.push((*hash, entry.clone()));
-                false
-            } else {
-                true
-            }
-        });
+        for table in [&mut self.link_table, &mut self.half_open_links] {
+            table.retain(|hash, entry| {
+                if entry.received_interface_index == iface_index
+                    || entry.next_hop_interface_index == iface_index
+                {
+                    removed.push((*hash, entry.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         by_key(removed)
     }
 
@@ -1586,24 +1734,13 @@ impl Storage for MemoryStorage {
 
     // Deadlines
     fn earliest_receipt_deadline(&self) -> Option<u64> {
-        self.receipts
-            .values()
-            .filter(|r| r.status == ReceiptStatus::Sent)
-            .map(|r| r.sent_at_ms.saturating_add(r.timeout_ms))
-            .min()
+        self.receipt_due.time()
     }
 
     fn earliest_link_deadline(&self, link_timeout_ms: u64) -> Option<u64> {
-        self.link_table
-            .values()
-            .map(|entry| {
-                if entry.validated {
-                    entry.timestamp_ms.saturating_add(link_timeout_ms)
-                } else {
-                    entry.proof_timeout_ms
-                }
-            })
-            .min()
+        let live = self.link_table.peek_lru();
+        let live = live.map(|(_, e)| e.timestamp_ms.saturating_add(link_timeout_ms));
+        live.into_iter().chain(self.half_open_due.time()).min()
     }
 
     // Diagnostics
@@ -1635,97 +1772,34 @@ impl Storage for MemoryStorage {
                 self.packet_cache_prev.len(),
                 generation_cap,
             ),
-            CollectionCount::bounded(
-                "path_table",
-                self.path_table.len(),
-                self.path_table.capacity(),
-            ),
-            CollectionCount::bounded(
-                "path_states",
-                self.path_states.len(),
-                self.path_states.capacity(),
-            ),
-            CollectionCount::bounded(
-                "reverse_table",
-                self.reverse_table.len(),
-                self.reverse_table.capacity(),
-            ),
+            CollectionCount::of("path_table", &self.path_table),
+            CollectionCount::of("path_states", &self.path_states),
+            CollectionCount::of("reverse_table", &self.reverse_table),
             CollectionCount::bounded(
                 "departed_reverse_ifaces",
                 self.departed_reverse_ifaces.len(),
                 DEPARTED_REVERSE_IFACES_CAP,
             ),
-            CollectionCount::bounded(
-                "link_table",
-                self.link_table.len(),
-                self.link_table.capacity(),
-            ),
-            CollectionCount::bounded(
-                "announce_table",
-                self.announce_table.len(),
-                self.announce_table.capacity(),
-            ),
-            CollectionCount::bounded(
-                "announce_cache",
-                self.announce_cache.len(),
-                self.announce_cache.capacity(),
-            ),
-            CollectionCount::bounded(
-                "announce_rate_table",
-                self.announce_rate_table.len(),
-                self.announce_rate_table.capacity(),
-            ),
-            CollectionCount::bounded("receipts", self.receipts.len(), self.receipts.capacity()),
+            CollectionCount::of_lru("link_table", &self.link_table),
+            CollectionCount::of_lru("half_open_links", &self.half_open_links),
+            CollectionCount::of("announce_table", &self.announce_table),
+            CollectionCount::of("announce_cache", &self.announce_cache),
+            CollectionCount::of("announce_rate_table", &self.announce_rate_table),
+            CollectionCount::of("receipts", &self.receipts),
             CollectionCount::bounded(
                 "culled_receipts",
                 self.culled_receipts.len(),
                 self.caps.receipt_cap,
             ),
-            CollectionCount::bounded(
-                "path_requests",
-                self.path_requests.len(),
-                self.path_requests.capacity(),
-            ),
-            CollectionCount::bounded(
-                "path_request_tags",
-                self.path_request_tags.len(),
-                self.path_request_tags.capacity(),
-            ),
-            CollectionCount::bounded(
-                "known_identities",
-                self.known_identities.len(),
-                self.known_identities.capacity(),
-            ),
-            CollectionCount::bounded(
-                "known_ratchets",
-                self.known_ratchets.len(),
-                self.known_ratchets.capacity(),
-            ),
-            CollectionCount::bounded(
-                "local_client_dest_map",
-                self.local_client_dest_map.len(),
-                self.local_client_dest_map.capacity(),
-            ),
-            CollectionCount::bounded(
-                "local_client_known_dests",
-                self.local_client_known_dests.len(),
-                self.local_client_known_dests.capacity(),
-            ),
-            CollectionCount::bounded(
-                "discovery_path_requests",
-                self.discovery_path_requests.len(),
-                self.discovery_path_requests.capacity(),
-            ),
-            CollectionCount::bounded(
-                "dest_ratchet_keys",
-                self.dest_ratchet_keys.len(),
-                self.dest_ratchet_keys.capacity(),
-            ),
-            CollectionCount::bounded(
-                "known_dest_use",
-                self.known_dest_use.len(),
-                self.known_dest_use.capacity(),
-            ),
+            CollectionCount::of("path_requests", &self.path_requests),
+            CollectionCount::of("path_request_tags", &self.path_request_tags),
+            CollectionCount::of("known_identities", &self.known_identities),
+            CollectionCount::of("known_ratchets", &self.known_ratchets),
+            CollectionCount::of("local_client_dest_map", &self.local_client_dest_map),
+            CollectionCount::of("local_client_known_dests", &self.local_client_known_dests),
+            CollectionCount::of("discovery_path_requests", &self.discovery_path_requests),
+            CollectionCount::of("dest_ratchet_keys", &self.dest_ratchet_keys),
+            CollectionCount::of("known_dest_use", &self.known_dest_use),
         ]
     }
 
@@ -1834,6 +1908,10 @@ impl Storage for MemoryStorage {
 
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         sorted(self.discovery_path_requests.keys())
+    }
+
+    fn has_discovery_path_requests(&self) -> bool {
+        !self.discovery_path_requests.is_empty()
     }
 
     // Sender-Side Ratchet Keys
@@ -2936,6 +3014,88 @@ mod tests {
         );
         // min(6000, 3000) = 3000
         assert_eq!(s.earliest_link_deadline(5000), Some(3000));
+
+        // +ciris (leviculum#48): gone at its deadline and not before, and then
+        // the other one's counts.
+        assert!(s.expire_link_entries(3000, 5000).is_empty());
+        assert_eq!(s.expire_link_entries(3001, 5000).len(), 1);
+        assert_eq!(s.earliest_link_deadline(5000), Some(6000));
+        // Used again, the live link has its time from then on.
+        s.get_link_entry_mut(&h1).unwrap().timestamp_ms = 4000;
+        assert_eq!(s.earliest_link_deadline(5000), Some(9000));
+        assert!(s.expire_link_entries(9000, 5000).is_empty());
+        assert_eq!(s.expire_link_entries(9001, 5000)[0].0, h1);
+        assert_eq!(s.earliest_link_deadline(5000), None);
+    }
+
+    /// +ciris (leviculum#48): the transport asks for these after every packet,
+    /// so the answers are at hand, and a look at every entry comes only when
+    /// one may have run out.
+    #[test]
+    fn deadlines_are_at_hand() {
+        let hash = |n: u32| {
+            let mut hash = [0; TRUNCATED_HASHBYTES];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            hash
+        };
+        let path = |expires_ms| PathEntry {
+            hops: 1,
+            expires_ms,
+            interface_index: 0,
+            random_blobs: Vec::new(),
+            next_hop: None,
+            via_peer: None,
+        };
+        let mut s = MemoryStorage::with_defaults();
+        for n in 0..2_000 {
+            s.set_path(hash(n), path(10_000 + u64::from(n)));
+        }
+        assert_eq!(s.earliest_path_expiry(), Some(10_000));
+        assert!(s.expire_paths(10_000).is_empty());
+        assert_eq!(s.looked_at.take(), 0);
+
+        // Two thousand that run out a millisecond apart: looked at eight times
+        // a second, not a thousand times.
+        let mut gone = 0;
+        let mut now = 10_000;
+        while let Some(at) = s.earliest_path_expiry() {
+            now = now.max(at) + 1;
+            gone += s.expire_paths(now).len();
+        }
+        assert_eq!(gone, 2_000);
+        assert!(
+            (12_000..12_200).contains(&now),
+            "the last one went at {now}"
+        );
+        let looked_at = s.looked_at.take();
+        assert!(looked_at < 40 * 2_000, "{looked_at}");
+
+        // An announce that is told to go out earlier is found.
+        let entry = |retransmit_at_ms| AnnounceEntry {
+            timestamp_ms: 0,
+            hops: 1,
+            retries: 0,
+            retransmit_at_ms,
+            raw_packet: Vec::new(),
+            receiving_interface_index: 0,
+            target_interface: None,
+            local_rebroadcasts: 0,
+            block_rebroadcasts: false,
+        };
+        s.set_announce(hash(1), entry(Some(700)));
+        s.set_announce(hash(2), entry(Some(900)));
+        s.set_announce(hash(3), entry(None));
+        for now in 0..600 {
+            assert_eq!(s.earliest_announce_deadline(now), Some(700));
+        }
+        assert_eq!(s.looked_at.take(), 0);
+        s.get_announce_mut(&hash(2)).unwrap().retransmit_at_ms = Some(650);
+        assert_eq!(s.earliest_announce_deadline(600), Some(650));
+        s.remove_announce(&hash(2));
+        assert_eq!(s.earliest_announce_deadline(600), Some(650), "too early");
+        assert_eq!(s.earliest_announce_deadline(650), Some(700), "not for long");
+        s.get_announce_mut(&hash(1)).unwrap().retransmit_at_ms = None;
+        assert_eq!(s.earliest_announce_deadline(700), None);
     }
 
     // Unvalidated link entry expiry
@@ -3243,9 +3403,10 @@ mod diagnostic_model_tests {
         // not it is present — the old model added it conditionally and
         // so priced a link without a proof below what it occupies.
         assert_eq!(
-            raw_bytes_of(&dump, "link_table"),
+            raw_bytes_of(&dump, "half_open_links"),
             (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + size_of::<LinkEntry>()) as u64,
         );
+        assert_eq!(raw_bytes_of(&dump, "link_table"), 0);
         // The slot carries the entry and its announce times; a fresh one
         // holds no times, so its deque has no heap block yet.
         assert_eq!(
@@ -3354,6 +3515,8 @@ mod diagnostic_model_tests {
 /// of their own for the order they do use.
 #[cfg(test)]
 mod cap_tests {
+    extern crate std;
+
     use super::*;
     use crate::destination::DestinationHash;
 
@@ -3512,6 +3675,21 @@ mod cap_tests {
         );
     }
 
+    /// +ciris (leviculum#48): a relay whose link table is full gives up live
+    /// links, and nothing said so.
+    #[test]
+    fn a_full_table_says_how_much_it_gave_up() {
+        let mut s = MemoryStorage::with_caps(tiny_caps());
+        for i in 0..TINY as u32 + 3 {
+            s.set_link_entry(hash16(i), link(true));
+        }
+        let counts = s.collection_counts();
+        let evicted = |name| counts.iter().find(|c| c.name == name).unwrap().evicted;
+        assert_eq!(evicted("link_table"), Some(3));
+        assert_eq!(evicted("path_table"), Some(0));
+        assert_eq!(evicted("packet_cache"), None, "it rotates");
+    }
+
     /// The path table's seven-day expiry never fires on a young node, so the
     /// ceiling is the only bound; a re-announced destination has to survive
     /// it, which is what refresh-on-re-insert buys.
@@ -3547,28 +3725,69 @@ mod cap_tests {
         );
     }
 
-    /// Not plain FIFO: a half-open link request goes before a live link.
+    fn is_link(s: &MemoryStorage, id: u32) -> bool {
+        s.get_link_entry(&hash16(id)).is_some()
+    }
+
+    /// +ciris (leviculum#48): requests that wait for their proof have places
+    /// of their own. When they shared the table, one of a stranger's took the
+    /// place of a live link once no other waited among the 64 oldest.
     #[test]
-    fn link_table_prefers_unvalidated_entries_on_overflow() {
-        let mut s = MemoryStorage::with_caps(tiny_caps());
-        // Oldest entry is a live link; everything after it is unvalidated.
-        let live = hash16(0);
-        s.set_link_entry(live, link(true));
-        for i in 1..TINY as u32 {
+    fn half_open_links_break_no_live_one() {
+        let mut s = MemoryStorage::with_caps(TableCaps::default());
+        for i in 0..100 {
+            s.set_link_entry(hash16(i), link(true));
+        }
+        for i in 100..10_000 {
             s.set_link_entry(hash16(i), link(false));
         }
-        assert_eq!(s.link_entry_count(), TINY);
+        assert!((0..100).all(|i| is_link(&s, i)));
+        assert_eq!(
+            s.link_entry_count(),
+            100 + TableCaps::default().link_cap / 8
+        );
+        assert_eq!(s.validated_link_entry_count(), 100);
 
-        s.set_link_entry(hash16(TINY as u32), link(false));
-        assert_eq!(s.link_entry_count(), TINY, "the ceiling holds");
-        assert!(
-            s.get_link_entry(&live).is_some(),
-            "the live link survived although it was the oldest entry"
+        // One whose proof has come is a live link from then on.
+        s.set_link_entry(hash16(9_999), link(true));
+        assert_eq!(s.validated_link_entry_count(), 101);
+        assert_eq!(
+            s.link_entry_count(),
+            100 + TableCaps::default().link_cap / 8
         );
-        assert!(
-            s.get_link_entry(&hash16(1)).is_none(),
-            "the oldest unvalidated entry went instead"
-        );
+        assert_eq!(s.link_entries().len(), s.link_entry_count());
+    }
+
+    /// Whoever asks for the most links makes the room for the next one.
+    #[test]
+    fn whoever_asks_for_the_most_links_makes_the_room() {
+        for validated in [true, false] {
+            let from = |iface| LinkEntry {
+                received_interface_index: iface,
+                ..link(validated)
+            };
+            let mut s = MemoryStorage::with_caps(TableCaps {
+                link_cap: if validated { 40 } else { 8 * 40 },
+                ..TableCaps::default()
+            });
+            for i in 0..10 {
+                s.set_link_entry(hash16(i), from(1));
+            }
+            for i in 100..300 {
+                s.set_link_entry(hash16(i), from(2));
+            }
+            assert_eq!(s.link_entry_count(), 40);
+            assert!((0..10).all(|i| is_link(&s, i)), "the quiet neighbour's");
+            // Among its own it is the one unused for longest that goes.
+            assert!((270..300).all(|i| is_link(&s, i)), "{validated}");
+            assert!(!is_link(&s, 269));
+            // The same link again needs no room.
+            s.set_link_entry(hash16(299), from(2));
+            assert!(is_link(&s, 270));
+            // A third gets its place too.
+            s.set_link_entry(hash16(400), from(3));
+            assert!(is_link(&s, 400) && !is_link(&s, 270) && is_link(&s, 0));
+        }
     }
 
     /// When every candidate is a live link there is nothing better to drop,
@@ -3671,6 +3890,34 @@ mod cap_tests {
         assert!(
             s.get_receipt(&next).is_some(),
             "the new receipt still landed"
+        );
+    }
+
+    /// What a packet costs to send does not grow with how many of the last ones
+    /// nobody has proven (+ciris leviculum#48).
+    #[test]
+    fn a_table_full_of_pending_receipts_is_no_slower() {
+        let time = |cap: usize| {
+            let mut s = MemoryStorage::with_caps(TableCaps {
+                receipt_cap: cap,
+                ..TableCaps::desktop()
+            });
+            let mut send = |from: u32, n: u32| {
+                let start = std::time::Instant::now();
+                for i in from..from + n {
+                    let hash = hash16(i);
+                    let receipt = PacketReceipt::new([0; 32], DestinationHash::new(hash), 0);
+                    s.set_receipt(hash, receipt);
+                }
+                start.elapsed()
+            };
+            send(0, cap as u32);
+            (1..6).map(|k| send(k << 16, 2_000)).min().unwrap()
+        };
+        let (few, many) = (time(64), time(MAX_RECEIPTS));
+        assert!(
+            many < 4 * few,
+            "{few:?} with 64, {many:?} with {MAX_RECEIPTS}"
         );
     }
 

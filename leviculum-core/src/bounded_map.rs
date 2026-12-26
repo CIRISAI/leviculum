@@ -72,19 +72,6 @@ pub use rate::{Denied, RateRule, RateWindow, WindowStart};
 pub use table::{Reinsert, WhenFull};
 use table::{Table, FOR_GOOD};
 
-/// How many of the oldest entries a policy-driven eviction inspects before it
-/// gives up and drops the plain oldest.
-///
-/// Policies here express a *preference* (drop a terminal receipt before a
-/// pending one, an unvalidated link before a live one), not a prohibition, so
-/// the scan may legitimately find no preferred victim. Scanning the whole
-/// table for one would make an insert O(n) exactly when the table is full,
-/// which is the case the ceiling exists for. Sixty-four is far more than any
-/// table needs in practice — a receipts table where none of the 64 oldest
-/// entries has reached a terminal state is a table with 64 genuinely
-/// outstanding proofs — and it bounds the work regardless.
-const EVICTION_SCAN: usize = 64;
-
 /// Map held to `capacity` entries, evicting the oldest to make room.
 ///
 /// ```
@@ -170,6 +157,12 @@ impl<K, V> BoundedMap<K, V> {
     /// The configured ceiling, for the storage census.
     pub fn capacity(&self) -> usize {
         self.table.capacity
+    }
+
+    /// How many entries had to go for another since the map was made. A
+    /// number that grows says that the limit is too small for what comes.
+    pub fn evicted(&self) -> u64 {
+        self.table.evicted
     }
 
     /// What the entries weigh together. 0 without a [`Self::max_weight`].
@@ -330,13 +323,31 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
 
     /// Insert, preferring to evict the oldest entry `prefer` accepts.
     ///
-    /// The scan runs from oldest to newest over at most `EVICTION_SCAN`
-    /// entries and takes the first `prefer` returns `true` for; if none does,
-    /// the plain oldest goes. A preference is never a veto — the insert
-    /// always succeeds, which is the whole point of a ring buffer. A map that
-    /// refuses ([`WhenFull::Refuse`]) evicts nobody, preferred or not.
+    /// The scan runs from oldest to newest and takes the first `prefer`
+    /// returns `true` for; if none does, the plain oldest goes. A preference
+    /// is never a veto — the insert always succeeds, which is the whole point
+    /// of a ring buffer. A map that refuses ([`WhenFull::Refuse`]) evicts
+    /// nobody, preferred or not.
+    ///
+    /// The cost is that of the entries `prefer` turns down on the way, so it
+    /// must accept most of them, or see [`Self::insert_preferring_among`]. The
+    /// scan used to end after 64 (+ciris leviculum#48), and a hundred pinned
+    /// contacts at the old end of a full table then went one by one, whatever
+    /// else was in it.
     pub fn insert_preferring(
         &mut self,
+        key: K,
+        value: V,
+        prefer: impl Fn(&K, &V) -> bool,
+    ) -> Option<(K, V)> {
+        self.insert_preferring_among(usize::MAX, key, value, prefer)
+    }
+
+    /// [`Self::insert_preferring`] that asks about the `oldest` entries only,
+    /// so that it costs no more where `prefer` may turn down most of the map.
+    pub fn insert_preferring_among(
+        &mut self,
+        oldest: usize,
         key: K,
         value: V,
         prefer: impl Fn(&K, &V) -> bool,
@@ -344,7 +355,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.table.insert(key, value, FOR_GOOD, |entries, held| {
             let others = entries.in_order().filter(|&at| Some(at) != held);
             others
-                .take(EVICTION_SCAN)
+                .take(oldest)
                 .find(|&at| prefer(entries.key(at), entries.value(at)))
         })
     }
@@ -423,6 +434,32 @@ mod model_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// +ciris (leviculum#48).
+    #[test]
+    fn what_goes_for_another_is_counted() {
+        let mut map = BoundedMap::new(2);
+        for n in 0..5 {
+            map.insert(n, 1);
+        }
+        assert_eq!(map.evicted(), 3);
+        // Heard again, taken out, expired: none of that is a table too small.
+        map.insert(4, 1);
+        map.remove(&4);
+        map.insert(5, 1);
+        map.retain(|_, _| false);
+        assert_eq!(map.evicted(), 3);
+
+        let mut full = BoundedMap::new(1).when_full(WhenFull::Refuse);
+        assert!(full.try_insert(1, 1).is_ok() && full.try_insert(2, 1).is_err());
+        assert_eq!(full.evicted(), 0);
+
+        let mut heavy = BoundedMap::new(9).max_weight(10, |_, weight: &usize| *weight);
+        for weight in [4, 4, 8] {
+            heavy.insert(weight + heavy.len(), weight);
+        }
+        assert_eq!((heavy.len(), heavy.evicted()), (1, 2));
+    }
 
     #[test]
     fn iter_after_resumes_past_the_last_key_in_key_order() {

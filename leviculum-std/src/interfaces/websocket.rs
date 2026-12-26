@@ -55,8 +55,8 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
 use super::tcp::{
-    apply_liveness_options, max_frame, reconnect_delay, should_log_failure, Outbox, TcpLiveness,
-    TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
+    apply_liveness_options, deframer, max_frame, reconnect_delay, should_log_failure, Outbox,
+    TcpLiveness, TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
 };
 use super::tcp_admission::{
     effective_total_cap, fd_usage, open_fds, raise_nofile_limit, AcceptBackoff, Admission,
@@ -66,7 +66,8 @@ use super::{
     IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket, ReadySignal,
 };
 use crate::sync_ext::MutexRecover;
-use leviculum_core::framing::hdlc::{append_frame, DeframeResult, Deframer};
+use leviculum_core::constants::HEADER_MINSIZE;
+use leviculum_core::framing::hdlc::{append_frame, DeframeResult};
 use leviculum_core::transport::InterfaceId;
 
 /// Interval between the pings each side sends. A reverse proxy closes a
@@ -144,10 +145,23 @@ const HDLC_MESSAGE: usize = 4 * TCP_HW_MTU as usize;
 /// frames, so the layer's bound is wider.
 fn ws_config(hw_mtu: u32) -> WebSocketConfig {
     let largest = (4 * hw_mtu as usize).max(HDLC_MESSAGE);
-    WebSocketConfig::default()
+    let config = WebSocketConfig::default()
         .read_buffer_size(READ_BUFFER)
         .max_message_size(Some(largest))
-        .max_frame_size(Some(largest))
+        .max_frame_size(Some(largest));
+    let written_at_once = config.write_buffer_size;
+    config.max_write_buffer_size(written_at_once + most_waiting(hw_mtu))
+}
+
+/// The most that waits to be written: what [`Conn::send_packets`] hands over at
+/// once, every byte of it escaped, and as much again for headers and pongs.
+///
+/// The layer answers each ping, and it goes on reading while its writes wait
+/// for the peer. Without an end to its buffer (the default), a peer that sends
+/// pings and reads nothing fills the memory. With the buffer full, only the
+/// newest pong is kept.
+fn most_waiting(hw_mtu: u32) -> usize {
+    4 * (WRITE_BUFFER_LEN + max_frame(hw_mtu))
 }
 
 fn interface_info(id: InterfaceId, name: String, hw_mtu: u32) -> InterfaceInfo {
@@ -464,7 +478,7 @@ where
     let mut spoken = false;
     let max_packet = max_frame(hw_mtu);
     // `rns.hdlc` only: the TCP interface's deframer, bounded the same way.
-    let mut deframer = (framing == WsFraming::Hdlc).then(|| Deframer::with_max_frame(max_packet));
+    let mut deframer = (framing == WsFraming::Hdlc).then(|| deframer(hw_mtu));
     let mut batch: Vec<OutgoingPacket> = Vec::new();
     let mut last_rx = Instant::now();
     let mut ping = tokio::time::interval_at(
@@ -539,9 +553,14 @@ where
                         let _ = conn.ws.flush().now_or_never();
                         return ServeEnd::Lost;
                     }
-                    // Pings are answered by the WebSocket layer; a pong and a
-                    // ping only prove the peer alive.
-                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                    // The WebSocket layer has the answer ready. It goes out
+                    // before new packets, which need the room it takes.
+                    Message::Ping(_) => {
+                        conn.writing = true;
+                        continue;
+                    }
+                    // It only proves the peer alive, as a ping does.
+                    Message::Pong(_) | Message::Frame(_) => continue,
                 };
                 counters.rx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 let packets: Vec<Vec<u8>> = match deframer.as_mut() {
@@ -552,6 +571,8 @@ where
                         conn.close_saying(CloseCode::Size, "message exceeds HW_MTU").await;
                         return ServeEnd::Lost;
                     }
+                    // No packet, so it says no more than a ping does.
+                    None if data.len() < HEADER_MINSIZE => continue,
                     None => vec![data.into()],
                     Some(d) => d
                         .process(&data)
@@ -1411,7 +1432,7 @@ mod tests {
         }
         drop(out);
         let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
-        let mut deframer = Deframer::with_max_frame(16_384);
+        let mut deframer = deframer(16_384);
         let (mut longest, mut packets) = (0, 0);
         while let Some(Ok(message)) = peer.next().await {
             if let Message::Binary(data) = message {
@@ -1468,6 +1489,88 @@ mod tests {
                 "read {read} of {wrote}"
             );
         }
+    }
+
+    /// +ciris: what is too short for a packet goes no further, and a peer that
+    /// sends nothing else has not spoken.
+    #[tokio::test]
+    async fn a_message_too_short_for_a_packet_says_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel::<InterfaceHandle>(4);
+        spawn_ws_server(WsServerConfig {
+            bind_addr: addr,
+            prebound: Some(listener),
+            section: "Server".to_string(),
+            next_id: Arc::new(AtomicUsize::new(0)),
+            new_interface_tx: tx,
+            buffer_size: 4,
+            ifac: None,
+            mode: leviculum_core::traits::InterfaceMode::default(),
+            transit: true,
+            ingress_control: false,
+            listener_id: 99,
+            inventory: crate::interfaces::inventory::InterfaceInventory::shared(),
+            announce_rate: (None, None, None),
+            admission: AdmissionConfig {
+                silent_timeout: Duration::from_secs(1),
+                ..Default::default()
+            },
+            liveness: TcpLiveness::default(),
+            hw_mtu: TCP_HW_MTU,
+        })
+        .unwrap();
+        let url = format!("ws://{addr}/");
+        let (mut peer, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let mut accepted = rx.recv().await.expect("the server takes the connection");
+        for len in 0..HEADER_MINSIZE {
+            let message = Message::Binary(vec![0x42; len].into());
+            peer.send(message).await.unwrap();
+        }
+        // The end of the interface, with nothing before it.
+        let first = tokio::time::timeout(Duration::from_secs(10), accepted.incoming.recv());
+        let first = first
+            .await
+            .expect("a connection that says nothing is closed");
+        assert!(first.is_none(), "{} bytes", first.unwrap().data.len());
+    }
+
+    /// +ciris: a peer that sends pings and reads none of the answers fills a
+    /// buffer, not the memory, and the connection serves on once it reads.
+    #[tokio::test]
+    async fn answers_nobody_reads_do_not_pile_up() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const PINGS: usize = 40_000;
+        const PING: usize = 125;
+        const PIPE: usize = 16 * 1024;
+        let (a, b) = tokio::io::duplex(PIPE);
+        let (out, _in) = end(a, Role::Server, WsFraming::Raw, 500).await;
+        let mut peer = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        for sent in 0..PINGS {
+            if sent == PINGS / 2 {
+                // As large as they come, so it needs the room the answers
+                // take, and it has to wait for it.
+                out.try_send(OutgoingPacket {
+                    data: vec![9; 500].into(),
+                    ..Default::default()
+                })
+                .expect("room in the queue");
+            }
+            let ping = Message::Ping(vec![7; PING].into());
+            peer.send(ping).await.expect("the other end reads on");
+        }
+        let mut answers = 0;
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(10), peer.next()).await;
+            match next.expect("the packet comes behind the answers") {
+                Some(Ok(Message::Pong(_))) => answers += 1,
+                Some(Ok(Message::Binary(_))) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        // And what was on its way in both directions.
+        let limit = ws_config(500).max_write_buffer_size + 2 * PIPE;
+        assert!(answers > 0 && answers * PING <= limit, "{answers} answers");
     }
 
     /// The peer that closes gets its answer: without one it sees the

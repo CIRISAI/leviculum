@@ -23,7 +23,7 @@ use super::tcp_admission::{
 };
 use super::{IncomingPacket, InterfaceCounters, InterfaceInfo, OutgoingPacket, ReadySignal};
 use crate::sync_ext::MutexRecover;
-use leviculum_core::constants::{ED25519_SIGNATURE_SIZE, MTU};
+use leviculum_core::constants::{ED25519_SIGNATURE_SIZE, HEADER_MINSIZE, MTU};
 use leviculum_core::framing::hdlc::{append_frame, DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
@@ -75,6 +75,14 @@ pub(crate) const MAX_TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(i64::MAX)
 /// full packet is lost where there is one.
 pub(super) const fn max_frame(hw_mtu: u32) -> usize {
     hw_mtu as usize + ED25519_SIGNATURE_SIZE
+}
+
+/// +ciris: what cuts a peer's byte stream into packets. A frame too short for
+/// one is left out, as in the reference (`TCPInterface.read_loop`): a full read
+/// of the shortest frames is twenty thousand packets that say nothing, and
+/// takes twenty times its size.
+pub(super) fn deframer(hw_mtu: u32) -> Deframer {
+    Deframer::with_max_frame(max_frame(hw_mtu)).with_min_frame(HEADER_MINSIZE)
 }
 
 /// Default channel buffer size for TCP interfaces.
@@ -1808,7 +1816,7 @@ fn read_frames(
             return Ok((0, Vec::new()));
         }
         let results = deframer
-            .get_or_insert_with(|| Deframer::with_max_frame(max_frame(hw_mtu)))
+            .get_or_insert_with(|| self::deframer(hw_mtu))
             .process(&buf[..n]);
         Ok((n, results))
     })
@@ -2772,7 +2780,7 @@ mod tests {
             .expect("timeout accepting first connection")
             .unwrap();
 
-        let payload = b"hello-first";
+        let payload = b"hello-first, as long as a packet";
         let mut frame_buf = Vec::new();
         hdlc::frame(payload, &mut frame_buf);
         tokio::io::AsyncWriteExt::write_all(&mut conn, &frame_buf)
@@ -2796,7 +2804,7 @@ mod tests {
             .unwrap();
 
         // 6. Send another framed packet on the new connection
-        let payload2 = b"hello-second";
+        let payload2 = b"hello-second, as long as a packet";
         let mut frame_buf2 = Vec::new();
         hdlc::frame(payload2, &mut frame_buf2);
         tokio::io::AsyncWriteExt::write_all(&mut conn2, &frame_buf2)
@@ -2886,7 +2894,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut framed = Vec::new();
-            hdlc::frame(b"through-socks", &mut framed);
+            hdlc::frame(b"through-socks, as long as a packet", &mut framed);
             conn.write_all(&framed).await.unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
@@ -2915,7 +2923,7 @@ mod tests {
             .await
             .expect("timeout waiting for packet through proxy")
             .expect("channel closed");
-        assert_eq!(pkt.data, b"through-socks");
+        assert_eq!(pkt.data, b"through-socks, as long as a packet");
         // +ciris leviculum#79: the proxy's address is not the peer's.
         assert_eq!(handle.counters.remote.get(), None);
         server.await.unwrap();
@@ -3186,6 +3194,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// +ciris: a flood of frames too short for a packet costs nothing behind the
+    /// read, and whoever sent nothing else has not spoken.
+    #[tokio::test]
+    async fn frames_too_short_for_a_packet_go_no_further() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel::<InterfaceHandle>(4);
+        spawn_tcp_server(TcpServerConfig {
+            transit: true,
+            bind_addr: addr,
+            prebound: Some(listener),
+            section: "Server".to_string(),
+            next_id: Arc::new(AtomicUsize::new(0)),
+            new_interface_tx: tx,
+            buffer_size: 4,
+            corrupt_every: None,
+            ifac: None,
+            mode: leviculum_core::traits::InterfaceMode::default(),
+            ingress_control: false,
+            listener_id: 99,
+            inventory: crate::interfaces::inventory::InterfaceInventory::shared(),
+            announce_rate: (None, None, None),
+            admission: AdmissionConfig {
+                silent_timeout: Duration::from_secs(1),
+                ..Default::default()
+            },
+            liveness: TcpLiveness::default(),
+        })
+        .unwrap();
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut accepted = rx.recv().await.expect("the server takes the connection");
+        let mut frames = Vec::new();
+        for len in (0..20_000).map(|n| 1 + n % (HEADER_MINSIZE - 1)) {
+            append_frame(&vec![0x42; len], &mut frames);
+        }
+        peer.write_all(&frames).await.unwrap();
+        // The end of the interface, with nothing before it.
+        let first = tokio::time::timeout(Duration::from_secs(10), accepted.incoming.recv());
+        let first = first
+            .await
+            .expect("a connection that says nothing is closed");
+        assert!(first.is_none(), "{} bytes", first.unwrap().data.len());
     }
 
     #[tokio::test]

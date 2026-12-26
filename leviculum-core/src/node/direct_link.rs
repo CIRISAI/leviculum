@@ -2914,6 +2914,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             && self.transport.has_path(link.destination_hash().as_bytes())
     }
 
+    /// +ciris (leviculum#136): the dials that are to go out again now.
+    pub(super) fn direct_link_dials(&self) -> impl Iterator<Item = LinkId> + '_ {
+        let dials = self.link_retry_state.iter();
+        let left = dials.filter(|(_, retry)| retry.over == Some(DialledOver::GivenUp));
+        left.map(|(id, _)| *id).filter(|id| {
+            let link = self.links.get(id);
+            link.is_some_and(|link| self.direct_link_dials_again(link))
+        })
+    }
+
     /// +ciris (leviculum#136): the request of `link_id` went where the path
     /// table sends what is for `dest`.
     pub(super) fn direct_link_dialled(

@@ -221,6 +221,8 @@ async fn the_link_telemetry_follows_a_link_through_its_life() {
     assert!(m["leviculum.transport.packets{direction=sent}"] > 0.0);
     assert!(m["leviculum.memory.bytes{component=links}"] > 0.0);
     assert!(m.contains_key("leviculum.transport.dropped{reason=no-path}"));
+    assert_eq!(m["leviculum.table.evictions{table=link_table}"], 0.0);
+    assert_eq!(m["leviculum.link.refused{role=relay}"], 0.0);
     let a_capture = Capture::default();
     let a_metrics = a_capture.publish(&a.node);
     assert_eq!(a_metrics["leviculum.link.established{role=responder}"], 1.0);

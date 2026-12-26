@@ -74,6 +74,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the test network's own record of what arrived",
     ),
     (
+        "leviculum-core/src/due.rs",
+        "order",
+        "whose turn it is to be looked after; the entries are in the map beside it",
+    ),
+    (
         "leviculum-core/src/node/mod.rs",
         "by_order",
         "a work queue: finished transfers wait here, and none is dropped for another",

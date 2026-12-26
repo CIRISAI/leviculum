@@ -10,11 +10,12 @@
 
 extern crate std;
 
+use std::cell::Cell;
 use std::prelude::v1::*;
 
 use proptest::prelude::*;
 
-use super::{BoundedMap, Reinsert, WhenFull, EVICTION_SCAN};
+use super::{BoundedMap, Reinsert, WhenFull};
 
 pub(super) type Pair = (u16, u16);
 
@@ -132,9 +133,7 @@ impl Model {
         gone: &mut Vec<Pair>,
     ) -> bool {
         let others = || self.entries.iter().filter(|e| e.key != key && !e.pinned);
-        let preferred = others()
-            .take(EVICTION_SCAN)
-            .find(|e| gone.is_empty() && prefer(e.value));
+        let preferred = others().find(|e| gone.is_empty() && prefer(e.value));
         let Some(victim) = preferred.or_else(|| others().next()).copied() else {
             return false;
         };
@@ -218,8 +217,9 @@ enum Op {
     Insert(u16, u16),
     TryInsert(u16, u16),
     InsertWithCap(u16, u16, usize),
-    /// Prefers to evict an entry whose value the last number divides.
-    InsertPreferring(u16, u16, u16),
+    /// Prefers to evict an entry whose value the third number divides, of as
+    /// many of the oldest as the last one says.
+    InsertPreferring(u16, u16, u16, usize),
     InsertIfAbsent(u16, u16),
     Update(u16, u16),
     /// Behind the back of the weight.
@@ -245,7 +245,8 @@ fn op(keys: u16, often: u32) -> impl Strategy<Value = Op> {
         8 * often => pair().prop_map(|(k, v)| Op::Insert(k, v)),
         4 * often => pair().prop_map(|(k, v)| Op::TryInsert(k, v)),
         3 * often => (pair(), 0..10usize).prop_map(|((k, v), cap)| Op::InsertWithCap(k, v, cap)),
-        4 * often => (pair(), divisor).prop_map(|((k, v), n)| Op::InsertPreferring(k, v, n)),
+        4 * often => (pair(), divisor, prop_oneof![1..4usize, Just(usize::MAX)])
+            .prop_map(|((k, v), n, among)| Op::InsertPreferring(k, v, n, among)),
         3 * often => pair().prop_map(|(k, v)| Op::InsertIfAbsent(k, v)),
         3 * often => pair().prop_map(|(k, v)| Op::Update(k, v)),
         2 * often => pair().prop_map(|(k, v)| Op::Overwrite(k, v)),
@@ -334,9 +335,15 @@ fn run(rules: Rules, keys: u16, ops: &[Op]) -> Result<(), TestCaseError> {
                 let expected = model.insert(k, v, cap, 0, |_| false);
                 prop_assert_eq!(map.insert_with_cap(k, v, cap), expected);
             }
-            Op::InsertPreferring(k, v, n) => {
-                let expected = one_pair(model.insert(k, v, rules.capacity, 0, |v| v % n == 0));
-                prop_assert_eq!(map.insert_preferring(k, v, |_, v| v % n == 0), expected);
+            Op::InsertPreferring(k, v, n, among) => {
+                let asked = Cell::new(0);
+                let prefer = |v| asked.replace(asked.get() + 1) < among && v % n == 0;
+                let expected = one_pair(model.insert(k, v, rules.capacity, 0, prefer));
+                let evicted = match among {
+                    usize::MAX => map.insert_preferring(k, v, |_, v| v % n == 0),
+                    _ => map.insert_preferring_among(among, k, v, |_, v| v % n == 0),
+                };
+                prop_assert_eq!(evicted, expected);
             }
             Op::InsertIfAbsent(k, v) => {
                 let expected = model.position(k).is_none()
@@ -401,10 +408,10 @@ proptest! {
 proptest! {
     #![proptest_config(config(48))]
 
-    /// Large enough for the eviction scan to end before the map does.
+    /// Large enough that whoever has to go is often far from the oldest.
     #[test]
-    fn a_map_longer_than_the_eviction_scan_does_what_the_list_does(
-        capacity in EVICTION_SCAN..EVICTION_SCAN + 6,
+    fn a_long_map_does_what_the_list_does(
+        capacity in 64usize..70,
         ops in prop::collection::vec(op(160, 100), 200..600),
     ) {
         let rules = Rules {

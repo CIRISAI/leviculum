@@ -253,6 +253,8 @@ pub struct Deframer {
     in_frame: bool,
     escape_next: bool,
     max_frame: usize,
+    /// See [`Self::with_min_frame`].
+    min_frame: usize,
 }
 
 impl Deframer {
@@ -274,7 +276,16 @@ impl Deframer {
             in_frame: false,
             escape_next: false,
             max_frame,
+            min_frame: 0,
         }
+    }
+
+    /// +ciris: leave out the frames of fewer than `min_frame` bytes, which are
+    /// too short for a packet. One read can hold thousands of them, and each
+    /// would come out in a vector of its own.
+    pub fn with_min_frame(mut self, min_frame: usize) -> Self {
+        self.min_frame = min_frame.min(self.max_frame);
+        self
     }
 
     /// Reset the deframer state
@@ -331,9 +342,16 @@ impl Deframer {
             // into the vector it leaves in: one allocation, one copy.
             if self.buffer.is_empty() {
                 if let Some(end) = memchr::memchr(FLAG, rest) {
+                    if end < self.min_frame {
+                        self.reset();
+                        rest = &rest[end + 1..];
+                        continue;
+                    }
                     match self.unescape_whole(&rest[..end]) {
                         Some(frame) => {
-                            results.push(DeframeResult::Frame(frame));
+                            if frame.len() >= self.min_frame {
+                                results.push(DeframeResult::Frame(frame));
+                            }
                             self.reset();
                             rest = &rest[end + 1..];
                         }
@@ -384,9 +402,10 @@ impl Deframer {
         if byte == FLAG {
             if self.in_frame && !self.buffer.is_empty() {
                 // End of frame
-                let result = self.finalize_frame();
+                let long_enough = self.buffer.len() >= self.min_frame;
+                let result = long_enough.then(|| self.finalize_frame());
                 self.reset();
-                return Some(result);
+                return result;
             } else {
                 // Start of frame
                 self.in_frame = true;
@@ -559,6 +578,22 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// Whole in one read, in pieces, escaped: what is too short for a packet
+    /// does not come out, and what follows it does.
+    #[test]
+    fn what_is_too_short_for_a_packet_is_left_out() {
+        let mut stream = Vec::new();
+        for f in [&[1u8; 4][..], &[FLAG; 4], &[2; 5], &[ESCAPE; 5]] {
+            append_frame(f, &mut stream);
+        }
+        let want = [[2; 5], [ESCAPE; 5]].map(|f| DeframeResult::Frame(f.to_vec()));
+        let deframer = || Deframer::new().with_min_frame(5);
+        assert_eq!(deframer().process(&stream), want);
+        let mut in_pieces = deframer();
+        let got = stream.iter().flat_map(|b| in_pieces.process(&[*b]));
+        assert_eq!(got.collect::<Vec<_>>(), want);
+    }
+
     use proptest::prelude::*;
 
     /// Bytes as a hostile or unlucky stream carries them: half of them FLAG
@@ -582,9 +617,11 @@ mod tests {
             stream in proptest::collection::vec(hostile_byte(), 0..600),
             cuts in proptest::collection::vec(0usize..600, 0..6),
             max_frame in 0usize..40,
+            min_frame in 0usize..20,
         ) {
-            let mut by_run = Deframer::with_max_frame(max_frame);
-            let mut by_byte = Deframer::with_max_frame(max_frame);
+            let deframer = || Deframer::with_max_frame(max_frame).with_min_frame(min_frame);
+            let mut by_run = deframer();
+            let mut by_byte = deframer();
             let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(stream.len())).collect();
             cuts.push(0);
             cuts.push(stream.len());
@@ -592,6 +629,10 @@ mod tests {
             for pair in cuts.windows(2) {
                 let chunk = &stream[pair[0]..pair[1]];
                 let want: Vec<_> = chunk.iter().filter_map(|b| by_byte.process_byte(*b)).collect();
+                for result in &want {
+                    let DeframeResult::Frame(frame) = result else { continue };
+                    prop_assert!((min_frame.min(max_frame)..=max_frame).contains(&frame.len()));
+                }
                 prop_assert_eq!(by_run.process(chunk), want);
                 prop_assert_eq!(by_run.in_frame, by_byte.in_frame);
                 prop_assert_eq!(by_run.escape_next, by_byte.escape_next);

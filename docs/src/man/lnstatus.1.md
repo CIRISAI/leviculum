@@ -245,8 +245,11 @@ list of rows per table named in **--table-rows**:
 :   How large every collection the daemon's storage holds currently is — not
     only the tables dumped below. One row per collection: `name` (the field
     name in the storage, so a row can be read against the source), `entries`
-    (live count) and `capacity` (the ceiling the daemon enforces, or `null`
-    where it enforces none). The packet dedup cache appears as its two
+    (live count), `capacity` (the ceiling the daemon enforces, or `null`
+    where it enforces none) and `evicted` (how many entries had to go for newer
+    ones since the start, or `null` where nobody counts; on a relay, one that
+    grows in `link_table` means live links lost; requests whose proof has not
+    come are counted in `half_open_links`). The packet dedup cache appears as its two
     generations, `packet_cache` and `packet_cache_prev`, never as a sum: a
     rotation frees one generation whole, and a sum is flat across exactly
     that event. A `null` capacity is an answer, not a gap — that collection
@@ -265,7 +268,8 @@ list of rows per table named in **--table-rows**:
 `link_table`
 :   Links this node **relays**: `link_id`, `timestamp`,
     `next_hop_interface`, `remaining_hops`, `receiving_interface`, `hops`,
-    `destination_hash`, `validated`, `proof_timeout`.
+    `destination_hash`, `validated`, `proof_timeout`. Those whose proof has not
+    come (`validated` false) are in the storage's `half_open_links`.
 
 `announce_table`
 :   Announces held for deferred rebroadcast: `hash`, `timestamp`,

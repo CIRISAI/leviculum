@@ -56,6 +56,13 @@ git tag, not the version string. -->
   over one.
 - **Port mapping finds the router on iPhones**, and a host can name it while
   the node runs: `ReticulumNode::set_port_mapping_gateway` (#125).
+- **What a full table gives up is counted** (#48): `BoundedMap::evicted()`,
+  `evicted` in `lnstatus -j --tables`, and the metrics
+  `leviculum.table.evictions` and `leviculum.link.refused`.
+- **A push guard for working copies of the fork** (#53, #119):
+  `git config core.hooksPath .githooks/ciris`. It lets nothing through to
+  upstream's own repository, no Claude files anywhere, and no AI credit to
+  Codeberg.
 
 ### Changed
 
@@ -66,6 +73,8 @@ git tag, not the version string. -->
 - An exhaustive `match` on `Error` or `AnnounceError` has new variants to name:
   `SharedInstancePortReserved`, `NoRouteToHop`, `HopNotDirect`,
   `AnnounceError::NeverAnnounced`.
+- TCP and WebSocket interfaces leave out frames of fewer than 19 bytes, which
+  are too short for any packet, as Python does.
 
 ### Fixed
 
@@ -139,6 +148,36 @@ git tag, not the version string. -->
 - **A link that moves to another path** (#119) no longer resends what the old
   path is still delivering, no longer wakes the node every millisecond for
   nothing, and gives a message a try on the new path before it gives up.
+- **A neighbour cannot fill the tunnel table** (#48). Every tunnel it named was
+  kept for eight hours, with all its paths, over a single connection. Now a
+  connection has one, 1,024 are kept for peers that are away, and all together
+  hold no more paths than the path table.
+- **Link requests that nobody answers do not end the links of others at a
+  relay** (#48). 8,192 of them filled its link table, and the links in use went
+  until 63 were left. What is not answered yet has an eighth of the table now and
+  makes room among its own. A request that came too far gets no entry, and one
+  heard again does not take the place of a link that is up.
+- **What a packet costs does not grow with what a node knows** (#48). After every
+  packet all paths and links were looked through for what runs out next, and a
+  stranger's link requests, a few a second, kept a large relay busy. With 30,000
+  paths a packet took 77 µs and takes 3.5; at a server with 4,000 links it took
+  267 µs and takes 5.6.
+- **Numbered packets do not circle between two relays** that share two media. One
+  was sent up to 63 times.
+- **A recorded packet to a destination is not delivered again as a link's.** With
+  its type changed it was, as often as somebody sent it.
+- **Pinned contacts stay when the table of known destinations is full.** More than
+  64 of them at its old end went one by one, whatever else was in it.
+- **`transit` in the usual config file is read** (#48, #51). Only a TOML config
+  had it; `transit = no` elsewhere was ignored.
+- **A dead direct path is found on time however rare the keepalives** (#99). The
+  time was only looked at when one was due.
+- **A stranger's pings and crumbs no longer fill the memory.** A WebSocket client
+  that sent pings and read nothing had the answers pile up, and a read full of
+  the shortest HDLC frames took twenty times its size.
+- **Another user of a Windows machine cannot take the shared instance's place** by
+  holding its first port at another address. The daemon says that the port is
+  taken instead of moving to the second one, where clients look later.
 - A TCP interface no longer waits for a write, which let two ends that both
   sent hard wait for each other.
 - An egress pump whose runtime ended is replaced.

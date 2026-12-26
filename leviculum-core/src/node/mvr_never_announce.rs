@@ -1011,7 +1011,7 @@ fn no_sequence_of_events_leaks_it() {
             if seed % 3 == 0 {
                 run.node.set_interface_mode(A, InterfaceMode::Gateway);
             }
-            if seed % 5 == 0 {
+            if seed % 5 < 3 {
                 run.node.transport.register_interface_bitrate(B, 5_000);
             }
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
