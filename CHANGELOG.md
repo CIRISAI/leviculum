@@ -10,7 +10,7 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
-## [0.35.0+ciris.7] — CIRIS fork
+## [0.35.0+ciris.8] — CIRIS fork
 
 ### Added
 
@@ -87,6 +87,10 @@ git tag, not the version string. -->
 - A TCP interface no longer waits for a write, which let two ends that both
   sent hard wait for each other.
 - An egress pump whose runtime ended is replaced.
+## [0.35.0+ciris.7] — CIRIS fork
+
+### Fixed
+
 - **A node's own line to a peer does not take its direct route at the server**
   (CIRISEdge#1243). A new or returned interface is announced on alone (#132),
   and the peer behind it passes the announce on: a server both are connected to
