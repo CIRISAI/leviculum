@@ -2,7 +2,10 @@
 (***************************************************************************)
 (* leviculum#113: a Channel message out of tries is held, not torn down,  *)
 (* while the link is visibly alive (evidence arrived after the message    *)
-(* was first sent), up to the link's stale bound.                         *)
+(* was first sent): up to the link's stale bound, and past it for as long *)
+(* as the path explains the wait (PastBound). That is until the message   *)
+(* is overdue, at 2 x the latest measured round trip after its first      *)
+(* send, and only while the last evidence is younger than the bound.      *)
 (*                                                                         *)
 (* Code: core link/channel/mod.rs poll_with_inbound, retransmit_due_ms,   *)
 (* mark_delivered_attempt; node/link_management.rs check_channel_timeouts *)
@@ -23,9 +26,10 @@
 (*                per-attempt receipts (ReceiptsPerAttempt); without, they *)
 (*                arrive and count for nothing.                           *)
 (*                                                                         *)
-(* The learned timeout. Every attempt-tagged proof is an RTT sample;      *)
-(* scale is how far the learned waits stretch (srtt_cap_ms and the queue  *)
-(* term together: any factor up to MaxScale). It applies only to a        *)
+(* The learned timeout. Every attempt-tagged proof is an RTT sample (rtt  *)
+(* the latest). scale is how far the learned waits stretch (srtt_cap_ms   *)
+(* and the queue term together: any factor up to MaxScale), independent   *)
+(* of rtt: more than the code can do, so safe. It applies only to a       *)
 (* message with evidence since its first send (finding 4): otherwise the  *)
 (* cold ladder, Ord, today's waits, whatever they are. A learned ordinary *)
 (* wait is max(cold, min(scale x Ord[k], Share[k])) (retransmit_due_ms):  *)
@@ -56,18 +60,23 @@ CONSTANTS
     PeerElsewhere, \* evidence of the same peer may come from elsewhere
     PeerProves,   \* the peer proves this link's messages, late, while pending
     ProofGap,     \* ... at least once every ProofGap ticks
+    Rtts,         \* the round trips a proof may show
+    PastBound,    \* FALSE: the stale bound ends every hold (before)
     ReceiptsPerAttempt, \* every attempt's receipt kept (af1c9067b)
     MaxLosses,    \* how many transmissions may be lost (keeps TLC finite)
     AckComes      \* this message's own (late) ack may arrive at all
 
-VARIABLES now, tries, sent, lastAuth, state, scale, scale0, proofIn,
+VARIABLES now, tries, sent, lastAuth, state, scale, scale0, rtt, proofIn,
           lastProof, lastSample, lost, lostAt, losses
 
-vars == <<now, tries, sent, lastAuth, state, scale, scale0, proofIn,
+vars == <<now, tries, sent, lastAuth, state, scale, scale0, rtt, proofIn,
           lastProof, lastSample, lost, lostAt, losses>>
 
 Sum(f) == LET RECURSIVE S(_) S(k) == IF k = 0 THEN 0 ELSE f[k] + S(k - 1)
           IN S(Max)
+
+\* The longest round trip a proof may show.
+Slowest == CHOOSE r \in Rtts : \A q \in Rtts : q <= r
 
 \* The time an unheld message is torn down today: the sum of its cold waits.
 TodayTeardown == Sum(Ord)
@@ -94,11 +103,12 @@ Due == sent + Wait(tries, IF lastAuth > 0 THEN scale ELSE 1)
 
 Init == /\ now = 0 /\ tries = 1 /\ sent = 0 /\ lastAuth = -1
         /\ state = "pending"
-        /\ scale \in 1..MaxScale /\ scale0 = scale
+        /\ scale \in 1..MaxScale /\ scale0 = scale /\ rtt \in Rtts
         /\ proofIn = FALSE /\ lastProof = 0 /\ lastSample = 0
         /\ lost = FALSE /\ lostAt = 0 /\ losses = 0
 
-Alive == lastAuth > 0 /\ now < Bound
+Waiting == PastBound /\ now < lastAuth + Bound /\ now < 2 * rtt
+Alive == lastAuth > 0 /\ (now < Bound \/ Waiting)
 
 \* Time passes; a peer that proves does so within ProofGap; the learned
 \* estimate is dropped one Bound after its last sample.
@@ -107,23 +117,24 @@ Tick ==
     /\ PeerProves => now - lastProof < ProofGap
     /\ now' = now + 1
     /\ scale' = IF now + 1 >= lastSample + Bound THEN 1 ELSE scale
-    /\ UNCHANGED <<tries, sent, lastAuth, state, scale0, proofIn, lastProof, lastSample, lost, lostAt, losses>>
+    /\ UNCHANGED <<tries, sent, lastAuth, state, scale0, rtt, proofIn, lastProof, lastSample, lost, lostAt, losses>>
 
 AuthIn ==
     /\ PeerSpeaks /\ state = "pending" /\ lastAuth /= now
     /\ lastAuth' = now
-    /\ UNCHANGED <<now, tries, sent, state, scale, scale0, proofIn, lastProof, lastSample, lost, lostAt, losses>>
+    /\ UNCHANGED <<now, tries, sent, state, scale, scale0, rtt, proofIn, lastProof, lastSample, lost, lostAt, losses>>
 
 PeerEvidence ==
     /\ PeerElsewhere /\ state = "pending" /\ lastAuth /= now
     /\ lastAuth' = now
-    /\ UNCHANGED <<now, tries, sent, state, scale, scale0, proofIn, lastProof, lastSample, lost, lostAt, losses>>
+    /\ UNCHANGED <<now, tries, sent, state, scale, scale0, rtt, proofIn, lastProof, lastSample, lost, lostAt, losses>>
 
 \* A proof of another message's LATEST attempt: evidence and an RTT sample;
 \* its receipt is there either way.
 Sample ==
     /\ PeerSpeaks /\ state = "pending" /\ lastAuth /= now
-    /\ scale' \in 1..MaxScale /\ scale' /= scale
+    /\ scale' \in 1..MaxScale /\ rtt' \in Rtts
+    /\ scale' /= scale \/ rtt' /= rtt
     /\ lastAuth' = now /\ lastSample' = now
     /\ UNCHANGED <<now, tries, sent, state, scale0, proofIn, lastProof, lost, lostAt, losses>>
 
@@ -134,8 +145,8 @@ LateProof ==
     /\ lastProof' = now
     /\ IF ReceiptsPerAttempt
        THEN /\ lastAuth' = now /\ lastSample' = now
-            /\ scale' \in 1..MaxScale
-       ELSE UNCHANGED <<lastAuth, lastSample, scale>>
+            /\ scale' \in 1..MaxScale /\ rtt' \in Rtts
+       ELSE UNCHANGED <<lastAuth, lastSample, scale, rtt>>
     /\ UNCHANGED <<now, tries, sent, state, scale0, proofIn, lost, lostAt, losses>>
 
 \* A timer fires at its due, or at once when a smaller estimate moved the
@@ -149,19 +160,19 @@ Timeout ==
             /\ UNCHANGED state
             \* The oldest: resent at every timer, held or not.
             /\ lost' = FALSE /\ UNCHANGED <<lostAt, losses>>
-    /\ UNCHANGED <<now, lastAuth, scale, scale0, proofIn, lastProof, lastSample>>
+    /\ UNCHANGED <<now, lastAuth, scale, scale0, rtt, proofIn, lastProof, lastSample>>
 
 \* The latest transmission is dropped on the way.
 Lose ==
     /\ state = "pending" /\ ~lost /\ losses < MaxLosses
     /\ lost' = TRUE /\ lostAt' = now /\ losses' = losses + 1
-    /\ UNCHANGED <<now, tries, sent, lastAuth, state, scale, scale0, proofIn, lastProof, lastSample>>
+    /\ UNCHANGED <<now, tries, sent, lastAuth, state, scale, scale0, rtt, proofIn, lastProof, lastSample>>
 
 \* The proof of this message's latest attempt (not if it was lost).
 Ack ==
     /\ AckComes /\ state = "pending" /\ ~lost
     /\ state' = "acked" /\ proofIn' = TRUE
-    /\ UNCHANGED <<now, tries, sent, lastAuth, scale, scale0, lastProof, lastSample, lost, lostAt, losses>>
+    /\ UNCHANGED <<now, tries, sent, lastAuth, scale, scale0, rtt, lastProof, lastSample, lost, lostAt, losses>>
 
 \* The late proof of an EARLIER attempt of this message (the original,
 \* queued): it confirms the message only if that attempt's receipt was kept.
@@ -171,7 +182,7 @@ AckEarlier ==
     /\ IF ReceiptsPerAttempt
        THEN state' = "acked" /\ lastAuth' = now
        ELSE UNCHANGED <<state, lastAuth>>
-    /\ UNCHANGED <<now, tries, sent, scale, scale0, lastProof, lastSample, lost, lostAt, losses>>
+    /\ UNCHANGED <<now, tries, sent, scale, scale0, rtt, lastProof, lastSample, lost, lostAt, losses>>
 
 Next == Tick \/ AuthIn \/ PeerEvidence \/ Sample \/ LateProof \/ Timeout
         \/ Ack \/ AckEarlier \/ Lose
@@ -187,9 +198,12 @@ EventuallyDone == <>(state \in {"acked", "torn"})
 HeldMax == Maxi(Cap, Maxi(Share[Max], Ord[Max]))
 
 \* A message never outlives the later of the stale bound and today's own
-\* cold span by more than one held wait (the share caps what was learned).
+\* cold span by more than one held wait (the share caps what was learned). On
+\* a path that takes longer than the bound that wait may start later: once the
+\* message is overdue there, or the last evidence is one bound old.
 HeldBounded == state \in {"pending", "torn"} =>
-                   now <= Maxi(Bound, TodayTeardown) + HeldMax
+                   now <= Maxi(Maxi(Bound, TodayTeardown),
+                               Min(2 * Slowest, lastAuth + Bound)) + HeldMax
 
 Silent == ~PeerSpeaks /\ ~PeerElsewhere /\ ~PeerProves
 
@@ -222,10 +236,12 @@ DeliveredNeverTorn == proofIn => state /= "torn"
 
 \* A link whose only evidence is the late proofs of its own messages
 \* (nothing else arrives) is not given up while they keep coming: torn, if
-\* at all, only at the stale bound. The coupling to the per-attempt
-\* receipts: without them those proofs count for nothing.
-HeldWhileProving == (PeerProves /\ ~PeerSpeaks /\ ~PeerElsewhere /\ ProofGap <= Ord[1]
-                     /\ state = "torn") => now >= Bound
+\* at all, only at the stale bound, and not before this message's own proof
+\* takes more than twice as long as the last one that came. The coupling to
+\* the per-attempt receipts: without them those proofs count for nothing.
+HeldWhileProving == (PeerProves /\ ~PeerSpeaks /\ ~PeerElsewhere
+                     /\ ProofGap < Min(TodayTeardown, Bound)
+                     /\ state = "torn") => now >= Maxi(Bound, 2 * rtt)
 
 \* A transmission lost while the message is out is resent within one held
 \* wait at the most (the oldest's RTO backstop, re-review 8 R1), held or not.

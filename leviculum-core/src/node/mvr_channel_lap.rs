@@ -30,16 +30,16 @@ use crate::traits::Clock;
 use crate::transport::{Action, DropReason, InterfaceId, TickOutput};
 
 /// Real storage, so the transport's packet-hash dedup runs as in the field.
-type Node = NodeCore<OsRng, MockClock, MemoryStorage>;
+pub(super) type Node = NodeCore<OsRng, MockClock, MemoryStorage>;
 
-struct Pair {
-    ends: [Node; 2],
-    link_id: LinkId,
+pub(super) struct Pair {
+    pub(super) ends: [Node; 2],
+    pub(super) link_id: LinkId,
 }
 
 /// The end that dialled the link, and the one it was dialled to.
-const DIALLED: usize = 0;
-const ANSWERED: usize = 1;
+pub(super) const DIALLED: usize = 0;
+pub(super) const ANSWERED: usize = 1;
 
 fn node() -> Node {
     let mut node = NodeCoreBuilder::new().build(
@@ -55,7 +55,7 @@ fn node() -> Node {
     node
 }
 
-fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
+pub(super) fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
     output
         .actions
         .iter()
@@ -65,7 +65,7 @@ fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn messages(output: &TickOutput) -> Vec<(u16, Vec<u8>)> {
+pub(super) fn messages(output: &TickOutput) -> Vec<(u16, Vec<u8>)> {
     output
         .events
         .iter()
@@ -77,7 +77,7 @@ fn messages(output: &TickOutput) -> Vec<(u16, Vec<u8>)> {
 }
 
 impl Pair {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let identity = Identity::generate(&mut OsRng);
         let signing_key = identity.ed25519_verifying().to_bytes();
         let mut answers = node();
@@ -114,7 +114,7 @@ impl Pair {
     }
 
     /// Hand `raw` to one end.
-    fn hand(&mut self, to: usize, raw: &[u8]) -> TickOutput {
+    pub(super) fn hand(&mut self, to: usize, raw: &[u8]) -> TickOutput {
         self.ends[to].handle_packet(InterfaceId(0), raw)
     }
 

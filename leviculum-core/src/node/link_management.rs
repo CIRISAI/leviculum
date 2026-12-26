@@ -196,7 +196,8 @@ pub(super) struct ReceiptEntry {
     /// (`confirm_delivery_attempt` swap_removes the matched entry, spent or
     /// not). A second copy of the same proof, replayed, finds no receipt
     /// and is dropped before it can count. It also expires at its own
-    /// deadline (DATA_RECEIPT_TIMEOUT_MS from that attempt's send).
+    /// deadline (DATA_RECEIPT_TIMEOUT_MS from that attempt's send, and
+    /// again while the message was still out then).
     pub(super) spent: bool,
 }
 
@@ -300,7 +301,8 @@ impl ReceiptTracker {
     /// sequence ([`Self::confirm_delivery_attempt`]). At most
     /// [`RECEIPT_ATTEMPTS_MAX`] unspent per `(link_id, sequence)`: past it
     /// the second-oldest goes, never the original (the likeliest to arrive).
-    /// Freed on its proof, on expiry, and with the link.
+    /// Freed on its proof, on expiry unless the message is still out
+    /// ([`Self::renew`]), and with the link.
     pub(super) fn register_attempt(
         &mut self,
         packet_data: &[u8],
@@ -445,6 +447,14 @@ impl ReceiptTracker {
             .map(|(_, k)| *k)
             .collect();
         keys.iter().filter_map(|k| self.remove(k)).collect()
+    }
+
+    /// +ciris (leviculum#113): keep `expired`, whose message is still out,
+    /// for as long again: behind a queue deeper than a receipt's life the
+    /// proof is still to come, and it matches nothing else.
+    pub(super) fn renew(&mut self, mut expired: ReceiptEntry, now_ms: u64) {
+        expired.deadline_ms = now_ms.saturating_add(DATA_RECEIPT_TIMEOUT_MS);
+        self.insert(expired);
     }
 
     /// Number of receipts awaiting a delivery proof (spent ones, kept only
@@ -4847,6 +4857,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     packet_hash: expired.full_hash,
                 });
             }
+            let link = self.links.get(&expired.link_id);
+            let channel = link.and_then(|l| l.channel());
+            let out = |sequence| channel.is_some_and(|ch| ch.is_out(sequence));
+            if expired.sequence.is_some_and(out) {
+                self.receipt_tracker.renew(expired, now_ms);
+            }
         }
     }
 
@@ -4990,10 +5006,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // whose far end proved the same identity key as another's
         // (Link::proven_peer_key) takes that other link's authenticated
         // inbound as its own evidence of life for the #113 hold. It applies
-        // only to links with a proven key, never to an unproven one; it
-        // never extends a hold past the stale bound (poll_with_inbound
-        // still bounds it from the message's first send); a peer silent on
-        // every link gives no evidence and is torn down as before.
+        // only to links with a proven key, never to an unproven one; what
+        // ends a hold (poll_with_inbound) ends it with this evidence too;
+        // a peer silent on every link gives no evidence and is torn down as
+        // before.
         //
         // Built only when it can matter (review 6 finding 6): some channel
         // message on a link with a proven peer key is due now. Not on every
@@ -5034,7 +5050,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     // authenticated packet since the message was sent, on
                     // this link or on another to the same proven peer, or
                     // vouched by the host: NodeCore::note_peer_evidence) is
-                    // not torn down for late acks before its stale bound.
+                    // not torn down for late acks before its stale bound, nor
+                    // while a deeper queue explains them.
                     let own = link.last_authenticated_inbound_ms();
                     let peer = link
                         .proven_peer_key()

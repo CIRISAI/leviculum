@@ -558,8 +558,8 @@ impl Channel {
         self.rtt_floor = RttFloor::default();
         // leviculum#119: a path left before it proved anything gets the wait
         // any first try gets, not the bare handshake RTT, which its own may
-        // well exceed. While a message from before the previous move is still
-        // out, that path counts too.
+        // well exceed. While a message first sent before the previous move is
+        // still out, that path counts too: what it was given may yet arrive.
         let mut left = match self.path_rtt_max.take() {
             Some((rtt, _)) => rtt,
             None => calculate_timeout(1, handshake_rtt_ms, 0, 1),
@@ -568,7 +568,7 @@ impl Channel {
             .tx_ring
             .iter()
             .filter(|e| e.state == MessageState::Sent);
-        if out.any(|e| !self.on_this_path(e.sent_at_ms)) {
+        if out.any(|e| !self.on_this_path(e.first_sent_ms)) {
             left = left.max(self.old_path_rtt_ms);
         }
         self.old_path_rtt_ms = left;
@@ -1291,8 +1291,8 @@ impl Channel {
     ///   (`record_authenticated_inbound` runs before the confirm), so the
     ///   hold of [`poll_with_inbound`](Self::poll_with_inbound) already keeps
     ///   every message first sent before it from being torn down for its
-    ///   tries until the stale bound; a per-message credit for the same
-    ///   evidence would change nothing.
+    ///   tries until the stale bound at least; a per-message credit for the
+    ///   same evidence would change nothing.
     /// - a link with no authenticated inbound gets no samples, so its timeout
     ///   is what it was and it is torn down exactly as before.
     ///
@@ -1652,7 +1652,8 @@ impl Channel {
     /// the link down. Its acks are late, not lost: they queue behind the
     /// peer's (or this node's) own traffic in a capped uplink. A silent link
     /// (`None`, or nothing since the first send) is torn down exactly when it
-    /// always was; a held one at the stale bound at the latest.
+    /// always was; a held one at the stale bound, or behind a deeper queue
+    /// once that no longer explains the wait (below).
     ///
     /// What counts, and what it covers: evidence a replay cannot produce
     /// within one sequence lap (review 6 finding 1: link tokens carry no
@@ -1693,8 +1694,7 @@ impl Channel {
     ///   end the link: on a FIFO path it cannot be proved before the older
     ///   one is, so its timer says nothing about the peer. The oldest keeps
     ///   today's rule (out of tries and not alive: torn down), and once it
-    ///   is overdue every message's does again. Must never: let a link
-    ///   outlive the stale bound (every hold ends there); delay the
+    ///   is overdue every message's does again. Must never: delay the
     ///   detection of a peer silent on every link past the later of the
     ///   cold ladder of the first message sent after it fell silent and the
     ///   oldest message's overdue point, plus at most one held wait: the
@@ -1704,6 +1704,15 @@ impl Channel {
     ///   2 s, 56 s there with a full queue term). A peer that dies mid-queue
     ///   is so found once the queue it left behind should have drained, not
     ///   at the stale bound.
+    /// - past the stale bound (docs/channel/HeadOfLineQueue.cfg): observable,
+    ///   the oldest message out is not overdue, or this one was first sent
+    ///   over a path the link has left and twice that path's RTT has not
+    ///   passed. Action: a held message is held on. An uplink that takes in
+    ///   more than it drains is soon deeper than a short path's 10 s, and all
+    ///   that is in it still arrives. Only an RTT measured above half the
+    ///   bound makes a difference here, never the clock alone. Must never:
+    ///   hold a link once its last evidence is one stale bound old (judged
+    ///   at the message's next timer, as above).
     /// - no fresh evidence: exactly today's cold ladder, a resend at every
     ///   timeout; a silent link dies as fast as ever.
     /// - after a path move (leviculum#119; docs/channel/PathMove.tla):
@@ -1713,18 +1722,20 @@ impl Channel {
     ///   otherwise took the link with it after the direct path was up. A new
     ///   path that is dead too is so found at most one held wait later.
     ///
-    /// The stale bound still ends every hold. A peer (upstream Python
-    /// included) sees nothing new on the wire, only fewer resends.
+    /// A peer (upstream Python included) sees nothing new on the wire, only
+    /// fewer resends.
     ///
-    /// Known limits, each bounded by the hold's own bound, a message's first
-    /// send plus the stale bound:
+    /// Known limits, each bounded by the end of the hold:
     /// - queue onset (review 9 D4; HeadOfLineDeep.cfg): the RTT the overdue
     ///   point uses was measured before the queue, so while a queue more than
     ///   doubles between two proofs (10 ms to seconds at its onset) the oldest
     ///   is overdue at once and head-of-line protects nothing: a message sent
     ///   after the last evidence can end a live link at its cold ladder.
     ///   Evidence from elsewhere (the same peer's other link, the host's
-    ///   `note_peer_evidence`) is what covers it.
+    ///   `note_peer_evidence`) is what covers it. Without, a link lives
+    ///   through the onset of a queue that grows 1.3 s a second if it sends
+    ///   every 750 ms (uplink_queue_tests.rs). A link that comes back to a path
+    ///   with a queue is at an onset again for all it sent since it left.
     /// - a lost message behind the oldest (review 9 D6) that nothing later
     ///   proves lost waits for the oldest's proof plus the rest of the wait
     ///   it had re-armed as queued (2 s on the fast tier, its 5th wait
@@ -1736,7 +1747,7 @@ impl Channel {
     ///   is "backward" only when it is 32,768 or more behind, so on a link
     ///   older than one lap a frame recorded a lap earlier is taken as NEW
     ///   and counts. The worst it does here is a dead peer detected at the
-    ///   stale bound instead of the cold ladder's time. (Whoever recorded it
+    ///   end of the hold instead of the cold ladder's time. (Whoever recorded it
     ///   can already freeze the stale check itself, by replaying anything
     ///   addressed to the link: `record_inbound` runs before decrypt, as
     ///   upstream does.)
@@ -1746,11 +1757,11 @@ impl Channel {
     ///   those while this node's message is out runs the cold ladder: the
     ///   upstream timing.
     /// - withheld, not replayed (N4): authentic packets an on-path party held
-    ///   back while the peer lived (proofs within their receipt's 30 s,
+    ///   back while the peer lived (proofs whose receipt still lives,
     ///   out-of-order frames, datagrams within the window) still advance
     ///   state when it releases them, so they count when they arrive. A
     ///   message first sent after the peer died can be held by them, at most
-    ///   to its bound.
+    ///   to the end of its hold.
     pub fn poll_with_inbound(
         &mut self,
         now_ms: u64,
@@ -1822,8 +1833,12 @@ impl Channel {
         for (i, tries, rack_only) in timed_out {
             // Timeout occurred
             let first = self.tx_ring[i].first_sent_ms;
+            // First sent over a path the link has left, and not overdue there.
+            let overdue_there = first.saturating_add(self.old_path_rtt_ms.saturating_mul(2));
+            let there = !self.on_this_path(first) && now_ms < overdue_there;
             let alive = authenticated_inbound_ms.is_some_and(|t| t > first)
-                && now_ms < first.saturating_add(hold_bound_ms);
+                && (now_ms < first.saturating_add(hold_bound_ms)
+                    || (fresh && (!oldest_overdue || there)));
             // +ciris (RACK while held): head-of-line liveness, see the
             // method doc. Behind an oldest message that is not overdue, a
             // message's own timer says nothing about the peer.
@@ -4937,6 +4952,13 @@ impl Channel {
     pub fn oldest_unacked_sequence(&self) -> Option<u16> {
         self.tx_ring.front().map(|o| o.envelope.sequence)
     }
+
+    /// +ciris (leviculum#113): the message sent as `sequence` still awaits
+    /// its proof.
+    pub(crate) fn is_out(&self, sequence: u16) -> bool {
+        let mut out = self.tx_ring.iter();
+        out.any(|o| o.envelope.sequence == sequence)
+    }
 }
 
 // Which lap a frame belongs to (+ciris, leviculum#118).
@@ -4949,3 +4971,5 @@ mod lap;
 mod path_move_tests;
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+mod uplink_queue_tests;

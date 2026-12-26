@@ -3,11 +3,12 @@
 //!
 //! [`Sim`] is what `NodeCore` does around a channel and nothing else: it
 //! polls when [`Channel::next_retransmit_due_ms`] asks for it, keeps a receipt
-//! per attempt (30 s, at most eight, spent once another attempt confirmed the
-//! message), and turns each proof into evidence and an attempt-tagged
-//! confirmation. The far end is a second real channel, so whether a message
-//! is delivered twice is for the code to say that would deliver it. Only the
-//! network is made up: a test says what each transmission meets.
+//! per attempt (at most eight, for 30 s and again while the message is out,
+//! spent once another attempt confirmed it), and turns each proof into
+//! evidence and an attempt-tagged confirmation. The far end is a second real
+//! channel, so whether a message is delivered twice is for the code to say
+//! that would deliver it. Only the network is made up: a test says what each
+//! transmission meets.
 //!
 //! [`explore`] runs a scenario once per sequence of the choices it can make,
 //! so a test covers every combination of losses, delays and moves it allows,
@@ -77,7 +78,7 @@ struct Receipt {
     sent_ms: u64,
     data: Vec<u8>,
     proof_at: Option<u64>,
-    spent: bool,
+    spent_at: Option<u64>,
 }
 
 pub(super) struct Sim {
@@ -89,7 +90,7 @@ pub(super) struct Sim {
     receipts: Vec<Receipt>,
     /// When the path's last proof so far arrives.
     busy_until: u64,
-    evidence: Option<u64>,
+    pub(super) evidence: Option<u64>,
     pub(super) log: Vec<Event>,
     /// How often the peer's channel handed over each sequence.
     pub(super) delivered: BTreeMap<u16, usize>,
@@ -97,8 +98,9 @@ pub(super) struct Sim {
     /// The node polls every channel whenever ANY of its timers fires: every
     /// this many ms, or only when this channel asks. Nothing may depend on it.
     pub(super) tick_ms: Option<u64>,
-    /// The peer's own traffic: evidence every this many ms.
+    /// The peer's own traffic: evidence every this many ms, until then.
     pub(super) peer_every_ms: Option<u64>,
+    pub(super) peer_until: u64,
 }
 
 impl Sim {
@@ -124,6 +126,7 @@ impl Sim {
             torn_at: None,
             tick_ms: None,
             peer_every_ms: None,
+            peer_until: u64::MAX,
         }
     }
 
@@ -150,7 +153,7 @@ impl Sim {
             }
         };
         let mut unspent = (0..self.receipts.len())
-            .filter(|&i| self.receipts[i].seq == seq && !self.receipts[i].spent);
+            .filter(|&i| self.receipts[i].seq == seq && self.receipts[i].spent_at.is_none());
         if unspent.clone().count() >= RECEIPT_ATTEMPTS_MAX {
             // Never the original, the likeliest to arrive.
             let second = unspent.nth(1).expect("more than one");
@@ -162,7 +165,7 @@ impl Sim {
             sent_ms: self.now,
             data,
             proof_at,
-            spent: false,
+            spent_at: None,
         });
     }
 
@@ -183,21 +186,22 @@ impl Sim {
         self.now += 1;
     }
 
-    fn timed_out(&self, seq: u16) -> bool {
-        let cold = self.channel.effective_rtt_ms(self.handshake_ms);
-        let learned = self.channel.effective_learned_rtt_ms(self.handshake_ms);
-        let mut ring = self.channel.tx_ring.iter();
-        ring.find(|e| e.envelope.sequence == seq)
-            .and_then(|e| self.channel.retransmit_due_ms(e, cold, learned))
-            .is_some_and(|due| due <= self.now)
+    /// The path stops working, with everything that is on it.
+    pub(super) fn lose_what_is_on_its_way(&mut self) {
+        for receipt in &mut self.receipts {
+            receipt.proof_at = None;
+        }
     }
 
     fn poll(&mut self, network: Network) {
-        let ring = self.channel.tx_ring.iter();
-        let timers: Vec<u16> = ring
-            .map(|e| e.envelope.sequence)
-            .filter(|seq| self.timed_out(*seq))
-            .collect();
+        let cold = self.channel.effective_rtt_ms(self.handshake_ms);
+        let learned = self.channel.effective_learned_rtt_ms(self.handshake_ms);
+        let due = |e: &&OutboundEnvelope| {
+            let due = self.channel.retransmit_due_ms(e, cold, learned);
+            due.is_some_and(|due| due <= self.now)
+        };
+        let ring = self.channel.tx_ring.iter().filter(due);
+        let timers: Vec<u16> = ring.map(|e| e.envelope.sequence).collect();
         for action in self.channel.poll_with_inbound(
             self.now,
             self.handshake_ms,
@@ -226,6 +230,12 @@ impl Sim {
         }
     }
 
+    /// The peer's own traffic until `at`. It wakes nobody.
+    fn hear(&mut self, at: u64) {
+        let last = |every| at.min(self.peer_until) / every * every;
+        self.evidence = self.evidence.max(self.peer_every_ms.map(last));
+    }
+
     fn next_proof(&self) -> Option<u64> {
         self.receipts.iter().filter_map(|r| r.proof_at).min()
     }
@@ -249,7 +259,9 @@ impl Sim {
             for (e, _) in self.peer.drain_received() {
                 *self.delivered.entry(e.sequence).or_default() += 1;
             }
-            if at >= sent_ms + DATA_RECEIPT_TIMEOUT_MS {
+            let out_until = receipt.spent_at.unwrap_or(at);
+            let renewed = (out_until - sent_ms) / DATA_RECEIPT_TIMEOUT_MS;
+            if at >= sent_ms + (renewed + 1) * DATA_RECEIPT_TIMEOUT_MS {
                 continue; // its receipt expired: the proof matches nothing
             }
             self.log.push(Event::Proof {
@@ -258,7 +270,7 @@ impl Sim {
                 attempt,
             });
             self.evidence = Some(self.now);
-            if receipt.spent {
+            if receipt.spent_at.is_some() {
                 self.channel
                     .note_proved_transmission(seq, sent_ms, self.now);
             } else {
@@ -270,7 +282,7 @@ impl Sim {
                     self.handshake_ms,
                 );
                 for other in self.receipts.iter_mut().filter(|r| r.seq == seq) {
-                    other.spent = true;
+                    other.spent_at.get_or_insert(self.now);
                 }
             }
         }
@@ -283,23 +295,17 @@ impl Sim {
     /// back every millisecond.
     pub(super) fn run_until(&mut self, until: u64, network: Network) {
         while self.torn_at.is_none() && !(self.all_proved() && self.next_proof().is_none()) {
-            let every = |n: Option<u64>| n.map(|n| (self.now / n + 1) * n);
-            let (tick, peer) = (every(self.tick_ms), every(self.peer_every_ms));
+            let tick = self.tick_ms.map(|n| (self.now / n + 1) * n);
             let wake = self.channel.next_retransmit_due_ms(self.handshake_ms);
             let proof = self.next_proof();
-            let next = [wake, proof, tick, peer].into_iter().flatten().min();
+            let next = [wake, proof, tick].into_iter().flatten().min();
             let Some(at) = next.map(|at| at.max(self.now)).filter(|at| *at <= until) else {
                 break;
             };
             self.now = at;
+            self.hear(at);
             if proof.is_some_and(|p| p <= at) {
                 self.take_proofs();
-                continue;
-            }
-            if peer == Some(at) {
-                self.evidence = Some(at);
-            }
-            if tick != Some(at) && wake.is_none_or(|w| w > at) {
                 continue;
             }
             self.poll(network);
@@ -312,6 +318,7 @@ impl Sim {
         }
         if self.torn_at.is_none() {
             self.now = until;
+            self.hear(until);
         }
     }
 

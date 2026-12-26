@@ -9,4 +9,6 @@ ShareV == <<2, 3, 5, 7, 11>>
 \* cfg variant ChannelHoldCold.cfg: Bound 10 x 1.5^(k-1) / 13.19.
 OrdColdV == <<3, 4, 5, 6, 8>>
 ShareColdV == <<0, 1, 1, 2, 3>>
+\* The same shares of ChannelHoldQueue.cfg's bound, 16.
+ShareQueueV == <<1, 1, 2, 4, 6>>
 =============================================================================

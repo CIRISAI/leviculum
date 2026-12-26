@@ -29,6 +29,10 @@
 (*                old it is by now (before, item 1)                        *)
 (*   TryNewPath   a message out of tries, last sent over a path the link   *)
 (*                left, gets one on the new path before it ends the link   *)
+(*   PastBound    a hold may last longer than the stale bound: for twice   *)
+(*                what the path takes, the one the link is on or the one   *)
+(*                the message was first sent over (before leviculum#113    *)
+(*                the bound ended every hold)                              *)
 (*                                                                         *)
 (* Not here: the learned ladder (ChannelHold.tla. SRTT is at least the     *)
 (* handshake's after a move, so the cold waits are the relay's); the       *)
@@ -55,7 +59,7 @@ CONSTANTS
                   \* link is on dies, or a working one loses a transmission
                   \* or its proof
     PeerSpeaks,   \* the peer sends all the time, not only proofs
-    OldPath, Unmeasured, Capped, Wake, TryNewPath
+    OldPath, Unmeasured, Capped, Wake, TryNewPath, PastBound
 
 VARIABLES
     now,
@@ -152,9 +156,13 @@ Overdue == now >= msg[Oldest].first + 2 * (IF rack /= NoProof THEN rack.rtt
                                            ELSE IF stay > 0 THEN Handshake ELSE 0)
 
 \* What keeps a message that is out of tries from ending the link.
-Alive(m) == auth > msg[m].first /\ now < msg[m].first + Bound
+InBound(m) == now < msg[m].first + Bound
+There(m) == PastBound /\ ~OnThisPath(msg[m].first) /\ now < msg[m].first + 2 * old
+Alive(m) == /\ auth > msg[m].first
+            /\ \/ InBound(m)
+               \/ Fresh(auth) /\ ((PastBound /\ ~Overdue) \/ There(m))
 Behind(m) == Fresh(auth) /\ m /= Oldest /\ ~Overdue
-Untried(m) == TryNewPath /\ ~OnThisPath(msg[m].sent) /\ now < msg[m].first + Bound
+Untried(m) == TryNewPath /\ ~OnThisPath(msg[m].sent) /\ InBound(m)
 
 -----------------------------------------------------------------------------
 (* The network.                                                            *)
@@ -253,7 +261,7 @@ Move ==
     /\ LET showed == IF OldPath = "longest" THEN longest ELSE rack.rtt
            left == IF showed > 0 THEN showed
                    ELSE IF Unmeasured = "firstTry" THEN Ord[1] ELSE Handshake
-           earlier == \E m \in Msgs : Out(m) /\ ~OnThisPath(msg[m].sent)
+           earlier == \E m \in Msgs : Out(m) /\ ~OnThisPath(msg[m].first)
        IN old' = IF OldPath = "longest" /\ earlier THEN Maxi(old, left) ELSE left
     /\ rack' = NoProof /\ longest' = 0
     /\ shown' = [shown EXCEPT ![stay] = IF @ = 0 THEN Ord[1] ELSE @]
@@ -279,14 +287,29 @@ DeliveredOnce == \A m \in Msgs : got[m] = (IF m < next THEN 1 ELSE 0)
 \* longer than today's retries take: HeadOfLine.tla has that limit) ...
 NotTornBeforeAnswer == torn /= "no" => \A a \in air : ~a.ok
 
+\* ... nor, once the peer was heard from since, with the answer to the oldest
+\* message on its way on a path that showed a longer queue, unless it takes
+\* more than twice that. Not claimed for a link that came back to a path and
+\* sent something new there before any proof: how long that takes it cannot
+\* know (queue onset, a limit of poll_with_inbound) ...
+AtOnset == stay > 1 /\ rack = NoProof /\ \E m \in Msgs : Out(m) /\ OnThisPath(msg[m].first)
+QueueWaitedFor == (torn = "bound" /\ ~dead /\ ~AtOnset) => \A a \in air :
+    a.ok /\ a.m = Oldest => a.at > msg[a.m].first + 2 * shown[a.stay]
+
 \* ... and not once it moved, and the new path has worked for as long as
-\* those take.
-LiveNotTorn == (torn /= "no" /\ stay > 0) => dead \/ now < since + Today
+\* those take, if two of its round trips fit in that. On a slower one
+\* EndsInTime is what holds: a message lost there may end the link.
+LiveNotTorn == (torn /= "no" /\ stay > 0 /\ 2 * MaxOf(Rtts) <= Today) =>
+    dead \/ now < since + Today
 
 \* Every message out is proved, or ends the link, by the later of the stale
-\* bound and today's cold span after its first send, plus one held wait.
+\* bound and today's cold span after its first send, plus one held wait; or, if
+\* a path showed more than half that bound, by twice what it showed, and one
+\* bound after the last sign of life.
 EndsInTime == \A m \in Msgs :
-    Out(m) => now <= msg[m].first + Maxi(Bound, Today) + HeldWait
+    LET first == msg[m].first
+        longer == Mini(first + 2 * MaxOf({shown[s] : s \in 0..stay}), auth + Bound)
+    IN Out(m) => now <= Maxi(first + Maxi(Bound, Today), longer) + HeldWait
 
 \* Until then something can always happen: with EndsInTime, every message
 \* is proved in the end or the link torn down.
