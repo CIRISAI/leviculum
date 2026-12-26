@@ -1720,8 +1720,8 @@ impl Link {
     /// packet that passed the link key AND advanced state (a new channel
     /// sequence, a fresh datagram, a proof of an outstanding receipt), or
     /// the host's `NodeCore::note_peer_evidence`. Never a replay within one
-    /// channel sequence lap (65,536 messages; past it see leviculum#118 and
-    /// `Channel::poll_with_inbound`, bounded by the stale bound).
+    /// channel sequence lap (65,536 messages), nor past it from a peer whose
+    /// frames say their lap (leviculum#118; see `Channel::poll_with_inbound`).
     pub fn record_authenticated_inbound(&mut self, now_ms: u64) {
         self.last_authenticated_inbound_ms = Some(now_ms);
     }
@@ -2698,7 +2698,7 @@ impl Link {
         // Encrypt the data
         let encrypted_len = Self::encrypted_size(plaintext.len());
         let mut encrypted = alloc::vec![0u8; encrypted_len];
-        let enc_len = self.encrypt(plaintext, &mut encrypted, rng)?;
+        let enc_len = self.encrypt_payload(packet_context, plaintext, &mut encrypted, rng)?;
 
         // Build flags for link data packet
         let flags = PacketFlags {
