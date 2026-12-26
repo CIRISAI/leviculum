@@ -12,8 +12,65 @@ git tag, not the version string. -->
 
 ## [0.35.0+ciris.7] — CIRIS fork
 
+### Added
+
+- **Bulk streams**: reliable, ordered byte streams over a link, thousands side
+  by side, with priorities and a measured rate. One stream carries 3.5 Gbit/s
+  over a direct path, 5.3 over TCP and 3.0 through a relay (loopback, four
+  cores), where a resource carries 0.3 to 0.5. `ReticulumNode::open_bulk`,
+  `open_bulk_with_priority`, `bulk_incoming`, `bulk_stats`, `set_bulk_memory`;
+  `BulkWriter`, `BulkReader`. Both ends need this version. See *Bulk streams*
+  in the book.
+- **Bounded tables for hosts** (#124): `leviculum_core::bounded_map` offers
+  `BoundedMap` with rules, `ExpiringMap`, `LruMap` and `RateWindow`. The node's
+  own tables hold each key once: a path table entry takes 154 bytes instead of
+  253, and the expiry sweeps of a poll at 30,000 paths take 2.6 ms instead of
+  9.2. `BoundedMap` keys need `Hash + Eq` instead of `Ord + Copy`, and `iter`
+  runs from the oldest entry to the newest.
+- **A destination that is never announced** (#47):
+  `Destination::never_announced()`. The node never announces it, answers a
+  path request for it with silence, and drops any frame that would name it.
+- **Dial toward one named neighbour** (#72): `connect_toward` opens a link to a
+  destination without a path, through `NextHop::Neighbour` or
+  `NextHop::Interface`. The request and its repeats go nowhere else. New
+  `Error::NoRouteToHop` and `Error::HopNotDirect`.
+- **Refuse a link request before the proof** (#79): `set_link_admission`, by
+  destination, interface, hops, direct path and remote address;
+  `link_refusals()` counts them.
+- **A TCP interface takes an MTU of its own** (#81), 500 to 524288 bytes:
+  `fixed_mtu` in the config, `InterfaceConfig::hw_mtu`, `interface_hw_mtu()`.
+- **Port mapping finds the router on iPhones**, and a host can name it while
+  the node runs: `ReticulumNode::set_port_mapping_gateway` (#125).
+
+### Changed
+
+- UDP interfaces send and receive in batches, and HDLC framing and the link
+  cipher work a vector and a batch at a time.
+- `leviculum-core` uses heapless 0.9.4 (RUSTSEC-2026-0574 to 0582, #115); a
+  host build no longer contains embassy-sync or heapless 0.8.
+- An exhaustive `match` on `Error` or `AnnounceError` has new variants to name:
+  `SharedInstancePortReserved`, `NoRouteToHop`, `HopNotDirect`,
+  `AnnounceError::NeverAnnounced`.
+
 ### Fixed
 
+- **A packet handed back to its sender is not taken as the peer's.** Both ends
+  of a link seal with one key, and a node handed its own unordered datagram or
+  Channel message back delivered it to the application as the peer's. Each end
+  now marks its packets in the IV and refuses its own. The wire format stays;
+  only a peer with this version is protected.
+- **A full-size message gets across a TCP interface with an access code**
+  (#81). The receiver dropped it as oversized; the receiving end needs this
+  version.
+- **A stop that is given up on still ends** (#132). The future of `stop()` or
+  `stop_shared()` may be dropped at any point: the node still closes every
+  socket and writes its state. Before, tokio panicked in the host.
+- **A named shared instance on Windows whose port the system has reserved**
+  listens on a second port, where clients look next (#110, #117). A daemon that
+  cannot open its RPC channel no longer starts.
+- A TCP interface no longer waits for a write, which let two ends that both
+  sent hard wait for each other.
+- An egress pump whose runtime ended is replaced.
 - **A node's own line to a peer does not take its direct route at the server**
   (CIRISEdge#1243). A new or returned interface is announced on alone (#132),
   and the peer behind it passes the announce on: a server both are connected to
