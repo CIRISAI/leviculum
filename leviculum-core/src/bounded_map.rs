@@ -172,6 +172,12 @@ impl<K, V> BoundedMap<K, V> {
         self.table.capacity
     }
 
+    /// How many entries had to go for another since the map was made. A
+    /// number that grows says that the limit is too small for what comes.
+    pub fn evicted(&self) -> u64 {
+        self.table.evicted
+    }
+
     /// What the entries weigh together. 0 without a [`Self::max_weight`].
     pub fn weight(&self) -> usize {
         self.table.entries.weight()
@@ -423,6 +429,32 @@ mod model_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// +ciris (leviculum#48).
+    #[test]
+    fn what_goes_for_another_is_counted() {
+        let mut map = BoundedMap::new(2);
+        for n in 0..5 {
+            map.insert(n, 1);
+        }
+        assert_eq!(map.evicted(), 3);
+        // Heard again, taken out, expired: none of that is a table too small.
+        map.insert(4, 1);
+        map.remove(&4);
+        map.insert(5, 1);
+        map.retain(|_, _| false);
+        assert_eq!(map.evicted(), 3);
+
+        let mut full = BoundedMap::new(1).when_full(WhenFull::Refuse);
+        assert!(full.try_insert(1, 1).is_ok() && full.try_insert(2, 1).is_err());
+        assert_eq!(full.evicted(), 0);
+
+        let mut heavy = BoundedMap::new(9).max_weight(10, |_, weight: &usize| *weight);
+        for weight in [4, 4, 8] {
+            heavy.insert(weight + heavy.len(), weight);
+        }
+        assert_eq!((heavy.len(), heavy.evicted()), (1, 2));
+    }
 
     #[test]
     fn iter_after_resumes_past_the_last_key_in_key_order() {

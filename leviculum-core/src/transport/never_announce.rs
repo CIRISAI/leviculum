@@ -120,9 +120,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         {
             pacer.queue.retain(|waiting| waiting.dst != hash);
         }
-        for tunnel in self.tunnels.values_mut() {
-            tunnel.paths.remove(&hash);
-        }
+        self.tunnels.forget_everywhere(&hash);
     }
 
     /// Whether `hash` was ever registered as never announced.
@@ -216,8 +214,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             (
                 "tunnel",
                 self.tunnels
-                    .values()
-                    .any(|tunnel| tunnel.paths.contains_key(hash)),
+                    .iter()
+                    .any(|(_, tunnel)| tunnel.paths.contains_key(hash)),
             ),
         ]
     }

@@ -73,7 +73,7 @@ use crate::storage_types::{
 use crate::traits::{Clock, InterfaceKind, InterfaceMode, Storage};
 use crate::tunnel::{
     build_synthesize_payload, compute_tunnel_id, SynthesizePayload, TunnelEntry, TunnelPathEntry,
-    SYNTH_IFHASH_LEN, SYNTH_RANDHASH_LEN, TUNNEL_ID_LEN, TUNNEL_PATH_TIMEOUT_MS, TUNNEL_TIMEOUT_MS,
+    Tunnels, SYNTH_IFHASH_LEN, SYNTH_RANDHASH_LEN, TUNNEL_ID_LEN,
 };
 
 /// Number of announce timestamp samples per interface for frequency computation
@@ -3691,13 +3691,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Keyed by the 32-byte tunnel id. Holds paths learned over a reconnectable
     /// TCP peer so they survive socket drops and are restored on reconnect.
     /// In-memory only, no disk persistence.
-    tunnels: BTreeMap<[u8; TUNNEL_ID_LEN], TunnelEntry>,
-
-    /// Reverse map: interface index -> active tunnel id (Python
-    /// `interface.tunnel_id`, Transport.py:2346). Present only while an
-    /// interface currently carries an established tunnel; cleared when the
-    /// interface goes down (the tunnel entry itself persists for restore).
-    interface_tunnel_ids: IfaceMap<[u8; TUNNEL_ID_LEN]>,
+    tunnels: Tunnels,
 
     /// Monotonic timestamp of the last tunnel-table cull (ms). Throttles the
     /// expiry sweep to one pass per minute (`TUNNEL_CULL_INTERVAL_MS`).
@@ -3715,7 +3709,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// The tunnel id WE last advertised as initiator on each interface (Python
     /// computes but does not persist this; we keep it for observability and for
     /// tests to assert the initiator derived the same id a responder will).
-    /// This is distinct from `interface_tunnel_ids`, which holds tunnel ids of
+    /// This is distinct from `tunnels`, which holds tunnel ids of
     /// *peers* whose paths we restore.
     own_tunnel_ids: IfaceMap<[u8; TUNNEL_ID_LEN]>,
 
@@ -3737,6 +3731,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     pub fn new(config: TransportConfig, clock: C, storage: S, identity: Identity) -> Self {
         let path_request_hash = Self::compute_path_request_hash();
         let tunnel_synthesize_hash = Self::compute_tunnel_synthesize_hash();
+        let tunnels = Tunnels::new(storage.path_capacity());
         Self {
             config,
             clock,
@@ -3803,8 +3798,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             ifac_configs: BTreeMap::new(),
             blackholed_identities: BTreeMap::new(),
             blackhole_last_checked_ms: 0,
-            tunnels: BTreeMap::new(),
-            interface_tunnel_ids: IfaceMap::new(),
+            tunnels,
             tunnels_last_culled_ms: 0,
             tunnel_interface_hashes: IfaceMap::new(),
             own_tunnel_ids: IfaceMap::new(),
@@ -5715,16 +5709,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // local_client + known_ratchets collections are now in Storage
         // and accounted for in Storage::diagnostic_dump()
 
-        // tunnels: BTreeMap<[u8; 32], TunnelEntry>, each holding its own
+        // tunnels: a map of `TunnelEntry`s, each holding its own
         // BTreeMap of path snapshots with a cloned random-blob window
         // (Codeberg #399: the miauhaus census said 158 MB while the process
         // held 1080 MB, and this table was not a line in it). Priced like
         // path_table: blob windows by CAPACITY, 3x for the BTree nodes.
         let n_tunnels = self.tunnels.len();
-        let mut n_tunnel_paths = 0usize;
+        let n_tunnel_paths = self.tunnels.paths();
         let mut raw_tn = 0u64;
-        for entry in self.tunnels.values() {
-            n_tunnel_paths += entry.paths.len();
+        for (_, entry) in self.tunnels.iter() {
             raw_tn += (TUNNEL_ID_LEN + core::mem::size_of::<TunnelEntry>()) as u64;
             for path in entry.paths.values() {
                 raw_tn += (TRUNCATED_HASHBYTES
@@ -5882,19 +5875,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + self.interface_max_airtime_ms.heap_bytes()
             + hc::btree_map_bytes(&self.ifac_configs)
             + hc::btree_map_bytes(&self.blackholed_identities)
-            + hc::btree_map_bytes(&self.tunnels)
-            + self
-                .tunnels
-                .values()
-                .map(|t| {
-                    hc::btree_map_bytes(&t.paths)
-                        + t.paths
-                            .values()
-                            .map(|p| p.random_blobs.capacity() * crate::constants::RANDOM_HASHBYTES)
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-            + self.interface_tunnel_ids.heap_bytes()
+            + self.tunnels.heap_bytes()
             + self.interface_ingress_burst.heap_bytes();
         for windows in [
             &self.interface_incoming_announce_times,
@@ -6935,33 +6916,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// `interface_index`, without waiting for a fresh announce.
     pub fn handle_tunnel(&mut self, interface_index: usize, tunnel_id: [u8; TUNNEL_ID_LEN]) {
         let now = self.clock.now_ms();
-        let expires = now.saturating_add(TUNNEL_TIMEOUT_MS);
-        self.interface_tunnel_ids.insert(interface_index, tunnel_id);
-
         // Reappearing tunnel: re-home it and snapshot its paths for restore.
         // A first-seen tunnel has no paths yet, so it takes the establish branch.
-        let restore_paths: Vec<([u8; TRUNCATED_HASHBYTES], TunnelPathEntry)> =
-            match self.tunnels.get_mut(&tunnel_id) {
-                Some(entry) => {
-                    entry.interface_index = Some(interface_index);
-                    entry.expires_ms = expires;
-                    entry
-                        .paths
-                        .iter()
-                        .map(|(dest, path)| (*dest, path.clone()))
-                        .collect()
-                }
-                None => {
-                    self.tunnels
-                        .insert(tunnel_id, TunnelEntry::new(Some(interface_index), expires));
-                    crate::tracing::debug!(
-                        event = "TUNNEL_ESTABLISHED",
-                        tunnel = %HexShort(&tunnel_id[..]),
-                        iface = %self.iface_name(interface_index),
-                    );
-                    return;
-                }
-            };
+        let Some(restore_paths) = self.tunnels.attach(interface_index, tunnel_id, now) else {
+            crate::tracing::debug!(
+                event = "TUNNEL_ESTABLISHED",
+                tunnel = %HexShort(&tunnel_id[..]),
+                iface = %self.iface_name(interface_index),
+            );
+            return;
+        };
 
         // BUG-1: structured fields only, no trailing free-text message. A
         // prose message renders under the `message` field, whose spaces split
@@ -6975,7 +6939,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             paths = restore_paths.len(),
         );
 
-        let mut deprecated: Vec<[u8; TRUNCATED_HASHBYTES]> = Vec::new();
         for (dest_hash, path) in restore_paths {
             if self.should_restore_tunnel_path(&dest_hash, &path, now) {
                 self.storage.set_path(
@@ -7001,15 +6964,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     source = "tunnel",
                 );
             } else {
-                deprecated.push(dest_hash);
-            }
-        }
-
-        if !deprecated.is_empty() {
-            if let Some(entry) = self.tunnels.get_mut(&tunnel_id) {
-                for dest in &deprecated {
-                    entry.paths.remove(dest);
-                }
+                self.tunnels.forget(&tunnel_id, &dest_hash);
             }
         }
     }
@@ -7054,22 +7009,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         entry: &PathEntry,
         now: u64,
     ) {
-        let tunnel_id = match self.interface_tunnel_ids.get(&interface_index) {
-            Some(id) => *id,
-            None => return,
+        if !self.tunnels.is_carried_by(interface_index) {
+            return;
+        }
+        let path = TunnelPathEntry {
+            hops: entry.hops,
+            expires_ms: entry.expires_ms,
+            random_blobs: entry.random_blobs.clone(),
+            next_hop: entry.next_hop,
+            timestamp_ms: now,
         };
-        if let Some(tunnel) = self.tunnels.get_mut(&tunnel_id) {
-            tunnel.paths.insert(
-                dest_hash,
-                TunnelPathEntry {
-                    hops: entry.hops,
-                    expires_ms: entry.expires_ms,
-                    random_blobs: entry.random_blobs.clone(),
-                    next_hop: entry.next_hop,
-                    timestamp_ms: now,
-                },
-            );
-            tunnel.expires_ms = now.saturating_add(TUNNEL_TIMEOUT_MS);
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        if let Some(tunnel_id) = self.tunnels.keep(interface_index, dest_hash, path) {
             // BUG-1: structured fields only (see TUNNEL_REAPPEARED above).
             // The miauhaus soak of 2026-09-20 logged this exact line as
             // `EVENT_FIELD_VIOLATION event=TUNNEL_PATH_ASSOCIATED field=message
@@ -7079,10 +7030,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 dst = %HexShort(&dest_hash),
                 tunnel = %HexShort(&tunnel_id[..]),
             );
-        } else {
-            // Reverse map referenced a tunnel that no longer exists; drop the
-            // stale mapping so we do not repeat the miss.
-            self.interface_tunnel_ids.remove(&interface_index);
         }
     }
 
@@ -7093,15 +7040,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// paths persist so they can be restored when the peer reconnects (on a new
     /// interface index) and re-runs the synthesize handshake.
     pub(crate) fn void_tunnel_for_interface(&mut self, interface_index: usize) {
-        if let Some(tunnel_id) = self.interface_tunnel_ids.remove(&interface_index) {
-            if let Some(tunnel) = self.tunnels.get_mut(&tunnel_id) {
-                tunnel.interface_index = None;
-                crate::tracing::debug!(
-                    event = "TUNNEL_VOIDED",
-                    tunnel = %HexShort(&tunnel_id[..]),
-                    iface = %self.iface_name(interface_index),
-                );
-            }
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        if let Some(tunnel_id) = self.tunnels.detach(interface_index) {
+            crate::tracing::debug!(
+                event = "TUNNEL_VOIDED",
+                tunnel = %HexShort(&tunnel_id[..]),
+                iface = %self.iface_name(interface_index),
+            );
         }
     }
 
@@ -7225,21 +7170,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             return;
         }
         self.tunnels_last_culled_ms = now;
-
-        let mut stale_tunnels: Vec<[u8; TUNNEL_ID_LEN]> = Vec::new();
-        for (tunnel_id, tunnel) in self.tunnels.iter_mut() {
-            if now > tunnel.expires_ms {
-                stale_tunnels.push(*tunnel_id);
-                continue;
-            }
-            tunnel
-                .paths
-                .retain(|_, path| now <= path.timestamp_ms.saturating_add(TUNNEL_PATH_TIMEOUT_MS));
-        }
-        for tunnel_id in stale_tunnels {
-            self.tunnels.remove(&tunnel_id);
-            self.interface_tunnel_ids.retain(|_, id| *id != tunnel_id);
-        }
+        self.tunnels.expire(now);
     }
 
     /// Number of live tunnels (test/introspection helper).
@@ -37944,6 +37875,23 @@ mod tunnel_restore_tests {
         assert_eq!(tunnels[0].paths[0].hash, dest);
         assert_eq!(tunnels[0].paths[0].next_hop, Some(next_hop));
         assert_eq!(tunnels[0].paths[0].hops, learned.hops);
+    }
+
+    /// +ciris (leviculum#48). A signature is all a tunnel costs its peer, and
+    /// each used to stay for eight hours.
+    #[test]
+    fn one_connection_does_not_fill_the_tunnel_table() {
+        let mut t = enabled_transport();
+        let flood = t.register_interface(Box::new(MockInterface::new("tcp[flood]", 1)));
+        let peer = Identity::generate(&mut OsRng);
+        for n in 0..200u8 {
+            let payload = build_synthesize_payload(&peer, &[n; 32], &[n; 16]).unwrap();
+            t.process_incoming(flood, &synthesize_packet_raw(&payload))
+                .unwrap();
+        }
+        assert_eq!(t.tunnel_count(), 1);
+        let last = compute_tunnel_id(&peer.public_key_bytes(), &[199; 32]);
+        assert_eq!(t.tunnel_path_count(&last), Some(0));
     }
 
     /// Codeberg #399: the miauhaus census said 158 MB while the process held

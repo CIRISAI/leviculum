@@ -1635,97 +1635,33 @@ impl Storage for MemoryStorage {
                 self.packet_cache_prev.len(),
                 generation_cap,
             ),
-            CollectionCount::bounded(
-                "path_table",
-                self.path_table.len(),
-                self.path_table.capacity(),
-            ),
-            CollectionCount::bounded(
-                "path_states",
-                self.path_states.len(),
-                self.path_states.capacity(),
-            ),
-            CollectionCount::bounded(
-                "reverse_table",
-                self.reverse_table.len(),
-                self.reverse_table.capacity(),
-            ),
+            CollectionCount::of("path_table", &self.path_table),
+            CollectionCount::of("path_states", &self.path_states),
+            CollectionCount::of("reverse_table", &self.reverse_table),
             CollectionCount::bounded(
                 "departed_reverse_ifaces",
                 self.departed_reverse_ifaces.len(),
                 DEPARTED_REVERSE_IFACES_CAP,
             ),
-            CollectionCount::bounded(
-                "link_table",
-                self.link_table.len(),
-                self.link_table.capacity(),
-            ),
-            CollectionCount::bounded(
-                "announce_table",
-                self.announce_table.len(),
-                self.announce_table.capacity(),
-            ),
-            CollectionCount::bounded(
-                "announce_cache",
-                self.announce_cache.len(),
-                self.announce_cache.capacity(),
-            ),
-            CollectionCount::bounded(
-                "announce_rate_table",
-                self.announce_rate_table.len(),
-                self.announce_rate_table.capacity(),
-            ),
-            CollectionCount::bounded("receipts", self.receipts.len(), self.receipts.capacity()),
+            CollectionCount::of("link_table", &self.link_table),
+            CollectionCount::of("announce_table", &self.announce_table),
+            CollectionCount::of("announce_cache", &self.announce_cache),
+            CollectionCount::of("announce_rate_table", &self.announce_rate_table),
+            CollectionCount::of("receipts", &self.receipts),
             CollectionCount::bounded(
                 "culled_receipts",
                 self.culled_receipts.len(),
                 self.caps.receipt_cap,
             ),
-            CollectionCount::bounded(
-                "path_requests",
-                self.path_requests.len(),
-                self.path_requests.capacity(),
-            ),
-            CollectionCount::bounded(
-                "path_request_tags",
-                self.path_request_tags.len(),
-                self.path_request_tags.capacity(),
-            ),
-            CollectionCount::bounded(
-                "known_identities",
-                self.known_identities.len(),
-                self.known_identities.capacity(),
-            ),
-            CollectionCount::bounded(
-                "known_ratchets",
-                self.known_ratchets.len(),
-                self.known_ratchets.capacity(),
-            ),
-            CollectionCount::bounded(
-                "local_client_dest_map",
-                self.local_client_dest_map.len(),
-                self.local_client_dest_map.capacity(),
-            ),
-            CollectionCount::bounded(
-                "local_client_known_dests",
-                self.local_client_known_dests.len(),
-                self.local_client_known_dests.capacity(),
-            ),
-            CollectionCount::bounded(
-                "discovery_path_requests",
-                self.discovery_path_requests.len(),
-                self.discovery_path_requests.capacity(),
-            ),
-            CollectionCount::bounded(
-                "dest_ratchet_keys",
-                self.dest_ratchet_keys.len(),
-                self.dest_ratchet_keys.capacity(),
-            ),
-            CollectionCount::bounded(
-                "known_dest_use",
-                self.known_dest_use.len(),
-                self.known_dest_use.capacity(),
-            ),
+            CollectionCount::of("path_requests", &self.path_requests),
+            CollectionCount::of("path_request_tags", &self.path_request_tags),
+            CollectionCount::of("known_identities", &self.known_identities),
+            CollectionCount::of("known_ratchets", &self.known_ratchets),
+            CollectionCount::of("local_client_dest_map", &self.local_client_dest_map),
+            CollectionCount::of("local_client_known_dests", &self.local_client_known_dests),
+            CollectionCount::of("discovery_path_requests", &self.discovery_path_requests),
+            CollectionCount::of("dest_ratchet_keys", &self.dest_ratchet_keys),
+            CollectionCount::of("known_dest_use", &self.known_dest_use),
         ]
     }
 
@@ -3510,6 +3446,21 @@ mod cap_tests {
             cap,
             "and does not grow the table"
         );
+    }
+
+    /// +ciris (leviculum#48): a relay whose link table is full gives up live
+    /// links, and nothing said so.
+    #[test]
+    fn a_full_table_says_how_much_it_gave_up() {
+        let mut s = MemoryStorage::with_caps(tiny_caps());
+        for i in 0..TINY as u32 + 3 {
+            s.set_link_entry(hash16(i), link(true));
+        }
+        let counts = s.collection_counts();
+        let evicted = |name| counts.iter().find(|c| c.name == name).unwrap().evicted;
+        assert_eq!(evicted("link_table"), Some(3));
+        assert_eq!(evicted("path_table"), Some(0));
+        assert_eq!(evicted("packet_cache"), None, "it rotates");
     }
 
     /// The path table's seven-day expiry never fires on a young node, so the

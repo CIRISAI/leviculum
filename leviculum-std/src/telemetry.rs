@@ -28,6 +28,7 @@
 
 use leviculum_core::heap_census::NodeHeapCensus;
 use leviculum_core::node::{link_close_reason_name, LinkCensus, LinkLifecycle, LINK_CLOSE_REASONS};
+use leviculum_core::storage_census::CollectionCount;
 use leviculum_core::transport::{DropReason, TransportStats};
 use metrics::{counter, describe_counter, describe_gauge, gauge, Unit};
 
@@ -188,6 +189,20 @@ pub const METRIC_CATALOG: &[MetricSpec] = &[
         &[],
         "Known destinations evicted at the identity cap.",
     ),
+    counter_spec(
+        "leviculum.table.evictions",
+        Unit::Count,
+        &["table"],
+        "Entries that had to go for newer ones because their table was full. In \
+         link_table each is a link that a full relay gave up.",
+    ),
+    counter_spec(
+        "leviculum.link.refused",
+        Unit::Count,
+        &["role"],
+        "Link requests a rule of the host refused: as the destination, or as a relay \
+         that should pass them on.",
+    ),
     // Driver planes and queues
     gauge_spec(
         "leviculum.events.queued",
@@ -255,6 +270,9 @@ pub(crate) struct Snapshot {
     pub mirror_alarms: u64,
     pub transport: TransportStats,
     pub known_evictions: u64,
+    pub tables: Vec<CollectionCount>,
+    pub refused_as_destination: u64,
+    pub refused_as_relay: u64,
     pub plane: PlaneStats,
     pub heap: NodeHeapCensus,
 }
@@ -425,6 +443,25 @@ pub(crate) fn record(s: &Snapshot, b: &mut CounterBaseline) {
         "",
         s.known_evictions,
     ));
+    for table in &s.tables {
+        if let Some(evicted) = table.evicted {
+            counter!("leviculum.table.evictions", "table" => table.name).absolute(b.accumulate(
+                "leviculum.table.evictions",
+                table.name,
+                evicted,
+            ));
+        }
+    }
+    for (role, refused) in [
+        ("destination", s.refused_as_destination),
+        ("relay", s.refused_as_relay),
+    ] {
+        counter!("leviculum.link.refused", "role" => role).absolute(b.accumulate(
+            "leviculum.link.refused",
+            role,
+            refused,
+        ));
+    }
 
     // Planes and queues
     let p = &s.plane;

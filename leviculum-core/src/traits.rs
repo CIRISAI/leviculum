@@ -642,6 +642,15 @@ pub trait Storage {
     /// Number of entries in the path table
     fn path_count(&self) -> usize;
 
+    /// Most entries the path table may hold, for whoever keeps copies of them
+    /// (+ciris leviculum#48). Taken from [`Storage::collection_counts`], and 0
+    /// if that does not say.
+    fn path_capacity(&self) -> usize {
+        let counts = self.collection_counts();
+        let paths = counts.iter().find(|count| count.name == "path_table");
+        paths.and_then(|count| count.capacity).unwrap_or(0)
+    }
+
     /// Remove all paths that have expired. Returns destination hashes of removed paths.
     fn expire_paths(&mut self, now_ms: u64) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
 

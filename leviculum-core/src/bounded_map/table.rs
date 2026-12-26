@@ -52,6 +52,8 @@ pub(super) struct Table<K, V, T = ()> {
     pub(super) capacity: usize,
     pub(super) reinsert: Reinsert,
     pub(super) when_full: WhenFull,
+    /// How many entries had to go for another.
+    pub(super) evicted: u64,
     max_weight: usize,
     weigh: Option<fn(&K, &V) -> usize>,
 }
@@ -63,6 +65,7 @@ impl<K, V, T: Deadline> Table<K, V, T> {
             capacity: capacity.clamp(1, MAX_ENTRIES),
             reinsert: Reinsert::default(),
             when_full: WhenFull::default(),
+            evicted: 0,
             max_weight: usize::MAX,
             weigh: None,
         }
@@ -189,6 +192,7 @@ impl<K: Hash + Eq, V, T: Deadline> Table<K, V, T> {
         let Some(leaving) = self.in_the_way(weight, held, at_least, stay.from, first) else {
             return Err((key, value));
         };
+        self.evicted += leaving.count as u64;
         if held.is_none() && leaving.count == 1 {
             // What an insert into a full map comes to, so it is the quick way.
             if let Some(at) = leaving.first.or(self.entries.oldest()) {
@@ -221,6 +225,7 @@ impl<K: Hash + Eq, V, T: Deadline> Table<K, V, T> {
         let mut gone = Vec::new();
         match self.in_the_way(weight, Some(at), 0, now, |_, _| None) {
             Some(leaving) => {
+                self.evicted += leaving.count as u64;
                 if let Some(at) = self.let_go(leaving, Some(at), |pair| gone.push(pair)) {
                     self.entries.set_weight(at, weight);
                 }

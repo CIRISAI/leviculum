@@ -25,6 +25,10 @@ once, and an insert, a refresh, a removal or an eviction costs the same at any
 size. The index is keyed, because others choose the keys. Time is whatever the
 caller says it is.
 
+`evicted()` counts what had to go for another. A number that grows says that
+the limit is too small for what comes. `lnstatus -j --tables` shows it for the
+storage tables, and `publish_metrics` as `leviculum.table.evictions`.
+
 ## No order kept by hand
 
 A second collection that holds the order of the first has to follow every
@@ -83,7 +87,7 @@ Each key is held once where the table does not say otherwise.
 | `interface_incoming_announce_times` and the like, `RateSlot` | samples | 48, 16 | one sample | announce, path request | Python works out a frequency from them |
 | `pending_local_path_requests` | expiry | 15 seconds | a walk on each poll | path request of a local client | boards have it too |
 | `shared_instance_first_hop_answers` | expiry | a minute | a walk on each write | answer of a shared instance | holds what was sent to in the last minute |
-| `tunnels` | expiry | 8 hours | a walk each minute | tunnel | each holds paths with times of their own |
+| `Tunnels` | expiry, and who has the most paths | one a connection, 1,024 of peers that are away, no more paths than `path_table` | a look at all | peer with a tunnel, path it announces | each holds paths with times of their own |
 | `RelayRoutes` | LRU with pins | 1,024 destinations, 4 relays each | a look at all | announce through a relay | each route has its own time, and which of four goes depends on their interfaces |
 | `ReceiptTracker` | expiry | 8 attempts a message | logarithmic, each hash is held four times | packet on a channel | each receipt has its own time |
 | `NatState::notes`, `DirectLinkOutcomes::recent` | FIFO | 32 | a look at all | direct link session | boards have the first, the second is read as a list |
@@ -140,3 +144,5 @@ To find these again after a merge from upstream:
 - `pop_oldest_while` in the three sweeps from the front, and `path_request_tags`
   as one map.
 - `CompletionRegistry` and `ReplyLimit` as above.
+- `Tunnels` in `tunnel.rs` holds the tunnels and their limits (leviculum#48).
+  `Transport` had them as a tree that only time emptied.

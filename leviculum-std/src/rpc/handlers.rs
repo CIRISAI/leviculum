@@ -1663,14 +1663,16 @@ fn build_table_sizes(core: &StdNodeCore) -> Vec<Value> {
 //
 // Shape, and why:
 //
-//   * One row per collection, `{name, entries, capacity}`, in the storage's
-//     own field order. `name` IS the struct field name, so a row can be read
+//   * One row per collection, `{name, entries, capacity, evicted}`, in the
+//     storage's own field order. `name` IS the struct field name, so a row can be read
 //     against the source without a translation table; a test in each storage
 //     module binds the two.
 //   * `capacity` is the ceiling the storage already enforces, or None where
 //     it enforces none. A count alone does not answer the operator's actual
 //     question, which is not "how many" but "how close to the limit". A None
 //     is a real answer: that collection is bounded by expiry only.
+//   * `evicted` is how many entries had to go for another since the start
+//     (+ciris leviculum#48), or None where nobody counts.
 //   * The two dedup generations are separate rows, never a sum. The rotation
 //     — one generation freed whole — is the event worth seeing, and a sum is
 //     flat across exactly that event.
@@ -1694,6 +1696,12 @@ fn build_collection_counts(core: &StdNodeCore) -> Vec<Value> {
                     pickle_str_key("capacity"),
                     c.capacity
                         .map(|cap| pickle_int(cap as i64))
+                        .unwrap_or_else(pickle_none),
+                ),
+                (
+                    pickle_str_key("evicted"),
+                    c.evicted
+                        .map(|gone| pickle_int(gone as i64))
                         .unwrap_or_else(pickle_none),
                 ),
             ])

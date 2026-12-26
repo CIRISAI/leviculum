@@ -36,6 +36,8 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::bounded_map::BoundedMap;
+
 /// One collection's live size, named as the field that holds it.
 ///
 /// `name` is the struct field name on purpose: it is the one identifier that
@@ -51,6 +53,9 @@ pub struct CollectionCount {
     /// `None` when it has none. For a rotating cache this is the threshold
     /// that triggers the rotation, i.e. the ceiling of one generation.
     pub capacity: Option<usize>,
+    /// Entries that had to go for another since the start, or `None` where the
+    /// collection does not count them (+ciris leviculum#48).
+    pub evicted: Option<u64>,
 }
 
 impl CollectionCount {
@@ -60,6 +65,7 @@ impl CollectionCount {
             name,
             entries,
             capacity: None,
+            evicted: None,
         }
     }
 
@@ -69,6 +75,15 @@ impl CollectionCount {
             name,
             entries,
             capacity: Some(capacity),
+            evicted: None,
+        }
+    }
+
+    /// A bounded map, which counts what it evicts.
+    pub fn of<K, V>(name: &'static str, map: &BoundedMap<K, V>) -> Self {
+        Self {
+            evicted: Some(map.evicted()),
+            ..Self::bounded(name, map.len(), map.capacity())
         }
     }
 }
