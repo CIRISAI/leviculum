@@ -169,7 +169,9 @@ pub enum Phase {
 pub enum Failure {
     /// The peer sent REJECT with this reason byte.
     Rejected(u8),
-    /// The facilitator did not answer this node's probe.
+    /// The facilitator did not answer this node's probe. +ciris
+    /// (leviculum#121): or one end's did not, and there is no pair of IPv6
+    /// addresses or port a router opened to go on with.
     ProbeFailed,
     /// The peer stopped answering partway through.
     Timeout,
@@ -248,6 +250,10 @@ pub fn is_global_v6(ip: &core::net::Ipv6Addr) -> bool {
     ip.segments()[0] & 0xe000 == 0x2000
 }
 
+fn has_global_v6(addr: &SocketAddr) -> bool {
+    matches!(addr.ip(), core::net::IpAddr::V6(ip) if is_global_v6(&ip))
+}
+
 /// Something the caller must do for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -316,6 +322,8 @@ pub struct Session {
     /// +ciris: this node's reflexive address, once probed (the initiator
     /// needs it when READY arrives).
     own_public: Option<SocketAddr>,
+    /// +ciris (leviculum#121): this node has a global IPv6 address.
+    own_v6: bool,
     /// +ciris (leviculum#89): both ends agreed to the two-sided commit: a
     /// side moves the link only once its own punch and the peer's both
     /// succeeded. Offered by every leviculum REQUEST; an rns-rs peer never
@@ -331,6 +339,8 @@ pub struct Session {
     /// +ciris (leviculum#107): the path MTU the peer's COMPLETE carried;
     /// `None` from a peer that predates the field.
     peer_mtu: Option<u32>,
+    /// +ciris (leviculum#133): the peer's COMPLETE takes a path MTU later.
+    peer_takes_path_mtu: bool,
     /// +ciris: the ports the peer predicts its NAT maps toward this node,
     /// on its public IP; punched beside its advertised address.
     peer_predicted: Vec<u16>,
@@ -376,11 +386,13 @@ impl Session {
             peer_public: None,
             peer_local: Vec::new(),
             own_public: None,
+            own_v6: false,
             commit: true,
             peer_committed: false,
             host_payload: None,
             own_mtu: None,
             peer_mtu: None,
+            peer_takes_path_mtu: false,
             peer_predicted: Vec::new(),
             peer_birthday: false,
             own_birthday: false,
@@ -424,12 +436,14 @@ impl Session {
             peer_public: Some(initiator_public),
             peer_local: initiator_local,
             own_public: None,
+            own_v6: false,
             // Agreed only if the REQUEST offered it: see `set_commit`.
             commit: false,
             peer_committed: false,
             host_payload: None,
             own_mtu: None,
             peer_mtu: None,
+            peer_takes_path_mtu: false,
             peer_predicted: Vec::new(),
             peer_birthday: false,
             own_birthday: false,
@@ -671,10 +685,11 @@ impl Session {
             return Vec::new();
         }
         self.own_predicted = !predicted.is_empty();
+        self.own_public = Some(public);
+        self.own_v6 = core::iter::once(&public).chain(&local).any(has_global_v6);
         match self.role {
             Role::Initiator => {
                 self.enter(Phase::Proposing, now_ms);
-                self.own_public = Some(public);
                 alloc::vec![Step::Send(Signal::Request {
                     session: self.id,
                     facilitator: self.facilitator,
@@ -692,14 +707,10 @@ impl Session {
                 })]
             }
             Role::Responder => {
-                // Constructed with the initiator's address, so it is there.
-                let Some(peer) = self.peer_public else {
-                    return alloc::vec![Step::Failed(Failure::Timeout)];
+                let Some(punch) = self.punch() else {
+                    return self.probe_failed();
                 };
                 self.enter(Phase::Punching, now_ms);
-                let alternates = same_nat_alternates(public, peer, &self.peer_local);
-                let knock = predicted_targets(&alternates, peer, &self.peer_predicted);
-                let alternates = self.with_reachable(peer, alternates);
                 alloc::vec![
                     Step::Send(Signal::Ready {
                         session: self.id,
@@ -713,19 +724,60 @@ impl Session {
                         responder_reachable: self.own_reachable,
                         responder_reverses: true,
                     }),
-                    Step::Punch {
-                        peer,
-                        alternates,
-                        predicted: knock,
-                        spray: self.peer_birthday,
-                        escalated_window: self.escalated_window(),
-                        nomination: self.nomination(),
-                        peer_reachable: self.peer_reachable,
-                        reversal: self.reversal(),
-                    },
+                    punch,
                 ]
             }
         }
+    }
+
+    /// The punch, once this side knows both ends' addresses; `None` when no
+    /// pair of them can meet.
+    ///
+    /// +ciris (leviculum#121, `Strategy.tla` with a silent facilitator): a path
+    /// between two IPv4 addresses needs each end to know the other's. An end
+    /// whose facilitator was silent names its global IPv6 address instead, and
+    /// what is left is the pair of IPv6 addresses (R2) and a port one end's
+    /// router opened (R5). The rest is not tried, and neither are ports
+    /// predicted or sprayed. What decides the window stays as both ends said
+    /// it, so it is the same at both.
+    fn punch(&self) -> Option<Step> {
+        let (own, peer) = (self.own_public?, self.peer_public?);
+        let named = |public: SocketAddr, reachable: Option<SocketAddr>| {
+            public.is_ipv4() || reachable.is_some_and(|a| a.is_ipv4())
+        };
+        let stood_in = (has_global_v6(&own) || has_global_v6(&peer))
+            && !(named(own, self.own_reachable) && named(peer, self.peer_reachable));
+        let (peer, alternates, predicted, spray) = if stood_in {
+            let mut targets: Vec<SocketAddr> = Vec::new();
+            for addr in core::iter::once(&peer).chain(&self.peer_local) {
+                if self.own_v6 && has_global_v6(addr) && addr.port() != 0 && !targets.contains(addr)
+                {
+                    targets.push(*addr);
+                }
+            }
+            targets.extend(self.peer_reachable.filter(|m| !targets.contains(m)));
+            if targets.is_empty() {
+                // The peer can still dial a port opened here.
+                self.own_reachable?;
+                targets.push(peer);
+            }
+            (targets.remove(0), targets, Vec::new(), false)
+        } else {
+            let alternates = same_nat_alternates(own, peer, &self.peer_local);
+            let predicted = predicted_targets(&alternates, peer, &self.peer_predicted);
+            let alternates = self.with_reachable(peer, alternates);
+            (peer, alternates, predicted, self.peer_birthday)
+        };
+        Some(Step::Punch {
+            peer,
+            alternates,
+            predicted,
+            spray,
+            escalated_window: self.escalated_window(),
+            nomination: self.nomination(),
+            peer_reachable: self.peer_reachable,
+            reversal: self.reversal(),
+        })
     }
 
     /// The probe got no answer.
@@ -795,30 +847,24 @@ impl Session {
                 self.nominate = self.nominate && *responder_nominated && *responder_holds_secret;
                 self.peer_public = Some(*responder_public);
                 self.peer_local.clone_from(responder_local);
-                self.enter(Phase::Punching, now_ms);
-                let alternates = match self.own_public {
-                    Some(own) => same_nat_alternates(own, *responder_public, responder_local),
-                    None => Vec::new(),
-                };
                 self.peer_predicted = responder_predicted.clone();
                 self.peer_predicted
                     .truncate(super::wire::MAX_PREDICTED_PORTS);
-                let predicted =
-                    predicted_targets(&alternates, *responder_public, &self.peer_predicted);
                 self.peer_birthday = *responder_birthday;
                 self.peer_reachable = *responder_reachable;
                 self.peer_reverses = *responder_reverses;
-                let alternates = self.with_reachable(*responder_public, alternates);
-                alloc::vec![Step::Punch {
-                    peer: *responder_public,
-                    alternates,
-                    predicted,
-                    spray: self.peer_birthday,
-                    escalated_window: self.escalated_window(),
-                    nomination: self.nomination(),
-                    peer_reachable: self.peer_reachable,
-                    reversal: self.reversal(),
-                }]
+                let Some(punch) = self.punch() else {
+                    // The peer is punching already: say it is for nothing.
+                    return alloc::vec![
+                        Step::Send(Signal::Reject {
+                            session: self.id,
+                            reason: REJECT_PROBE_FAILED,
+                        }),
+                        Step::Failed(Failure::ProbeFailed),
+                    ];
+                };
+                self.enter(Phase::Punching, now_ms);
+                alloc::vec![punch]
             }
             // +ciris: the peer's host ended the attempt while this node was
             // still probing: nothing to answer, so no address is sent either.
@@ -826,13 +872,31 @@ impl Session {
                 alloc::vec![Step::Failed(Failure::Rejected(*reason))]
             }
             // +ciris (leviculum#89): the peer's half of the two-sided commit.
-            (_, Phase::Punching, Signal::Complete { mtu, .. }) if self.commit => {
+            (
+                _,
+                Phase::Punching,
+                Signal::Complete {
+                    mtu,
+                    takes_path_mtu,
+                    ..
+                },
+            ) if self.commit => {
                 self.peer_committed = true;
                 self.peer_mtu = *mtu;
+                self.peer_takes_path_mtu = *takes_path_mtu;
                 Vec::new()
             }
-            (_, Phase::Committing, Signal::Complete { mtu, .. }) => {
+            (
+                _,
+                Phase::Committing,
+                Signal::Complete {
+                    mtu,
+                    takes_path_mtu,
+                    ..
+                },
+            ) => {
                 self.peer_mtu = *mtu;
+                self.peer_takes_path_mtu = *takes_path_mtu;
                 self.enter(Phase::Connected, now_ms);
                 alloc::vec![Step::Established]
             }
@@ -874,6 +938,7 @@ impl Session {
             let complete = Step::Send(Signal::Complete {
                 session: self.id,
                 mtu: path_mtu,
+                takes_path_mtu: path_mtu.is_some(),
             });
             if self.peer_committed {
                 self.enter(Phase::Connected, now_ms);
@@ -947,6 +1012,14 @@ impl Session {
     /// [`super::DIRECT_LINK_MTU`], which is what such a peer lowers to.
     pub fn move_mtu(&self) -> u32 {
         agreed_move_mtu(self.commit.then_some(self.own_mtu).flatten(), self.peer_mtu)
+    }
+
+    /// +ciris (leviculum#133): the path MTUs of both COMPLETEs, this side's
+    /// and the peer's, when each side takes a larger one later.
+    pub(crate) fn path_mtus(&self) -> Option<(u32, u32)> {
+        let own = self.own_complete_mtu()?;
+        let peer = self.peer_mtu.filter(|_| self.peer_takes_path_mtu)?;
+        Some((own, peer))
     }
 
     /// +ciris (leviculum#107 with review pass 5 item 1): the path MTU this
@@ -1681,6 +1754,193 @@ mod tests {
             Session::respond(ID, TOKEN, t(), a_pub(), Vec::new(), ProbeProtocol::Rnsp, 0);
         b.probed(b_pub(), 1);
         assert_eq!(b.punched(false, 2), [Step::Failed(Failure::PunchFailed)]);
+    }
+
+    /// What one end has, as its driver would report it.
+    #[derive(Debug, Clone, Copy)]
+    struct Has {
+        /// Its facilitator answered.
+        answered: bool,
+        v6: bool,
+        /// Its router maps the session's port.
+        mapped: bool,
+        /// Its NAT is random ("b") and predicted ("q").
+        hard: bool,
+    }
+
+    impl Has {
+        /// Every combination.
+        fn all() -> impl Iterator<Item = Has> {
+            (0..16u8).map(|bits| Has {
+                answered: bits & 1 != 0,
+                v6: bits & 2 != 0,
+                mapped: bits & 4 != 0,
+                hard: bits & 8 != 0,
+            })
+        }
+
+        /// The end's IPv4 address, IPv6 address and mapped port, on host `n`.
+        fn addrs(n: u8) -> (SocketAddr, SocketAddr, SocketAddr) {
+            let v4 = core::net::Ipv4Addr::new(198, 51, 100, n);
+            let v6 = core::net::Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, n.into());
+            ((v4, 5_000).into(), (v6, 5_000).into(), (v4, 41_000).into())
+        }
+
+        /// The driver's word on the probe. A silent facilitator measures no
+        /// NAT, and the IPv6 address stands in for its answer.
+        fn probed(self, n: u8, session: &mut Session, now: u64) -> Vec<Step> {
+            let (v4, v6, mapped) = Self::addrs(n);
+            let lan = SocketAddr::from(([192, 168, 1, n], 5_000));
+            let mut local = alloc::vec![lan];
+            local.extend(self.v6.then_some(v6));
+            let hard = self.hard && self.answered;
+            session.set_own_reachable(self.mapped.then_some(mapped));
+            session.set_own_birthday(hard);
+            let ports = if hard { alloc::vec![7_000] } else { Vec::new() };
+            match self.answered.then_some(v4).or(self.v6.then_some(v6)) {
+                Some(public) => session.probed_with_candidates(public, local, ports, now),
+                None => session.probe_failed(),
+            }
+        }
+    }
+
+    /// The steps each end is left with after the signals crossed.
+    fn between(a: Has, b: Has) -> [Vec<Step>; 2] {
+        let (mut sa, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        let secret = crate::direct_link::wire::NominationSecret([0x6B; 16]);
+        sa.set_nomination_secret(Some(secret));
+        let first = a.probed(1, &mut sa, 1);
+        let Some(Step::Send(Signal::Request {
+            initiator_public,
+            initiator_local,
+            commit,
+            initiator_predicted,
+            initiator_birthday,
+            initiator_nominates,
+            nomination_secret,
+            initiator_reachable,
+            initiator_reverses,
+            ..
+        })) = first.first().cloned()
+        else {
+            return [first, Vec::new()];
+        };
+        let (mut sb, accept) = Session::respond(
+            ID,
+            TOKEN,
+            t(),
+            initiator_public,
+            initiator_local,
+            ProbeProtocol::Rnsp,
+            2,
+        );
+        sb.set_commit(commit);
+        sb.set_nominate(initiator_nominates);
+        sb.set_nomination_secret(nomination_secret);
+        sb.set_peer_predicted(initiator_predicted);
+        sb.set_peer_birthday(initiator_birthday);
+        sb.set_peer_reachable(initiator_reachable, initiator_reverses);
+        deliver(&accept, &mut sa, 3);
+        let mut at_b = b.probed(2, &mut sb, 4);
+        let at_a = deliver(&at_b, &mut sa, 5);
+        at_b.extend(deliver(&at_a, &mut sb, 6));
+        [at_a, at_b]
+    }
+
+    /// Strategy S14 (leviculum#121): a silent facilitator takes away only what
+    /// needs a reflexive address. Both ends punch, or neither does and both
+    /// know at once; and without an IPv4 address each can name, they punch
+    /// nothing but IPv6 and a port a router opened. Every pair of ends.
+    #[test]
+    fn a_silent_facilitator_leaves_ipv6_and_opened_ports() {
+        for (a, b) in Has::all().flat_map(|a| Has::all().map(move |b| (a, b))) {
+            let steps = between(a, b);
+            let punches = steps.each_ref().map(|all| {
+                all.iter().find_map(|s| match s {
+                    Step::Punch {
+                        peer,
+                        alternates,
+                        predicted,
+                        spray,
+                        escalated_window,
+                        ..
+                    } => {
+                        let mut targets = alloc::vec![*peer];
+                        targets.extend(alternates);
+                        Some((targets, predicted.len(), *spray, *escalated_window))
+                    }
+                    _ => None,
+                })
+            });
+            let failed = steps
+                .each_ref()
+                .map(|all| all.iter().any(|s| matches!(s, Step::Failed(_))));
+            let what = alloc::format!("{a:?} {b:?}: {steps:?}");
+            // An end with neither an answer nor IPv6 has nothing to offer.
+            let offers = [a, b].map(|h| h.answered || h.v6);
+            let named = [a, b].map(|h| h.answered || h.mapped);
+            let ends = offers[0] && offers[1];
+            let mapped = a.mapped || b.mapped;
+            let path = ends && ((a.v6 && b.v6) || mapped || (a.answered && b.answered));
+            assert!(failed[0] == !path, "{what}");
+            assert!(failed[1] == (!path && offers[0]), "{what}");
+            if !path {
+                assert_eq!(punches, [None, None], "{what}");
+                continue;
+            }
+            let [Some(pa), Some(pb)] = punches else {
+                panic!("{what}");
+            };
+            assert_eq!(pa.3, pb.3, "one window: {what}");
+            let hard = (a.hard && a.answered) || (b.hard && b.answered);
+            assert_eq!(pa.3, hard, "as the flags went over: {what}");
+            if named == [true; 2] {
+                continue;
+            }
+            for ((targets, predicted, spray, _), own, peer, n) in [(pa, a, b, 2), (pb, b, a, 1)] {
+                let (v4, v6, port) = Has::addrs(n);
+                let mut expect = Vec::new();
+                expect.extend((own.v6 && peer.v6).then_some(v6));
+                expect.extend(peer.mapped.then_some(port));
+                if expect.is_empty() {
+                    // Nothing to punch, but the peer dials the opened port.
+                    assert!(own.mapped, "{what}");
+                    expect.push(if peer.answered { v4 } else { v6 });
+                }
+                assert_eq!(targets, expect, "{what}");
+                assert_eq!((predicted, spray), (0, false), "{what}");
+            }
+        }
+    }
+
+    /// A responder from before leviculum#121 punches toward an address of a
+    /// family this end does not have, and tells it so. This end says at once
+    /// that it is for nothing, in place of leaving it to its window.
+    #[test]
+    fn an_older_responder_hears_that_no_pair_can_meet() {
+        let (mut a, _) = Session::initiate(ID, TOKEN, t(), ProbeProtocol::Rnsp, 0);
+        a.probed(a_pub(), 1);
+        assert!(a.signal(&Signal::Accept { session: ID }, 2).is_empty());
+        let ready = Signal::Ready {
+            session: ID,
+            responder_public: "[2001:4860::2]:5000".parse().unwrap(),
+            responder_local: Vec::new(),
+            commit: true,
+            responder_predicted: Vec::new(),
+            responder_birthday: false,
+            responder_nominated: true,
+            responder_holds_secret: true,
+            responder_reachable: None,
+            responder_reverses: false,
+        };
+        let reject = Signal::Reject {
+            session: ID,
+            reason: REJECT_PROBE_FAILED,
+        };
+        assert_eq!(
+            a.signal(&ready, 3),
+            [Step::Send(reject), Step::Failed(Failure::ProbeFailed)]
+        );
     }
 
     // +ciris (gap 1): punch port mapping and connection reversal.

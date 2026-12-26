@@ -28,9 +28,9 @@ use crate::node::{
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::transport::{Action, InterfaceId, TickOutput};
 
-type Node = NodeCore<OsRng, MockClock, crate::traits::NoStorage>;
+pub(super) type Node = NodeCore<OsRng, MockClock, crate::traits::NoStorage>;
 
-fn add_iface(node: &mut Node, name: &'static str) -> usize {
+pub(super) fn add_iface(node: &mut Node, name: &'static str) -> usize {
     let idx = node
         .transport
         .register_interface(std::boxed::Box::new(MockInterface::new(name, 0)));
@@ -188,13 +188,13 @@ impl Pair {
     }
 }
 
-fn facilitator() -> SocketAddr {
+pub(super) fn facilitator() -> SocketAddr {
     "203.0.113.7:4343".parse().unwrap()
 }
-fn a_public() -> SocketAddr {
+pub(super) fn a_public() -> SocketAddr {
     "198.51.100.1:40001".parse().unwrap()
 }
-fn b_public() -> SocketAddr {
+pub(super) fn b_public() -> SocketAddr {
     "192.0.2.9:50002".parse().unwrap()
 }
 
@@ -1291,22 +1291,105 @@ fn a_link_gone_stale_on_its_direct_path_falls_back_and_nudges_the_peer() {
     );
 }
 
+/// +ciris (leviculum#131): B went back to the relay and its word of it was
+/// lost. What B sends there meanwhile does not bring A back, since a late
+/// packet looks the same, but A answers it where it came from, so B's window
+/// opens; and the word, repeated by B's channel, does.
 #[test]
-fn traffic_over_the_relay_after_the_grace_brings_a_direct_end_back() {
+fn a_returned_peers_traffic_is_answered_over_the_relay_and_its_word_brings_the_end_back() {
     let mut pair = Pair::new();
     let (a_direct, b_direct) = established(&mut pair);
     let _ = pair.a.take_direct_link_jobs();
-    // B loses its direct path and goes back to the relay.
-    let _ = pair.b.handle_interface_down(InterfaceId(b_direct));
     pair.b.transport.clock().advance(1_000);
     pair.a.transport.clock().advance(1_000);
+    // The word leaves on B's next call, and gets lost.
+    let _ = pair.b.handle_interface_down(InterfaceId(b_direct));
+    let lost = pair.b.handle_timeout();
+    assert!(has_mesh_channel_packet(&lost, pair.b_mesh));
 
-    // Inside the grace a relayed packet is taken as a straggler.
-    let out = pair.b.send_on_link(&pair.link, b"early").unwrap();
-    let (_, _) = deliver(&mut pair.a, pair.a_mesh, packets(&out));
-    assert_eq!(pair.a.direct_link_interface(&pair.link), Some(a_direct));
+    for (text, wait) in [("early", 200), ("late", crate::node::FALLBACK_GRACE_MS)] {
+        pair.b.transport.clock().advance(wait);
+        pair.a.transport.clock().advance(wait);
+        let out = pair.b.send_on_link(&pair.link, text.as_bytes()).unwrap();
+        let mut answers = Vec::new();
+        for pkt in packets(&out) {
+            let tick = pair.a.handle_packet(InterfaceId(pair.a_mesh), &pkt);
+            answers.extend(sent(&tick));
+        }
+        assert_eq!(answers.len(), 1, "one proof for {text}");
+        assert_eq!(answers[0].0, Some(pair.a_mesh), "over the relay");
+        assert_eq!(pair.a.direct_link_interface(&pair.link), Some(a_direct));
+        // B's keepalive, asked on the relay, is answered there too.
+        let probe = pair.b.links[&pair.link].build_keepalive_packet().unwrap();
+        let echo = pair.a.handle_packet(InterfaceId(pair.a_mesh), &probe);
+        assert!(sent(&echo).iter().all(|(i, _)| *i == Some(pair.a_mesh)));
+        let _ = deliver(
+            &mut pair.b,
+            pair.b_mesh,
+            answers.into_iter().map(|(_, d)| d).collect(),
+        );
+        let channel = pair.b.links[&pair.link].channel().unwrap();
+        assert_eq!(channel.outstanding(), 1, "only its word is unproven");
+    }
 
-    // Past it, relayed traffic means the peer is back on the relay.
+    // B's channel repeats the word: it is all A was missing.
+    let out = pair.b.handle_timeout();
+    let (_, ev) = deliver(&mut pair.a, pair.a_mesh, packets(&out));
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, NodeEvent::DirectLinkLost { .. })));
+    let heard: Vec<&[u8]> = ev
+        .iter()
+        .filter_map(|e| match e {
+            NodeEvent::MessageReceived { data, .. } => Some(data.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heard, [&b"early"[..], &b"late"[..]]);
+    assert_eq!(pair.a.direct_link_interface(&pair.link), None);
+    assert!(closes(&pair.a.take_direct_link_jobs(), a_direct));
+}
+
+/// B moves on its own verdict, for a proposer that does not know the
+/// two-sided commit (rns-rs, leviculum before leviculum#89). Returns B's
+/// direct interface.
+fn b_moves_alone(pair: &mut Pair) -> usize {
+    pair.configure(DirectLinkPolicy::AcceptAll);
+    let session = [7; 16];
+    let request = crate::direct_link::Signal::request(
+        session,
+        facilitator(),
+        a_public(),
+        ProbeProtocol::Rnsp,
+    );
+    let now = crate::traits::Clock::now_ms(pair.a.transport.clock());
+    assert!(pair.a.send_direct_link_signal(&pair.link, &request, now));
+    let out = pair.a.handle_timeout();
+    pair.pump_from_a(packets(&out));
+    assert_eq!(only_probe(&pair.b.take_direct_link_jobs()), session);
+    let out = pair.b.direct_link_probed(&session, Some(b_public()));
+    pair.pump_from_b(packets(&out));
+    let _ = only_punch(&pair.b.take_direct_link_jobs());
+    let b_direct = add_direct_iface(&mut pair.b, "B_direct");
+    let _ = pair.b.direct_link_punched(&session, Some(b_direct));
+    assert_eq!(pair.b.direct_link_interface(&pair.link), Some(b_direct));
+    b_direct
+}
+
+/// Without the two-sided commit a peer whose own punch failed never moved,
+/// and does not say so: its relayed traffic past the grace is all there is.
+#[test]
+fn a_peer_without_the_commit_that_never_moved_brings_the_moved_end_back() {
+    let mut pair = Pair::new();
+    let b_direct = b_moves_alone(&mut pair);
+    pair.advance(1_000);
+    let early = packets(&pair.a.send_on_link(&pair.link, b"early").unwrap());
+    let _ = deliver(&mut pair.b, pair.b_mesh, early);
+    assert_eq!(
+        pair.b.direct_link_interface(&pair.link),
+        Some(b_direct),
+        "inside the grace it may be a straggler"
+    );
     pair.b
         .transport
         .clock()
@@ -1315,38 +1398,37 @@ fn traffic_over_the_relay_after_the_grace_brings_a_direct_end_back() {
         .transport
         .clock()
         .advance(crate::node::FALLBACK_GRACE_MS);
-    let out = pair.b.send_on_link(&pair.link, b"late").unwrap();
-    let mut a_out = Vec::new();
-    let mut a_ev = Vec::new();
-    for pkt in packets(&out) {
-        let tick = pair.a.handle_packet(InterfaceId(pair.a_mesh), &pkt);
-        a_out.extend(sent(&tick));
-        a_ev.extend(tick.events);
-    }
-    assert!(a_ev
+    let late = packets(&pair.a.send_on_link(&pair.link, b"late").unwrap());
+    let (_, ev) = deliver(&mut pair.b, pair.b_mesh, late);
+    assert!(ev
         .iter()
         .any(|e| matches!(e, NodeEvent::DirectLinkLost { .. })));
-    assert!(a_ev.iter().any(|e| matches!(
+    assert_eq!(pair.b.direct_link_interface(&pair.link), None);
+}
+
+/// Heard over the direct path, that peer did move: what still comes over the
+/// relay from it is late. An rns-rs peer never goes back, so an end that read
+/// it as a return left the peer alone on the path for good.
+#[test]
+fn a_peer_without_the_commit_heard_on_the_direct_path_is_only_late_on_the_relay() {
+    let mut pair = Pair::new();
+    let b_direct = b_moves_alone(&mut pair);
+    pair.advance(1_000);
+    let late = packets(&pair.a.send_on_link(&pair.link, b"late").unwrap());
+    pair.b.transport.clock().advance(1_000);
+    pair.a.transport.clock().advance(1_000);
+    let direct = packets(&pair.a.send_on_link(&pair.link, b"direct").unwrap());
+    let _ = deliver(&mut pair.b, b_direct, direct);
+    pair.b
+        .transport
+        .clock()
+        .advance(crate::node::FALLBACK_GRACE_MS);
+    let (_, ev) = deliver(&mut pair.b, pair.b_mesh, late);
+    assert!(ev.iter().any(|e| matches!(
         e,
         NodeEvent::MessageReceived { data, .. } if data == b"late"
     )));
-    assert_eq!(pair.a.direct_link_interface(&pair.link), None);
-    // The packet is authenticated before A decides, so its own proof may
-    // still have left on the direct path; the nudge goes over the relay.
-    assert!(
-        a_out
-            .iter()
-            .filter(|(iface, _)| *iface == Some(pair.a_mesh))
-            .count()
-            >= 1,
-        "A answers over the relay now: {a_out:?}"
-    );
-    assert!(pair
-        .a
-        .take_direct_link_jobs()
-        .contains(&DirectLinkJob::CloseInterface {
-            interface_index: a_direct
-        }));
+    assert_eq!(pair.b.direct_link_interface(&pair.link), Some(b_direct));
 }
 
 #[test]
@@ -1741,6 +1823,42 @@ fn a_nudge_inside_the_grace_still_brings_the_peer_back() {
         "the authenticated nudge counts during the grace"
     );
     assert_eq!(pair.a.direct_link_interface(&pair.link), None);
+}
+
+/// +ciris (leviculum#131): B moved and went back at once, and its word, a
+/// COMPLETE for the same session, overtook the COMPLETE that moves A and says
+/// at what MTU. Released from the channel's ring by it, the word is read
+/// after it: the other way round A moved, and went back, at an MTU B does not
+/// have.
+#[test]
+fn a_word_that_overtook_the_commit_is_read_after_it() {
+    let mut pair = Pair::new();
+    large_mtu(&mut pair, 16_384);
+    let (session, _) = to_punch(&mut pair);
+    let a_direct = add_direct_iface_at(&mut pair.a, "A_direct", Some(1_280));
+    let b_direct = add_direct_iface_at(&mut pair.b, "B_direct", Some(1_280));
+    pair.advance(1_000);
+    let out = pair.a.direct_link_punched(&session, Some(a_direct));
+    let _ = deliver(&mut pair.b, pair.b_mesh, packets(&out));
+    let commit = pair.b.direct_link_punched(&session, Some(b_direct));
+    assert_eq!(pair.b.direct_link_interface(&pair.link), Some(b_direct));
+    let back = pair.b.retire_direct_link(&pair.link).unwrap();
+
+    let _ = deliver(&mut pair.a, pair.a_mesh, packets(&back));
+    assert_eq!(pair.a.direct_link_interface(&pair.link), None);
+    let (_, ev) = deliver(&mut pair.a, a_direct, packets(&commit));
+    let of_a: Vec<&str> = ev
+        .iter()
+        .filter_map(|e| match e {
+            NodeEvent::DirectLinkEstablished { .. } => Some("moved"),
+            NodeEvent::DirectLinkLost { .. } => Some("back"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(of_a, ["moved", "back"]);
+    assert_eq!(pair.a.direct_link_interface(&pair.link), None);
+    let mtu = |node: &Node| node.links[&pair.link].negotiated_mtu();
+    assert_eq!((mtu(&pair.a), mtu(&pair.b)), (1_280, 1_280));
 }
 
 #[test]
@@ -2467,6 +2585,68 @@ fn a_host_payload_reaches_the_asking_host() {
         e,
         NodeEvent::DirectLinkRequested { host_payload: Some(p), .. } if *p == grant
     )));
+}
+
+/// +ciris (leviculum#87): a proposal asks the facilitator it names, also where
+/// none is configured, and so do its retries. The next proposal that names none
+/// asks the configured one again.
+#[test]
+fn a_proposal_asks_the_facilitator_it_names() {
+    let named: SocketAddr = "192.0.2.77:3478".parse().unwrap();
+    let configured: SocketAddr = "192.0.2.78:4343".parse().unwrap();
+    let asked = |pair: &mut Pair| -> Vec<(SocketAddr, ProbeProtocol)> {
+        let jobs = pair.a.take_direct_link_jobs();
+        jobs.iter()
+            .filter_map(|job| match job {
+                DirectLinkJob::Probe {
+                    server, protocol, ..
+                } => Some((*server, *protocol)),
+                _ => None,
+            })
+            .collect()
+    };
+    for default in [None, Some(configured)] {
+        let mut pair = Pair::new();
+        let policy = DirectLinkPolicy::AcceptAll;
+        let config = DirectLinkConfig::new(policy, default, ProbeProtocol::Rnsp);
+        pair.a.set_direct_link_config(config);
+        let via = Some((named, ProbeProtocol::Stun));
+        let _ = pair
+            .a
+            .propose_direct_link_via(&pair.link, via, None)
+            .expect("proposal starts");
+        assert_eq!(asked(&mut pair), [(named, ProbeProtocol::Stun)]);
+        assert_eq!(pair.a.direct_link_config().facilitator, default);
+
+        // It stayed silent: the retry asks it again.
+        let session = *pair.a.direct_links.sessions[&pair.link].id();
+        let _ = pair.a.direct_link_probed(&session, None);
+        let mut again = Vec::new();
+        for _ in 0..300 {
+            pair.advance(1_000);
+            again = asked(&mut pair);
+            if !again.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(again, [(named, ProbeProtocol::Stun)], "the retry");
+
+        // The host proposes anew and names none.
+        let session = *pair.a.direct_links.sessions[&pair.link].id();
+        let _ = pair.a.direct_link_probed(&session, None);
+        let clock = pair.a.transport.clock();
+        clock.advance(super::direct_link::PROPOSAL_COOLDOWN_MS);
+        let again = pair.a.propose_direct_link(&pair.link);
+        match default {
+            None => assert_eq!(again.err(), Some(DirectLinkError::NoFacilitator)),
+            Some(_) => assert!(again.is_ok()),
+        }
+        let expect: Vec<_> = default
+            .map(|d| (d, ProbeProtocol::Rnsp))
+            .into_iter()
+            .collect();
+        assert_eq!(asked(&mut pair), expect);
+    }
 }
 
 #[test]
@@ -3362,13 +3542,13 @@ fn a_replayed_relay_datagram_does_not_pull_the_link_back() {
 
 /// A punched interface, registered with the MTU the driver's probe found on
 /// a path that carries `DIRECT_LINK_MTU` (+ciris, leviculum#104/#107).
-fn add_direct_iface(node: &mut Node, name: &'static str) -> usize {
+pub(super) fn add_direct_iface(node: &mut Node, name: &'static str) -> usize {
     add_direct_iface_at(node, name, Some(crate::direct_link::DIRECT_LINK_MTU))
 }
 
 /// [`add_direct_iface`] on a path the probe found carrying `mtu`; `None`
 /// when no probe step was acked, so the interface signals no MTU.
-fn add_direct_iface_at(node: &mut Node, name: &'static str, mtu: Option<u32>) -> usize {
+pub(super) fn add_direct_iface_at(node: &mut Node, name: &'static str, mtu: Option<u32>) -> usize {
     let idx = add_iface(node, name);
     if let Some(mtu) = mtu {
         node.set_interface_hw_mtu(idx, mtu);

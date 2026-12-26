@@ -823,7 +823,7 @@ an rns-rs facilitator. The feature is off unless configured:
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `probe_port` | u16 | unset | Run a facilitator on this UDP port (all IPv4 addresses). It answers RNSP and STUN Binding requests with the address each request came from, and holds no state. Put it on a node with a public address, usually the transport node. |
-| `probe_addr` | `host:port` | unset | The facilitator this node probes when it proposes an upgrade. Without it the node cannot propose, but it can still accept. |
+| `probe_addr` | `host:port` | unset | The facilitator this node probes when it proposes an upgrade. Without it a proposal has to name its own (`propose_direct_link_via`); one that names it asks that one first. |
 | `probe_protocol` | `rnsp`/`stun` | `rnsp` | `stun` lets any public STUN server stand in for the facilitator. |
 | `direct_connect_policy` | `reject`/`accept_all`/`identified_only`/`ask_host` | `reject` | Which peers' proposals to accept. Accepting tells the peer this node's public address; `identified_only` accepts only from a peer that identified itself on the link; `ask_host` holds each proposal and raises `DirectLinkRequested` for the host to answer with `accept_direct_link` or `reject_direct_link` (no answer within 5 s refuses it, and nothing is probed before an accept). |
 
@@ -832,6 +832,33 @@ An upgrade is never automatic: the application calls
 `DirectLinkFailed`. Only propose to a peer known to run leviculum or rns-rs. A
 Python RNS peer cannot skip the request, and every later channel message on
 that link stalls behind it.
+
+A link on its direct path goes back to its relayed one when the direct path has
+been silent for 15 s (two minutes with an rns-rs peer), when a message ran out
+of tries on it, when the link goes stale, when the application retires it
+(`retire_direct_link`), or when the peer says that it went back. The peer's
+packets that still arrive over the relay after the move, however late, do not
+bring it back. The application sees `DirectLinkLost`, and the link stays open on
+the relay, which repeats what was still unproven. A relay forgets a link it has
+carried nothing for in 15 minutes, so a link on its direct path sends it a
+keepalive every two minutes.
+
+A node that no facilitator answers goes on with its global IPv6 address, if it
+has one: the link can still move when the other end has one too, or when one
+end's router opened a port. Otherwise the attempt fails and the link stays on
+its relay.
+
+A link on its direct path is at the MTU that the path carries both ways: up to
+1400 bytes, and no more than the link had on its relay. The path is measured
+before the link moves. Where it does not answer in time, because it is slow or
+busy right then, the link moves at 500 bytes. It is then asked again after 5 s,
+30 s, 2 minutes, 10 minutes and half an hour, and both ends raise the link when
+it answers, if both run a leviculum that knows how. So read the link's MDU
+(`link_mdu`) when you cut something to it, and do not remember it.
+
+The route to the peer's destination that was learned over the direct path goes
+with it. The link does not need one, but before you open another link, ask for
+the route again (`wait_for_path`).
 
 ```ini
 [reticulum]

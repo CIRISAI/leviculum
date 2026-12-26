@@ -183,7 +183,7 @@ Notes:
   random steps on both sides and no class, R7b toward a trusted peer, and
   R8 otherwise (D4). Both kinds of evidence use the same caps and tranches:
   there is no separate fallback socket count (D8).
-- Today a facilitator's silence ends the session at once. Here it removes
+- A facilitator's silence used to end the session at once. Here it removes
   only the rows that need a reflexive address (R3, R3b, R4, R6, R6b, R7);
   R1, R2 and R5 stand.
 

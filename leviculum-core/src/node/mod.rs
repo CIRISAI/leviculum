@@ -15238,6 +15238,10 @@ pub use direct_link::{
 };
 #[cfg(test)]
 mod mvr_direct_link;
+#[cfg(test)]
+mod mvr_direct_mtu;
+#[cfg(test)]
+mod mvr_direct_return;
 // Steering a link through a chosen relay (+ciris, leviculum#91), declared
 // last for the same reason.
 mod relay_route;

@@ -40,7 +40,7 @@ use leviculum_core::direct_link::wire::{self, PunchKind, SessionId};
 use leviculum_core::direct_link::DIRECT_LINK_MTU;
 use leviculum_core::transport::InterfaceId;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::udp_batch::{self, RunSender};
@@ -125,7 +125,8 @@ impl Default for DirectUdpTiming {
 ///
 /// Returns the handle for the event loop and an abort handle for the I/O
 /// task; aborting it drops the incoming channel, which the loop reads as the
-/// interface disconnecting.
+/// interface disconnecting. The task puts the largest path MTU probe it hears
+/// acked into `acked` (+ciris, leviculum#133), and drops it when it ends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_direct_udp_interface(
     id: InterfaceId,
@@ -136,6 +137,7 @@ pub(crate) fn spawn_direct_udp_interface(
     early: Vec<Vec<u8>>,
     timing: DirectUdpTiming,
     hw_mtu: Option<u32>,
+    acked: watch::Sender<u32>,
 ) -> (InterfaceHandle, tokio::task::AbortHandle) {
     let name = format!(
         "DirectPeer/{}",
@@ -160,6 +162,7 @@ pub(crate) fn spawn_direct_udp_interface(
         incoming_tx,
         outgoing_rx,
         Arc::clone(&counters),
+        acked,
     ));
 
     let handle = InterfaceHandle {
@@ -177,7 +180,8 @@ pub(crate) fn spawn_direct_udp_interface(
             // A link that moves here is lowered by both ends to the smaller
             // of their probes' finds, carried in their COMPLETEs
             // (leviculum#107); with a peer that does not send one, to
-            // `DIRECT_LINK_MTU` as before.
+            // `DIRECT_LINK_MTU` as before. Raised in the node when the path
+            // shows more later (leviculum#133).
             hw_mtu: hw_mtu.map(|m| m.min(DIRECT_LINK_MTU)),
             is_local_client: false,
             bitrate: None,
@@ -217,6 +221,7 @@ async fn direct_io_task(
     incoming_tx: mpsc::Sender<IncomingPacket>,
     mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     counters: Arc<InterfaceCounters>,
+    acked: watch::Sender<u32>,
 ) {
     // What the peer sent while this end was still punching comes first.
     for data in early {
@@ -246,6 +251,7 @@ async fn direct_io_task(
             .answer_probes
             .then(|| crate::direct_link::nat::Bucket::new(PROBE_ANSWER_BURST, PROBE_ANSWER_REFILL)),
         last_heard: Instant::now(),
+        acked,
     };
     let mut keepalive_tick = tokio::time::interval(timing.keepalive);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -370,6 +376,8 @@ struct Ear {
     /// probes; `None` when the host turned answering off.
     answers: Option<crate::direct_link::nat::Bucket>,
     last_heard: Instant,
+    /// +ciris (leviculum#133): the largest path MTU probe heard acked.
+    acked: watch::Sender<u32>,
 }
 
 impl Ear {
@@ -414,6 +422,12 @@ impl Ear {
                 return Heard::Nothing;
             };
             self.last_heard = now;
+            // +ciris (leviculum#133): one of this end's own probes of the
+            // path's MTU, now or from before.
+            if let (PunchKind::Ack, Some(size)) = (kind, wire::mtu_probe_acked_size(seq)) {
+                self.acked
+                    .send_if_modified(|most| size > core::mem::replace(most, size.max(*most)));
+            }
             return if kind == PunchKind::Punch && seq != wire::KEEPALIVE_SEQ {
                 ack(seq)
             } else {
@@ -509,6 +523,7 @@ mod tests {
                 token: TOKEN,
                 answers: Some(crate::direct_link::nat::Bucket::new(1, PROBE_ANSWER_REFILL)),
                 last_heard: start,
+                acked: watch::channel(0).0,
             };
             let now = start + Duration::from_secs(1);
             let heard = ear.hear(&frame, src, now);
@@ -539,6 +554,7 @@ mod tests {
             vec![vec![0xEE; 1400]],
             DirectUdpTiming::default(),
             None,
+            watch::channel(0).0,
         );
         let packet = |n: u8| vec![n; 1400];
         let probe = wire::mtu_probe_frame(&SESSION, &TOKEN, 1400);
@@ -596,6 +612,7 @@ mod tests {
             Vec::new(),
             DirectUdpTiming::default(),
             None,
+            watch::channel(0).0,
         );
         let lens: Vec<usize> = (0..200usize)
             .map(|n| match n % 10 {

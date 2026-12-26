@@ -31,11 +31,12 @@ probes already gather:
 
 | row | in the code | still different from the model |
 |---|---|---|
-| R1 same network | first, alone for `Stop` | goes on being punched after its turn; carrier-side candidates are not told apart (step 11) |
-| R2 both IPv6 | second, alone for `Stop` | as R1 |
+| R1 same network | first, alone for `Stop` | goes on being punched after its turn; carrier-side candidates are not told apart (step 11). Host addresses come from every interface, at most four |
+| R2 both IPv6 | second, alone for `Stop`; a pair proven on the public address still waits 250 ms for one over IPv6 before the initiator nominates it (RFC 8305) | as R1 |
 | R3b one side reachable | reversal, on a router's port, no NAT, or the filtering test's word | needs an observer with a second IP to see open filtering |
 | R4 plain | the public address after R1 and R2 | also run where the classes say it cannot work |
 | R5 a router maps | asked beside the probe, only with the host's switch on | not a step of its own: the port is one more address in the same attempt |
+| S14 a silent facilitator | the global IPv6 address is offered in its answer's place. Only IPv6 (R2) and a port one end's router opened (R5) are punched, with nothing predicted, sprayed or held open; where neither is there, both ends fail at once (`Session::punch`) | an end that has a mapped port but no IPv6 address fails: the port does not stand in for the answer |
 | R6 one sequential | after 1.5 s of silence, beside R7: since ciris.5 a side that predicts its ports also opens its sockets | the model starts it at once on the class, and R7 only after it failed |
 | R7 one random | after 1 s (two observers) or 1.5 s, 64 sockets every 500 ms up to 256 | the model runs one tranche per attempt; two sequential NATs both open sockets and spray, as two random ones do (R8) |
 | R8 nothing above the floor | not decided: a pair with two random NATs spends the whole window | both ends would have to know both classes (step 4) |

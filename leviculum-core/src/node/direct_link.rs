@@ -85,9 +85,19 @@ pub const RESPONDER_START_DELAY_MAX_MS: u64 = 1_500;
 
 /// After a link moves onto its direct interface, link packets still in
 /// flight on the relayed path keep arriving for a while. Only past this grace
-/// does such an arrival mean the peer has gone back to the relay, unless the
-/// peer said it is holding its move ([`wire::REJECT_HOLDING`]).
+/// does such an arrival mean anything, and since leviculum#131 only from a
+/// peer without the two-sided commit that has not been heard on the direct
+/// path: it may never have moved. Every other peer says when it goes back.
 pub const FALLBACK_GRACE_MS: u64 = 10_000;
+
+/// +ciris (leviculum#122): how often a link on its direct path still sends a
+/// keepalive over the relay it came from. A relay forgets a link it carried
+/// nothing for in [`LINK_TIMEOUT_MS`](crate::constants::LINK_TIMEOUT_MS)
+/// (Python's `Transport.LINK_TIMEOUT`, the same 15 minutes) and then drops
+/// whatever comes for it, so the link would have nowhere to go back to. It
+/// goes with a keepalive of the direct path, at most 6 minutes apart, so one
+/// may get lost.
+const RELAY_REFRESH_MS: u64 = 120_000;
 
 /// +ciris (leviculum#98): how long a punched link waits on a transfer before
 /// it gives the move up, closes the punched interface and brings a peer that
@@ -220,7 +230,8 @@ impl DirectLinkRefusal {
 pub enum DirectLinkError {
     /// No such link, or it is not active.
     NoActiveLink,
-    /// No facilitator is configured.
+    /// No facilitator is configured, or the one a proposal names does not
+    /// resolve.
     NoFacilitator,
     /// An upgrade is already running on this link, or it is already direct.
     AlreadyUpgrading,
@@ -435,6 +446,9 @@ pub(super) struct Retry {
     pub(super) due_ms: Option<u64>,
     /// The host payload of the proposal, sent again with each retry.
     payload: Option<Vec<u8>>,
+    /// +ciris (leviculum#87): the facilitator the proposal named, asked again
+    /// with each retry; `None`: the configured one, as it is by then.
+    facilitator: Option<(SocketAddr, ProbeProtocol)>,
 }
 
 /// A link moved onto a direct interface, and where it was before.
@@ -449,6 +463,13 @@ struct Attachment {
     attached_at_ms: u64,
     /// +ciris (leviculum#100): this node proposed the upgrade.
     proposed: bool,
+    /// +ciris (leviculum#131): the peer is known to have moved too, or to
+    /// hold its move and to say so: by the two-sided commit, or because it
+    /// was heard on the direct path.
+    peer_moved: bool,
+    /// +ciris (leviculum#122): when this end last gave the relay something of
+    /// this link to carry ([`NodeCore::direct_link_refresh_relay`]).
+    relay_used_ms: u64,
 }
 
 /// A punched link waiting on the relay for a transfer to finish before it
@@ -466,6 +487,16 @@ struct HeldMove {
     since_ms: u64,
     /// +ciris (leviculum#107): the MTU the link moves at.
     mtu: u32,
+}
+
+/// +ciris (leviculum#133): what the two ends of a link told each other last of
+/// the path each has to the other, where each takes a larger MTU later.
+#[derive(Debug, Clone, Copy)]
+struct PathMtus {
+    /// The upgrade the path is from.
+    session: SessionId,
+    own: u32,
+    peer: u32,
 }
 
 /// The node's direct-link state.
@@ -491,9 +522,10 @@ pub(crate) struct DirectLinks {
     deferred: BTreeMap<LinkId, HeldMove>,
     /// +ciris (leviculum#98): what a lowered link's MTU was before.
     mtu_before_move: BTreeMap<LinkId, u32>,
-    /// +ciris (leviculum#98): peers that said they are holding their move,
-    /// and until when their relayed traffic means nothing.
-    peer_holding: BTreeMap<LinkId, u64>,
+    /// +ciris (leviculum#133): links whose MTU may still be raised, or that
+    /// went back to their relay since. Kept there: what the peer said last may
+    /// still be on its way.
+    path_mtus: BTreeMap<LinkId, PathMtus>,
     /// Peer requests waiting for the host's answer (`AskHost`), by link.
     pending: BTreeMap<LinkId, PendingRequest>,
     /// +ciris: addresses waiting for the host's last word
@@ -530,6 +562,14 @@ pub(crate) struct DirectLinks {
     /// MTU, as a peer from before the field does.
     #[cfg(test)]
     pub(super) legacy_complete: bool,
+    /// +ciris (leviculum#133), tests only: behave as a leviculum that knows no
+    /// later path MTU, but the one in the COMPLETE.
+    #[cfg(test)]
+    pub(super) legacy_path_mtu: bool,
+    /// +ciris (leviculum#131), tests only: read any authenticated relayed
+    /// packet past the grace as the peer's return, as before.
+    #[cfg(test)]
+    pub(super) legacy_return: bool,
     /// +ciris: what each link's last punch on this side sent, until the
     /// event that ends the attempt carries it.
     punch_counts: BTreeMap<LinkId, crate::direct_link::PunchCounts>,
@@ -585,26 +625,65 @@ impl DirectLinks {
         link: &crate::link::Link,
         adv: &crate::resource::ResourceAdvertisement,
     ) -> (usize, Option<usize>) {
+        use crate::resource::incoming::{part_size_range, resolve_part_size};
         use crate::resource::resource_sdu;
         let mtu = link.negotiated_mtu();
+        let relayed = self.mtu_before_move.get(link_id).copied();
+        #[cfg(test)]
+        if self.legacy_path_mtu {
+            let other = relayed.or_else(|| {
+                self.is_moving(link_id)
+                    .then_some(self.move_mtu(link_id).min(mtu))
+            });
+            let other = other.filter(|o| *o != mtu).map(resource_sdu);
+            return resolve_part_size(adv, resource_sdu(mtu), other);
+        }
         // The two ends cross a move at different moments, so the peer may
         // have cut for the MTU this link left, or the one it is moving to.
-        let other = self.mtu_before_move.get(link_id).copied().or_else(|| {
-            self.is_moving(link_id)
-                .then_some(self.move_mtu(link_id).min(mtu))
-        });
-        let other = other.filter(|o| *o != mtu).map(resource_sdu);
-        crate::resource::incoming::resolve_part_size(adv, resource_sdu(mtu), other)
+        // +ciris (leviculum#133): or for any between them: whoever hears first
+        // what the path carries is ahead of the other for as long as its word
+        // takes.
+        let crossing = relayed.is_some() || self.is_moving(link_id);
+        let most = relayed.unwrap_or(mtu);
+        let least = most.min(crate::constants::MTU as u32);
+        let others = crossing
+            .then(|| part_size_range(adv, resource_sdu(least), resource_sdu(most)))
+            .flatten();
+        resolve_part_size(adv, resource_sdu(mtu), others.into_iter().flatten())
     }
 
     /// Lower the link for a direct interface, keeping what it had: a peer
     /// may have cut a resource for it (leviculum#98).
+    ///
+    /// +ciris (leviculum#133): or raise it, where both ends do: to what an
+    /// upgrade agreed after an earlier one on a narrower path, or to what the
+    /// path turned out to carry. Never past what the link had on its relay, so
+    /// what is on its way when the link goes back fits there too.
     fn lower_for_move(&mut self, link_id: LinkId, link: &mut crate::link::Link, mtu: u32) {
         let before = link.negotiated_mtu();
         link.lower_mtu(mtu);
         if link.negotiated_mtu() < before {
             self.mtu_before_move.entry(link_id).or_insert(before);
         }
+        if let (Some(relayed), true) = (
+            self.mtu_before_move.get(&link_id),
+            self.path_mtus.contains_key(&link_id),
+        ) {
+            link.raise_mtu(mtu.min(*relayed));
+        }
+    }
+
+    /// +ciris (leviculum#133): note the path MTUs that two COMPLETEs carried,
+    /// this end's and the peer's. `None`: one of them takes no other later.
+    fn note_path_mtus(&mut self, link_id: LinkId, session: SessionId, mtus: Option<(u32, u32)>) {
+        #[cfg(test)]
+        let mtus = mtus.filter(|_| !self.legacy_path_mtu);
+        match mtus {
+            Some((own, peer)) => self
+                .path_mtus
+                .insert(link_id, PathMtus { session, own, peer }),
+            None => self.path_mtus.remove(&link_id),
+        };
     }
 }
 
@@ -651,6 +730,19 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         link_id: &LinkId,
         host_payload: Option<Vec<u8>>,
     ) -> Result<crate::transport::TickOutput, DirectLinkError> {
+        self.propose_direct_link_via(link_id, None, host_payload)
+    }
+
+    /// [`propose_direct_link_with`](Self::propose_direct_link_with), asking
+    /// `facilitator` in place of the configured one, which need not be set
+    /// (+ciris, leviculum#87). The retries of this proposal ask it too; other
+    /// proposals, and answers to the peer's, do not.
+    pub fn propose_direct_link_via(
+        &mut self,
+        link_id: &LinkId,
+        facilitator: Option<(SocketAddr, ProbeProtocol)>,
+        host_payload: Option<Vec<u8>>,
+    ) -> Result<crate::transport::TickOutput, DirectLinkError> {
         let link_id = self.resolve_link_id(link_id);
         let now_ms = self.transport.clock().now_ms();
         // The host proposing starts a fresh retry schedule; one refused up
@@ -661,9 +753,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 attempt: 0,
                 due_ms: None,
                 payload: host_payload.clone(),
+                facilitator,
             },
         );
-        if let Err(e) = self.start_direct_link_proposal(link_id, host_payload, now_ms) {
+        if let Err(e) = self.start_direct_link_proposal(link_id, facilitator, host_payload, now_ms)
+        {
             match before {
                 Some(before) => self.direct_links.retries.insert(link_id, before),
                 None => self.direct_links.retries.remove(&link_id),
@@ -773,13 +867,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     fn start_direct_link_proposal(
         &mut self,
         link_id: LinkId,
+        named: Option<(SocketAddr, ProbeProtocol)>,
         host_payload: Option<Vec<u8>>,
         now_ms: u64,
     ) -> Result<(), DirectLinkError> {
-        let facilitator = self
-            .direct_links
-            .config
-            .facilitator
+        let config = &self.direct_links.config;
+        let (facilitator, protocol) = named
+            .or_else(|| config.facilitator.map(|f| (f, config.protocol)))
             .ok_or(DirectLinkError::NoFacilitator)?;
         let (link_key, link_mdu) = match self.links.get(&link_id) {
             Some(link) if link.state() == LinkState::Active => (
@@ -811,13 +905,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let mut session_id = [0u8; 16];
         self.rng.fill_bytes(&mut session_id);
         let token = wire::punch_token(&link_key, &session_id);
-        let (mut session, steps) = Session::initiate(
-            session_id,
-            token,
-            facilitator,
-            self.direct_links.config.protocol,
-            now_ms,
-        );
+        let (mut session, steps) =
+            Session::initiate(session_id, token, facilitator, protocol, now_ms);
         session.set_host_payload(host_payload);
         // +ciris (pair agreement): the nomination secret, carried only in
         // the REQUEST on the encrypted link.
@@ -886,18 +975,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
     /// +ciris: propose again where a retry is due.
     fn run_due_direct_link_retries(&mut self, now_ms: u64) {
-        let due: Vec<(LinkId, Option<Vec<u8>>)> = self
+        let due: Vec<_> = self
             .direct_links
             .retries
             .iter_mut()
             .filter(|(_, r)| r.due_ms.is_some_and(|d| d <= now_ms))
             .map(|(link_id, r)| {
                 r.due_ms = None;
-                (*link_id, r.payload.clone())
+                (*link_id, r.facilitator, r.payload.clone())
             })
             .collect();
-        for (link_id, payload) in due {
-            match self.start_direct_link_proposal(link_id, payload, now_ms) {
+        for (link_id, facilitator, payload) in due {
+            match self.start_direct_link_proposal(link_id, facilitator, payload, now_ms) {
                 Ok(()) => {}
                 // The peer proposed meanwhile, or the link is already direct:
                 // nothing to retry.
@@ -1276,30 +1365,35 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         commit: bool,
         now_ms: u64,
     ) {
-        // +ciris (leviculum#107): settled by the session's COMPLETEs.
-        let mtu = self.direct_links.move_mtu(&link_id);
-        if !self.resources_in_flight(&link_id, mtu) {
-            self.attach_direct_link(link_id, session, index, proposed, mtu, now_ms);
-            return;
+        let mtus = self
+            .direct_links
+            .sessions
+            .get(&link_id)
+            .and_then(Session::path_mtus);
+        self.direct_links.note_path_mtus(link_id, session, mtus);
+        let held = HeldMove {
+            session,
+            index,
+            proposed,
+            commit,
+            since_ms: now_ms,
+            // +ciris (leviculum#107): settled by the session's COMPLETEs.
+            mtu: self.direct_links.move_mtu(&link_id),
+        };
+        if self.resources_in_flight(&link_id, held.mtu) {
+            crate::tracing::info!(
+                link = %HexShort(link_id.as_bytes()),
+                session = %HexShort(&session),
+                interface = index,
+                timeout_ms = DEFERRED_MOVE_TIMEOUT_MS,
+                "direct link: punched, the move waits for a transfer to finish"
+            );
+            self.direct_links.deferred.insert(link_id, held);
+        } else {
+            self.attach_direct_link(link_id, held, now_ms);
         }
-        crate::tracing::info!(
-            link = %HexShort(link_id.as_bytes()),
-            session = %HexShort(&session),
-            interface = index,
-            timeout_ms = DEFERRED_MOVE_TIMEOUT_MS,
-            "direct link: punched, the move waits for a transfer to finish"
-        );
-        self.direct_links.deferred.insert(
-            link_id,
-            HeldMove {
-                session,
-                index,
-                proposed,
-                commit,
-                since_ms: now_ms,
-                mtu,
-            },
-        );
+        // The path may have shown more since this end's COMPLETE.
+        self.tell_path_mtu(link_id, index, now_ms);
     }
 
     /// A held move will not happen: say why, and leave nobody on the other
@@ -1336,14 +1430,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
         if failure != Failure::PeerFellBack {
-            self.send_direct_link_signal(
-                &link_id,
-                &Signal::Complete {
-                    session: held.session,
-                    mtu: None,
-                },
-                now_ms,
-            );
+            self.send_direct_link_nudge(&link_id, held.session, now_ms);
         }
         self.record_direct_link_outcome(
             link_id,
@@ -1362,15 +1449,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Move the link onto its new interface and say so.
-    fn attach_direct_link(
-        &mut self,
-        link_id: LinkId,
-        session: SessionId,
-        index: usize,
-        proposed: bool,
-        mtu: u32,
-        now_ms: u64,
-    ) {
+    fn attach_direct_link(&mut self, link_id: LinkId, moved: HeldMove, now_ms: u64) {
+        let HeldMove {
+            session,
+            index,
+            proposed,
+            commit,
+            mtu,
+            ..
+        } = moved;
         let Some(link) = self.links.get_mut(&link_id) else {
             self.direct_links
                 .jobs
@@ -1415,6 +1502,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 previous,
                 attached_at_ms: now_ms,
                 proposed,
+                peer_moved: commit,
+                relay_used_ms: now_ms,
             },
         );
         // A path that came up starts the retry schedule over, for when it
@@ -1512,10 +1601,22 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             {
                 self.log_direct_link_signal(&link_id, &signal, false);
             }
-            if let Signal::Complete { session, mtu } = &signal {
-                self.direct_link_late_complete(link_id, session, *mtu);
+            if let Signal::Complete {
+                session,
+                mtu,
+                takes_path_mtu,
+            } = &signal
+            {
+                self.direct_link_late_complete(link_id, session, *mtu, *takes_path_mtu);
                 self.direct_link_nudged(&link_id, session);
             }
+            if let Signal::PathMtu { session, mtu } = &signal {
+                self.direct_link_told_path_mtu(link_id, session, *mtu);
+                return;
+            }
+            // The peer holds its move: no refusal. Nothing to remember
+            // either (leviculum#131): its relayed traffic is no return. Still
+            // sent and named for a peer from before, which reads it as one.
             if matches!(
                 signal,
                 Signal::Reject {
@@ -1523,10 +1624,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     ..
                 }
             ) {
-                let until = now_ms
-                    .saturating_add(DEFERRED_MOVE_TIMEOUT_MS)
-                    .saturating_add(FALLBACK_GRACE_MS);
-                self.direct_links.peer_holding.insert(link_id, until);
                 return;
             }
             // +ciris (strategy review, the commit race): a REJECT for the
@@ -2054,8 +2151,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // +ciris (review pass 5, item 1): a commit wait that ran out after
         // this side's COMPLETE: the peer's may still come (see
         // direct_link_late_complete).
-        if matches!(failure, Some(Failure::Timeout | Failure::Ended(_)))
-            && session.phase() == Phase::Committing
+        // +ciris (leviculum#133): nor is it lost with the punched interface.
+        if matches!(
+            failure,
+            Some(Failure::Timeout | Failure::Ended(_) | Failure::InterfaceLost)
+        ) && session.phase() == Phase::Committing
         {
             self.direct_links
                 .committing_aborted
@@ -2070,9 +2170,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // A REJECT or a COMPLETE is the session's last word, not stale
             // initiation: it stays, so the peer hears the verdict (and, for
             // the two-sided commit, can move too) instead of timing out.
+            // +ciris (leviculum#133): and a path MTU is about the link.
             queue.retain(|signal| {
                 signal.session() != session.id()
-                    || matches!(signal, Signal::Reject { .. } | Signal::Complete { .. })
+                    || matches!(
+                        signal,
+                        Signal::Reject { .. } | Signal::Complete { .. } | Signal::PathMtu { .. }
+                    )
             });
             if queue.is_empty() {
                 self.direct_links.outbox.remove(&link_id);
@@ -2175,10 +2279,27 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         {
             return self.hold_direct_link_signal(link_id, signal.clone());
         }
-        match self.try_send_direct_link_signal(link_id, signal, now_ms) {
+        match self.try_send_direct_link_signal(link_id, signal, false, now_ms) {
             SignalSend::Sent => true,
             SignalSend::NotYet => self.hold_direct_link_signal(link_id, signal.clone()),
             SignalSend::Never => false,
+        }
+    }
+
+    /// +ciris (leviculum#131): tell the peer this end is not, or no longer, on
+    /// the direct path `session` made. The peer comes back on this word alone,
+    /// so it waits for no window and no pacing, and what waited on them before
+    /// it goes ahead of it: the window may be full of what was sent into the
+    /// dead path, and stays full until the peer answers.
+    fn send_direct_link_nudge(&mut self, link_id: &LinkId, session: SessionId, now_ms: u64) {
+        let mut queue = self.direct_links.outbox.remove(link_id).unwrap_or_default();
+        queue.push_back(Signal::Complete {
+            session,
+            mtu: None,
+            takes_path_mtu: false,
+        });
+        for signal in &queue {
+            self.try_send_direct_link_signal(link_id, signal, true, now_ms);
         }
     }
 
@@ -2202,7 +2323,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .get(&link_id)
                 .and_then(|q| q.front().cloned())
             {
-                match self.try_send_direct_link_signal(&link_id, &signal, now_ms) {
+                match self.try_send_direct_link_signal(&link_id, &signal, false, now_ms) {
                     SignalSend::Sent => {
                         if let Some(q) = self.direct_links.outbox.get_mut(&link_id) {
                             q.pop_front();
@@ -2227,10 +2348,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         }
     }
 
+    /// `at_once`: past a full window and the pacing.
     fn try_send_direct_link_signal(
         &mut self,
         link_id: &LinkId,
         signal: &Signal,
+        at_once: bool,
         now_ms: u64,
     ) -> SignalSend {
         let Some(link) = self.links.get_mut(link_id) else {
@@ -2243,7 +2366,25 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         }
         let link_mdu = link.mdu();
         let rtt_ms = link.rtt_ms();
-        let envelope = match link.ensure_channel(rtt_ms).send_system_raw(
+        let channel = link.ensure_channel(rtt_ms);
+        #[cfg(test)]
+        let signal = &match signal.clone() {
+            Signal::Complete { session, mtu, .. } if self.direct_links.legacy_path_mtu => {
+                Signal::Complete {
+                    session,
+                    mtu,
+                    takes_path_mtu: false,
+                }
+            }
+            signal => signal,
+        };
+        let send = if at_once {
+            crate::link::channel::Channel::send_system_raw_now
+        } else {
+            crate::link::channel::Channel::send_system_raw
+        };
+        let envelope = match send(
+            channel,
             signal.msgtype(),
             &signal.encode(),
             link_mdu,
@@ -2323,8 +2464,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .collect();
         for link_id in ready {
             if let Some(held) = self.direct_links.deferred.remove(&link_id) {
-                let (session, index, proposed) = (held.session, held.index, held.proposed);
-                self.attach_direct_link(link_id, session, index, proposed, held.mtu, now_ms);
+                self.attach_direct_link(link_id, held, now_ms);
             }
         }
         // Whatever holds a move, it does not hold it forever (leviculum#98).
@@ -2413,8 +2553,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             + hc::btree_map_bytes(&d.not_yet_lifts)
             + hc::btree_map_bytes(&d.attached)
             + hc::btree_map_bytes(&d.deferred)
-            + hc::btree_map_bytes(&d.peer_holding)
             + hc::btree_map_bytes(&d.mtu_before_move)
+            + hc::btree_map_bytes(&d.path_mtus)
             + hc::btree_map_bytes(&d.committing)
             + hc::btree_map_bytes(&d.retries)
             + d.retries
@@ -2462,8 +2602,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.direct_links.default_escalating.remove(link_id);
         self.direct_links.punch_counts.remove(link_id);
         self.direct_links.committing_aborted.remove(link_id);
-        self.direct_links.peer_holding.remove(link_id);
         self.direct_links.mtu_before_move.remove(link_id);
+        self.direct_links.path_mtus.remove(link_id);
         self.direct_links.retries.remove(link_id);
         self.direct_links.outbox.remove(link_id);
         self.direct_links.pending.remove(link_id);
@@ -2569,9 +2709,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .committing
             .iter()
             .find(|(_, (_, i, _))| *i == index)
-            .map(|(link_id, _)| *link_id);
-        if let Some(link_id) = committing {
+            .map(|(link_id, (session, _, _))| (*link_id, *session));
+        if let Some((link_id, session)) = committing {
             self.direct_links.committing.remove(&link_id);
+            // +ciris (leviculum#133): the peer may have moved on this end's
+            // COMPLETE already, onto a path with nobody at this end; say so,
+            // as a commit wait that runs out does.
+            let now_ms = self.transport.clock().now_ms();
+            let reason = wire::REJECT_PUNCH_FAILED;
+            self.send_direct_link_signal(&link_id, &Signal::Reject { session, reason }, now_ms);
             self.end_direct_link_session(link_id, Some(Failure::InterfaceLost));
         }
         // A punched link still waiting to move never got its direct path.
@@ -2601,12 +2747,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// when there is none, and report the loss.
     ///
     /// Every fallback to the relay nudges the peer over it, so a peer still
-    /// on the direct path sees authenticated traffic arrive over the relay and
-    /// comes back too (see [`Self::direct_link_inbound`]); without it a
-    /// one-way failure strands the two ends on different paths. `retire` is
-    /// for a fallback this node decides on while the direct interface still
-    /// exists (the link went stale on it, or the peer came back over the
-    /// relay): that interface is closed as well.
+    /// on the direct path comes back too (see [`Self::direct_link_nudged`]);
+    /// without it a one-way failure strands the two ends on different paths.
+    /// `retire` is for a fallback this node decides on while the direct
+    /// interface still exists (the link went stale on it, or the peer went
+    /// back to the relay): that interface is closed as well.
     fn release_direct_attachment(
         &mut self,
         index: usize,
@@ -2660,21 +2805,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // this end waits on the relay (Codex review on #74). The
                 // keepalive helps a stale link recover but is not encrypted,
                 // so the peer does not act on it (see `direct_link_inbound`).
-                // This signal is, and the peer ignores it as a protocol
-                // message: COMPLETE for a session it no longer holds. What it
-                // acts on is where the signal arrived from.
+                // The COMPLETE below is, and brings it back
+                // (`direct_link_nudged`).
                 if let Some(nudge) = nudge {
                     self.route_link_packet(&attachment.link_id, &nudge);
                 }
                 let now_ms = self.transport.clock().now_ms();
-                self.send_direct_link_signal(
-                    &attachment.link_id,
-                    &Signal::Complete {
-                        session: attachment.session,
-                        mtu: None,
-                    },
-                    now_ms,
-                );
+                self.send_direct_link_nudge(&attachment.link_id, attachment.session, now_ms);
                 // +ciris: the side that proposed tries for a path again.
                 self.schedule_direct_link_retry(attachment.link_id, now_ms);
                 self.close_links_dialled_over(index, retire);
@@ -2760,16 +2897,38 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// An authenticated link packet for `link_id` arrived on interface
-    /// `iface`: one that decrypted under the link key (a channel message;
-    /// a keepalive is not encrypted and never counts). So nobody able to
-    /// inject packets onto the relay can make this node drop a working
-    /// direct path (Codex review on #74).
+    /// `iface`: one that decrypted under the link key (a channel message, a
+    /// fresh datagram; a keepalive is not encrypted and never counts). So
+    /// nobody able to inject packets onto the relay can make this node drop a
+    /// working direct path (Codex review on #74).
     ///
-    /// If the link is on a direct interface and the packet came over the
-    /// relayed interface the link left, the peer has fallen back (its side of
-    /// the direct path stopped working). Follow it, after
-    /// [`FALLBACK_GRACE_MS`], before which relayed packets from the moment of
-    /// the upgrade are still draining.
+    /// +ciris (leviculum#131): that a packet came over the relay does not say
+    /// its sender is there now. On a slow line one sent before the move is
+    /// longer on its way than any grace, and its number does not tell: below
+    /// what already came over the direct path it may be a message a returned
+    /// peer repeats, above it one from before the move that waited behind a
+    /// repeated one. A peer that goes back says so
+    /// ([`Self::direct_link_nudged`]), so its word decides and its traffic
+    /// does not:
+    ///
+    /// - channel messages, new or repeated, and datagrams: nothing. They are
+    ///   delivered, and answered where they came from
+    ///   ([`Self::answer_link_packet`]), so a peer that went back gets its
+    ///   proofs before its word has arrived.
+    /// - proofs, requests and their responses, resource parts and controls,
+    ///   keepalives: nothing, as before. A link close closes the link.
+    /// - the word is a channel message: lost, it is repeated until proven. A
+    ///   peer whose channel gives up closes its link, and one that restarted
+    ///   has no link; both have closed their direct interface with it, and so
+    ///   has every peer that went back. What this end sends there is then no
+    ///   longer acked, and its own interface is down within its silence
+    ///   bound: the bound there was before, for a peer with nothing to say.
+    ///
+    /// One peer cannot say it: without the two-sided commit each side moves
+    /// on its own verdict, and one whose punch failed never moved and never
+    /// tells (rns-rs, and leviculum before leviculum#89). Until something
+    /// came from it over the direct path, its relayed traffic past
+    /// [`FALLBACK_GRACE_MS`] still brings this end back.
     pub(super) fn direct_link_inbound(&mut self, link_id: &LinkId, iface: usize, now_ms: u64) {
         if self.direct_links.attached.is_empty() {
             return;
@@ -2777,48 +2936,40 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let Some(index) = self.direct_links.interface_of_link(link_id) else {
             return;
         };
-        let Some(attachment) = self.direct_links.attached.get(&index).copied() else {
+        let Some(attachment) = self.direct_links.attached.get_mut(&index) else {
             return;
         };
-        // Over the direct path: a peer that was holding has moved.
         if iface == index {
-            self.direct_links.peer_holding.remove(link_id);
+            attachment.peer_moved = true;
             return;
         }
-        let holding = self
-            .direct_links
-            .peer_holding
-            .get(link_id)
-            .is_some_and(|until| now_ms < *until);
-        if attachment.previous != Some(iface)
-            || holding
+        let attachment = *attachment;
+        let says_so = attachment.peer_moved;
+        #[cfg(test)]
+        let says_so = says_so && !self.direct_links.legacy_return;
+        if says_so
+            || attachment.previous != Some(iface)
             || now_ms < attachment.attached_at_ms.saturating_add(FALLBACK_GRACE_MS)
         {
             return;
         }
         self.direct_links.attached.remove(&index);
-        self.release_direct_attachment(index, attachment, "peer came back over the relay", true);
+        self.release_direct_attachment(index, attachment, "the peer is still on the relay", true);
     }
 
-    /// The peer's fallback nudge (COMPLETE for the session that made the link
-    /// direct) arrived over the relay. Unlike ordinary relayed traffic it is
-    /// unambiguous, so it counts during the grace too: a peer that lost its
-    /// direct path seconds after the upgrade must not be ignored until its
-    /// nudge's retries run out (Codex review on #78).
+    /// The peer's fallback nudge: a COMPLETE, in a message of its own, for the
+    /// session that made the link direct. It is unambiguous, so it counts at
+    /// any time (Codex review on #78): this end moved only once the peer's
+    /// commit COMPLETE had been read, or without one, and no other session
+    /// carries that id. +ciris (leviculum#131): and wherever it comes from;
+    /// repeated it may arrive over either path.
     ///
     /// A link still holding its move for that session has nothing left to
     /// move onto (leviculum#98): moving alone would strand it on a path the
     /// peer has left.
     fn direct_link_nudged(&mut self, link_id: &LinkId, session: &SessionId) {
-        let Some(iface) = self.direct_links.rx_iface else {
-            return;
-        };
         if let Some(held) = self.direct_links.deferred.get(link_id).copied() {
-            let on_the_relay = self
-                .links
-                .get(link_id)
-                .is_some_and(|l| l.attached_interface() == Some(iface));
-            if held.commit && on_the_relay && &held.session == session {
+            if held.commit && &held.session == session {
                 self.direct_links.deferred.remove(link_id);
                 let now_ms = self.transport.clock().now_ms();
                 self.give_up_held_move(*link_id, held, Failure::PeerFellBack, true, now_ms);
@@ -2831,11 +2982,80 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let Some(attachment) = self.direct_links.attached.get(&index).copied() else {
             return;
         };
-        if attachment.previous != Some(iface) || &attachment.session != session {
+        if &attachment.session != session {
             return;
         }
         self.direct_links.attached.remove(&index);
         self.release_direct_attachment(index, attachment, "peer nudged over the relay", true);
+    }
+
+    /// +ciris (leviculum#131): the channel took `envelope` ahead of a message
+    /// still missing, or of what the host has no room for, and it waits. If it
+    /// is the peer's nudge it counts now: what is missing the peer sent into
+    /// the path it has left, and its timeouts repeat that much later.
+    pub(super) fn direct_link_message_waits(&mut self, link_id: &LinkId, envelope: &[u8]) {
+        if self.direct_links.attached.is_empty() && self.direct_links.deferred.is_empty() {
+            return;
+        }
+        let Ok(envelope) = crate::link::channel::Envelope::unpack(envelope) else {
+            return;
+        };
+        if envelope.msgtype != wire::MSG_UPGRADE_COMPLETE {
+            return;
+        }
+        if let Ok(Signal::Complete { session, .. }) =
+            Signal::decode(envelope.msgtype, &envelope.data)
+        {
+            self.direct_link_nudged(link_id, &session);
+        }
+    }
+
+    /// Send the answer to the link packet being processed: a proof, a
+    /// keepalive's echo. +ciris (leviculum#131): what came over the relay to a
+    /// link on its direct path is answered over the relay. If the packet was
+    /// late, its sender takes the answer from either path; if its sender went
+    /// back, it hears nothing else, and what it repeats unproven fills its
+    /// window until its channel gives the link up.
+    pub(super) fn answer_link_packet(&mut self, link_id: &LinkId, data: &[u8]) {
+        let from = self.direct_links.rx_iface;
+        match self.direct_link_fallback(link_id) {
+            Some(relay) if from == Some(relay) => {
+                if let Err(e) = self.transport.send_on_interface(relay, data) {
+                    crate::tracing::debug!(%e, "answer over the relay failed");
+                }
+            }
+            _ => self.route_link_packet(link_id, data),
+        }
+    }
+
+    /// +ciris (leviculum#122): this end just sent `keepalive`, asked or
+    /// answered, for `link_id`. If the link is on its direct path, its relay
+    /// gets one too, every [`RELAY_REFRESH_MS`], and keeps the link.
+    pub(super) fn direct_link_refresh_relay(
+        &mut self,
+        link_id: &LinkId,
+        keepalive: &[u8],
+        now_ms: u64,
+    ) {
+        let Some(index) = self.direct_links.interface_of_link(link_id) else {
+            return;
+        };
+        let answered = self.direct_links.rx_iface;
+        let Some(attachment) = self.direct_links.attached.get_mut(&index) else {
+            return;
+        };
+        let Some(relay) = attachment.previous else {
+            return;
+        };
+        if answered != Some(relay) {
+            if now_ms < attachment.relay_used_ms.saturating_add(RELAY_REFRESH_MS) {
+                return;
+            }
+            if let Err(e) = self.transport.send_on_interface(relay, keepalive) {
+                crate::tracing::debug!(%e, "keepalive not sent over the relay");
+            }
+        }
+        attachment.relay_used_ms = now_ms;
     }
 
     /// +ciris (review pass 5, item 1): the peer's COMPLETE for a session whose
@@ -2851,6 +3071,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         link_id: LinkId,
         session: &SessionId,
         peer_mtu: Option<u32>,
+        takes_path_mtu: bool,
     ) {
         let Some(&(aborted, own_mtu)) = self.direct_links.committing_aborted.get(&link_id) else {
             return;
@@ -2862,12 +3083,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // +ciris (leviculum#107): the MTU both COMPLETEs agree, as the
         // session would have moved at.
         let mtu = crate::direct_link::session::agreed_move_mtu(own_mtu, peer_mtu);
+        // +ciris (leviculum#133): and what the peer may say later of the path
+        // this end has given up.
+        let mtus = own_mtu.zip(peer_mtu.filter(|_| takes_path_mtu));
+        self.direct_links.note_path_mtus(link_id, *session, mtus);
         if let Some(link) = self.links.get_mut(&link_id) {
             self.direct_links.lower_for_move(link_id, link, mtu);
             crate::tracing::info!(
                 link = %HexShort(link_id.as_bytes()),
                 session = %HexShort(session),
-                "direct link: the peer's late COMPLETE; lowering the MTU to match its move"
+                "direct link: the peer's late COMPLETE; the MTU follows its move"
             );
         }
     }
@@ -2919,6 +3144,35 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             "link went stale on the direct path",
             true,
         );
+    }
+
+    /// +ciris (leviculum#122): a channel message on the link's direct path is
+    /// out of tries. That ends the path and not the link: a path that died
+    /// takes the fast direct RTT's 1.3 s to use the tries up, long before the
+    /// interface's silence or the stale check would say so, and the relay is
+    /// as good as before. The link goes back there, and what is unproven with
+    /// it, with tries of its own. False for a link with no such path, or no
+    /// relay to go back to: it closes, as it always did.
+    pub(super) fn direct_link_exhausted(&mut self, link_id: &LinkId) -> bool {
+        if self.direct_link_fallback(link_id).is_none() {
+            return false;
+        }
+        let Some(index) = self.direct_links.interface_of_link(link_id) else {
+            return false;
+        };
+        let Some(attachment) = self.direct_links.attached.remove(&index) else {
+            return false;
+        };
+        self.release_direct_attachment(
+            index,
+            attachment,
+            "nothing is proven on the direct path",
+            true,
+        );
+        if let Some(channel) = self.links.get_mut(link_id).and_then(|l| l.channel_mut()) {
+            channel.retry_failed();
+        }
+        true
     }
 
     /// Forget every session and direct interface: the driver's sockets are
@@ -2996,5 +3250,113 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .interface_hw_mtu(index)
                 .map_or(base, |m| m.min(crate::direct_link::DIRECT_LINK_MTU)),
         )
+    }
+
+    /// +ciris (leviculum#133): the peer answered a datagram of `mtu` bytes that
+    /// this end sent over the direct interface `interface_index`, so the path
+    /// there carries that much. For the driver, whenever that is more than it
+    /// registered the interface with: the path was slow when it was probed, or
+    /// lost what it was probed with.
+    ///
+    /// Links that are dialled over the interface from now on signal it. The
+    /// link that moved there gets it too, if the peer's COMPLETE said that it
+    /// takes a path MTU later: the peer is told
+    /// ([`Signal::PathMtu`](wire::Signal::PathMtu)), and each end raises its
+    /// link to the smaller of the two paths, as far as the link's MTU on the
+    /// relay went.
+    ///
+    /// Raising a link that carries traffic is safe, though the two ends do it
+    /// at different moments, because a receiver takes from its own MTU nothing
+    /// but the part size of a resource: a channel message, a datagram and a
+    /// resource part are as long as their sender made them. And the part size
+    /// is in the advertisement and the parts themselves (`part_sizes`), which
+    /// a peer that takes a path MTU later reads there. What was cut before
+    /// stays as it is. An older leviculum reads the size from its own MTU, so
+    /// its links stay at what the COMPLETEs agreed; so do the links with rns-rs,
+    /// at [`DIRECT_LINK_MTU`](crate::direct_link::DIRECT_LINK_MTU). A Python
+    /// node has no direct path.
+    pub fn direct_link_path_carries(
+        &mut self,
+        interface_index: usize,
+        mtu: u32,
+    ) -> crate::transport::TickOutput {
+        let now_ms = self.transport.clock().now_ms();
+        let mtu = mtu.min(crate::direct_link::DIRECT_LINK_MTU);
+        if self.transport.interface_name(interface_index).is_some()
+            && self
+                .direct_path_mtu(interface_index)
+                .is_some_and(|known| known < mtu)
+        {
+            self.transport.set_interface_hw_mtu(interface_index, mtu);
+            let moved = self.direct_links.attached.get(&interface_index);
+            let held = &self.direct_links.deferred;
+            let link_id = moved.map(|a| a.link_id).or_else(|| {
+                held.iter()
+                    .find(|(_, h)| h.index == interface_index)
+                    .map(|(link_id, _)| *link_id)
+            });
+            if let Some(link_id) = link_id {
+                self.tell_path_mtu(link_id, interface_index, now_ms);
+            }
+        }
+        self.process_events_and_actions()
+    }
+
+    /// +ciris (leviculum#133): tell the peer what the path from here carries, if
+    /// that is more than it was told and it takes it, and raise the link.
+    fn tell_path_mtu(&mut self, link_id: LinkId, index: usize, now_ms: u64) {
+        let (Some(carries), Some(told)) = (
+            self.direct_path_mtu(index),
+            self.direct_links.path_mtus.get(&link_id).copied(),
+        ) else {
+            return;
+        };
+        let signal = Signal::PathMtu {
+            session: told.session,
+            mtu: carries,
+        };
+        if carries <= told.own || !self.send_direct_link_signal(&link_id, &signal, now_ms) {
+            return;
+        }
+        if let Some(mtus) = self.direct_links.path_mtus.get_mut(&link_id) {
+            mtus.own = carries;
+        }
+        self.raise_to_path_mtus(link_id);
+    }
+
+    /// +ciris (leviculum#133): the peer's [`Signal::PathMtu`]. It may arrive
+    /// after this end left the path: the peer has raised its link already, so
+    /// this end does too.
+    fn direct_link_told_path_mtu(&mut self, link_id: LinkId, session: &SessionId, mtu: u32) {
+        #[cfg(test)]
+        assert!(!self.direct_links.legacy_path_mtu, "told an older peer");
+        match self.direct_links.path_mtus.get_mut(&link_id) {
+            Some(mtus) if &mtus.session == session => mtus.peer = mtus.peer.max(mtu),
+            _ => return,
+        }
+        self.raise_to_path_mtus(link_id);
+    }
+
+    fn raise_to_path_mtus(&mut self, link_id: LinkId) {
+        let Some(mtus) = self.direct_links.path_mtus.get(&link_id) else {
+            return;
+        };
+        let agreed = crate::direct_link::session::agreed_move_mtu(Some(mtus.own), Some(mtus.peer));
+        if let Some(held) = self.direct_links.deferred.get_mut(&link_id) {
+            held.mtu = agreed;
+            return;
+        }
+        let Some(link) = self.links.get_mut(&link_id) else {
+            return;
+        };
+        let before = link.negotiated_mtu();
+        self.direct_links.lower_for_move(link_id, link, agreed);
+        if link.negotiated_mtu() > before {
+            crate::tracing::info!(
+                link = %HexShort(link_id.as_bytes()),
+                mtu = link.negotiated_mtu(),
+                "direct link: the path carries more than it did at first, MTU raised"
+            );
+        }
     }
 }

@@ -4566,6 +4566,39 @@ impl ReticulumNode {
         .await
     }
 
+    /// [`propose_direct_link_with`](Self::propose_direct_link_with), asking
+    /// `facilitator` (`host:port`, RNSP) for this proposal, before the
+    /// configured ones and also where none is configured (+ciris,
+    /// leviculum#87; CIRIS: a server this node holds a link to right now). A
+    /// name is looked up once, here: the retries of this proposal ask the same
+    /// address. Only name one this node knows itself (CC 5.4.6), never one a
+    /// peer named.
+    ///
+    /// Fails with [`Error::DirectLink`] (`NoFacilitator`) when the name does
+    /// not resolve.
+    pub async fn propose_direct_link_via(
+        &self,
+        link_id: &LinkId,
+        facilitator: &str,
+        host_payload: Option<Vec<u8>>,
+    ) -> Result<(), Error> {
+        let addr = crate::direct_link::resolve_facilitator(facilitator)
+            .await
+            .map_err(|e| {
+                tracing::warn!("direct link: the facilitator named for a proposal: {e}");
+                Error::DirectLink(leviculum_core::node::DirectLinkError::NoFacilitator)
+            })?;
+        let named = Some((addr, leviculum_core::direct_link::ProbeProtocol::Rnsp));
+        dispatch_committed(&self.action_dispatch_tx(), || {
+            let mut core = self.inner.lock_recover();
+            Ok((
+                (),
+                core.propose_direct_link_via(link_id, named, host_payload)?,
+            ))
+        })
+        .await
+    }
+
     /// +ciris: replace this node's own facilitators (`host:port`, RNSP), in the
     /// order they are asked, on a running node: at most
     /// [`crate::direct_link::MAX_FACILITATORS`], the rest are left out. An empty
@@ -6298,6 +6331,10 @@ async fn run_event_loop(
                     }
                     Outcome::Punched { session, peer: None, counts, .. } => {
                         Some(inner.lock_recover().direct_link_punched_counted(&session, None, counts))
+                    }
+                    // +ciris (leviculum#133): a direct path shows it carries more.
+                    Outcome::PathMtu { interface_index, mtu } => {
+                        Some(inner.lock_recover().direct_link_path_carries(interface_index, mtu))
                     }
                 };
                 if let Some(output) = output {

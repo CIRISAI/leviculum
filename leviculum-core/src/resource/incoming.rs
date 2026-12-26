@@ -151,25 +151,47 @@ impl IncomingResources {
     }
 }
 
-/// Which part size an advertisement was cut for, of `sdu` and `other`
-/// (+ciris, leviculum#98: the two sizes of a link crossing a move). The
+/// Which part size an advertisement was cut for, of `sdu` and `others`
+/// (+ciris, leviculum#98: the two sizes of a link crossing a move;
+/// leviculum#133: every size a direct path may turn out to carry). The
 /// advertisement's own arithmetic says: `ceil(t / sdu) == n`. Returns the part
-/// size to receive at and, when both sizes fit that arithmetic, the smaller
-/// one still open: the parts themselves settle it. When neither fits, `sdu`
-/// stands and the advertisement is judged as it always was.
+/// size to receive at and, when several sizes fit that arithmetic, the largest
+/// with the smallest one still open: the parts themselves settle it. When none
+/// fits, `sdu` stands and the advertisement is judged as it always was.
 pub(crate) fn resolve_part_size(
     adv: &ResourceAdvertisement,
     sdu: usize,
-    other: Option<usize>,
+    others: impl IntoIterator<Item = usize>,
 ) -> (usize, Option<usize>) {
-    let fits = |size: usize| {
-        size != 0 && (adv.transfer_size as usize).div_ceil(size) == adv.num_parts as usize
+    let fits = |size: &usize| {
+        *size != 0 && (adv.transfer_size as usize).div_ceil(*size) == adv.num_parts as usize
     };
-    match other.filter(|size| fits(*size)) {
-        None => (sdu, None),
-        Some(size) if !fits(sdu) => (size, None),
-        Some(size) => (sdu.max(size), Some(sdu.min(size))),
-    }
+    core::iter::once(sdu)
+        .chain(others)
+        .filter(fits)
+        .map(|size| (size, size))
+        .reduce(|(most, least), (size, _)| (most.max(size), least.min(size)))
+        .map_or((sdu, None), |(most, least)| {
+            (most, (least < most).then_some(least))
+        })
+}
+
+/// +ciris (leviculum#133): the smallest and the largest part size from `least`
+/// to `most` that cut `adv`'s bytes into as many parts as it has. A sender's
+/// size is one of them or between them.
+pub(crate) fn part_size_range(
+    adv: &ResourceAdvertisement,
+    least: usize,
+    most: usize,
+) -> Option<[usize; 2]> {
+    let (bytes, parts) = (adv.transfer_size as usize, adv.num_parts as usize);
+    let before_last = parts.checked_sub(1)?;
+    let smallest = bytes.div_ceil(parts).max(least);
+    let largest = bytes
+        .saturating_sub(1)
+        .checked_div(before_last)
+        .map_or(most, |size| size.min(most));
+    (smallest <= largest).then_some([smallest, largest])
 }
 
 /// Result of receiving a data part.
@@ -234,8 +256,8 @@ pub(crate) struct IncomingResource {
     waiting_for_hmu: bool,
     link_mdu: usize,
     sdu: usize,
-    // A smaller part size this resource may have been cut for, until a part
-    // settles it (leviculum#98, `resolve_part_size`). `sdu` is the larger.
+    // The smallest part size this resource may have been cut for, until a part
+    // settles it (leviculum#98, `resolve_part_size`). `sdu` is the largest.
     smaller_sdu: Option<usize>,
     // For proof computation: the digest `build_proof` needs, not the bytes
     // it is taken over (see `assemble`, step 5).
@@ -380,8 +402,8 @@ impl IncomingResource {
     }
 
     /// [`Self::from_advertisement`] at the part sizes
-    /// [`resolve_part_size`] returned: the second, when there is one, stays
-    /// open until a part settles which of the two the sender cut for
+    /// [`resolve_part_size`] returned: what is between the two, when there is
+    /// a second, stays open until a part settles which size the sender cut for
     /// (leviculum#98).
     pub(crate) fn from_advertisement_sized(
         adv: &ResourceAdvertisement,
@@ -549,17 +571,20 @@ impl IncomingResource {
         bytes as u64 <= remaining.min(size as u64)
     }
 
-    /// A stored part names the size the sender cut for: longer than the
-    /// smaller size means the larger, and exactly that size anywhere but the
-    /// last slot means the smaller.
+    /// A stored part names the size the sender cut for: it is as long, but for
+    /// the last one, which leaves the others to share what it does not hold.
     fn settle_part_size(&mut self, index: usize, bytes: usize) {
-        let Some(smaller) = self.smaller_sdu else {
+        let Some(smallest) = self.smaller_sdu else {
             return;
         };
-        if bytes > smaller {
-            self.smaller_sdu = None;
-        } else if bytes == smaller && index + 1 < self.num_parts as usize {
-            self.sdu = smaller;
+        let cut = if index + 1 < self.num_parts as usize {
+            bytes
+        } else {
+            let before = self.transfer_size.saturating_sub(bytes as u64) as usize;
+            before.checked_div(index).unwrap_or(0)
+        };
+        if (smallest..=self.sdu).contains(&cut) {
+            self.sdu = cut;
             self.smaller_sdu = None;
         }
     }
@@ -1478,6 +1503,84 @@ mod tests {
             }
             assert!(incoming.parts.iter().all(Option::is_some));
         }
+    }
+
+    /// +ciris (leviculum#133): the sender may have cut for any size a path can
+    /// carry, and whichever of its parts arrives first, the receiver takes them
+    /// all. Every length up to seven parts, every cut, every first part.
+    #[test]
+    fn a_resource_is_read_at_whatever_size_between_two_it_was_cut_for() {
+        const LEAST: usize = 20;
+        const MOST: usize = 28;
+        let random_hash = [0xBB; RESOURCE_RANDOM_HASH_SIZE];
+        let mut left_open = 0;
+        for bytes in 1..=7 * LEAST {
+            let stream: Vec<u8> = (0..bytes).map(|i| i as u8).collect();
+            for cut in LEAST..=MOST {
+                let parts: Vec<&[u8]> = stream.chunks(cut).collect();
+                let hashes: Vec<u8> = parts
+                    .iter()
+                    .flat_map(|part| map_hash(part, &random_hash))
+                    .collect();
+                let mut adv = make_test_adv(parts.len() as u32, hashes);
+                adv.transfer_size = bytes as u64;
+                let range = part_size_range(&adv, LEAST, MOST).expect("the cut is in it");
+                assert!(
+                    (range[0]..=range[1]).contains(&cut),
+                    "{bytes}/{cut}: {range:?}"
+                );
+                for outside in [range[0] - 1, range[1] + 1] {
+                    let fits = bytes.div_ceil(outside) == parts.len();
+                    assert!(!fits || !(LEAST..=MOST).contains(&outside), "{bytes}/{cut}");
+                }
+                // This end's own MTU is any of them too: here the smallest.
+                let sizes = resolve_part_size(&adv, LEAST, range);
+                left_open += usize::from(sizes.1.is_some());
+                for first in 0..parts.len() {
+                    let (mut incoming, _) = IncomingResource::from_advertisement_sized(
+                        &adv,
+                        431,
+                        sizes,
+                        100,
+                        8192,
+                        WindowPolicy::Current,
+                    )
+                    .unwrap();
+                    let rest = (0..parts.len()).filter(|index| *index != first);
+                    for index in core::iter::once(first).chain(rest) {
+                        assert!(
+                            incoming.claims_part(parts[index]),
+                            "{bytes} bytes cut at {cut}, part {index} after {first}"
+                        );
+                        let _ = incoming.receive_part(parts[index], 200, 100);
+                        // The first one says the size, unless it is the only
+                        // one: from then on nothing else is taken.
+                        if parts.len() > 1 {
+                            let now = (incoming.sdu, incoming.smaller_sdu);
+                            assert_eq!(now, (cut, None), "{bytes}/{cut} by {first}");
+                        }
+                    }
+                    assert!(incoming.parts.iter().all(Option::is_some));
+                }
+            }
+        }
+        assert!(left_open > 500, "{left_open}: the parts had to say it");
+    }
+
+    /// An advertisement that no size in the range explains is not read by it.
+    #[test]
+    fn an_advertisement_outside_the_range_has_no_part_size_there() {
+        let range = |bytes, parts| {
+            let mut adv = make_test_adv(parts, Vec::new());
+            adv.transfer_size = bytes;
+            part_size_range(&adv, 464, 1_364)
+        };
+        assert_eq!(range(60_000, 0), None, "no part at all");
+        assert_eq!(range(60_000, 4), None, "cut for more");
+        assert_eq!(range(60_000, 200), None, "cut for less");
+        assert_eq!(range(0, 1), Some([464, 1_364]));
+        assert_eq!(range(1_000, 1), Some([1_000, 1_364]));
+        assert_eq!(range(u64::MAX, u32::MAX), None);
     }
 
     #[test]
