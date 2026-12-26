@@ -1384,7 +1384,7 @@ impl HeadStart {
 }
 
 /// +ciris (strategy order): what kind of path a target is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     /// The peer's address on the network both ends are on.
     SameNetwork,
@@ -1402,7 +1402,14 @@ pub(crate) struct Order {
     kinds: Vec<(SocketAddr, Kind)>,
     ipv6_from: tokio::time::Instant,
     public_from: tokio::time::Instant,
+    /// Both ends have an IPv6 address.
+    ipv6: bool,
 }
+
+/// +ciris (leviculum#121): how long a proven pair on the public address waits
+/// for one over IPv6 before it is nominated: RFC 8305's connection attempt
+/// delay.
+const HAPPY_EYEBALLS: Duration = Duration::from_millis(250);
 
 impl Order {
     fn new(targets: &[SocketAddr], head: HeadStart, now: tokio::time::Instant) -> Order {
@@ -1429,14 +1436,40 @@ impl Order {
             from += head.each;
         }
         let ipv6_from = from;
-        if has(Kind::Ipv6) && head.own_v6 {
+        let ipv6 = has(Kind::Ipv6) && head.own_v6;
+        if ipv6 {
             from += head.each;
         }
         Order {
             kinds,
             ipv6_from,
             public_from: from,
+            ipv6,
         }
+    }
+
+    /// `targets` with their indices, in the order one round sends to them.
+    fn round<'a>(&self, targets: &'a [SocketAddr]) -> Vec<(usize, &'a SocketAddr)> {
+        let mut round: Vec<_> = targets.iter().enumerate().collect();
+        round.sort_by_key(|(_, target)| self.kind(**target));
+        round
+    }
+
+    /// +ciris (leviculum#121): which of the `proven` pairs the initiator
+    /// nominates `now`, the first of them proven at `since`. The best kind
+    /// wins; the public address only once a possible IPv6 pair had its turn and
+    /// [`HAPPY_EYEBALLS`] more than it: the peer may have started earlier, and
+    /// an IPv6 firewall drops what comes before this end's own first punch.
+    fn choose(
+        &self,
+        proven: impl Iterator<Item = SocketAddr>,
+        since: tokio::time::Instant,
+        now: tokio::time::Instant,
+    ) -> Option<SocketAddr> {
+        let best = proven.min_by_key(|path| self.kind(*path))?;
+        let waits = self.ipv6 && self.kind(best) == Kind::Public;
+        let until = self.public_from.max(since + HAPPY_EYEBALLS);
+        (!waits || now >= until).then_some(best)
     }
 
     fn kind(&self, target: SocketAddr) -> Kind {
@@ -2502,6 +2535,8 @@ async fn punch_inner(
     // +ciris (pair agreement): the initiator's settled pair, being
     // nominated until the responder acks a nomination on it.
     let mut nominating: Option<SocketAddr> = None;
+    // +ciris (leviculum#121): since when a pair is proven (see Order::choose).
+    let mut proven_at: Option<tokio::time::Instant> = None;
     // +ciris (review pass 5, item 2): sources whose punch this socket has
     // acked, the only ones a nomination is taken from.
     let mut acked_sources: Vec<SocketAddr> = Vec::new();
@@ -2542,8 +2577,28 @@ async fn punch_inner(
     let mut sprayed: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = tokio::time::sleep_until(deadline) => {
+                // A proven pair that still waited for a better one.
+                let waited = acked.iter().find(|a| heard.contains(a));
+                match waited.filter(|_| proven_at.is_some() && nominating.is_none()) {
+                    Some(path) => {
+                        diag.path = Some(*path);
+                        nominating = Some(*path);
+                        deadline = tokio::time::Instant::now() + NOMINATION_GRACE;
+                    }
+                    None => return None,
+                }
+            }
             _ = tick.tick() => {
+                if let (Some(since), Some(order), None) = (proven_at, &diag.order, nominating) {
+                    let now = tokio::time::Instant::now();
+                    let proven = acked.iter().filter(|a| heard.contains(a)).copied();
+                    if let Some(path) = order.choose(proven, since, now) {
+                        diag.path = Some(path);
+                        nominating = Some(path);
+                        deadline = deadline.max(now + NOMINATION_GRACE);
+                    }
+                }
                 if !escalated && tokio::time::Instant::now() >= escalate_at {
                     escalated = true;
                     if heard.is_empty() {
@@ -2578,7 +2633,11 @@ async fn punch_inner(
                 // an IPv6 firewall opens only to a send from inside.
                 let now = tokio::time::Instant::now();
                 let holding = diag.listen_until.is_some_and(|until| now < until);
-                for (index, target) in targets.iter().enumerate() {
+                let round = diag.order.as_ref().map_or_else(
+                    || targets.iter().enumerate().collect(),
+                    |order| order.round(&targets),
+                );
+                for (index, target) in round {
                     let waits = diag.order.as_ref().is_some_and(|o| {
                         !o.due(*target, now) || (holding && o.kind(*target) == Kind::Public)
                     });
@@ -2754,7 +2813,16 @@ async fn punch_inner(
                 if nominating.is_some() || nomination == Some(Role::Responder) {
                     continue;
                 }
-                if let Some(path) = acked.iter().find(|a| heard.contains(a)).copied() {
+                if let Some(mut path) = acked.iter().find(|a| heard.contains(a)).copied() {
+                    if let (Some(Role::Initiator), Some(order)) = (nomination, &diag.order) {
+                        let now = tokio::time::Instant::now();
+                        let since = *proven_at.get_or_insert(now);
+                        let proven = acked.iter().filter(|a| heard.contains(a)).copied();
+                        let Some(best) = order.choose(proven, since, now) else {
+                            continue;
+                        };
+                        path = best;
+                    }
                     diag.path = Some(path);
                     if nomination == Some(Role::Initiator) {
                         // Nominate at once, then every tick until acked.
@@ -3818,38 +3886,92 @@ fn alloc_targets(peer: SocketAddr, alternates: &[SocketAddr]) -> Vec<SocketAddr>
     targets
 }
 
-/// +ciris — this socket's host candidates, on its port: the local IPv4
-/// address the OS would send from toward `server`, and, on a dual-stack
-/// socket, the global IPv6 address it would send from toward the IPv6
-/// internet. Each is learned by connecting a throwaway UDP socket, which
-/// sends nothing. Unspecified, loopback and non-global IPv6 addresses are
-/// left out: no peer on another host can reach them.
+/// +ciris — this socket's host candidates, on its port ([`pick_candidates`]):
+/// the global IPv6 and the IPv4 address the OS would send from by default, then
+/// (leviculum#121) those of the other interfaces. The default ones are learned
+/// by connecting a throwaway UDP socket, which sends nothing.
+///
+/// With a facilitator on this machine the ends share it, and no address of
+/// another interface brings them closer.
 fn host_candidates(socket: &UdpSocket, server: SocketAddr) -> Vec<SocketAddr> {
     let Ok(local) = socket.local_addr() else {
         return Vec::new();
     };
-    let route = |bind: SocketAddr, toward: SocketAddr| -> Option<std::net::IpAddr> {
+    // Public resolvers' addresses; only the route to them is looked up.
+    let v6_internet: SocketAddr = "[2001:4860:4860::8888]:53".parse().expect("literal");
+    let v4_internet: SocketAddr = "8.8.8.8:53".parse().expect("literal");
+    let route = |bind: SocketAddr, toward: SocketAddr| -> Option<IpAddr> {
         let probe = std::net::UdpSocket::bind(bind).ok()?;
         probe.connect(toward).ok()?;
         Some(probe.local_addr().ok()?.ip())
     };
-    let mut out = Vec::new();
-    let v4_bind = SocketAddr::from(([0, 0, 0, 0], 0));
-    if let Some(ip) = route(v4_bind, canonical(server)).filter(|ip| ip.is_ipv4()) {
-        if !ip.is_unspecified() && !ip.is_loopback() {
-            out.push(SocketAddr::new(ip, local.port()));
-        }
-    }
-    if local.is_ipv6() {
-        // A public resolver's address; only the route to it is looked up.
-        let v6_internet: SocketAddr = "[2001:4860:4860::8888]:53".parse().expect("literal");
-        let v6_bind = SocketAddr::from(([0u16; 8], 0));
-        if let Some(std::net::IpAddr::V6(ip)) = route(v6_bind, v6_internet) {
-            if leviculum_core::direct_link::session::is_global_v6(&ip) {
-                out.push(SocketAddr::new(ip.into(), local.port()));
+    let server = canonical(server);
+    let v4 = route(
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+        if server.is_ipv4() {
+            server
+        } else {
+            v4_internet
+        },
+    );
+    let dual = local.is_ipv6();
+    let v6 = dual.then(|| route(SocketAddr::from(([0u16; 8], 0)), v6_internet));
+    let interfaces: Vec<(String, IpAddr)> = if server.ip().is_loopback() {
+        Vec::new()
+    } else {
+        if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.oper_status != if_addrs::IfOperStatus::Down)
+            .map(|i| (i.name.clone(), i.ip()))
+            .collect()
+    };
+    pick_candidates([v6.flatten(), v4], &interfaces)
+        .into_iter()
+        .filter(|ip| dual || ip.is_ipv4())
+        .map(|ip| SocketAddr::new(ip, local.port()))
+        .collect()
+}
+
+/// +ciris (leviculum#121): which of this host's addresses the peer is told, at
+/// most [`wire::MAX_LOCAL_CANDIDATES`]: the `default` ones, then of every other
+/// interface its first IPv4 address, then its first IPv6 one. IPv4 first there,
+/// since such an address helps where the peer is on that network too. Left out
+/// is what no other host reaches: unspecified, loopback and link-local
+/// addresses, IPv6 that is not global, and the bridges of containers.
+fn pick_candidates(default: [Option<IpAddr>; 2], interfaces: &[(String, IpAddr)]) -> Vec<IpAddr> {
+    let usable = |ip: &IpAddr| match ip {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local(),
+        IpAddr::V6(ip) => leviculum_core::direct_link::session::is_global_v6(ip),
+    };
+    let mut out: Vec<IpAddr> = default.into_iter().flatten().filter(usable).collect();
+    let done: Vec<&str> = interfaces
+        .iter()
+        .filter(|(_, ip)| out.contains(ip))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let bridge = |name: &str| {
+        ["docker", "veth", "br-"]
+            .iter()
+            .any(|p| name.starts_with(p))
+    };
+    for v4 in [true, false] {
+        let mut taken: Vec<&str> = Vec::new();
+        for (name, ip) in interfaces {
+            let name = name.as_str();
+            if ip.is_ipv4() == v4
+                && usable(ip)
+                && !bridge(name)
+                && !done.contains(&name)
+                && !taken.contains(&name)
+                && !out.contains(ip)
+            {
+                taken.push(name);
+                out.push(*ip);
             }
         }
     }
+    out.truncate(wire::MAX_LOCAL_CANDIDATES);
     out
 }
 
@@ -4733,6 +4855,7 @@ impl DirectLinkRuntime {
             // none to be known: it is where the peer can reach this socket. It
             // goes where the answer would have gone, to a peer the host let
             // this session start with.
+            // What the session does with it is `Session::punch` (leviculum#121).
             let public = answered.or_else(|| {
                 let v6 = global_v6_of(&local);
                 if v6.is_some() {
@@ -4773,8 +4896,11 @@ impl DirectLinkRuntime {
                 .flatten()
                 .map(Box::new);
             drop(nat_abort);
+            // +ciris (leviculum#121): an address nobody saw says nothing about
+            // a NAT, and no more that anyone can reach it: an IPv6 firewall
+            // stands before it. So only an answer counts from here on.
             let c = with_nat_type(
-                classify_observed(server, public, &answers, &local),
+                classify_observed(server, answered, &answers, &local),
                 nat.as_ref().map(|r| r.mapping),
             );
             // Our own allocation steps: on EDM, and as the fallback's
@@ -4786,13 +4912,13 @@ impl DirectLinkRuntime {
             let local_port = socket.local_addr().map(|a| a.port()).ok();
             let unclassified = c.class == NatClass::Unknown
                 || (c.class == NatClass::EndpointIndependent && !c.distinct_ip);
-            let measure = match (c.class, public) {
+            let measure = match (c.class, answered) {
                 (NatClass::EndpointDependent, Some(_)) => true,
                 (_, Some(p)) if unclassified => Some(p.port()) != local_port,
                 _ => false,
             };
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let steps = match public {
+            let steps = match answered {
                 Some(p) if measure && left >= MIN_EXTRA_BUDGET => {
                     allocation_steps_within(
                         server,
@@ -4830,7 +4956,7 @@ impl DirectLinkRuntime {
             // +ciris (strategy R3b): a side anyone can reach says so, whether
             // its router forwards a port, it has no NAT, or its NAT was seen to
             // let anyone in. The tests were run and this was not told.
-            let reachable = mapped.or(public.filter(|_| open_to_all(c, filtering)));
+            let reachable = mapped.or(answered.filter(|_| open_to_all(c, filtering)));
             if reachable.is_some() && public.is_some() {
                 crate::port_mapping::session::Counters::bump(&counters.advertised);
             }
@@ -4890,7 +5016,8 @@ impl DirectLinkRuntime {
     ) {
         let outcomes = self.outcomes.clone();
         let evidence = self.birthday.remove(&session).unwrap_or(EdmEvidence::None);
-        let birthday = evidence != EdmEvidence::None;
+        // +ciris (leviculum#121): toward an IPv6 address no NAT is in the way.
+        let birthday = evidence != EdmEvidence::None && canonical(peer).is_ipv4();
         let spray = job.spray;
         let mut plan = PunchPlan {
             birthday,
@@ -8716,6 +8843,168 @@ mod tests {
             Order::new(&[lan], head(true), now).public_from == now,
             "and nothing waits on it"
         );
+    }
+
+    /// leviculum#121: IPv6 is worth a short wait to a pair that is proven on
+    /// the public address, and nothing else is.
+    #[tokio::test]
+    async fn a_proven_public_pair_waits_a_moment_for_ipv6() {
+        let public: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+        let learned: SocketAddr = "203.0.113.5:4001".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.7:4000".parse().unwrap();
+        let v6: SocketAddr = "[2001:4860::7]:4000".parse().unwrap();
+        let start = tokio::time::Instant::now();
+        let ms = Duration::from_millis;
+        // When, and which, of what is proven from `since` on.
+        let chosen = |targets: &[SocketAddr], own_v6, proven: &[SocketAddr], since: u64| {
+            let each = ms(600);
+            let order = Order::new(targets, HeadStart { each, own_v6 }, start);
+            (since..=3_000).step_by(50).find_map(|at| {
+                let path = order.choose(proven.iter().copied(), start + ms(since), start + ms(at));
+                path.map(|path| (at, path))
+            })
+        };
+        let both = [public, v6];
+        assert_eq!(chosen(&both, true, &[public], 800), Some((1_050, public)));
+        assert_eq!(chosen(&both, true, &[learned], 800), Some((1_050, learned)));
+        assert_eq!(
+            chosen(&both, true, &[public], 100),
+            Some((600, public)),
+            "the peer began earlier: IPv6 still has its whole turn"
+        );
+        assert_eq!(chosen(&both, true, &[public, v6], 800), Some((800, v6)));
+        assert_eq!(chosen(&both, true, &[v6], 100), Some((100, v6)));
+        assert_eq!(chosen(&both, false, &[public], 100), Some((100, public)));
+        assert_eq!(chosen(&[public], true, &[public], 5), Some((5, public)));
+        let all = [public, lan, v6];
+        assert_eq!(chosen(&all, true, &[lan], 100), Some((100, lan)));
+        assert_eq!(chosen(&all, true, &[v6, lan], 700), Some((700, lan)));
+        assert_eq!(chosen(&all, true, &[], 100), None);
+        // And one round goes out in the same order, under the same indices.
+        let order = Order::new(&all, HeadStart::NONE, start);
+        assert_eq!(order.round(&all), [(1, &lan), (2, &v6), (0, &public)]);
+    }
+
+    /// The same in the punch itself, where the IPv6 address is a dead end: the
+    /// pair on the public address is taken after the wait, also when the window
+    /// ends inside it.
+    #[tokio::test]
+    async fn a_dead_ipv6_address_costs_the_pair_only_the_wait() {
+        let dead: SocketAddr = "[2001:db8:dead::7]:4000".parse().unwrap();
+        for (ipv6, window, least) in [
+            (false, PUNCH_WINDOW, Duration::ZERO),
+            (true, PUNCH_WINDOW, HAPPY_EYEBALLS),
+            (true, MTU_PROBE_WINDOW + ms_of(150), ms_of(100)),
+        ] {
+            let (a, b) = (loopback().await, loopback().await);
+            let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            let (mut a_targets, b_targets) = (vec![b_addr], [a_addr]);
+            a_targets.extend(ipv6.then_some(dead));
+            let (session, token) = ([0x77; 16], [0x78; 32]);
+            let mut shape = ordered(0, true, Some(Role::Initiator));
+            shape.window = window;
+            let began = tokio::time::Instant::now();
+            let (settled, other) = tokio::join!(
+                async {
+                    let esc = nominating_budget([0x4F; 16]);
+                    let punch = punch_with_ports(
+                        &a,
+                        None,
+                        &a_targets,
+                        &[],
+                        &session,
+                        &token,
+                        None,
+                        esc,
+                        shape,
+                    );
+                    punch.await.map(|(p, _)| (p.peer, began.elapsed()))
+                },
+                async {
+                    let esc = nominating_budget([0x4F; 16]);
+                    let shape = ordered(0, true, Some(Role::Responder));
+                    let punch = punch_with_ports(
+                        &b,
+                        None,
+                        &b_targets,
+                        &[],
+                        &session,
+                        &token,
+                        None,
+                        esc,
+                        shape,
+                    );
+                    let found = punch.await.map(|(p, _)| p.peer);
+                    // The initiator hears of it from an ack.
+                    let mut buf = [0u8; 256];
+                    let _ = tokio::time::timeout(ms_of(200), async {
+                        while let Ok((n, src)) = b.recv_from(&mut buf).await {
+                            if let Some((PunchKind::Punch, seq)) =
+                                wire::parse_punch_frame(&buf[..n], &session, &token)
+                            {
+                                let ack = wire::punch_frame(PunchKind::Ack, &session, &token, seq);
+                                let _ = b.send_to(&ack, src).await;
+                            }
+                        }
+                    })
+                    .await;
+                    found
+                }
+            );
+            let (path, took) = settled.expect("settled");
+            assert_eq!((path, other), (b_addr, Some(a_addr)));
+            assert!(
+                took >= least && took < least + ms_of(900),
+                "{ipv6} {took:?}"
+            );
+        }
+    }
+
+    fn ms_of(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// leviculum#121: the default route's addresses first, then one of each
+    /// family from every other interface, as many as the wire carries.
+    #[test]
+    fn host_candidates_come_from_every_interface() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let interfaces = |list: &[(&str, &str)]| -> Vec<(String, IpAddr)> {
+            list.iter().map(|(n, a)| (n.to_string(), ip(a))).collect()
+        };
+        let picked = |default: [Option<&str>; 2], list: &[(&str, &str)]| {
+            pick_candidates(default.map(|d| d.map(ip)), &interfaces(list))
+                .iter()
+                .map(IpAddr::to_string)
+                .collect::<Vec<_>>()
+        };
+        let home = [Some("2001:4860::5"), Some("192.168.1.5")];
+        let eth0 = [("eth0", "192.168.1.5"), ("eth0", "2001:4860::5")];
+        assert_eq!(picked(home, &eth0), ["2001:4860::5", "192.168.1.5"]);
+        let mut list = eth0.to_vec();
+        list.extend([
+            ("lo", "127.0.0.1"),
+            ("eth0", "192.168.1.6"),
+            ("docker0", "172.17.0.1"),
+            ("eth1", "169.254.7.7"),
+            ("eth1", "fe80::1"),
+            ("eth1", "fd00::1"),
+            ("eth1", "2001:4860:1::5"),
+            ("eth1", "10.0.0.5"),
+            ("eth1", "10.0.0.6"),
+        ]);
+        assert_eq!(
+            picked(home, &list),
+            ["2001:4860::5", "192.168.1.5", "10.0.0.5", "2001:4860:1::5"]
+        );
+        list.push(("tun0", "10.8.0.2"));
+        assert_eq!(
+            picked(home, &list),
+            ["2001:4860::5", "192.168.1.5", "10.0.0.5", "10.8.0.2"],
+            "no more than the peer reads"
+        );
+        assert_eq!(picked([None, None], &list[2..4]), ["192.168.1.6"]);
+        assert_eq!(picked([None, Some("127.0.0.1")], &[]), [""; 0]);
     }
 
     /// The public address is left alone while a better one has its turn, then
