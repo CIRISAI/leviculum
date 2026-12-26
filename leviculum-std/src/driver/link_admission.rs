@@ -3,17 +3,15 @@
 //!
 //! The core calls the rule in the middle of packet processing, on the event
 //! loop. The driver puts itself in between for what the core cannot do: name
-//! the remote address, keep a panic from ending the event loop, and say so when
-//! the rule holds the loop up.
+//! the remote address, and what [`ask_host`] does for every rule.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 use leviculum_core::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest};
 use leviculum_core::LinkId;
 
-use super::{ReticulumNode, PROCESSOR_TICK_BUDGET};
+use super::host_rule::ask_host;
+use super::ReticulumNode;
 use crate::interfaces::InterfaceStatsMap;
 use crate::sync_ext::MutexRecover;
 
@@ -39,9 +37,9 @@ impl ReticulumNode {
     ///   while it calls the node. Neither would ever go on, and nothing can
     ///   report it.
     /// - A panic in it refuses the request it was asked about. It is logged as
-    ///   `LINK_ADMISSION_PANICKED`, and the rule is asked about the next one.
-    /// - More than [`PROCESSOR_TICK_BUDGET`] is logged as
-    ///   `LINK_ADMISSION_OVER_BUDGET`.
+    ///   `HOST_RULE_PANICKED`, and the rule is asked about the next one.
+    /// - More than [`PROCESSOR_TICK_BUDGET`](super::PROCESSOR_TICK_BUDGET) is
+    ///   logged as `HOST_RULE_OVER_BUDGET`.
     ///
     /// Takes the core lock.
     pub fn set_link_admission(&self, hook: Option<LinkAdmissionHook>) {
@@ -67,29 +65,8 @@ fn on_the_event_loop(mut hook: LinkAdmissionHook, interfaces: Interfaces) -> Lin
             ..*request
         };
         let link = LinkId::new(request.link_id);
-        let started = Instant::now();
-        let answer = catch_unwind(AssertUnwindSafe(|| hook(&request)));
-        let elapsed = started.elapsed();
-        if elapsed > PROCESSOR_TICK_BUDGET {
-            tracing::warn!(
-                event = "LINK_ADMISSION_OVER_BUDGET",
-                link = %link,
-                elapsed_us = elapsed.as_micros() as u64,
-                budget_us = PROCESSOR_TICK_BUDGET.as_micros() as u64,
-            );
-        }
-        answer.unwrap_or_else(|payload| {
-            let message = payload
-                .downcast_ref::<&'static str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("<non-string panic payload>");
-            // Two lines: a panic's message is prose, which no field of an
-            // `event=` line can hold.
-            tracing::error!(event = "LINK_ADMISSION_PANICKED", link = %link);
-            tracing::error!("the link admission rule panicked, link {link} is refused: {message}");
-            LinkDecision::Refuse { reason: "panic" }
-        })
+        let no = LinkDecision::Refuse { reason: "panic" };
+        ask_host("link_admission", &link, no, || hook(&request))
     })
 }
 
@@ -102,42 +79,10 @@ fn remote_addr(interfaces: &Interfaces, index: usize) -> Option<std::net::Socket
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::fmt::Debug;
     use std::sync::Mutex;
-    use std::time::Duration;
-
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     use super::*;
     use crate::interfaces::InterfaceCounters;
-
-    /// The `event=` names logged on this thread.
-    #[derive(Clone, Default)]
-    struct Events(Arc<Mutex<Vec<String>>>);
-
-    impl Visit for Events {
-        fn record_debug(&mut self, _: &Field, _: &dyn Debug) {}
-        fn record_str(&mut self, field: &Field, value: &str) {
-            if field.name() == "event" {
-                self.0.lock().unwrap().push(value.to_string());
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> Layer<S> for Events {
-        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            event.record(&mut self.clone());
-        }
-    }
-
-    fn events_of(run: impl FnOnce()) -> Vec<String> {
-        let events = Events::default();
-        let log = tracing_subscriber::registry().with(events.clone());
-        tracing::subscriber::with_default(log, run);
-        let logged = events.0.lock().unwrap().clone();
-        logged
-    }
 
     fn request(interface: usize) -> LinkRequest {
         LinkRequest {
@@ -151,26 +96,11 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_that_breaks_or_dawdles_is_reported() {
+    fn a_rule_that_panics_refuses() {
         let interfaces = InterfaceStatsMap::default();
-        let ask = |hook: LinkAdmissionHook| {
-            on_the_event_loop(hook, Arc::downgrade(&interfaces))(&request(0))
-        };
+        let mut rule = on_the_event_loop(Box::new(|_| panic!()), Arc::downgrade(&interfaces));
         let refused = LinkDecision::Refuse { reason: "panic" };
-        let logged = events_of(|| {
-            assert_eq!(ask(Box::new(|_| panic!("in so many words"))), refused);
-        });
-        // Printing the panic can take longer than the budget is.
-        assert!(logged.contains(&"LINK_ADMISSION_PANICKED".to_string()));
-
-        let logged = events_of(|| {
-            let slow = ask(Box::new(|_| {
-                std::thread::sleep(PROCESSOR_TICK_BUDGET + Duration::from_millis(5));
-                LinkDecision::Accept
-            }));
-            assert_eq!(slow, LinkDecision::Accept, "late is not wrong");
-        });
-        assert_eq!(logged, ["LINK_ADMISSION_OVER_BUDGET"]);
+        assert_eq!(rule(&request(0)), refused);
     }
 
     /// The address is the interface's, and there is none for one that has not

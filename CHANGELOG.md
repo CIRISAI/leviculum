@@ -35,6 +35,9 @@ git tag, not the version string. -->
   - The processes use the mimalloc allocator (`leviculum-alloc`).
 - The event loop keeps what this fork adds to it: access-code rotation, the
   per-peer circuit breaker, off-lock assembly, direct links and bulk streams.
+- `LINK_ADMISSION_PANICKED` and `LINK_ADMISSION_OVER_BUDGET` in the log are now
+  `HOST_RULE_PANICKED` and `HOST_RULE_OVER_BUDGET` with `rule=link_admission`:
+  the other rules of a host have them too.
 
 ### Fixed
 
@@ -68,6 +71,12 @@ git tag, not the version string. -->
   on the same two shared media, a LoRa channel and a local network, hear each
   other on both, and each set the hop count of a link's proof back. A proof that
   passes again now keeps its count, and the hop limit ends it.
+- **A rule of the host that panics does not end the node** (#93, #79). One set
+  with `set_forward_admission` or `set_announce_control` took the event loop with
+  it. The request is now refused, or the announce withheld, as it was for
+  `set_link_admission` alone.
+- **A cap on a forwarded link lets through what it allows** (#93). Packets that
+  came faster than one each few milliseconds got up to half of it.
 - **The end of a direct path is told at once** (#136), to the peer and to the
   host. The event could name a link by an id the host had never been told, if
   the link had been dialled more than once.

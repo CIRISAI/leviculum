@@ -471,6 +471,15 @@ fn report_budget(started: Instant, hook: &'static str, events: usize) {
     }
 }
 
+/// What a panic said (+ciris: `host_rule.rs` asks as well).
+pub(super) fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>")
+}
+
 /// Emit `CORE_PROCESSOR_PANICKED` for a hook that unwound.
 ///
 /// The panic payload's message is the only thing worth keeping — the location
@@ -482,11 +491,7 @@ fn report_budget(started: Instant, hook: &'static str, events: usize) {
 /// it cannot ride as a field on the `event=` line. It goes out separately,
 /// with no `event=` field of its own.
 fn report_panic(hook: &'static str, payload: &(dyn Any + Send)) {
-    let message = payload
-        .downcast_ref::<&'static str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("<non-string panic payload>");
+    let message = panic_message(payload);
     tracing::error!(event = "CORE_PROCESSOR_PANICKED", hook);
     tracing::error!(
         "core processor {hook} panicked and has been detached; the node continues \

@@ -1619,15 +1619,15 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "CORE_PROCESSOR_PANICKED",
         required_keys: &["hook"],
     },
-    // +ciris (leviculum#79): the host's rule on link requests, called under
-    // the core lock as well, ran long or panicked.
+    // +ciris (leviculum#79, #93): a rule of the host, asked under the core
+    // lock as well, ran long or panicked.
     EventSchema {
-        name: "LINK_ADMISSION_OVER_BUDGET",
-        required_keys: &["link", "elapsed_us", "budget_us"],
+        name: "HOST_RULE_OVER_BUDGET",
+        required_keys: &["rule", "about", "elapsed_us", "budget_us"],
     },
     EventSchema {
-        name: "LINK_ADMISSION_PANICKED",
-        required_keys: &["link"],
+        name: "HOST_RULE_PANICKED",
+        required_keys: &["rule", "about"],
     },
     // The self-deadlock tripwire (`sync_ext.rs`, Codeberg #198).
     // LOCK_DEPTH_OVERFLOW says the tripwire went inactive on a thread;

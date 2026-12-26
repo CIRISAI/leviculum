@@ -3310,8 +3310,10 @@ impl ReticulumNode {
 
     /// Install (or clear, with `None`) the per-destination announce-suppression
     /// policy. Suppressed destinations stay routable but are never gossiped.
-    /// See [`AnnounceControl`].
+    /// See [`AnnounceControl`]. A panic in it suppresses the announce it was
+    /// asked about and is logged as `HOST_RULE_PANICKED`.
     pub fn set_announce_control(&self, policy: Option<Box<dyn AnnounceControl>>) {
+        let policy = policy.map(|rule| Box::new(host_rule::AnnounceRule(rule)) as _);
         let mut inner = self.inner.lock_recover();
         inner.set_announce_control(policy);
     }
@@ -9380,6 +9382,7 @@ impl ReticulumNode {
 mod bulk; // +ciris
 mod connect_toward; // +ciris leviculum#72, own file so no cited line moves
 mod egress; // +ciris egress scheduler API, own file so no cited line moves
+mod host_rule; // +ciris leviculum#79 #93, own file so no cited line moves
 mod lifecycle;
 mod link_admission; // +ciris leviculum#79, own file so no cited line moves
 mod relay_route; // +ciris leviculum#91, own file so no cited line moves

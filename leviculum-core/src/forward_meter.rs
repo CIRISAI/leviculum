@@ -100,11 +100,12 @@ pub struct ForwardedLink {
     pub decision: ForwardDecision,
 }
 
-/// A token bucket holding up to one second of its rate.
+/// A token bucket holding up to one second of its rate, in thousandths, which
+/// is what comes in in a millisecond.
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     rate: u32,
-    tokens: u64,
+    thousandths: u64,
     at_ms: u64,
 }
 
@@ -112,24 +113,21 @@ impl Bucket {
     fn new(rate: u32, now_ms: u64) -> Self {
         Bucket {
             rate,
-            tokens: u64::from(rate),
+            thousandths: u64::from(rate) * 1_000,
             at_ms: now_ms,
         }
     }
 
-    fn take(&mut self, n: u64, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.at_ms);
-        let refill = elapsed.saturating_mul(u64::from(self.rate)) / 1_000;
-        if refill > 0 {
-            self.tokens = (self.tokens + refill).min(u64::from(self.rate));
-            self.at_ms = now_ms;
-        }
-        if self.tokens >= n {
-            self.tokens -= n;
-            true
-        } else {
-            false
-        }
+    fn holds(&mut self, n: u64, now_ms: u64) -> bool {
+        let rate = u64::from(self.rate);
+        let refill = now_ms.saturating_sub(self.at_ms).saturating_mul(rate);
+        self.thousandths = self.thousandths.saturating_add(refill).min(rate * 1_000);
+        self.at_ms = self.at_ms.max(now_ms);
+        self.thousandths >= n.saturating_mul(1_000)
+    }
+
+    fn take(&mut self, n: u64) {
+        self.thousandths = self.thousandths.saturating_sub(n.saturating_mul(1_000));
     }
 }
 
@@ -222,15 +220,18 @@ impl ForwardMeters {
             &mut meter.link.toward_initiator
         };
         let bytes = bytes as u64;
-        let within = meter.bytes[dir]
-            .as_mut()
-            .is_none_or(|b| b.take(bytes, now_ms))
-            && meter.packets[dir]
-                .as_mut()
-                .is_none_or(|b| b.take(1, now_ms));
+        let mut caps = [(&mut meter.bytes[dir], bytes), (&mut meter.packets[dir], 1)];
+        let within = caps
+            .iter_mut()
+            .all(|(cap, n)| cap.as_mut().is_none_or(|cap| cap.holds(*n, now_ms)));
         if !within {
             count.dropped_over_cap = count.dropped_over_cap.saturating_add(1);
             return false;
+        }
+        for (cap, n) in caps {
+            if let Some(cap) = cap {
+                cap.take(n);
+            }
         }
         count.bytes = count.bytes.saturating_add(bytes);
         count.packets = count.packets.saturating_add(1);
@@ -328,5 +329,34 @@ mod tests {
         assert_eq!(m.links()[0].toward_destination.dropped_over_cap, 10);
         // The other direction has its own bucket.
         assert!(m.forward(&[1; 16], false, 900, 100));
+    }
+
+    /// What a cap allows gets through, whatever the pace of the packets, and
+    /// what is dropped takes nothing away from it.
+    #[test]
+    fn a_cap_lets_through_all_that_it_allows() {
+        let caps = [
+            (Some(99_900), None),
+            (None, Some(999)),
+            (Some(99_900), Some(999)),
+        ];
+        for (max_bytes_per_s, max_packets_per_s) in caps {
+            let mut m = ForwardMeters::default();
+            m.set_hook(Some(Box::new(move |_: &ForwardRequest| {
+                ForwardDecision::Admit {
+                    max_bytes_per_s,
+                    max_packets_per_s,
+                }
+            })));
+            m.admit(&request(1), 0);
+            for ms in 1..=10_000 {
+                for _ in 0..3 {
+                    m.forward(&[1; 16], true, 100, ms);
+                }
+            }
+            let passed = m.links()[0].toward_destination.packets;
+            // Ten seconds of it, and the one that may come at once.
+            assert!((10_980..=10_989).contains(&passed), "{passed} of 10,989");
+        }
     }
 }

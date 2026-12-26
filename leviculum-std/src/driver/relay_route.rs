@@ -4,9 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use leviculum_core::forward_meter::{AdmissionHook, ForwardDecision, ForwardedLink};
 use leviculum_core::relay_routes::RelayRoute;
-use leviculum_core::DestinationHash;
+use leviculum_core::{DestinationHash, LinkId};
 
+use super::host_rule::ask_host;
 use super::{dispatch_committed, LinkHandle, ReticulumNode};
 use crate::error::Error;
 use crate::sync_ext::MutexRecover;
@@ -94,17 +96,23 @@ impl ReticulumNode {
     /// node would forward for others, with optional per-link byte and packet
     /// rate caps. It runs inside packet processing with the core lock held:
     /// decide from the request and your own state, never call the node.
-    /// Takes the core lock.
-    pub fn set_forward_admission(
-        &self,
-        hook: Option<leviculum_core::forward_meter::AdmissionHook>,
-    ) {
+    /// A panic in it refuses the request and is logged as `HOST_RULE_PANICKED`;
+    /// more than [`PROCESSOR_TICK_BUDGET`](super::PROCESSOR_TICK_BUDGET) is
+    /// logged as `HOST_RULE_OVER_BUDGET`. Takes the core lock.
+    pub fn set_forward_admission(&self, hook: Option<AdmissionHook>) {
+        let hook = hook.map(|mut hook| -> AdmissionHook {
+            Box::new(move |request| {
+                let link = LinkId::new(request.link_id);
+                let no = ForwardDecision::Refuse;
+                ask_host("forward_admission", &link, no, || hook(request))
+            })
+        });
         self.inner.lock_recover().set_forward_admission(hook);
     }
 
     /// Every link this node forwards: bytes and packets each way, drops over
     /// a cap, when admitted and last used. Takes the core lock.
-    pub fn forwarded_links(&self) -> Vec<leviculum_core::forward_meter::ForwardedLink> {
+    pub fn forwarded_links(&self) -> Vec<ForwardedLink> {
         self.inner.lock_recover().forwarded_links()
     }
 

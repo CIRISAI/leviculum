@@ -95,7 +95,7 @@ it subject to the rules in [The core lock budget](core-lock-budget.md):
 
 - **Decide from the request and from state of its own**, in microseconds. A call
   that takes longer than `PROCESSOR_TICK_BUDGET` (5 ms) is logged as
-  `LINK_ADMISSION_OVER_BUDGET`.
+  `HOST_RULE_OVER_BUDGET rule=link_admission`.
 - **Never call the node**, or a handle of it. Such a call takes the core lock a
   second time. The node notices and panics, see
   [Self-deadlock tripwire](self-deadlock-tripwire.md).
@@ -105,8 +105,8 @@ it subject to the rules in [The core lock budget](core-lock-budget.md):
   is held for a lookup and no longer.
 
 A panic in the rule refuses the request it was asked about. It is logged as
-`LINK_ADMISSION_PANICKED` and counted as a refusal, and the rule is asked about the
-next request. A rule that always panics therefore lets nobody in: it is there to
+`HOST_RULE_PANICKED rule=link_admission` and counted as a refusal, and the rule is
+asked about the next request. A rule that always panics therefore lets nobody in: it is there to
 keep somebody out, and a node that went on without it would not do that.
 
 This is the driver's doing. A host that runs `leviculum-core` without it gets the
