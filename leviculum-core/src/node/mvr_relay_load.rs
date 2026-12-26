@@ -288,7 +288,8 @@ fn a_relay_that_searches_much_is_as_fast_as_one_that_searches_little() {
 }
 
 /// Two relays between the same two shared channels hear each other's repeats
-/// on both. The answer of either is not said again and again.
+/// on both. The answer of either is not said again and again; and what a link
+/// may say twice, which no filter ends, the hop limit does.
 #[test]
 fn what_two_relays_say_does_not_go_round() {
     const A: usize = 0;
@@ -315,12 +316,25 @@ fn what_two_relays_say_does_not_go_round() {
     // The caller and the called are both on A, and the way between them leads
     // over the first relay to B and over the second one back.
     let mut relays = [relay(A, B, 1, 2), relay(B, A, 2, 1)];
-    for context in [PacketContext::Datagram, PacketContext::Bulk] {
-        let mut raw = link_packet(id, 0, 50);
+    // Each relay repeats what it hears, and what comes of that goes on until
+    // it has made as many hops as there may be.
+    let hop_limit = 2 * usize::from(crate::constants::PATHFINDER_MAX_HOPS);
+    for (context, kind, most) in [
+        (PacketContext::Datagram, PacketType::Data, 8),
+        (PacketContext::Bulk, PacketType::Data, 8),
+        (PacketContext::None, PacketType::Data, 8),
+        (PacketContext::None, PacketType::Proof, 8),
+        (PacketContext::Channel, PacketType::Data, hop_limit),
+        (PacketContext::ResourcePrf, PacketType::Proof, hop_limit),
+        (PacketContext::Lrproof, PacketType::Proof, hop_limit),
+    ] {
+        let mut raw = link_packet(id, 0, crate::link::LINK_PROOF_SIZE);
+        raw[0] = raw[0] & !3 | kind as u8;
         raw[18] = context.to_byte();
         let mut on_air = std::vec![(None, A, raw)];
         let mut said = 0;
         while let Some((speaker, channel, raw)) = on_air.pop() {
+            assert!(said <= most, "{kind:?} {context:?} goes round");
             for (listener, relay) in relays.iter_mut().enumerate() {
                 if speaker == Some(listener) {
                     continue;
@@ -334,7 +348,7 @@ fn what_two_relays_say_does_not_go_round() {
                 }
             }
         }
-        assert!((2..=8).contains(&said), "{context:?} was said {said} times");
+        assert!(said >= 2, "{kind:?} {context:?} was said {said} times");
     }
 }
 

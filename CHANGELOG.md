@@ -64,6 +64,10 @@ git tag, not the version string. -->
   (#91). `connect_via` never used that path, and yet a timeout threw it away and
   asked everybody for a new one. The dial is now also given the time that the
   relay's interface takes, which matters on a slow one.
+- **A proof does not go round between two relays for good.** Two that are both
+  on the same two shared media, a LoRa channel and a local network, hear each
+  other on both, and each set the hop count of a link's proof back. A proof that
+  passes again now keeps its count, and the hop limit ends it.
 - **The end of a direct path is told at once** (#136), to the peer and to the
   host. The event could name a link by an id the host had never been told, if
   the link had been dialled more than once.

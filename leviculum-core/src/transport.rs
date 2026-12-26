@@ -9400,7 +9400,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // Insert hash for non-LRPROOF proofs (Python Transport.py:1675).
                 // LRPROOF hashes are intentionally NOT cached during link-table
                 // forwarding (Python Transport.py:2174-2197).
+                let mut passed_before = link_entry.validated;
                 if packet.context != PacketContext::Lrproof {
+                    passed_before = self.storage.has_packet_hash(&cache_hash);
                     self.storage.add_packet_hash(cache_hash);
 
                     // Non-LR proofs ride Python's general link-table repeat arm
@@ -9425,7 +9427,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 let mut forwarded = packet;
                 // #38: on the mismatch branch, rewrite the on-wire hop count so a
                 // strict Python receiver (Transport.py:2176) accepts the proof.
-                if let Some(hops) = rewrite_hops {
+                // +ciris: only when it passes for the first time. Two relays
+                // between the same two shared channels hear each other's
+                // repeats on both, and the count is what ends that.
+                if let Some(hops) = rewrite_hops.filter(|_| !passed_before) {
                     forwarded.hops = hops;
                 }
                 return self.forward_on_interface_from(
