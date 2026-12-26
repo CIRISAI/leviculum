@@ -17,7 +17,7 @@ peer that does not is reported as `BulkError::Unsupported`.
 | loopback, one direct path | 0.3 Gbit/s | | 0.3 Gbit/s | 3.5 Gbit/s |
 
 The last row is `leviculum-std/tests/high_rate_bench.rs` on four cores. Over
-TCP a stream carries 5.3 Gbit/s, through a relay 3.0.
+TCP or a WebSocket a stream carries about 5 Gbit/s, through a relay 3.0.
 
 ## The interface
 
