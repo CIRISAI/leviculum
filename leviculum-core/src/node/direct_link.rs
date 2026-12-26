@@ -230,7 +230,8 @@ impl DirectLinkRefusal {
 pub enum DirectLinkError {
     /// No such link, or it is not active.
     NoActiveLink,
-    /// No facilitator is configured.
+    /// No facilitator is configured, or the one a proposal names does not
+    /// resolve.
     NoFacilitator,
     /// An upgrade is already running on this link, or it is already direct.
     AlreadyUpgrading,
@@ -445,6 +446,9 @@ pub(super) struct Retry {
     pub(super) due_ms: Option<u64>,
     /// The host payload of the proposal, sent again with each retry.
     payload: Option<Vec<u8>>,
+    /// +ciris (leviculum#87): the facilitator the proposal named, asked again
+    /// with each retry; `None`: the configured one, as it is by then.
+    facilitator: Option<(SocketAddr, ProbeProtocol)>,
 }
 
 /// A link moved onto a direct interface, and where it was before.
@@ -726,6 +730,19 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         link_id: &LinkId,
         host_payload: Option<Vec<u8>>,
     ) -> Result<crate::transport::TickOutput, DirectLinkError> {
+        self.propose_direct_link_via(link_id, None, host_payload)
+    }
+
+    /// [`propose_direct_link_with`](Self::propose_direct_link_with), asking
+    /// `facilitator` in place of the configured one, which need not be set
+    /// (+ciris, leviculum#87). The retries of this proposal ask it too; other
+    /// proposals, and answers to the peer's, do not.
+    pub fn propose_direct_link_via(
+        &mut self,
+        link_id: &LinkId,
+        facilitator: Option<(SocketAddr, ProbeProtocol)>,
+        host_payload: Option<Vec<u8>>,
+    ) -> Result<crate::transport::TickOutput, DirectLinkError> {
         let link_id = self.resolve_link_id(link_id);
         let now_ms = self.transport.clock().now_ms();
         // The host proposing starts a fresh retry schedule; one refused up
@@ -736,9 +753,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 attempt: 0,
                 due_ms: None,
                 payload: host_payload.clone(),
+                facilitator,
             },
         );
-        if let Err(e) = self.start_direct_link_proposal(link_id, host_payload, now_ms) {
+        if let Err(e) = self.start_direct_link_proposal(link_id, facilitator, host_payload, now_ms)
+        {
             match before {
                 Some(before) => self.direct_links.retries.insert(link_id, before),
                 None => self.direct_links.retries.remove(&link_id),
@@ -848,13 +867,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     fn start_direct_link_proposal(
         &mut self,
         link_id: LinkId,
+        named: Option<(SocketAddr, ProbeProtocol)>,
         host_payload: Option<Vec<u8>>,
         now_ms: u64,
     ) -> Result<(), DirectLinkError> {
-        let facilitator = self
-            .direct_links
-            .config
-            .facilitator
+        let config = &self.direct_links.config;
+        let (facilitator, protocol) = named
+            .or_else(|| config.facilitator.map(|f| (f, config.protocol)))
             .ok_or(DirectLinkError::NoFacilitator)?;
         let (link_key, link_mdu) = match self.links.get(&link_id) {
             Some(link) if link.state() == LinkState::Active => (
@@ -886,13 +905,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let mut session_id = [0u8; 16];
         self.rng.fill_bytes(&mut session_id);
         let token = wire::punch_token(&link_key, &session_id);
-        let (mut session, steps) = Session::initiate(
-            session_id,
-            token,
-            facilitator,
-            self.direct_links.config.protocol,
-            now_ms,
-        );
+        let (mut session, steps) =
+            Session::initiate(session_id, token, facilitator, protocol, now_ms);
         session.set_host_payload(host_payload);
         // +ciris (pair agreement): the nomination secret, carried only in
         // the REQUEST on the encrypted link.
@@ -961,18 +975,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
     /// +ciris: propose again where a retry is due.
     fn run_due_direct_link_retries(&mut self, now_ms: u64) {
-        let due: Vec<(LinkId, Option<Vec<u8>>)> = self
+        let due: Vec<_> = self
             .direct_links
             .retries
             .iter_mut()
             .filter(|(_, r)| r.due_ms.is_some_and(|d| d <= now_ms))
             .map(|(link_id, r)| {
                 r.due_ms = None;
-                (*link_id, r.payload.clone())
+                (*link_id, r.facilitator, r.payload.clone())
             })
             .collect();
-        for (link_id, payload) in due {
-            match self.start_direct_link_proposal(link_id, payload, now_ms) {
+        for (link_id, facilitator, payload) in due {
+            match self.start_direct_link_proposal(link_id, facilitator, payload, now_ms) {
                 Ok(()) => {}
                 // The peer proposed meanwhile, or the link is already direct:
                 // nothing to retry.

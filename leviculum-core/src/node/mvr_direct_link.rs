@@ -2586,6 +2586,68 @@ fn a_host_payload_reaches_the_asking_host() {
     )));
 }
 
+/// +ciris (leviculum#87): a proposal asks the facilitator it names, also where
+/// none is configured, and so do its retries. The next proposal that names none
+/// asks the configured one again.
+#[test]
+fn a_proposal_asks_the_facilitator_it_names() {
+    let named: SocketAddr = "192.0.2.77:3478".parse().unwrap();
+    let configured: SocketAddr = "192.0.2.78:4343".parse().unwrap();
+    let asked = |pair: &mut Pair| -> Vec<(SocketAddr, ProbeProtocol)> {
+        let jobs = pair.a.take_direct_link_jobs();
+        jobs.iter()
+            .filter_map(|job| match job {
+                DirectLinkJob::Probe {
+                    server, protocol, ..
+                } => Some((*server, *protocol)),
+                _ => None,
+            })
+            .collect()
+    };
+    for default in [None, Some(configured)] {
+        let mut pair = Pair::new();
+        let policy = DirectLinkPolicy::AcceptAll;
+        let config = DirectLinkConfig::new(policy, default, ProbeProtocol::Rnsp);
+        pair.a.set_direct_link_config(config);
+        let via = Some((named, ProbeProtocol::Stun));
+        let _ = pair
+            .a
+            .propose_direct_link_via(&pair.link, via, None)
+            .expect("proposal starts");
+        assert_eq!(asked(&mut pair), [(named, ProbeProtocol::Stun)]);
+        assert_eq!(pair.a.direct_link_config().facilitator, default);
+
+        // It stayed silent: the retry asks it again.
+        let session = *pair.a.direct_links.sessions[&pair.link].id();
+        let _ = pair.a.direct_link_probed(&session, None);
+        let mut again = Vec::new();
+        for _ in 0..300 {
+            pair.advance(1_000);
+            again = asked(&mut pair);
+            if !again.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(again, [(named, ProbeProtocol::Stun)], "the retry");
+
+        // The host proposes anew and names none.
+        let session = *pair.a.direct_links.sessions[&pair.link].id();
+        let _ = pair.a.direct_link_probed(&session, None);
+        let clock = pair.a.transport.clock();
+        clock.advance(super::direct_link::PROPOSAL_COOLDOWN_MS);
+        let again = pair.a.propose_direct_link(&pair.link);
+        match default {
+            None => assert_eq!(again.err(), Some(DirectLinkError::NoFacilitator)),
+            Some(_) => assert!(again.is_ok()),
+        }
+        let expect: Vec<_> = default
+            .map(|d| (d, ProbeProtocol::Rnsp))
+            .into_iter()
+            .collect();
+        assert_eq!(asked(&mut pair), expect);
+    }
+}
+
 #[test]
 fn a_host_payload_that_cannot_fit_is_refused_up_front() {
     let mut pair = Pair::new();

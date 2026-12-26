@@ -886,6 +886,54 @@ async fn a_refused_upgrade_leaves_the_relayed_link_working() {
     );
 }
 
+/// +ciris (leviculum#87): B's own facilitator is silent, so an upgrade can only
+/// come from the one its proposal names, here by name. One that does not resolve
+/// is refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_asks_the_facilitator_it_names() {
+    let (tcp_port, serving) = (next_port(), next_port());
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut t = transport_node(tcp_port, serving).await;
+    let mut a_settings = accepter();
+    a_settings.facilitator = Some(format!("127.0.0.1:{serving}"));
+    let external = Some((tcp_port, silent.local_addr().unwrap().port()));
+    let (_, mut a, mut b, link_id, _handle, _hash) =
+        linked_through_relay(a_settings, external).await;
+
+    let nowhere = b
+        .node
+        .propose_direct_link_via(&link_id, "no-port-here", None)
+        .await;
+    assert!(
+        matches!(
+            nowhere,
+            Err(leviculum_std::Error::DirectLink(
+                leviculum_core::node::DirectLinkError::NoFacilitator
+            ))
+        ),
+        "{nowhere:?}"
+    );
+
+    b.node
+        .propose_direct_link_via(&link_id, &format!("localhost:{serving}"), None)
+        .await
+        .expect("propose");
+    for side in [&mut b, &mut a] {
+        let up = next_event(&mut side.rx, Duration::from_secs(20), |ev| {
+            matches!(
+                ev,
+                NodeEvent::DirectLinkEstablished { .. } | NodeEvent::DirectLinkFailed { .. }
+            )
+        })
+        .await;
+        assert!(
+            matches!(up, Some(NodeEvent::DirectLinkEstablished { .. })),
+            "{up:?}"
+        );
+    }
+    t.node.stop().await.expect("stop relay");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proposing_without_a_facilitator_is_an_error() {
     let tcp_port = next_port();
