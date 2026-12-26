@@ -60,6 +60,13 @@ git tag, not the version string. -->
 - **A connection that closes leaves nothing behind** (#131). Every connection a
   server accepts is a new interface to it, and of each it kept about 160 bytes
   for as long as it ran.
+- **A dial through a chosen relay that fails leaves the learned path alone**
+  (#91). `connect_via` never used that path, and yet a timeout threw it away and
+  asked everybody for a new one. The dial is now also given the time that the
+  relay's interface takes, which matters on a slow one.
+- **The end of a direct path is told at once** (#136), to the peer and to the
+  host. The event could name a link by an id the host had never been told, if
+  the link had been dialled more than once.
 - **Two ends that send much at once do not wait for each other for good.** The
   socket of a shared instance, a pipe, a byte channel and an I2P tunnel read
   nothing while a write of theirs waited, and it waited until the other end

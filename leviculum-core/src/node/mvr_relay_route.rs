@@ -293,6 +293,58 @@ fn a_host_budget_is_one_attempt_and_no_retry() {
     assert_eq!(mesh.a.link_list().len(), 0, "the link is gone");
 }
 
+/// The learned path had no part in such a dial, so it stays when the dial
+/// fails, and nobody is asked for it.
+#[test]
+fn a_dial_that_fails_leaves_the_learned_path_alone() {
+    let mut mesh = Mesh::new();
+    let learned = |mesh: &Mesh| {
+        let path = mesh.a.transport().path(mesh.dest.as_bytes());
+        path.map(|path| path.interface_index)
+    };
+    let before = learned(&mesh).expect("a learned path");
+    let relay = mesh.relay_id(usize::from(before == mesh.a_to[0]));
+    let (key, dest) = (mesh.key, mesh.dest);
+    let _ = mesh.a.connect_via(dest, &key, relay, Some(2_000)).unwrap();
+    mesh.a.transport().clock().advance(4_000);
+    let out = mesh.a.handle_timeout();
+    assert!(
+        matches!(out.events[..], [NodeEvent::LinkClosed { .. }]),
+        "{:?}",
+        out.events
+    );
+    assert_eq!(sent(&out), []);
+    assert_eq!(learned(&mesh), Some(before));
+}
+
+/// It goes out on the relay's interface, and what that takes is what counts,
+/// not what the learned path's does.
+#[test]
+fn a_dial_is_timed_by_the_interface_it_goes_out_on() {
+    let mut mesh = Mesh::new();
+    let path = mesh.a.transport().path(mesh.dest.as_bytes());
+    let learned = path.expect("a learned path").interface_index;
+    let other = usize::from(learned == mesh.a_to[0]);
+    let relays = [mesh.relay_id(1 - other), mesh.relay_id(other)];
+    let transport = &mut mesh.a.transport;
+    for (interface, times) in [(learned, 100), (mesh.a_to[other], 1)] {
+        transport.set_interface_frame_turnaround_ms(interface, 40 * times);
+        transport.set_interface_acquisition_ms(interface, 300 * times);
+        transport.register_interface_bitrate(interface, 100_000 / times as u32);
+    }
+    let (key, dest) = (mesh.key, mesh.dest);
+    let [slow, fast] = relays.map(|relay| {
+        let (link, _) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+        let link = mesh.a.link(&link).unwrap();
+        let budget = link.establishment_timeout_ms();
+        (link.frame_turnaround_ms(), link.acquisition_ms(), budget)
+    });
+    assert_eq!((slow.0, slow.1), (4_000, 30_000));
+    assert_eq!((fast.0, fast.1), (40, 300));
+    // 500 bytes take 4 s at 1 kbit/s, and 40 ms at 100.
+    assert!(slow.2 >= fast.2 + 3_900, "{slow:?} {fast:?}");
+}
+
 // leviculum#93: what a relay forwards, metered, refused and capped.
 
 /// A link request the relay's rule refuses is never forwarded: the link

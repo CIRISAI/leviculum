@@ -160,8 +160,8 @@ pub(crate) struct LinkTelemetry {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Removing {
     established: bool,
-    /// Dialled toward one neighbour (leviculum#72).
-    confined: bool,
+    /// Dialled on a way the host chose (leviculum#91, #72).
+    way_chosen: bool,
 }
 
 impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
@@ -234,26 +234,25 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Called by `remove_link` as a link leaves the table.
-    pub(super) fn note_link_removing(&mut self, established: bool, confined: bool) {
+    pub(super) fn note_link_removing(&mut self, established: bool, way_chosen: bool) {
         self.link_telemetry.removing = Some(Removing {
             established,
-            confined,
+            way_chosen,
         });
     }
 
     /// Called by `emit_link_closed`, right after the matching removal. Returns
-    /// whether the link had been confined to one hop, which its destination
-    /// must not be named outside of (leviculum#72).
+    /// whether the host had chosen its way, and not the path table.
     pub(super) fn note_link_closed(&mut self, reason: LinkCloseReason) -> bool {
         // Every close follows its removal; an unmatched one is counted as an
-        // established link closing, the conservative reading, and taken for a
-        // confined one, which nothing is asked for.
+        // established link closing, the conservative reading, and taken for one
+        // whose way was chosen, for which nobody is asked.
         let Removing {
             established,
-            confined,
+            way_chosen,
         } = self.link_telemetry.removing.take().unwrap_or(Removing {
             established: true,
-            confined: true,
+            way_chosen: true,
         });
         let lc = &mut self.link_telemetry.lifecycle;
         let slot = reason_slot(reason);
@@ -262,7 +261,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         } else {
             lc.handshake_failed[slot] += 1;
         }
-        confined
+        way_chosen
     }
 }
 

@@ -667,19 +667,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // on LoRa), use it. When unknown and hops > 1 (path traverses relay
         // nodes whose interfaces we can't see), use a conservative estimate,
         // which is what a client whose daemon did not answer is left with.
-        // (+ciris: through a chosen relay the learned path's interface is
-        // not the one used, so its figures do not apply. Toward a neighbour,
-        // leviculum#72, the interface used is known, and so are its figures.)
-        let confined_to = route
-            .as_ref()
-            .and_then(|r| r.toward())
-            .map(|to| to.interface_index);
+        // (+ciris: on the way the host chose, if it did, and not on that of the
+        // learned path.)
+        let chosen = route.as_ref().map(|route| route.interface_index());
         if let Some(first_hop_ms) = first_hop_timeout_ms {
             link.set_first_hop_timeout_ms(first_hop_ms);
-        } else if let Some(bitrate) = match (confined_to, &route) {
-            (Some(interface), _) => self.transport.interface_bitrate(interface),
-            (None, Some(_)) => None,
-            (None, None) => self
+        } else if let Some(bitrate) = match chosen {
+            Some(interface) => self.transport.interface_bitrate(interface),
+            None => self
                 .transport
                 .next_hop_interface_bitrate(dest_hash.as_bytes()),
         } {
@@ -697,7 +692,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // What the first hop's carrier charges one frame for the next. The
         // proof will name the interface it actually arrived on and the link
         // takes the slower of the two; this is the figure it has before then.
-        if let Some(turnaround) = match confined_to {
+        if let Some(turnaround) = match chosen {
             Some(interface) => Some(self.transport.interface_frame_turnaround_ms(interface)),
             None => self
                 .transport
@@ -708,7 +703,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // And what taking that carrier costs the frame that takes it, which
         // the same timeout needs once per window where it needs the figure
         // above once per part.
-        if let Some(acquisition) = match confined_to {
+        if let Some(acquisition) = match chosen {
             Some(interface) => Some(self.transport.interface_acquisition_ms(interface)),
             None => self
                 .transport
@@ -716,13 +711,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         } {
             link.note_acquisition_ms(acquisition);
         }
-        link.set_route(route);
         // +ciris (leviculum#72): on its interface from the start. Whatever goes
         // by a link's interface then keeps to it, an answer that arrives on
         // another one is refused, and the dial ends with the interface.
-        if let Some(interface) = confined_to {
-            link.set_attached_interface(interface);
+        if let Some(toward) = route.as_ref().and_then(|route| route.toward()) {
+            link.set_attached_interface(toward.interface_index);
         }
+        link.set_route(route);
         let link_id = *link.id();
         if let Err(e) = link.set_destination_keys(dest_signing_key) {
             crate::tracing::debug!(%e, "set_destination_keys failed");
@@ -908,8 +903,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // if this link never established.
         if let Some(link) = self.links.get(link_id) {
             let established = link.established_at_ms().is_some();
-            let confined = link.toward().is_some();
-            self.note_link_removing(established, confined);
+            let way_chosen = link.route().is_some();
+            self.note_link_removing(established, way_chosen);
         }
         // Fail any in-flight resource transfers before dropping the link, so
         // the app waiting on the transfer is notified instead of hanging
@@ -5590,7 +5585,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         is_initiator: bool,
         destination_hash: DestinationHash,
     ) {
-        let confined = self.note_link_closed(reason);
+        let way_chosen = self.note_link_closed(reason);
         // Translate a re-keyed wire id back to the caller-visible
         // original and consume the mapping — the close is the last
         // event for this link (Codeberg #66). Registries may hold
@@ -5610,11 +5605,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Path recovery for locally-initiated links that never activated
         // (Python Transport.py:521-544). +ciris (leviculum#72): not for a dial
-        // that was confined to one hop. The request would name its destination
-        // on every interface, and the path was not what failed.
+        // on a way the host chose. The path was not what failed, and the
+        // request would name on every interface what one neighbour was to hear.
         if reason == LinkCloseReason::Timeout
             && is_initiator
-            && !confined
+            && !way_chosen
             && !self.transport.config().enable_transport
         {
             let dest_hash = destination_hash.into_bytes();
