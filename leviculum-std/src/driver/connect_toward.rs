@@ -1,13 +1,13 @@
 //! A link request that one neighbour hears and nobody else (+ciris,
 //! leviculum#72); see [`leviculum_core::node::NodeCore::connect_toward`].
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use leviculum_core::node::NextHop;
-use leviculum_core::DestinationHash;
+use leviculum_core::transport::TickOutput;
+use leviculum_core::{DestinationHash, LinkId};
 
-use super::{dispatch_committed, LinkHandle, ReticulumNode};
+use super::{dispatch_committed, LinkHandle, ReticulumNode, StdNodeCore};
 use crate::error::Error;
 use crate::sync_ext::MutexRecover;
 
@@ -40,34 +40,34 @@ impl ReticulumNode {
         hop: NextHop,
         establish_timeout: Option<Duration>,
     ) -> Result<LinkHandle, Error> {
-        let budget_ms =
-            establish_timeout.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX).max(1));
-        // A TCP client that has lost its connection keeps its interface and
-        // what is sent on it, for whoever answers next. The core is not told.
-        let interface = self.inner.lock_recover().interface_toward(hop)?;
-        let line_is_down = self
-            .iface_stats_map
-            .lock_recover()
-            .get(&interface.0)
-            .is_some_and(|counters| !counters.is_online());
-        if line_is_down {
-            return Err(Error::NoRouteToHop);
-        }
+        self.dial_by_a_chosen_way(|core| {
+            let budget = establish_timeout.map(as_budget);
+            Ok(core.connect_toward(*dest, dest_signing_key, hop, budget)?)
+        })
+        .await
+    }
+
+    /// Dial by a way that the host chose, once the core knows which interfaces
+    /// are connected. The event loop says so only with its next output.
+    pub(super) async fn dial_by_a_chosen_way(
+        &self,
+        dial: impl FnOnce(&mut StdNodeCore) -> Result<(LinkId, TickOutput), Error>,
+    ) -> Result<LinkHandle, Error> {
         let link_id = dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
-            let (link_id, output) = self.inner.lock_recover().connect_toward(
-                *dest,
-                dest_signing_key,
-                hop,
-                budget_ms,
-            )?;
-            Ok((link_id, output))
+            let mut core = self.inner.lock_recover();
+            for (&interface, counters) in self.iface_stats_map.lock_recover().iter() {
+                core.set_interface_connected(interface, counters.is_online());
+            }
+            dial(&mut core)
         })
         .await?;
-        Ok(
-            LinkHandle::new(link_id, Arc::clone(&self.inner), self.action_dispatch_tx())
-                .with_egress(Arc::clone(&self.egress)),
-        )
+        Ok(self.link_handle(&link_id))
     }
+}
+
+/// The time a host gives a dial, in the core's milliseconds.
+pub(super) fn as_budget(time: Duration) -> u32 {
+    u32::try_from(time.as_millis()).unwrap_or(u32::MAX).max(1)
 }
 
 #[cfg(test)]

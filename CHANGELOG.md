@@ -67,6 +67,10 @@ git tag, not the version string. -->
   (#91). `connect_via` never used that path, and yet a timeout threw it away and
   asked everybody for a new one. The dial is now also given the time that the
   relay's interface takes, which matters on a slow one.
+- **A relay whose line is down is not chosen** (#91, #136). `connect_via` refuses
+  it at once with `Error::NoRouteViaRelay` instead of waiting for an answer, and
+  a link that loses its direct path goes to another relay if there is one. A
+  host that drives the core itself says so with `set_interface_connected`.
 - **A proof does not go round between two relays for good.** Two that are both
   on the same two shared media, a LoRa channel and a local network, hear each
   other on both, and each set the hop count of a link's proof back. A proof that

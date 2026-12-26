@@ -8744,6 +8744,7 @@ fn push_interface_state(registry: &mut InterfaceRegistry, inner: &Arc<Mutex<StdN
         // decides, the driver carries — so the transport stops relaying
         // announces on a held interface and resumes when the hold lifts.
         core.set_interface_duty_hold(iface_idx, handle.counters.duty_hold());
+        core.set_interface_connected(iface_idx, handle.counters.is_online());
     }
 }
 

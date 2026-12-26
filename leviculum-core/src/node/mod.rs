@@ -3805,6 +3805,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // life refusing announces for a hold its predecessor reported.
         self.transport.set_interface_duty_hold(iface_idx, false);
         self.transport.remove_interface_name(iface_idx);
+        self.transport.set_interface_connected(iface_idx, true);
         // Tombstone the index (981): a buffered interface-up notification
         // sent before this teardown must not re-announce to it. Cleared by
         // the next `set_interface_name`, which every registration path calls

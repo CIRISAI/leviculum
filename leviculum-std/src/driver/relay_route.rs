@@ -1,13 +1,13 @@
 //! Steering a link through a chosen relay (+ciris, leviculum#91, #92); see
 //! [`leviculum_core::node::NodeCore::connect_via`].
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use leviculum_core::forward_meter::{AdmissionHook, ForwardDecision, ForwardedLink};
 use leviculum_core::relay_routes::RelayRoute;
 use leviculum_core::{DestinationHash, LinkId};
 
+use super::connect_toward::as_budget;
 use super::host_rule::ask_host;
 use super::{dispatch_committed, LinkHandle, ReticulumNode};
 use crate::error::Error;
@@ -64,7 +64,8 @@ impl ReticulumNode {
     /// # Errors
     /// [`Error::NoRouteViaRelay`] when `dest` has no live row for `relay`
     /// (see [`relay_routes`](Self::relay_routes),
-    /// [`request_path_on`](Self::request_path_on)); otherwise as
+    /// [`request_path_on`](Self::request_path_on)) or its line is down;
+    /// otherwise as
     /// [`connect`](Self::connect). Takes the core lock.
     pub async fn connect_via(
         &self,
@@ -73,20 +74,11 @@ impl ReticulumNode {
         relay: [u8; 16],
         establish_timeout: Option<Duration>,
     ) -> Result<LinkHandle, Error> {
-        let budget_ms =
-            establish_timeout.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX).max(1));
-        let link_id = dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
-            let (link_id, output) =
-                self.inner
-                    .lock_recover()
-                    .connect_via(*dest, dest_signing_key, relay, budget_ms)?;
-            Ok((link_id, output))
+        self.dial_by_a_chosen_way(|core| {
+            let budget = establish_timeout.map(as_budget);
+            Ok(core.connect_via(*dest, dest_signing_key, relay, budget)?)
         })
-        .await?;
-        Ok(
-            LinkHandle::new(link_id, Arc::clone(&self.inner), self.action_dispatch_tx())
-                .with_egress(Arc::clone(&self.egress)),
-        )
+        .await
     }
 }
 

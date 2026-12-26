@@ -140,10 +140,20 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         Ok((link_id, out))
     }
 
-    /// The interface a dial toward `hop` would go out on now.
+    /// Say whether an interface has somebody at its other end. One that has
+    /// lost its connection, such as a TCP client, is there all the same: it
+    /// keeps what is sent on it for whoever answers next, and so do the paths
+    /// over it. Only a dial by a way the host chose does not take it, nor does
+    /// a route that a direct path gives back. What was never said is connected.
     ///
-    /// For a driver that knows more of its interfaces than it tells the core,
-    /// and for a host that wants to know before it dials.
+    /// [`set_interface_online`](Self::set_interface_online) is about the
+    /// carrier, and without one no path is taken.
+    pub fn set_interface_connected(&mut self, interface: usize, connected: bool) {
+        self.transport.set_interface_connected(interface, connected);
+    }
+
+    /// The interface a dial toward `hop` would go out on now. For a host that
+    /// wants to know before it dials.
     ///
     /// # Errors
     /// As [`connect_toward`](Self::connect_toward).

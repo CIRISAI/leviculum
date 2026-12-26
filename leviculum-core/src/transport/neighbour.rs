@@ -9,9 +9,20 @@ use crate::traits::{Clock, Storage};
 
 impl<C: Clock, S: Storage> Transport<C, S> {
     /// Whether an interface is there to send on: registered, which its name
-    /// says until it is taken down, and with a carrier.
+    /// says until it is taken down, with a carrier, and connected.
     pub(crate) fn interface_usable(&self, id: usize) -> bool {
-        self.interface_name(id).is_some() && self.interface_online(id)
+        self.interface_name(id).is_some()
+            && self.interface_online(id)
+            && !self.unconnected_interfaces.contains(&id)
+    }
+
+    /// See [`NodeCore::set_interface_connected`](crate::node::NodeCore::set_interface_connected).
+    pub(crate) fn set_interface_connected(&mut self, id: usize, connected: bool) {
+        if connected || self.interface_name(id).is_none() {
+            self.unconnected_interfaces.remove(&id);
+        } else {
+            self.unconnected_interfaces.insert(id);
+        }
     }
 
     /// The hop count of what a neighbour on this interface sends itself: one,

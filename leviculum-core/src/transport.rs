@@ -3456,6 +3456,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// the interface, so the equivalent statement lives at the path
     /// lookup.
     offline_interfaces: IfaceSet,
+    /// Registered, and waiting for somebody to connect to (+ciris).
+    unconnected_interfaces: IfaceSet,
 
     /// Interfaces whose own TX gate currently holds frames for regulatory
     /// airtime budget (leviculum#493, decided on #433). Mirrored the same
@@ -3851,6 +3853,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             interface_names: IfaceMap::new(),
             torn_down_interfaces: None,
             offline_interfaces: IfaceSet::new(),
+            unconnected_interfaces: IfaceSet::new(),
             duty_hold_ifaces: IfaceSet::new(),
             interface_peer_counts: IfaceMap::new(),
             link_sparing_ifaces: 0,
@@ -5974,6 +5977,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 .map(|name| name.capacity())
                 .sum::<usize>()
             + self.offline_interfaces.heap_bytes()
+            + self.unconnected_interfaces.heap_bytes()
             + self.duty_hold_ifaces.heap_bytes()
             + self.interface_peer_counts.heap_bytes()
             + hc::btree_set_bytes(&self.peer_link_reoriginations)

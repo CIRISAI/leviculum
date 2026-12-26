@@ -107,7 +107,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     ///
     /// # Errors
     /// [`ConnectViaError::NoRouteViaRelay`] when `dest` has no live row for
-    /// `relay`; [`ConnectViaError::Link`] as [`connect`](Self::connect).
+    /// `relay`, or its interface is not connected; [`ConnectViaError::Link`] as
+    /// [`connect`](Self::connect).
     pub fn connect_via(
         &mut self,
         dest: DestinationHash,
@@ -120,6 +121,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .transport
             .relay_routes()
             .route(dest.as_bytes(), &relay, now_ms)
+            .filter(|route| self.transport.interface_usable(route.interface_index))
             .ok_or(ConnectViaError::NoRouteViaRelay)?;
         let via = LinkVia {
             relay,

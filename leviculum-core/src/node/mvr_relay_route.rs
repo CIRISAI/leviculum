@@ -19,17 +19,14 @@ use crate::link::LinkId;
 use crate::memory_storage::MemoryStorage;
 use crate::node::{ConnectViaError, NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
-use crate::traits::Clock;
+use crate::traits::{Clock, Storage};
 use crate::transport::{Action, InterfaceId, TickOutput};
 use crate::DestinationHash;
 
 type Relay = NodeCore<OsRng, MockClock, MemoryStorage>;
 type Endpoint = NodeCore<OsRng, MockClock, MemoryStorage>;
 
-fn add_iface<C: Clock, S: crate::traits::Storage>(
-    node: &mut NodeCore<OsRng, C, S>,
-    name: &'static str,
-) -> usize {
+fn add_iface<C: Clock, S: Storage>(node: &mut NodeCore<OsRng, C, S>, name: &'static str) -> usize {
     let idx = node
         .transport
         .register_interface(std::boxed::Box::new(MockInterface::new(name, 0)));
@@ -335,14 +332,43 @@ fn a_dial_is_timed_by_the_interface_it_goes_out_on() {
     let (key, dest) = (mesh.key, mesh.dest);
     let [slow, fast] = relays.map(|relay| {
         let (link, _) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
-        let link = mesh.a.link(&link).unwrap();
+        let link = mesh.a.links.get_mut(&link).unwrap();
+        link.set_establishment_jitter_permille(0);
         let budget = link.establishment_timeout_ms();
         (link.frame_turnaround_ms(), link.acquisition_ms(), budget)
     });
     assert_eq!((slow.0, slow.1), (4_000, 30_000));
     assert_eq!((fast.0, fast.1), (40, 300));
     // 500 bytes take 4 s at 1 kbit/s, and 40 ms at 100.
-    assert!(slow.2 >= fast.2 + 3_900, "{slow:?} {fast:?}");
+    assert_eq!(slow.2 - fast.2, 3_960);
+}
+
+/// Neither a dial nor a route that a direct path gives back takes a relay whose
+/// line is down.
+#[test]
+fn a_relay_whose_line_is_down_is_not_taken() {
+    let mut mesh = Mesh::new();
+    let (key, dest) = (mesh.key, mesh.dest);
+    let direct = add_iface(&mut mesh.a, "direct");
+    let learned = mesh.a.transport().path(dest.as_bytes()).unwrap().clone();
+    for down in [0, 1] {
+        mesh.a.set_interface_connected(mesh.a_to[down], false);
+        let relays = [mesh.relay_id(down), mesh.relay_id(1 - down)];
+        let [over_it, over_the_other] =
+            relays.map(|relay| mesh.a.connect_via(dest, &key, relay, None).map(|_| ()));
+        assert!(matches!(over_it, Err(ConnectViaError::NoRouteViaRelay)));
+        assert!(over_the_other.is_ok());
+
+        let transport = &mut mesh.a.transport;
+        let mut over_the_direct_path = learned.clone();
+        over_the_direct_path.interface_index = direct;
+        transport
+            .storage_mut()
+            .set_path(dest.into_bytes(), over_the_direct_path);
+        let route = transport.leave_route(dest.as_bytes(), direct).unwrap();
+        assert_eq!(route.interface_index, mesh.a_to[1 - down]);
+        mesh.a.set_interface_connected(mesh.a_to[down], true);
+    }
 }
 
 // leviculum#93: what a relay forwards, metered, refused and capped.

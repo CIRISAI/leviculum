@@ -5,7 +5,7 @@
 //! `C2`. `B` announces; `A` hears it through both relays and lists both.
 //! `connect_via` opens one link through each, both carry data at once, and
 //! each link reports its relay. A relay `B` was never heard through is
-//! refused up front.
+//! refused up front, and so is one whose line is down.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -78,7 +78,7 @@ async fn next_event(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_links_to_one_destination_each_through_its_own_relay() {
     let (_c1, first) = relay().await;
-    let (_c2, second) = relay().await;
+    let (mut c2, second) = relay().await;
     let mut a = leaf([first, second]).await;
     let mut b = leaf([first, second]).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -177,6 +177,23 @@ async fn two_links_to_one_destination_each_through_its_own_relay() {
     }
     got.sort();
     assert_eq!(got, [b"via 0".to_vec(), b"via 1".to_vec()]);
+
+    // The second relay goes. Its line is the second one of A.
+    c2.node.stop().await.expect("stop");
+    let gone = routes.iter().max_by_key(|route| route.interface_index);
+    let gone = gone.expect("two of them").relay;
+    let budget = Some(Duration::from_millis(100));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !matches!(
+        a.node.connect_via(&hash, &signing_key, gone, budget).await,
+        Err(leviculum_std::Error::NoRouteViaRelay)
+    ) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dials over a dead line"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// leviculum#94 (+ciris): a timed frame crosses a relay over real TCP and
