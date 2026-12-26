@@ -11,31 +11,33 @@
 //! again the server's route to her leads to himself, and his path request is not
 //! answered: a first message took five seconds.
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use leviculum_core::{Destination, DestinationHash, DestinationType, Direction, Identity};
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::NodeEvent;
 
-fn port() -> u16 {
-    StdTcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .expect("a free port")
-        .port()
-}
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-async fn node(listen: Option<u16>, dials: &[u16]) -> ReticulumNode {
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
+
+async fn node(listen: Option<SocketAddr>, dials: &[SocketAddr]) -> ReticulumNode {
     let storage = tempfile::tempdir().expect("tempdir");
     let mut b = ReticulumNodeBuilder::new()
         .enable_transport(true)
         .storage_path(storage.path().to_path_buf());
     std::mem::forget(storage);
-    if let Some(p) = listen {
-        b = b.add_tcp_server(SocketAddr::from(([127, 0, 0, 1], p)));
+    if let Some(addr) = listen {
+        // port-handoff: any port, or the one Bob had before he restarted
+        b = b.add_tcp_server(addr);
     }
-    for p in dials {
-        b = b.add_tcp_client(SocketAddr::from(([127, 0, 0, 1], *p)));
+    for addr in dials {
+        b = b.add_tcp_client(*addr);
     }
     let mut n = b.build().await.expect("build");
     n.start().await.expect("start");
@@ -63,9 +65,10 @@ async fn hops_are(
 /// back, which is gone the next time that one restarts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_to_a_peer_that_comes_back_leaves_the_servers_route_direct() {
-    let (at_server, at_bob) = (port(), port());
-    let server = node(Some(at_server), &[]).await;
-    let mut bob = node(Some(at_bob), &[at_server]).await;
+    let server = node(Some(ports::LOOPBACK_ANY_PORT), &[]).await;
+    let at_server = ports::bound_tcp_addr(&server.tcp_listen_addrs());
+    let mut bob = node(Some(ports::LOOPBACK_ANY_PORT), &[at_server]).await;
+    let at_bob = ports::bound_tcp_addr(&bob.tcp_listen_addrs());
     let mut alice = node(None, &[at_server, at_bob]).await;
     let mut events = alice.take_event_receiver().expect("events");
     let dest = Destination::new(

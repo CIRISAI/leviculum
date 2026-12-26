@@ -3,8 +3,6 @@
 //! `publish_metrics` records onto an installed recorder.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,20 +19,13 @@ use metrics::{
     Unit,
 };
 
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(60910);
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-fn next_port() -> u16 {
-    loop {
-        let candidate = PORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if candidate >= 60990 {
-            PORT_COUNTER.store(60910, Ordering::Relaxed);
-            continue;
-        }
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-}
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
 
 /// A recorder that keeps the last value written to every series, keyed
 /// `name{label=value,...}`.
@@ -133,18 +124,16 @@ async fn saw(rx: &mut EventReceiver, mut pred: impl FnMut(&NodeEvent) -> bool) -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_link_telemetry_follows_a_link_through_its_life() {
-    let port = next_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let mut a = start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
-            .add_tcp_server(addr),
+            .add_tcp_server(ports::LOOPBACK_ANY_PORT),
     )
     .await;
     let mut b = start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
-            .add_tcp_client(addr),
+            .add_tcp_client(ports::bound_tcp_addr(&a.node.tcp_listen_addrs())),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;

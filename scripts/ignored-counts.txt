@@ -27,7 +27,11 @@
 # 4 -> 5 -> 4 (2026-10-19): the #848 departure loop in
 # node/mvr_ble_departure_loop.rs was red by design until #852 closed it;
 # the test runs in the suite again.
-4    -p leviculum-core --lib
+# +ciris 4 -> 8: how_dear_a_packet_is (node/mvr_relay_load.rs) prints what a
+# packet costs a relay, and three in bulk/sim.rs print what the stream engine
+# does step by step. They assert nothing; what they showed is pinned by tests
+# beside them that do run.
+8    -p leviculum-core --lib
 3    -p leviculum-core --doc
 
 # measure_send_lock_costs is a timing harness for the lock-budget doc page,
@@ -73,7 +77,9 @@
 # its three siblings, which run in the suite. Run by hand with
 # LEVICULUM_OPEN_BENCH_DIR on a real disk whenever the open or the index file
 # changes.
-6    -p leviculum-std --lib
+# +ciris 6 -> 7: port_mapping's test on the real LAN router, by hand with
+# LEVICULUM_REAL_ROUTER_MAP set.
+7    -p leviculum-std --lib
 1    -p leviculum-std --doc
 9    -p leviculum-std --test mvr
 
@@ -276,3 +282,10 @@
 # removes each #[ignore] and this line.
 # Run by hand: cargo test -p leviculum-map --test globe -- --ignored
 2    -p leviculum-map --test globe
+
+# +ciris: benchmarks and probes of the fork, all by hand. high_rate_bench and
+# transport_fanout_bench print rates and pass no judgement; three cases of
+# direct_link_upgrade need an rns-rs peer or relay outside this repository.
+2    -p leviculum-std --test high_rate_bench
+8    -p leviculum-std --test transport_fanout_bench
+3    -p leviculum-std --test direct_link_upgrade

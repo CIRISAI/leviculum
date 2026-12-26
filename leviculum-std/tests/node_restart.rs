@@ -198,12 +198,10 @@ async fn a_shared_node_stops_closes_everything_and_starts_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_shared_closes_a_link_the_host_left_open() {
     let _serial = SERIAL.lock().await;
-    let port = ports::free_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let storage = tempfile::tempdir().expect("tempdir");
     let mut server = ReticulumNodeBuilder::new()
         .enable_transport(false)
-        .add_tcp_server(addr)
+        .add_tcp_server(ports::LOOPBACK_ANY_PORT)
         .storage_path(storage.path().to_path_buf())
         .build()
         .await
@@ -228,7 +226,7 @@ async fn stop_shared_closes_a_link_the_host_left_open() {
     let client_storage = tempfile::tempdir().expect("tempdir");
     let mut client = ReticulumNodeBuilder::new()
         .enable_transport(false)
-        .add_tcp_client(addr)
+        .add_tcp_client(ports::bound_tcp_addr(&server.tcp_listen_addrs()))
         .storage_path(client_storage.path().to_path_buf())
         .build()
         .await

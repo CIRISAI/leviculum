@@ -14,8 +14,8 @@
 //! signals over the relayed link, punch, the link moving onto the new
 //! interface) runs exactly as it would across two NATs that allow a punch.
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,23 +28,13 @@ use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
 use tokio::net::UdpSocket;
 
-/// Port band of its own, clear of the other suites.
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(60600);
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-fn next_port() -> u16 {
-    loop {
-        let candidate = PORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if candidate >= 60900 {
-            PORT_COUNTER.store(60600, Ordering::Relaxed);
-            continue;
-        }
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok()
-            && StdUdpSocket::bind(("0.0.0.0", candidate)).is_ok()
-        {
-            return candidate;
-        }
-    }
-}
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
 
 struct TestNode {
     node: ReticulumNode,
@@ -64,16 +54,19 @@ async fn start(builder: ReticulumNodeBuilder) -> TestNode {
     TestNode { node, rx }
 }
 
-async fn transport_node(tcp_port: u16, facilitator_port: u16) -> TestNode {
+/// A relay that is a facilitator too, its TCP port and the facilitator's.
+async fn transport_node() -> (TestNode, u16, u16) {
     let cfg = leviculum_std::config::InterfaceConfig {
         name: "Relay TCP Server".to_string(),
         interface_type: "TCPServerInterface".to_string(),
         listen_ip: Some("127.0.0.1".to_string()),
-        listen_port: Some(tcp_port),
+        listen_port: Some(0),
         ingress_control: Some(false),
         ..Default::default()
     };
-    start(
+    // port-handoff: a facilitator does not say which port it got
+    let facilitator_port = port_alloc::free_udp_port();
+    let relay = start(
         ReticulumNodeBuilder::new()
             .enable_transport(true)
             .add_interface_config(cfg)
@@ -83,7 +76,9 @@ async fn transport_node(tcp_port: u16, facilitator_port: u16) -> TestNode {
                 s
             }),
     )
-    .await
+    .await;
+    let tcp_port = ports::bound_tcp_addr(&relay.node.tcp_listen_addrs()).port();
+    (relay, tcp_port, facilitator_port)
 }
 
 async fn leaf(tcp_port: u16, settings: DirectLinkSettings) -> TestNode {
@@ -112,13 +107,15 @@ async fn leaf_probing(
         .direct_link(settings)
         .nat_probe_servers(nat_servers);
     if udp {
+        // port-handoff: nobody is to listen there
+        let nowhere = port_alloc::free_udp_port();
         builder = builder.add_interface_config(leviculum_std::config::InterfaceConfig {
             name: "Plain UDP".to_string(),
             interface_type: "UDPInterface".to_string(),
             listen_ip: Some("127.0.0.1".to_string()),
-            listen_port: Some(next_port()),
+            listen_port: Some(0),
             forward_ip: Some("127.0.0.1".to_string()),
-            forward_port: Some(next_port()),
+            forward_port: Some(nowhere),
             ..Default::default()
         });
     }
@@ -194,13 +191,8 @@ async fn linked_through_relay_with(
     let (t, tcp_port, facilitator_port) = match external {
         Some((tcp_port, facilitator_port)) => (None, tcp_port, facilitator_port),
         None => {
-            let tcp_port = next_port();
-            let facilitator_port = next_port();
-            (
-                Some(transport_node(tcp_port, facilitator_port).await),
-                tcp_port,
-                facilitator_port,
-            )
+            let (relay, tcp_port, facilitator_port) = transport_node().await;
+            (Some(relay), tcp_port, facilitator_port)
         }
     };
     // +ciris (CC 5.4.6): a responder probes its OWN facilitator; here, the
@@ -374,8 +366,7 @@ async fn a_link_still_dialled_outlives_the_link_that_was_punched() {
 }
 
 async fn the_next_link_has_the_path(by_b: bool) {
-    let tcp_port = next_port();
-    let _t = transport_node(tcp_port, next_port()).await;
+    let (_t, tcp_port, _) = transport_node().await;
     let path = Path::new();
     path.delay_ms.store(100, Ordering::Relaxed);
     let mut settings = accepter();
@@ -976,9 +967,8 @@ async fn a_refused_upgrade_leaves_the_relayed_link_working() {
 /// is refused at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_proposal_asks_the_facilitator_it_names() {
-    let (tcp_port, serving) = (next_port(), next_port());
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut t = transport_node(tcp_port, serving).await;
+    let (mut t, tcp_port, serving) = transport_node().await;
     let mut a_settings = accepter();
     a_settings.facilitator = Some(format!("127.0.0.1:{serving}"));
     let external = Some((tcp_port, silent.local_addr().unwrap().port()));
@@ -1021,7 +1011,8 @@ async fn a_proposal_asks_the_facilitator_it_names() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proposing_without_a_facilitator_is_an_error() {
-    let tcp_port = next_port();
+    // port-handoff: nobody is to listen there
+    let tcp_port = port_alloc::free_tcp_port();
     let n = leaf(tcp_port, DirectLinkSettings::default()).await;
     let err = n
         .node
@@ -1333,8 +1324,7 @@ async fn upgrade_over_a_narrow_path(path_mtu: usize, expect: u32) -> Option<()> 
         eprintln!("skipped: a global IPv6 host candidate would bypass the narrow path");
         return None;
     }
-    let tcp_port = next_port();
-    let mut t = transport_node(tcp_port, next_port()).await;
+    let (mut t, tcp_port, _) = transport_node().await;
     let facilitator = narrow_path_facilitator(path_mtu).await;
     let (_, mut a, mut b, link_id, handle, hash) =
         linked_through_relay(accepter(), Some((tcp_port, facilitator))).await;
@@ -1524,7 +1514,8 @@ async fn a_host_probes_its_nat_type_on_demand() {
     let Some((two, _two)) = rnsp_server("127.0.0.2").await else {
         return;
     };
-    let one = next_port();
+    // port-handoff: a facilitator does not say which port it got
+    let one = port_alloc::free_udp_port();
     let _server = start(ReticulumNodeBuilder::new().direct_link({
         let mut s = DirectLinkSettings::default();
         s.facilitator_port = Some(one);
@@ -1613,8 +1604,7 @@ async fn until(window: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// relay, everything said is heard there, once and in order, and the next
 /// upgrade works.
 async fn a_link_outlives_the_path(mute: &[&str], delay_ms: u64) {
-    let tcp_port = next_port();
-    let _t = transport_node(tcp_port, next_port()).await;
+    let (_t, tcp_port, _) = transport_node().await;
     let path = Path::new();
     path.delay_ms.store(delay_ms, Ordering::Relaxed);
     let mut settings = accepter();
@@ -1741,8 +1731,7 @@ async fn the_mtu_comes_to(
     during: impl Fn(&Path),
     after: impl Fn(&Path),
 ) {
-    let tcp_port = next_port();
-    let _t = transport_node(tcp_port, next_port()).await;
+    let (_t, tcp_port, _) = transport_node().await;
     let path = Path::new();
     during(&path);
     let facilitator = path.facilitator("either").await;
@@ -1829,8 +1818,7 @@ async fn an_upgrade_over_a_slow_line_moves_at_1400() {
         eprintln!("skipped: a global IPv6 host candidate would bypass the path");
         return;
     }
-    let tcp_port = next_port();
-    let _t = transport_node(tcp_port, next_port()).await;
+    let (_t, tcp_port, _) = transport_node().await;
     let path = Path::new();
     path.rate.store(25_000, Ordering::Relaxed);
     path.delay_ms.store(300, Ordering::Relaxed);

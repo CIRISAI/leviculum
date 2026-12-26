@@ -3,7 +3,6 @@
 //! `LinkStats::delivered_through` turns true for each once the peer has it,
 //! read back through `ReticulumNode::link_stats`.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use leviculum_core::{Destination, DestinationType, Direction, Identity};
@@ -53,14 +52,13 @@ async fn next_event(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sequenced_send_is_proved_delivered_by_its_own_sequence() {
-    let port = ports::free_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let _c = start(
+    let c = start(
         ReticulumNodeBuilder::new()
             .enable_transport(true)
-            .add_tcp_server(addr),
+            .add_tcp_server(ports::LOOPBACK_ANY_PORT),
     )
     .await;
+    let addr = ports::bound_tcp_addr(&c.node.tcp_listen_addrs());
     let leaf = || {
         ReticulumNodeBuilder::new()
             .enable_transport(false)

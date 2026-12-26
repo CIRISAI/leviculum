@@ -4514,7 +4514,8 @@ impl ReticulumNode {
     /// ([`NodeCore::repeat_own_announces`](leviculum_core::node::NodeCore::repeat_own_announces)).
     /// The node does it by itself for a connection it dialled that is back; a
     /// host calls it once an interface it spawned ([`Self::spawn_tcp_client`])
-    /// is up. Returns how many were repeated.
+    /// is up. Returns how many were repeated. Takes the core lock: never from a
+    /// `CoreProcessor` hook.
     pub async fn repeat_own_announces(&self) -> Result<usize, Error> {
         dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             Ok(self.inner.lock_recover().repeat_own_announces())
@@ -4622,7 +4623,7 @@ impl ReticulumNode {
     /// peer named.
     ///
     /// Fails with [`Error::DirectLink`] (`NoFacilitator`) when the name does
-    /// not resolve.
+    /// not resolve. Takes the core lock.
     pub async fn propose_direct_link_via(
         &self,
         link_id: &LinkId,
@@ -4684,6 +4685,7 @@ impl ReticulumNode {
     }
 
     /// +ciris: [`Self::reject_direct_link`] with the reason the peer is told.
+    /// Takes the core lock.
     pub async fn reject_direct_link_as(
         &self,
         link_id: &LinkId,
@@ -4701,7 +4703,7 @@ impl ReticulumNode {
     }
 
     /// +ciris: the host's yes to a `NodeEvent::DirectLinkAddressDue`
-    /// (`NodeCore::show_direct_link_address`).
+    /// (`NodeCore::show_direct_link_address`). Takes the core lock.
     pub async fn show_direct_link_address(&self, link_id: &LinkId) -> Result<(), Error> {
         dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             Ok((
@@ -4716,6 +4718,7 @@ impl ReticulumNode {
 
     /// +ciris: end the attempt running on `link_id` now, the probe and an
     /// address not yet sent included (`NodeCore::end_direct_link_attempt`).
+    /// Takes the core lock.
     pub async fn end_direct_link_attempt(
         &self,
         link_id: &LinkId,

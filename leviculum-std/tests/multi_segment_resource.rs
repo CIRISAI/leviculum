@@ -9,28 +9,19 @@
 //! slice. The answer decides whether a consumer that decodes the first
 //! completion sees a truncated body.
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use leviculum_core::{Destination, DestinationType, Direction, Identity};
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
 
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(56000);
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-fn next_port() -> u16 {
-    loop {
-        let candidate = PORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if candidate >= 56900 {
-            PORT_COUNTER.store(56000, Ordering::Relaxed);
-            continue;
-        }
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-}
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
 
 struct TestNode {
     node: ReticulumNode,
@@ -67,17 +58,16 @@ fn payload(len: usize) -> Vec<u8> {
 /// Send `bytes` over one link and report every receiver-side completion as
 /// `(segment_index, total_segments, data_len)`, plus the concatenation.
 async fn transfer(bytes: Vec<u8>) -> (Vec<(u32, u32, usize)>, Vec<u8>) {
-    let port = next_port();
     let mut srv = start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
-            .add_tcp_server(format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()),
+            .add_tcp_server(ports::LOOPBACK_ANY_PORT),
     )
     .await;
     let mut cli = start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
-            .add_tcp_client(format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()),
+            .add_tcp_client(ports::bound_tcp_addr(&srv.node.tcp_listen_addrs())),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(600)).await;

@@ -29,8 +29,8 @@
 //!     link_dance_sweep -- --ignored --nocapture
 //! ```
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,22 +39,13 @@ use leviculum_core::{Destination, DestinationType, Direction, Identity};
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
 
-/// Port band chosen to avoid collisions with the mvr/interop suites in a shared
-/// `cargo test` invocation. This bench is `--ignored` so it normally runs alone.
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(61000);
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-fn next_port() -> u16 {
-    loop {
-        let candidate = PORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if candidate >= 62500 {
-            PORT_COUNTER.store(61000, Ordering::Relaxed);
-            continue;
-        }
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-}
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
 
 fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
@@ -120,11 +111,10 @@ async fn build_serve_node() -> (
     Arc<std::sync::Mutex<Vec<leviculum_core::link::LinkId>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let addr: SocketAddr = format!("127.0.0.1:{}", next_port()).parse().unwrap();
     let storage = tempfile::tempdir().expect("serve tempdir");
     let mut node = ReticulumNodeBuilder::new()
         .enable_transport(false)
-        .add_tcp_server(addr)
+        .add_tcp_server(ports::LOOPBACK_ANY_PORT)
         .storage_path(storage.path().to_path_buf())
         .build()
         .await
@@ -132,6 +122,7 @@ async fn build_serve_node() -> (
     // Leak the tempdir for the process lifetime of the bench (kept simple).
     std::mem::forget(storage);
     node.start().await.expect("start serve node");
+    let addr = ports::bound_tcp_addr(&node.tcp_listen_addrs());
 
     let identity = Identity::generate(&mut rand_core::OsRng);
     let signing_key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
@@ -591,17 +582,17 @@ async fn single_dest_datagram_flood() {
     let payload = env_usize("PAYLOAD", 64);
 
     // Serve node with a ratcheted Single destination.
-    let addr: SocketAddr = format!("127.0.0.1:{}", next_port()).parse().unwrap();
     let storage = tempfile::tempdir().expect("serve tempdir");
     let mut serve = ReticulumNodeBuilder::new()
         .enable_transport(false)
-        .add_tcp_server(addr)
+        .add_tcp_server(ports::LOOPBACK_ANY_PORT)
         .storage_path(storage.path().to_path_buf())
         .build()
         .await
         .expect("build serve node");
     std::mem::forget(storage);
     serve.start().await.expect("start serve node");
+    let addr = ports::bound_tcp_addr(&serve.tcp_listen_addrs());
 
     let identity = Identity::generate(&mut rand_core::OsRng);
     let mut dest = Destination::new(
@@ -725,7 +716,6 @@ async fn announce_verify_flood() {
     let n = env_usize("FLOOD_N", 10);
     let announces = env_usize("ANNOUNCES", 100);
 
-    let addr: SocketAddr = format!("127.0.0.1:{}", next_port()).parse().unwrap();
     let storage = tempfile::tempdir().expect("serve tempdir");
     // ingress_control defaults ON for listeners (#189) and quarantines exactly
     // the burst this mode measures; the field case (#29) is announce churn from
@@ -736,8 +726,8 @@ async fn announce_verify_flood() {
         leviculum_std::config::InterfaceConfig {
             name: "bench-listener".to_string(),
             interface_type: "TCPServerInterface".to_string(),
-            listen_ip: Some(addr.ip().to_string()),
-            listen_port: Some(addr.port()),
+            listen_ip: Some("127.0.0.1".to_string()),
+            listen_port: Some(0),
             ingress_control: Some(false),
             ..Default::default()
         },
@@ -751,6 +741,7 @@ async fn announce_verify_flood() {
         .expect("build serve node");
     std::mem::forget(storage);
     serve.start().await.expect("start serve node");
+    let addr = ports::bound_tcp_addr(&serve.tcp_listen_addrs());
 
     let (received, _drain) = count_events(&mut serve, |ev| {
         matches!(ev, NodeEvent::AnnounceReceived { .. })
@@ -1006,11 +997,10 @@ async fn build_dance_serve_node_with_flush(
     tokio::task::JoinHandle<()>,
     Arc<AtomicUsize>,
 ) {
-    let addr: SocketAddr = format!("127.0.0.1:{}", next_port()).parse().unwrap();
     let storage = tempfile::tempdir().expect("serve tempdir");
     let mut builder = ReticulumNodeBuilder::new()
         .enable_transport(false)
-        .add_tcp_server(addr)
+        .add_tcp_server(ports::LOOPBACK_ANY_PORT)
         .storage_path(storage.path().to_path_buf());
     if let Some(secs) = flush_secs {
         builder = builder.flush_interval_secs(secs);
@@ -1018,6 +1008,7 @@ async fn build_dance_serve_node_with_flush(
     let mut node = builder.build().await.expect("build dance serve node");
     std::mem::forget(storage);
     node.start().await.expect("start dance serve node");
+    let addr = ports::bound_tcp_addr(&node.tcp_listen_addrs());
 
     let identity = Identity::generate(&mut rand_core::OsRng);
     let signing_key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();

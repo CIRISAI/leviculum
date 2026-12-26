@@ -40,20 +40,22 @@ async fn start(builder: ReticulumNodeBuilder) -> TestNode {
     TestNode { node, rx }
 }
 
-async fn relay(port: u16) -> TestNode {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    start(
+/// A relay, and where it listens.
+async fn relay() -> (TestNode, SocketAddr) {
+    let relay = start(
         ReticulumNodeBuilder::new()
             .enable_transport(true)
-            .add_tcp_server(addr),
+            .add_tcp_server(ports::LOOPBACK_ANY_PORT),
     )
-    .await
+    .await;
+    let addr = ports::bound_tcp_addr(&relay.node.tcp_listen_addrs());
+    (relay, addr)
 }
 
-async fn leaf(ports: [u16; 2]) -> TestNode {
+async fn leaf(relays: [SocketAddr; 2]) -> TestNode {
     let mut builder = ReticulumNodeBuilder::new().enable_transport(false);
-    for port in ports {
-        builder = builder.add_tcp_client(format!("127.0.0.1:{port}").parse().unwrap());
+    for relay in relays {
+        builder = builder.add_tcp_client(relay);
     }
     start(builder).await
 }
@@ -75,11 +77,10 @@ async fn next_event(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_links_to_one_destination_each_through_its_own_relay() {
-    let ports = [ports::free_port(), ports::free_port()];
-    let _c1 = relay(ports[0]).await;
-    let _c2 = relay(ports[1]).await;
-    let mut a = leaf(ports).await;
-    let mut b = leaf(ports).await;
+    let (_c1, first) = relay().await;
+    let (_c2, second) = relay().await;
+    let mut a = leaf([first, second]).await;
+    let mut b = leaf([first, second]).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     let identity = Identity::generate(&mut rand_core::OsRng);
@@ -182,10 +183,9 @@ async fn two_links_to_one_destination_each_through_its_own_relay() {
 /// arrives as an ordinary message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_timed_frame_crosses_a_relay_as_a_plain_message() {
-    let port = ports::free_port();
-    let _c = relay(port).await;
-    let mut a = leaf([port, port]).await;
-    let mut b = leaf([port, port]).await;
+    let (_c, addr) = relay().await;
+    let mut a = leaf([addr, addr]).await;
+    let mut b = leaf([addr, addr]).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     let identity = Identity::generate(&mut rand_core::OsRng);

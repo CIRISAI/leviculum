@@ -18,28 +18,20 @@
 //! These tests pin the answers so a serve path can be written against them
 //! instead of against a guess.
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use leviculum_core::{Destination, DestinationType, Direction, Identity, RequestPolicy};
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
 
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(57000);
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-fn next_port() -> u16 {
-    loop {
-        let candidate = PORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if candidate >= 57900 {
-            PORT_COUNTER.store(57000, Ordering::Relaxed);
-            continue;
-        }
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-}
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
 
 const PATH: &str = "/message/get";
 
@@ -61,18 +53,16 @@ async fn start(builder: ReticulumNodeBuilder) -> TestNode {
     TestNode { node, rx }
 }
 
-async fn serve_node(port: u16) -> TestNode {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+async fn serve_node() -> TestNode {
     start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
-            .add_tcp_server(addr),
+            .add_tcp_server(ports::LOOPBACK_ANY_PORT),
     )
     .await
 }
 
-async fn client_node(port: u16) -> TestNode {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+async fn client_node(addr: SocketAddr) -> TestNode {
     start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
@@ -103,9 +93,8 @@ async fn saw_event(
 /// return `(serve, client, link_id_on_client, request_id, serve_link_id)`
 /// once the serve side has actually received the request.
 async fn request_in_flight() -> (TestNode, TestNode, leviculum_core::link::LinkId, [u8; 16]) {
-    let port = next_port();
-    let mut srv = serve_node(port).await;
-    let mut cli = client_node(port).await;
+    let mut srv = serve_node().await;
+    let mut cli = client_node(ports::bound_tcp_addr(&srv.node.tcp_listen_addrs())).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let identity = Identity::generate(&mut rand_core::OsRng);

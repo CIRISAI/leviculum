@@ -41,29 +41,20 @@
 //!   An upgraded member's live links survive every phase (IFAC is per-packet
 //!   masking; no session state rides the key).
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use leviculum_core::{Destination, DestinationType, Direction, Identity};
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
 
-/// Port band disjoint from the bench (61000+) and interop suites.
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(59000);
+#[path = "support/port_alloc.rs"]
+#[allow(dead_code)]
+mod port_alloc;
 
-fn next_port() -> u16 {
-    loop {
-        let candidate = PORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if candidate >= 60500 {
-            PORT_COUNTER.store(59000, Ordering::Relaxed);
-            continue;
-        }
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-}
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
 
 const NETNAME: &str = "ciris-transit";
 const KEY1: &str = "harness-key-one";
@@ -94,8 +85,7 @@ async fn start(builder: ReticulumNodeBuilder) -> TestNode {
 }
 
 /// A member: leaf node, IFAC'd TCP client into the relay's member port.
-async fn member(relay_member_port: u16, key: &str) -> TestNode {
-    let addr: SocketAddr = format!("127.0.0.1:{relay_member_port}").parse().unwrap();
+async fn member(addr: SocketAddr, key: &str) -> TestNode {
     start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
@@ -105,8 +95,8 @@ async fn member(relay_member_port: u16, key: &str) -> TestNode {
 }
 
 /// The relay: transport ON, IFAC'd member port; optionally a public
-/// no-transit leaf port.
-async fn relay(member_port: u16, public_port: Option<u16>, key: &str) -> TestNode {
+/// no-transit leaf port. Where they are comes with it, the members' first.
+async fn relay<const PORTS: usize>(key: &str) -> (TestNode, [SocketAddr; PORTS]) {
     // The member port disables ingress control: this harness probes with a
     // fresh destination per phase, which the new-interface burst limiter
     // would (correctly) quarantine — ingress control has its own coverage;
@@ -115,7 +105,7 @@ async fn relay(member_port: u16, public_port: Option<u16>, key: &str) -> TestNod
         name: "Member TCP Server".to_string(),
         interface_type: "TCPServerInterface".to_string(),
         listen_ip: Some("127.0.0.1".to_string()),
-        listen_port: Some(member_port),
+        listen_port: Some(0),
         networkname: Some(NETNAME.to_string()),
         passphrase: Some(key.to_string()),
         ifac_size: Some(IFAC_SIZE),
@@ -125,16 +115,16 @@ async fn relay(member_port: u16, public_port: Option<u16>, key: &str) -> TestNod
     let mut b = ReticulumNodeBuilder::new()
         .enable_transport(true)
         .add_interface_config(member_cfg);
-    if let Some(p) = public_port {
-        let p_addr: SocketAddr = format!("127.0.0.1:{p}").parse().unwrap();
-        b = b.add_tcp_server_no_transit(p_addr);
+    if PORTS == 2 {
+        b = b.add_tcp_server_no_transit(ports::LOOPBACK_ANY_PORT);
     }
-    start(b).await
+    let relay = start(b).await;
+    let addrs = ports::bound_tcp_addrs(&relay.node.tcp_listen_addrs());
+    (relay, addrs)
 }
 
 /// A stranger: no IFAC (or, for S1, pointed at the members' port anyway).
-async fn stranger(port: u16) -> TestNode {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+async fn stranger(addr: SocketAddr) -> TestNode {
     start(
         ReticulumNodeBuilder::new()
             .enable_transport(false)
@@ -190,10 +180,9 @@ fn announce_of(hash: leviculum_core::DestinationHash) -> impl FnMut(&NodeEvent) 
 /// S1 — a stranger on the members' IFAC'd port is protocol silence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s1_stranger_on_member_port_is_protocol_silence() {
-    let m_port = next_port();
-    let mut r = relay(m_port, None, KEY1).await;
-    let mut a = member(m_port, KEY1).await;
-    let mut x = stranger(m_port).await; // right port, no access code
+    let (mut r, [members]) = relay(KEY1).await;
+    let mut a = member(members, KEY1).await;
+    let mut x = stranger(members).await; // right port, no access code
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // Member announce crosses to the relay; the stranger hears nothing.
@@ -229,10 +218,9 @@ async fn s1_stranger_on_member_port_is_protocol_silence() {
 /// S2 — members get real transit: a two-hop link through the relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s2_members_transit_through_the_relay() {
-    let m_port = next_port();
-    let _r = relay(m_port, None, KEY1).await;
-    let mut a = member(m_port, KEY1).await;
-    let mut b = member(m_port, KEY1).await;
+    let (_r, [members]) = relay(KEY1).await;
+    let mut a = member(members, KEY1).await;
+    let mut b = member(members, KEY1).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let (dest, sk, hash) = make_destination("scoped", "s2");
@@ -277,11 +265,9 @@ async fn s2_members_transit_through_the_relay() {
 /// member announces must never leave through a `transit: false` interface.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s3_member_announces_never_leave_the_declared_leaf() {
-    let m_port = next_port();
-    let p_port = next_port();
-    let mut r = relay(m_port, Some(p_port), KEY1).await;
-    let a = member(m_port, KEY1).await;
-    let mut x = stranger(p_port).await; // un-IFAC'd public leaf: X may talk to R
+    let (mut r, [members, public]) = relay(KEY1).await;
+    let a = member(members, KEY1).await;
+    let mut x = stranger(public).await; // un-IFAC'd public leaf: X may talk to R
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // The leaf port is alive: R's OWN destination is reachable from X.
@@ -326,11 +312,9 @@ async fn s3_member_announces_never_leave_the_declared_leaf() {
 /// the member fabric, and no path forms through R between the two sides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s4_stranger_announces_never_enter_the_member_fabric() {
-    let m_port = next_port();
-    let p_port = next_port();
-    let _r = relay(m_port, Some(p_port), KEY1).await;
-    let mut a = member(m_port, KEY1).await;
-    let x = stranger(p_port).await;
+    let (_r, [members, public]) = relay(KEY1).await;
+    let mut a = member(members, KEY1).await;
+    let x = stranger(public).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let (xdest, _xsk, xhash) = make_destination("scoped", "s4x");
@@ -375,10 +359,9 @@ async fn announce_probe(from: &mut TestNode, to: &mut TestNode, window_secs: u64
 /// re-key. No flag-day anywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s5_rotation_has_no_flag_day() {
-    let m_port = next_port();
-    let r = relay(m_port, None, KEY1).await;
-    let mut a = member(m_port, KEY1).await;
-    let mut b = member(m_port, KEY1).await; // the straggler: never rotates
+    let (r, [members]) = relay(KEY1).await;
+    let mut a = member(members, KEY1).await;
+    let mut b = member(members, KEY1).await; // the straggler: never rotates
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // Phase 0 — baseline: both directions work.
@@ -430,7 +413,7 @@ async fn s5_rotation_has_no_flag_day() {
     );
 
     // Re-key: a member joining with the new key gets full service.
-    let mut b2 = member(m_port, KEY2).await;
+    let mut b2 = member(members, KEY2).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(
         announce_probe(&mut b2, &mut a, 8).await,
@@ -442,9 +425,8 @@ async fn s5_rotation_has_no_flag_day() {
 /// is per-packet masking, no session state rides the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s6_live_links_survive_rotation() {
-    let m_port = next_port();
-    let mut r = relay(m_port, None, KEY1).await;
-    let mut a = member(m_port, KEY1).await;
+    let (mut r, [members]) = relay(KEY1).await;
+    let mut a = member(members, KEY1).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // Establish a link to the relay's own destination before rotating.

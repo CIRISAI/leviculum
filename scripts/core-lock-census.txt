@@ -27,7 +27,7 @@
 #
 # Baseline measured 2026-09-17 (Codeberg #199).
 
-TOTAL 107
+TOTAL 112
 
 driver::ReticulumNode::accept_direct_link
 driver::ReticulumNode::accept_resource
@@ -41,6 +41,7 @@ driver::ReticulumNode::destination_ratchet_public
 driver::ReticulumNode::diagnostic_dump
 driver::ReticulumNode::direct_link_interface
 driver::ReticulumNode::drop_all_paths_via
+driver::ReticulumNode::end_direct_link_attempt
 driver::ReticulumNode::get_identity
 driver::ReticulumNode::get_path_clone
 driver::ReticulumNode::get_remote_identity
@@ -74,15 +75,18 @@ driver::ReticulumNode::now_ms
 driver::ReticulumNode::path_count
 driver::ReticulumNode::path_table_entries
 driver::ReticulumNode::pending_link_count
+driver::ReticulumNode::propose_direct_link_via
 driver::ReticulumNode::propose_direct_link_with
 driver::ReticulumNode::publish_metrics
 driver::ReticulumNode::rate_table_entries
 driver::ReticulumNode::register_destination
 driver::ReticulumNode::register_request_handler
 driver::ReticulumNode::reject_direct_link
+driver::ReticulumNode::reject_direct_link_as
 driver::ReticulumNode::reject_resource
 driver::ReticulumNode::remember_identity
 driver::ReticulumNode::remove_path
+driver::ReticulumNode::repeat_own_announces
 driver::ReticulumNode::request_path
 driver::ReticulumNode::retire_direct_link
 driver::ReticulumNode::send_file_response
@@ -101,6 +105,7 @@ driver::ReticulumNode::set_direct_link_retry
 driver::ReticulumNode::set_interface_announce_cap
 driver::ReticulumNode::set_link_keepalive
 driver::ReticulumNode::set_resource_strategy
+driver::ReticulumNode::show_direct_link_address
 driver::ReticulumNode::start_shared
 driver::ReticulumNode::transport_stats
 driver::ReticulumNode::tunnel_ids
