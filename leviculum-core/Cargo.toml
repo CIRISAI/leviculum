@@ -71,3 +71,9 @@ leviculum-telemetry-policy = { path = "../leviculum-nrf/telemetry-policy" }
 proptest.workspace = true
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+
+# +ciris (leviculum#124): the index of the bounded maps. The table alone, whose
+# caller hashes the keys; the default features add a hasher nothing here uses.
+[dependencies.hashbrown]
+version = "0.17"
+default-features = false

@@ -1,0 +1,142 @@
+# Bounded tables
+
+Most of what a node stores is chosen by others: the destinations it hears of,
+the packets it forwards, the addresses that ask it for something. So every such
+table has a limit, and something has to go when it is reached.
+`leviculum_core::bounded_map` does that for the node and for programs built on
+it (leviculum#124). It needs no `std`.
+
+## Which map to use
+
+| The table | Use |
+| --- | --- |
+| keeps the newest entries, and one written again counts as new | `BoundedMap` |
+| forgets entries in the order they first came, like ids already seen | `BoundedMap` with `insert_if_absent`, or with `Reinsert::KeepPosition` |
+| must not lose an entry to a newcomer, like a mailbox | `WhenFull::Refuse` and `try_insert` |
+| keeps some of its places for others | `insert_with_cap` |
+| has a limit in bytes as well | `max_weight` |
+| lets an entry go after a time | `ExpiringMap` with `expire` and `next_expiry` |
+| keeps what was used last | `LruMap`: `get` uses an entry, `peek` only looks |
+| limits how much each key may do in a while | `RateWindow` |
+
+They share one store. The entries lie in arrays without gaps, linked in their
+order, and a hash index of slot numbers finds them by key. Each key is held
+once, and an insert, a refresh, a removal or an eviction costs the same at any
+size. The index is keyed, because others choose the keys. Time is whatever the
+caller says it is.
+
+## No order kept by hand
+
+A second collection that holds the order of the first has to follow every
+insert, refresh and removal, and holds each key again. `bounded_map` does this
+once. `leviculum-std/tests/order_index_guard.rs` reads the sources of
+`leviculum-core` and `leviculum-std` and fails on an order index anywhere else.
+If none of the maps fits, its `ALLOWED` list takes the exception, with the
+reason.
+
+`embedded_storage::OrderedMap` is the sibling for boards: at most 32 fixed
+slots and no allocation.
+
+## The storage tables
+
+All of these are `BoundedMap`s in `MemoryStorage`, except the packet dedup, so
+each holds a key once and makes room at the same cost at any size. `TableCaps`
+documents their limits and what an entry costs, and
+`leviculum-core/tests/storage_table_memory.rs` measures it on every run.
+
+| Table | Written for each | Who goes first when it is full | How entries expire |
+| --- | --- | --- | --- |
+| `path_table` | announce | announced least recently | each at its own time, by interface |
+| `path_states` | path that fails or recovers | oldest | with the path |
+| `announce_table` | announce to repeat | oldest | when it has been repeated |
+| `announce_cache` | announce | oldest that nobody retained, then oldest | with the path, unless used or retained |
+| `announce_rate_table` | announce | oldest | with the path |
+| `known_identities` | announce | announced least recently | never |
+| `known_ratchets` | announce | announced least recently | after 30 days; a file brings old ones along |
+| `known_dest_use` | use of a destination | oldest that is not retained, then oldest | with the cached announce |
+| `reverse_table` | packet forwarded | oldest | after 8 minutes, from the front |
+| packet dedup | packet | the older half, all at once | never |
+| `receipts` | packet sent | delivered or failed, then oldest, which still gets its timeout | each at its own time |
+| `link_table` | link through this node | not validated, then oldest | each at its own time |
+| `path_requests` | path request sent | oldest | after 20 seconds, from the front |
+| `path_request_tags` | path request heard | first come, first to go | never |
+| `discovery_path_requests` | path request passed on | first come, first to go: the first one counts | each at its own time |
+| `local_client_dest_map` | destination of a local client | oldest | with the client |
+| `local_client_known_dests` | announce of a local client | oldest | after 6 hours, from the front |
+| `dest_ratchet_keys` | destination of this node | oldest | never |
+
+A destination that has announced itself and has a path takes about 1,220 bytes
+in these tables, and took more than 1,880 before leviculum#124. A node with a
+storage on disk holds another 260 bytes and the application data of the
+announce in `known_dest_entries`.
+
+## The rest
+
+Work queues are not listed: nothing in them expires or goes for another entry.
+Each key is held once where the table does not say otherwise.
+
+| In `leviculum-core` | Shape | Limit | Making room costs | Used for each | Why it is what it is |
+| --- | --- | --- | --- | --- | --- |
+| `interface_held_announces` | no order | 256 an interface | nothing, a new destination is turned away | announce in a burst | the closest one leaves first, as in Python |
+| `loop_refusals` | FIFO that expires | 8 | a look at all | routing loop found | boards have it too |
+| `LossPricing::evidence` | freshness | 64 | a look at all | announce on a lossy interface | by the time an announce states, not when it came |
+| `interface_incoming_announce_times` and the like, `RateSlot` | samples | 48, 16 | one sample | announce, path request | Python works out a frequency from them |
+| `pending_local_path_requests` | expiry | 15 seconds | a walk on each poll | path request of a local client | boards have it too |
+| `shared_instance_first_hop_answers` | expiry | a minute | a walk on each write | answer of a shared instance | holds what was sent to in the last minute |
+| `tunnels` | expiry | 8 hours | a walk each minute | tunnel | each holds paths with times of their own |
+| `RelayRoutes` | LRU with pins | 1,024 destinations, 4 relays each | a look at all | announce through a relay | each route has its own time, and which of four goes depends on their interfaces |
+| `ReceiptTracker` | expiry | 8 attempts a message | logarithmic, each hash is held four times | packet on a channel | each receipt has its own time |
+| `NatState::notes`, `DirectLinkOutcomes::recent` | FIFO | 32 | a look at all | direct link session | boards have the first, the second is read as a list |
+| `ForwardMeters`, all state of a link | none | goes with the link | nothing | link | |
+
+| In `leviculum-std` | Shape | Limit | Making room costs | Used for each | Why it is what it is |
+| --- | --- | --- | --- | --- | --- |
+| outcomes in `CompletionRegistry` | FIFO, the last of each key | 256 | a `BoundedMap` since leviculum#124 | link closed, transfer, request | |
+| established links in `CompletionRegistry` | none | none, with an alarm near 1,024 | nothing | link | a live link must not be forgotten |
+| `ReplyLimit` | LRU | 4,096 sources | an `LruMap` since leviculum#124 | reply of a facilitator | |
+| `KnockBudget` | sliding windows, token buckets | the last ten minutes | a walk for each datagram | escalated knock | a fixed window lets twice its limit through around its edge |
+| `Reprobe::probed` | a set | 256 | forgets all | address of a peer | starting over costs a probe or two |
+| link hints in `EgressScheduler` | no order | 4,096 | nothing, a new one is turned away | link with a class | |
+| media hints in `EgressScheduler` | FIFO, each key twice | 1,024 | one entry | media packet | can be a `BoundedMap` once the scheduler's rework is in |
+| `SegmentAssembler` | by bytes | 64 MiB a transfer, 256 in all | nothing, a larger one passes in pieces | transfer in segments | no transfer is dropped for another |
+| `PacketRadioCache` | FIFO | 512 | one entry, but a read looks at all | packet by radio | as in Python, a packet heard twice is held twice |
+| `ScanLineGate` | LRU that expires | 64 | a look at all | Bluetooth sighting | small |
+| `OwedRemovals` | expiry | 10 seconds | from the front | Bluetooth peer removed | a list of events, one address may be in it twice |
+| `ConnTracker` | live connections | 4,096 | nothing, a new one is turned away or replaces a silent one | connection | |
+| `known_dest_entries` | by age of the announce | as many as identities | a sort at a flush | flush | the file keeps them all |
+| `FilePropagationStore` | sorted indexes, each id three times | the quota | logarithmic | message stored | a sync reads ranges |
+| `MethodMemory` | expiry | 10 minutes, 6 hours | a walk on each use | port mapped | a handful of networks |
+
+## Walks over a whole table
+
+A `retain` that looks for expired entries reads all of them to find a few. The
+calls of `retain` in core and std look for:
+
+| What | Where | When |
+| --- | --- | --- |
+| entries that expire in the order they came | `expire_reverses`, `expire_path_requests`, `expire_local_client_known_dests` | no walk since leviculum#124: taken from the front |
+| entries that expire at a time of their own | `expire_paths`, `expire_receipts`, `expire_link_entries`, `expire_known_ratchets`, `expire_discovery_path_requests`, `RelayRoutes::expire` | on each poll |
+| entries whose path, link or announce is gone | `clean_stale_path_metadata`, `clean_announce_cache`, `ForwardMeters::retain` | on each poll, with a lookup for each entry |
+| what belongs to an interface or a link | `interface_down`, `remove_link` and the like in the storage, the transport, `RelayRoutes`, `ReceiptTracker` | once for each that goes |
+| a few entries | `loop_refusals`, `tunnels`, `retry_pending_discoveries`, `KnockBudget`, `ConnTracker`, `MethodMemory`, `AutoConnectManager` | on each use, or on a timer |
+| something in a list or queue | the egress queues, the drivers for RNode, Bluetooth and serial ports, `EventLog`, `embedded_storage` | not a table that grows |
+
+At 30,000 paths and 195,000 forwarded packets, the walks on each poll took
+9.2 ms and take 2.6 ms now, under [the core lock](core-lock-budget.md). 2.5 ms
+of that are the lookups for what is gone. (Release build, median of 21, one core
+of a virtual machine.)
+
+## What the fork changed
+
+To find these again after a merge from upstream:
+
+- `bounded_map.rs` has a new store, in `bounded_map/`. Its interface and what it
+  does are upstream's. Two things show: `iter` runs in the order of age and not
+  of keys, and keys need `Hash + Eq` in place of `Ord + Copy`.
+- `MemoryStorage` sorts its listings by key, and `Transport` the announces that
+  are due together. Both came sorted out of the trees before.
+- `Storage` sets the hash key (`set_hash_key`), and its flush lists the
+  identities once and reads its slices from that list.
+- `pop_oldest_while` in the three sweeps from the front, and `path_request_tags`
+  as one map.
+- `CompletionRegistry` and `ReplyLimit` as above.

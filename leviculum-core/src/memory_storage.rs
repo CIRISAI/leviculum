@@ -1,4 +1,4 @@
-//! In-memory Storage implementation backed by BTreeMaps with configurable caps.
+//! In-memory Storage implementation backed by bounded maps with configurable caps.
 //!
 //! `MemoryStorage` is the production Storage implementation for embedded targets
 //! and the default test storage for core tests. It is NOT `#[cfg(test)]`, it is
@@ -40,7 +40,7 @@ use crate::storage_types::{
 use crate::traits::Storage;
 
 /// Default identity capacity for desktop/Linux.
-/// 50k identities at ~144 bytes × 3x BTreeMap overhead = ~21 MB max.
+/// 50k identities at about 550 bytes = 27 MB max.
 const DEFAULT_IDENTITY_CAP: usize = 50_000;
 
 /// Compact packet hash capacity for constrained devices.
@@ -57,38 +57,40 @@ const COMPACT_IDENTITY_CAP: usize = 1_000;
 ///
 /// # How the defaults were derived
 ///
-/// Every figure below is `entries × modelled bytes`, where the modelled bytes
-/// are the ones [`MemoryStorage::diagnostic_dump`] prints: key + `size_of` of
-/// the value + any heap the value owns + the [`BoundedMap`] order index (a
-/// `u64` sequence and a second copy of the key, 24 bytes for a 16-byte hash),
-/// all times the 3× `BTreeMap` overhead factor this module has used since
-/// #174. They are checkable, not chosen for looking round.
+/// Every figure below is `entries × measured bytes` (+ciris leviculum#124): what
+/// the allocator handed a table at its desktop ceiling on a 64-bit host, once
+/// it had been turned over a few times, divided by its entries. That is the
+/// key, the value, any heap the value owns, and the 14 to 31 bytes a
+/// [`BoundedMap`] takes for its order and its index.
+/// `tests/storage_table_memory.rs` measures them again on every run. They are
+/// checkable, not chosen for looking round.
 ///
 /// | table | bytes/entry | desktop | compact |
 /// |---|---|---|---|
-/// | `path_table` | 480 (4-blob window) | 32 768 → 15.7 MB | 8 192 → 3.9 MB |
-/// | `path_states` | 123 | 32 768 → 4.0 MB | 8 192 → 1.0 MB |
-/// | `path_requests` | 144 | 32 768 → 4.7 MB | 8 192 → 1.2 MB |
-/// | `discovery_path_requests` | 168 | 32 768 → 5.5 MB | 8 192 → 1.4 MB |
-/// | `reverse_table` | 192 | 200 000 → 38.4 MB | 16 384 → 3.1 MB |
-/// | `link_table` | 384 | 8 192 → 3.1 MB | 1 024 → 0.4 MB |
-/// | `announce_table` | 960 (200 B packet) | 16 384 → 15.7 MB | 2 048 → 2.0 MB |
-/// | `announce_cache` | 792 (200 B packet) | 50 000 → 39.6 MB | 4 096 → 3.2 MB |
-/// | `announce_rate_table` | 192 | 50 000 → 9.6 MB | 4 096 → 0.8 MB |
-/// | `known_ratchets` | 240 | 50 000 → 12.0 MB | 4 096 → 1.0 MB |
-/// | `known_dest_use` | 168 | 50 000 → 8.4 MB | 4 096 → 0.7 MB |
-/// | `local_client_dest_map` | 168 | 4 096 → 0.7 MB | 1 024 → 0.2 MB |
-/// | `local_client_known_dests` | 144 | 4 096 → 0.6 MB | 1 024 → 0.1 MB |
-/// | `dest_ratchet_keys` | 384 | 4 096 → 1.6 MB | 1 024 → 0.4 MB |
-/// | `receipts` | 384 | 1 024 → 0.4 MB | 1 024 → 0.4 MB |
-/// | `known_identities` | 1 656 | 50 000 → 82.8 MB | 1 000 → 1.7 MB |
-/// | packet dedup (both generations) | 96 | 1 000 000 → 96 MB | 10 000 → 1.0 MB |
+/// | `path_table` | 154 (4-blob window) | 32 768 → 5.0 MB | 8 192 → 1.3 MB |
+/// | `path_states` | 35 | 32 768 → 1.1 MB | 8 192 → 0.3 MB |
+/// | `path_requests` | 42 | 32 768 → 1.4 MB | 8 192 → 0.3 MB |
+/// | `path_request_tags` | 50 | 32 000 → 1.6 MB | 32 000 → 1.6 MB |
+/// | `discovery_path_requests` | 50 | 32 768 → 1.6 MB | 8 192 → 0.4 MB |
+/// | `reverse_table` | 77 | 200 000 → 15.4 MB | 16 384 → 1.3 MB |
+/// | `link_table` | 154 | 8 192 → 1.3 MB | 1 024 → 0.2 MB |
+/// | `announce_table` | 314 (200 B packet) | 16 384 → 5.1 MB | 2 048 → 0.6 MB |
+/// | `announce_cache` | 261 (200 B packet) | 50 000 → 13.1 MB | 4 096 → 1.1 MB |
+/// | `announce_rate_table` | 93 (no announce times) | 50 000 → 4.7 MB | 4 096 → 0.4 MB |
+/// | `known_ratchets` | 77 | 50 000 → 3.9 MB | 4 096 → 0.3 MB |
+/// | `known_dest_use` | 53 | 50 000 → 2.7 MB | 4 096 → 0.2 MB |
+/// | `local_client_dest_map` | 42 | 4 096 → 0.2 MB | 1 024 → 0.1 MB |
+/// | `local_client_known_dests` | 42 | 4 096 → 0.2 MB | 1 024 → 0.1 MB |
+/// | `dest_ratchet_keys` | 122 (64 B of keys) | 4 096 → 0.5 MB | 1 024 → 0.1 MB |
+/// | `receipts` | 122 | 1 024 → 0.1 MB | 1 024 → 0.1 MB |
+/// | `known_identities` | 549 | 50 000 → 27.5 MB | 1 000 → 0.5 MB |
+/// | packet dedup (both generations) | 96, modelled | 1 000 000 → 96 MB | 10 000 → 1.0 MB |
 ///
-/// Desktop totals about 339 MB, of which 179 MB is the two caps that already
-/// existed (dedup and identities). Compact totals about 22 MB, which is what
-/// makes it fit a Raspberry Pi Zero 2W: 512 MB shared with the GPU, no swap.
+/// Desktop totals about 180 MB, of which 96 MB is the dedup cap that already
+/// existed. Compact totals about 10 MB, which is what makes it fit a Raspberry
+/// Pi Zero 2W: 512 MB shared with the GPU, no swap.
 /// A path table whose blob windows are all full (64 blobs, the Python
-/// `MAX_RANDOM_BLOBS`) adds 59 MB desktop / 15 MB compact on top; that is the
+/// `MAX_RANDOM_BLOBS`) adds 20 MB desktop / 5 MB compact on top; that is the
 /// worst case, not the working set.
 ///
 /// # Where the entry counts come from
@@ -180,17 +182,18 @@ impl TableCaps {
     /// (`Transport.py:1910-1930` in the reference, the client forward in
     /// `transport.rs`), which brings the key back.
     ///
-    /// | table | entries | modelled |
+    /// | table | entries | bytes |
     /// |---|---|---|
-    /// | `known_identities` | 2 048 | 3.4 MB |
-    /// | destination-keyed (4 tables) | 2 048 | 2.9 MB |
-    /// | path-keyed (4 tables) | 1 024 | 0.9 MB |
-    /// | `announce_table` | 256 | 0.2 MB |
-    /// | `reverse_table` | 1 024 | 0.2 MB |
-    /// | `link_table` | 1 024 | 0.4 MB |
+    /// | `known_identities` | 2 048 | 1.1 MB |
+    /// | destination-keyed (4 tables) | 2 048 | 1.0 MB |
+    /// | path-keyed (4 tables) | 1 024 | 0.3 MB |
+    /// | `announce_table` | 256 | 0.1 MB |
+    /// | `reverse_table` | 1 024 | 0.1 MB |
+    /// | `link_table` | 1 024 | 0.2 MB |
     /// | packet dedup | 10 000 | 1.0 MB |
+    /// | path request tags | 32 000 | 1.6 MB |
     ///
-    /// About 10 MB at the ceiling, where the desktop profile allows 339 MB.
+    /// About 5 MB at the ceiling, where the desktop profile allows 180 MB.
     pub const fn local_client() -> Self {
         Self {
             packet_hash_cap: COMPACT_PACKET_HASH_CAP,
@@ -244,21 +247,23 @@ impl Default for TableCaps {
 /// [`RECEIPT_RETENTION_MS`] window, which under load is no bound at all.
 pub const MAX_RECEIPTS: usize = 1_024;
 
-/// Bytes a [`BoundedMap`]'s FIFO order index costs per live entry: the `u64`
-/// insertion sequence it is keyed by, plus the second copy of the key it maps
-/// to. 24 bytes for a 16-byte destination hash.
+/// Bytes a [`BoundedMap`] stores per live entry beside its key and value: the
+/// slots of the entry's two neighbours in the order, and its own slot in the
+/// index (+ciris leviculum#124).
 ///
-/// The diagnostic dump adds this to every bounded row. A row that priced only
-/// the entry would under-report by a fifth on the reverse table, and this dump
-/// is read to attribute a resident set — a row that under-reports is worse
-/// than no row, because it is believed.
-const fn order_index_bytes(key_bytes: usize) -> usize {
-    core::mem::size_of::<u64>() + key_bytes
-}
+/// The diagnostic dump adds this to the raw figure of every bounded row. A row
+/// that priced only the entry would under-report, and this dump is read to
+/// attribute a resident set — a row that under-reports is worse than no row,
+/// because it is believed.
+const HASH_ORDER_BYTES: usize = 3 * core::mem::size_of::<u32>();
 
-/// [`order_index_bytes`] for the 16-byte destination hash every table but
-/// `local_client_dest_map` is keyed by.
-const HASH_ORDER_BYTES: usize = order_index_bytes(TRUNCATED_HASHBYTES);
+/// What a table holds from the allocator: its own memory, spare room included,
+/// and what its entries own beside it, which is the part of the row's `raw`
+/// above their plain size.
+fn held_bytes<K, V>(table: &BoundedMap<K, V>, raw: u64) -> u64 {
+    let entry = HASH_ORDER_BYTES + core::mem::size_of::<K>() + core::mem::size_of::<V>();
+    table.heap_bytes() as u64 + raw.saturating_sub((table.len() * entry) as u64)
+}
 
 /// One announce-rate row: the rate state the transport reads and writes,
 /// plus the last [`MAX_RATE_TIMESTAMPS`] announce times (oldest first) that
@@ -269,6 +274,22 @@ struct RateSlot {
     timestamps: VecDeque<u64>,
 }
 
+/// The rows of a listing by key, whatever order the table holds them in. The
+/// order shows: in an RPC table, in the events a sweep raises, and in which of
+/// several announces or path requests goes out first.
+fn by_key<K: Ord + Copy, V>(rows: impl IntoIterator<Item = (K, V)>) -> Vec<(K, V)> {
+    let mut rows: Vec<(K, V)> = rows.into_iter().collect();
+    rows.sort_unstable_by_key(|(key, _)| *key);
+    rows
+}
+
+/// [`by_key`] for a listing of keys alone.
+fn sorted<'a, K: Ord + Copy + 'a>(keys: impl Iterator<Item = &'a K>) -> Vec<K> {
+    let mut keys: Vec<K> = keys.copied().collect();
+    keys.sort_unstable();
+    keys
+}
+
 /// Departed interfaces whose reverse entries may wait for the next cull
 /// before one walk removes them all. A hub losing more clients than this
 /// between two polls culls early, still one walk for this many departures
@@ -277,7 +298,7 @@ pub const DEPARTED_REVERSE_IFACES_CAP: usize = 256;
 
 /// In-memory storage with configurable per-collection capacity limits.
 ///
-/// Uses BTreeMap/BTreeSet for all collections. Not persistent, all data is
+/// Uses [`BoundedMap`]s, and sets for the packet dedup. Not persistent, all data is
 /// lost when the process exits. For persistent storage, use `FileStorage`
 /// in `leviculum-std`.
 pub struct MemoryStorage {
@@ -326,7 +347,7 @@ pub struct MemoryStorage {
     ///
     /// Their entries are dead from the moment the index lands here (every
     /// read filters them) and leave the table in the next
-    /// [`Storage::expire_reverses`] walk, which runs anyway. A walk per
+    /// [`Storage::expire_reverses`], in one walk for all of them. A walk per
     /// departure was the cost on a hub: this table holds one entry per
     /// forwarded packet, about 195 000 after twenty seconds at 128
     /// connections, and each departure held the event loop and the core lock
@@ -409,8 +430,10 @@ pub struct MemoryStorage {
     /// one destination's path requests — one extra request on the air, which
     /// is what the table exists to avoid but not a correctness problem.
     path_requests: BoundedMap<[u8; TRUNCATED_HASHBYTES], u64>,
-    path_request_tags: VecDeque<[u8; 32]>,
-    path_request_tag_set: BTreeSet<[u8; 32]>,
+    /// Tags of the path requests seen, to answer each once.
+    ///
+    /// **Eviction: oldest first**, and a tag seen again keeps its place.
+    path_request_tags: BoundedMap<[u8; 32], ()>,
 
     // Known identities
     /// Public keys of destinations we have heard announce.
@@ -530,8 +553,7 @@ impl MemoryStorage {
             receipts: BoundedMap::new(caps.receipt_cap),
             culled_receipts: VecDeque::new(),
             path_requests: BoundedMap::new(caps.path_cap),
-            path_request_tags: VecDeque::new(),
-            path_request_tag_set: BTreeSet::new(),
+            path_request_tags: BoundedMap::new(MAX_PATH_REQUEST_TAGS),
             known_identities: BoundedMap::new(caps.identity_cap),
             known_ratchets: BoundedMap::new(caps.destination_cap),
             local_client_dest_map: BoundedMap::new(caps.local_dest_cap),
@@ -645,7 +667,6 @@ impl MemoryStorage {
         self.culled_receipts.clear();
         self.path_requests.clear();
         self.path_request_tags.clear();
-        self.path_request_tag_set.clear();
         self.known_identities.clear();
         self.known_ratchets.clear();
         self.local_client_dest_map.clear();
@@ -667,28 +688,27 @@ impl MemoryStorage {
             .chain(self.packet_cache_prev.iter())
     }
 
-    /// Iterate all known ratchets (for FileStorage disk persistence and expiry)
+    /// Iterate all known ratchets, oldest first (for FileStorage disk
+    /// persistence and expiry)
     pub fn known_ratchet_iter(
         &self,
     ) -> impl Iterator<Item = (&[u8; TRUNCATED_HASHBYTES], &([u8; RATCHET_SIZE], u64))> {
         self.known_ratchets.iter()
     }
 
-    /// Iterate all known identities (for persistence on flush)
+    /// Iterate all known identities, oldest first (for persistence on flush)
     pub fn known_identity_iter(
         &self,
     ) -> impl Iterator<Item = (&[u8; TRUNCATED_HASHBYTES], &Identity)> {
         self.known_identities.iter()
     }
 
-    /// The known identities whose destination hash sorts after `after`, in
-    /// hash order: the persistence walk in slices, one short core-lock hold
-    /// per slice (leviculum#563).
-    pub fn known_identities_after(
-        &self,
-        after: Option<&[u8; TRUNCATED_HASHBYTES]>,
-    ) -> impl Iterator<Item = (&[u8; TRUNCATED_HASHBYTES], &Identity)> {
-        self.known_identities.iter_after(after)
+    /// The destination hash of every known identity, for the persistence walk
+    /// that reads the identities in slices, one short core-lock hold per slice
+    /// (leviculum#563). In the order they lie in memory, which is one plain
+    /// copy: this runs under the lock as well.
+    pub fn known_identity_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+        self.known_identities.keys_as_stored().to_vec()
     }
 
     /// Rotate packet cache: current becomes prev, fresh empty set takes its place
@@ -739,7 +759,7 @@ impl MemoryStorage {
         let mut s = String::new();
         let mut total = 0u64;
 
-        // path_table: BTreeMap<[u8; 16], PathEntry>, 3x.
+        // path_table: BoundedMap<[u8; 16], PathEntry>.
         // The blob window is priced by CAPACITY, not by length: capacity is
         // what was asked of the allocator and what the process holds, and
         // the two differ whenever a window has been appended to past its
@@ -753,36 +773,36 @@ impl MemoryStorage {
                 + entry.random_blobs.capacity() * crate::constants::RANDOM_HASHBYTES)
                 as u64;
         }
-        let est = raw * 3;
+        let est = held_bytes(&self.path_table, raw);
         total += est;
         let _ = writeln!(
             s,
-            "path_table: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "path_table: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // path_states: BTreeMap<[u8; 16], PathState>, 3x
+        // path_states: BoundedMap<[u8; 16], PathState>
         let n = self.path_states.len();
         let raw = (n * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<PathState>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.path_states, raw);
         total += est;
         let _ = writeln!(
             s,
-            "path_states: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "path_states: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // reverse_table: BTreeMap<[u8; 16], ReverseEntry>, 3x
+        // reverse_table: BoundedMap<[u8; 16], ReverseEntry>
         let n = self.reverse_table.len();
         let raw = (n
             * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<ReverseEntry>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.reverse_table, raw);
         total += est;
         let _ = writeln!(
             s,
-            "reverse_table: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "reverse_table: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
@@ -798,22 +818,22 @@ impl MemoryStorage {
             n, raw, est
         );
 
-        // link_table: BTreeMap<[u8; 16], LinkEntry>, 3x.
+        // link_table: BoundedMap<[u8; 16], LinkEntry>.
         // `peer_signing_key` is an Option<[u8; 32]> stored INLINE, so it
         // costs the same whether or not a proof ever arrived; the old model
         // added it conditionally and under-priced every unvalidated link.
         let n = self.link_table.len();
         let raw = (n * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<LinkEntry>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.link_table, raw);
         total += est;
         let _ = writeln!(
             s,
-            "link_table: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "link_table: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // announce_table: BTreeMap<[u8; 16], AnnounceEntry>, 3x. The
+        // announce_table: BoundedMap<[u8; 16], AnnounceEntry>. The
         // `raw_packet` heap is the second full copy of the announce beside
         // `announce_cache`, which is the whole reason this row is worth
         // reading.
@@ -825,15 +845,15 @@ impl MemoryStorage {
                 + core::mem::size_of::<AnnounceEntry>()
                 + entry.raw_packet.capacity()) as u64;
         }
-        let est = raw * 3;
+        let est = held_bytes(&self.announce_table, raw);
         total += est;
         let _ = writeln!(
             s,
-            "announce_table: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "announce_table: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // announce_cache: BTreeMap<[u8; 16], Vec<u8>>, 3x
+        // announce_cache: BoundedMap<[u8; 16], Vec<u8>>
         let n = self.announce_cache.len();
         let mut raw = 0u64;
         for v in self.announce_cache.values() {
@@ -842,15 +862,15 @@ impl MemoryStorage {
                 + core::mem::size_of::<Vec<u8>>()
                 + v.capacity()) as u64;
         }
-        let est = raw * 3;
+        let est = held_bytes(&self.announce_cache, raw);
         total += est;
         let _ = writeln!(
             s,
-            "announce_cache: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "announce_cache: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // announce_rate_table: BTreeMap<[u8; 16], RateSlot>, 3x, plus each
+        // announce_rate_table: BoundedMap<[u8; 16], RateSlot>, plus each
         // slot's timestamp deque
         let n = self.announce_rate_table.len();
         let mut raw = (n
@@ -859,24 +879,24 @@ impl MemoryStorage {
         for slot in self.announce_rate_table.values() {
             raw += (slot.timestamps.capacity() * core::mem::size_of::<u64>()) as u64;
         }
-        let est = raw * 3;
+        let est = held_bytes(&self.announce_rate_table, raw);
         total += est;
         let _ = writeln!(
             s,
-            "announce_rate_table: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "announce_rate_table: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // receipts: BTreeMap<[u8; 16], PacketReceipt>, 3x
+        // receipts: BoundedMap<[u8; 16], PacketReceipt>
         let n = self.receipts.len();
         let raw = (n
             * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<PacketReceipt>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.receipts, raw);
         total += est;
         let _ = writeln!(
             s,
-            "receipts: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "receipts: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
@@ -893,41 +913,30 @@ impl MemoryStorage {
             n, raw, est
         );
 
-        // path_requests: BTreeMap<[u8; 16], u64>, 3x
+        // path_requests: BoundedMap<[u8; 16], u64>
         let n = self.path_requests.len();
         let raw =
             (n * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<u64>())) as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.path_requests, raw);
         total += est;
         let _ = writeln!(
             s,
-            "path_requests: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "path_requests: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // path_request_tags: VecDeque<[u8; 32]>, 1x
+        // path_request_tags: BoundedMap<[u8; 32], ()>
         let n = self.path_request_tags.len();
-        let raw = (n * 32) as u64;
-        let est = raw;
+        let raw = (n * (HASH_ORDER_BYTES + 32)) as u64;
+        let est = held_bytes(&self.path_request_tags, raw);
         total += est;
         let _ = writeln!(
             s,
-            "path_request_tags: {} entries, raw {} bytes, estimated {} bytes (VecDeque 1x)",
+            "path_request_tags: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // path_request_tag_set: BTreeSet<[u8; 32]>, 3x
-        let n = self.path_request_tag_set.len();
-        let raw = (n * 32) as u64;
-        let est = raw * 3;
-        total += est;
-        let _ = writeln!(
-            s,
-            "path_request_tag_set: {} entries, raw {} bytes, estimated {} bytes (BTreeSet 3x)",
-            n, raw, est
-        );
-
-        // known_identities: BTreeMap<[u8; 16], Identity>, 3x.
+        // known_identities: BoundedMap<[u8; 16], Identity>.
         //
         // `Identity` is priced by `size_of`, not by a number written down
         // here. It used to be 128 and the type is four times that -- an
@@ -947,72 +956,71 @@ impl MemoryStorage {
         let n = self.known_identities.len();
         let raw = (n * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<Identity>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.known_identities, raw);
         total += est;
         let _ = writeln!(
             s,
-            "known_identities: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "known_identities: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // known_ratchets: BTreeMap<[u8; 16], ([u8; 32], u64)>, 3x
+        // known_ratchets: BoundedMap<[u8; 16], ([u8; 32], u64)>
         let n = self.known_ratchets.len();
         let raw = (n
             * (HASH_ORDER_BYTES
                 + TRUNCATED_HASHBYTES
                 + core::mem::size_of::<([u8; RATCHET_SIZE], u64)>())) as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.known_ratchets, raw);
         total += est;
         let _ = writeln!(
             s,
-            "known_ratchets: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "known_ratchets: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // local_client_dest_map: BoundedMap<(usize, [u8; 16]), ()>, 3x.
+        // local_client_dest_map: BoundedMap<(usize, [u8; 16]), ()>.
         // Keyed by the (interface, destination) pair since #421, so a
         // destination costs its key and its order-index slot and nothing
         // else; the map-of-sets this replaced also charged a BTreeSet header
         // per interface.
         let n = self.local_client_dest_map.len();
         let raw = (n
-            * (core::mem::size_of::<(usize, [u8; TRUNCATED_HASHBYTES])>()
-                + order_index_bytes(core::mem::size_of::<(usize, [u8; TRUNCATED_HASHBYTES])>())))
+            * (core::mem::size_of::<(usize, [u8; TRUNCATED_HASHBYTES])>() + HASH_ORDER_BYTES))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.local_client_dest_map, raw);
         total += est;
         let _ = writeln!(
             s,
-            "local_client_dest_map: {} dest entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "local_client_dest_map: {} dest entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // local_client_known_dests: BTreeMap<[u8; 16], u64>, 3x
+        // local_client_known_dests: BoundedMap<[u8; 16], u64>
         let n = self.local_client_known_dests.len();
         let raw =
             (n * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<u64>())) as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.local_client_known_dests, raw);
         total += est;
         let _ = writeln!(
             s,
-            "local_client_known_dests: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "local_client_known_dests: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // discovery_path_requests: BTreeMap<[u8; 16], (usize, u64)>, 3x
+        // discovery_path_requests: BoundedMap<[u8; 16], (usize, u64)>
         let n = self.discovery_path_requests.len();
         let raw = (n
             * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<(usize, u64)>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.discovery_path_requests, raw);
         total += est;
         let _ = writeln!(
             s,
-            "discovery_path_requests: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "discovery_path_requests: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // dest_ratchet_keys: BTreeMap<[u8; 16], Vec<u8>>, 3x
+        // dest_ratchet_keys: BoundedMap<[u8; 16], Vec<u8>>
         let n = self.dest_ratchet_keys.len();
         let mut raw = 0u64;
         for v in self.dest_ratchet_keys.values() {
@@ -1021,24 +1029,24 @@ impl MemoryStorage {
                 + core::mem::size_of::<Vec<u8>>()
                 + v.capacity()) as u64;
         }
-        let est = raw * 3;
+        let est = held_bytes(&self.dest_ratchet_keys, raw);
         total += est;
         let _ = writeln!(
             s,
-            "dest_ratchet_keys: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "dest_ratchet_keys: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
-        // known_dest_use: BTreeMap<[u8; 16], KnownDestUse>, 3x
+        // known_dest_use: BoundedMap<[u8; 16], KnownDestUse>
         let n = self.known_dest_use.len();
         let raw = (n
             * (HASH_ORDER_BYTES + TRUNCATED_HASHBYTES + core::mem::size_of::<KnownDestUse>()))
             as u64;
-        let est = raw * 3;
+        let est = held_bytes(&self.known_dest_use, raw);
         total += est;
         let _ = writeln!(
             s,
-            "known_dest_use: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 3x)",
+            "known_dest_use: {} entries, raw {} bytes, estimated {} bytes (allocated)",
             n, raw, est
         );
 
@@ -1110,6 +1118,7 @@ impl Storage for MemoryStorage {
                 true
             }
         });
+        expired.sort_unstable();
         expired
     }
 
@@ -1118,17 +1127,11 @@ impl Storage for MemoryStorage {
     }
 
     fn path_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], PathEntry)> {
-        self.path_table
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect()
+        by_key(self.path_table.iter().map(|(k, v)| (*k, v.clone())))
     }
 
     fn announce_rate_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], AnnounceRateEntry)> {
-        self.announce_rate_table
-            .iter()
-            .map(|(k, v)| (*k, v.entry))
-            .collect()
+        by_key(self.announce_rate_table.iter().map(|(k, v)| (*k, v.entry)))
     }
 
     // Path State
@@ -1164,11 +1167,12 @@ impl Storage for MemoryStorage {
     }
 
     fn reverse_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], ReverseEntry)> {
-        self.reverse_table
-            .iter()
-            .filter(|(_, v)| !self.reverse_entry_departed(v))
-            .map(|(k, v)| (*k, *v))
-            .collect()
+        by_key(
+            self.reverse_table
+                .iter()
+                .filter(|(_, v)| !self.reverse_entry_departed(v))
+                .map(|(k, v)| (*k, *v)),
+        )
     }
 
     // Link Table
@@ -1191,10 +1195,7 @@ impl Storage for MemoryStorage {
     }
 
     fn link_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], LinkEntry)> {
-        self.link_table
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect()
+        by_key(self.link_table.iter().map(|(k, v)| (*k, v.clone())))
     }
 
     fn link_entry_count(&self) -> usize {
@@ -1222,7 +1223,7 @@ impl Storage for MemoryStorage {
     }
 
     fn announce_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
-        self.announce_table.keys().copied().collect()
+        sorted(self.announce_table.keys())
     }
 
     fn for_each_announce(&self, f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &AnnounceEntry)) {
@@ -1335,22 +1336,15 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_path_requests(&mut self, now_ms: u64, max_age_ms: u64) {
+        // Every write stamps the entry and makes it the newest, so the table
+        // runs in the order of the stamps (+ciris leviculum#124).
         self.path_requests
-            .retain(|_, last_ms| now_ms.saturating_sub(*last_ms) < max_age_ms);
+            .pop_oldest_while(|_, last_ms| now_ms.saturating_sub(*last_ms) >= max_age_ms)
+            .for_each(drop);
     }
 
     fn check_path_request_tag(&mut self, tag: &[u8; 32]) -> bool {
-        if self.path_request_tag_set.contains(tag) {
-            return true;
-        }
-        self.path_request_tags.push_back(*tag);
-        self.path_request_tag_set.insert(*tag);
-        while self.path_request_tags.len() > MAX_PATH_REQUEST_TAGS {
-            if let Some(evicted) = self.path_request_tags.pop_front() {
-                self.path_request_tag_set.remove(&evicted);
-            }
-        }
-        false
+        !self.path_request_tags.insert_if_absent(*tag, ())
     }
 
     // Known Identities
@@ -1381,17 +1375,15 @@ impl Storage for MemoryStorage {
 
     // Cleanup
     fn expire_reverses(&mut self, now_ms: u64, timeout_ms: u64) -> usize {
-        #[cfg(test)]
-        {
-            self.reverse_sweeps += 1;
-        }
         let before = self.reverse_table.len();
-        let departed = core::mem::take(&mut self.departed_reverse_ifaces);
-        self.reverse_table.retain(|_, entry| {
-            now_ms.saturating_sub(entry.timestamp_ms) <= timeout_ms
-                && !departed.contains(&entry.receiving_interface_index)
-                && !departed.contains(&entry.outbound_interface_index)
-        });
+        // The oldest entry has the oldest stamp, so the table is walked only
+        // for the interfaces that went down (+ciris leviculum#124).
+        if !self.departed_reverse_ifaces.is_empty() {
+            self.cull_departed_reverses();
+        }
+        self.reverse_table
+            .pop_oldest_while(|_, entry| now_ms.saturating_sub(entry.timestamp_ms) > timeout_ms)
+            .for_each(drop);
         before - self.reverse_table.len()
     }
 
@@ -1403,14 +1395,12 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_receipts(&mut self, now_ms: u64) -> Vec<PacketReceipt> {
-        // Pending receipts a size overflow had to cull owe their sender a
-        // timeout, and this sweep is what delivers it.
-        let mut expired: Vec<PacketReceipt> = self.culled_receipts.drain(..).collect();
-        self.receipts.retain(|_, receipt| {
+        let mut expired = Vec::new();
+        self.receipts.retain(|hash, receipt| {
             if receipt.status == ReceiptStatus::Sent && receipt.is_expired(now_ms) {
                 // A still-pending packet whose proof never came: timed out.
                 // Returned so the caller can emit a ReceiptTimeout event.
-                expired.push(receipt.clone());
+                expired.push((*hash, receipt.clone()));
                 false
             } else if receipt.status != ReceiptStatus::Sent
                 && now_ms.saturating_sub(receipt.sent_at_ms)
@@ -1425,7 +1415,11 @@ impl Storage for MemoryStorage {
                 true
             }
         });
-        expired
+        // Pending receipts a size overflow had to cull owe their sender a
+        // timeout, and this sweep is what delivers it.
+        let culled = self.culled_receipts.drain(..);
+        let expired = by_key(expired).into_iter().map(|(_, receipt)| receipt);
+        culled.chain(expired).collect()
     }
 
     fn expire_link_entries(
@@ -1447,7 +1441,7 @@ impl Storage for MemoryStorage {
                 true
             }
         });
-        expired
+        by_key(expired)
     }
 
     fn clean_stale_path_metadata(&mut self) {
@@ -1508,7 +1502,7 @@ impl Storage for MemoryStorage {
     }
 
     fn announce_cache_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
-        self.announce_cache.keys().copied().collect()
+        sorted(self.announce_cache.keys())
     }
 
     fn retain_known_dest(&mut self, dest: &[u8; TRUNCATED_HASHBYTES]) -> bool {
@@ -1573,7 +1567,7 @@ impl Storage for MemoryStorage {
                 true
             }
         });
-        removed
+        by_key(removed)
     }
 
     fn remove_paths_for_interface(&mut self, iface_index: usize) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
@@ -1586,6 +1580,7 @@ impl Storage for MemoryStorage {
                 true
             }
         });
+        removed.sort_unstable();
         removed
     }
 
@@ -1616,8 +1611,7 @@ impl Storage for MemoryStorage {
     /// above actually enforces (Codeberg #174).
     ///
     /// Since Codeberg #421 every row carries a ceiling: the two dedup
-    /// generations rotate at half `packet_hash_cap`, the path-request tag
-    /// ring and its index are trimmed to `MAX_PATH_REQUEST_TAGS`, and every
+    /// generations rotate at half `packet_hash_cap`, and every
     /// other collection is a [`BoundedMap`] reporting its own capacity. A
     /// `None` here would mean a table whose size the neighbours choose, which
     /// is the shape #421 was opened to remove; `every_collection_declares_a_ceiling`
@@ -1695,12 +1689,7 @@ impl Storage for MemoryStorage {
             CollectionCount::bounded(
                 "path_request_tags",
                 self.path_request_tags.len(),
-                MAX_PATH_REQUEST_TAGS,
-            ),
-            CollectionCount::bounded(
-                "path_request_tag_set",
-                self.path_request_tag_set.len(),
-                MAX_PATH_REQUEST_TAGS,
+                self.path_request_tags.capacity(),
             ),
             CollectionCount::bounded(
                 "known_identities",
@@ -1799,7 +1788,7 @@ impl Storage for MemoryStorage {
     }
 
     fn local_client_known_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
-        self.local_client_known_dests.keys().copied().collect()
+        sorted(self.local_client_known_dests.keys())
     }
 
     fn has_local_client_known_dest(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
@@ -1807,10 +1796,10 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_local_client_known_dests(&mut self, now_ms: u64, expiry_ms: u64) -> usize {
-        let before = self.local_client_known_dests.len();
+        // As in `expire_path_requests`: the oldest entry has the oldest stamp.
         self.local_client_known_dests
-            .retain(|_, last_seen| now_ms.saturating_sub(*last_seen) < expiry_ms);
-        before - self.local_client_known_dests.len()
+            .pop_oldest_while(|_, last_seen| now_ms.saturating_sub(*last_seen) >= expiry_ms)
+            .count()
     }
 
     // Discovery Path Requests
@@ -1844,7 +1833,7 @@ impl Storage for MemoryStorage {
     }
 
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
-        self.discovery_path_requests.keys().copied().collect()
+        sorted(self.discovery_path_requests.keys())
     }
 
     // Sender-Side Ratchet Keys
@@ -1866,6 +1855,7 @@ mod tests {
     use super::*;
     use crate::destination::DestinationHash;
     use alloc::vec;
+    use proptest::prelude::*;
 
     /// Codeberg #174: the census and the struct agree, in both directions.
     ///
@@ -1949,7 +1939,6 @@ mod tests {
         assert_eq!(cap("packet_cache_prev"), Some(5));
         assert_eq!(cap("known_identities"), Some(7));
         assert_eq!(cap("path_request_tags"), Some(MAX_PATH_REQUEST_TAGS));
-        assert_eq!(cap("path_request_tag_set"), Some(MAX_PATH_REQUEST_TAGS));
         assert_eq!(cap("path_table"), Some(TableCaps::desktop().path_cap));
         assert_eq!(
             cap("announce_cache"),
@@ -2262,6 +2251,25 @@ mod tests {
         assert!(s.check_path_request_tag(&tag)); // second time: duplicate
     }
 
+    /// The oldest tag makes room for a new one, however lately it was seen.
+    #[test]
+    fn a_path_request_tag_seen_again_keeps_its_place() {
+        let mut s = MemoryStorage::with_defaults();
+        let tag = |n: usize| {
+            let mut tag = [0; 32];
+            tag[..8].copy_from_slice(&n.to_le_bytes());
+            tag
+        };
+        for n in 0..MAX_PATH_REQUEST_TAGS {
+            assert!(!s.check_path_request_tag(&tag(n)));
+        }
+        assert!(s.check_path_request_tag(&tag(0)));
+        assert!(!s.check_path_request_tag(&tag(MAX_PATH_REQUEST_TAGS)));
+        assert_eq!(s.path_request_tag_count(), MAX_PATH_REQUEST_TAGS);
+        assert!(s.check_path_request_tag(&tag(1)));
+        assert!(!s.check_path_request_tag(&tag(0)), "the oldest one went");
+    }
+
     #[test]
     fn test_known_identities_cap() {
         let mut s = MemoryStorage::with_caps(TableCaps {
@@ -2332,11 +2340,109 @@ mod tests {
 
         let entries: alloc::vec::Vec<_> = s.known_ratchet_iter().collect();
         assert_eq!(entries.len(), 2);
-        // BTreeMap is sorted by key
+        // Oldest first
         assert_eq!(entries[0].0, &h1);
         assert_eq!(entries[0].1, &(r1, 1000));
         assert_eq!(entries[1].0, &h2);
         assert_eq!(entries[1].1, &(r2, 2000));
+    }
+
+    /// +ciris (leviculum#124): the tables hold their entries by age, but what
+    /// a caller is handed runs by key, whatever order the entries came in.
+    #[test]
+    fn every_listing_runs_in_key_order() {
+        let mut s = MemoryStorage::with_defaults();
+        let keys = [[5; 16], [1; 16], [4; 16], [2; 16], [3; 16]];
+        let sorted = [[1; 16], [2; 16], [3; 16], [4; 16], [5; 16]];
+        fn keys_of<V>(rows: Vec<([u8; 16], V)>) -> Vec<[u8; 16]> {
+            rows.into_iter().map(|(key, _)| key).collect()
+        }
+        let path = |interface_index| PathEntry {
+            hops: 1,
+            expires_ms: 10,
+            interface_index,
+            random_blobs: Vec::new(),
+            next_hop: None,
+            via_peer: None,
+        };
+        let link = |key| LinkEntry {
+            timestamp_ms: 0,
+            next_hop_interface_index: 0,
+            remaining_hops: 1,
+            received_interface_index: 0,
+            hops: 1,
+            validated: false,
+            proof_timeout_ms: 10,
+            destination_hash: key,
+            peer_signing_key: None,
+            received_peer: None,
+            next_hop_peer: None,
+        };
+        for key in keys {
+            s.set_path(key, path(0));
+            s.set_announce_rate(
+                key,
+                AnnounceRateEntry {
+                    last_ms: 0,
+                    rate_violations: 0,
+                    blocked_until_ms: 0,
+                },
+            );
+            s.set_reverse(
+                key,
+                ReverseEntry {
+                    timestamp_ms: 0,
+                    receiving_interface_index: 0,
+                    outbound_interface_index: 0,
+                    received_peer: ReverseEntry::NO_PEER,
+                },
+            );
+            s.set_link_entry(key, link(key));
+            s.set_announce(
+                key,
+                AnnounceEntry {
+                    timestamp_ms: 0,
+                    hops: 1,
+                    retries: 0,
+                    retransmit_at_ms: None,
+                    raw_packet: Vec::new(),
+                    receiving_interface_index: 0,
+                    target_interface: None,
+                    local_rebroadcasts: 0,
+                    block_rebroadcasts: false,
+                },
+            );
+            s.set_announce_cache(key, Vec::new());
+            s.set_local_client_known_dest(key, 0);
+            s.set_discovery_path_request(key, 0, 10);
+            s.set_receipt(
+                key,
+                PacketReceipt::new([key[0]; 32], DestinationHash::new(key), 0),
+            );
+        }
+        assert_eq!(keys_of(s.path_entries()), sorted);
+        assert_eq!(keys_of(s.announce_rate_entries()), sorted);
+        assert_eq!(keys_of(s.reverse_entries()), sorted);
+        assert_eq!(keys_of(s.link_entries()), sorted);
+        assert_eq!(s.announce_keys(), sorted);
+        assert_eq!(s.announce_cache_keys(), sorted);
+        assert_eq!(s.local_client_known_dest_hashes(), sorted);
+        assert_eq!(s.discovery_path_request_dest_hashes(), sorted);
+
+        // And so do the sweeps that report what they dropped.
+        assert_eq!(keys_of(s.expire_link_entries(11, 0)), sorted);
+        for key in keys {
+            s.set_link_entry(key, link(key));
+        }
+        assert_eq!(keys_of(s.remove_link_entries_for_interface(0)), sorted);
+        assert_eq!(s.expire_paths(11), sorted);
+        for key in keys {
+            s.set_path(key, path(7));
+        }
+        assert_eq!(s.remove_paths_for_interface(7), sorted);
+        let timed_out = s.expire_receipts(u64::MAX);
+        let timed_out: Vec<_> = timed_out.iter().map(|r| r.truncated_hash).collect();
+        assert_eq!(timed_out, sorted);
     }
 
     #[test]
@@ -2369,6 +2475,62 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!s.has_local_client_known_dest(&h1));
         assert!(s.has_local_client_known_dest(&h2));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// +ciris (leviculum#124): three sweeps look at the oldest entries
+        /// and no further. They drop what a walk over the whole table would.
+        #[test]
+        fn a_sweep_of_the_oldest_entries_drops_all_that_expired(
+            steps in prop::collection::vec((0u8..6, any::<bool>(), 0u64..5), 1..60),
+        ) {
+            const MAX_AGE: u64 = 10;
+            let hash = |key: usize| [key as u8; TRUNCATED_HASHBYTES];
+            let mut s = MemoryStorage::with_defaults();
+            let mut written_at = [None; 6];
+            let mut now = 100;
+            for (key, sweep, later) in steps {
+                now += later;
+                if !sweep {
+                    let key = usize::from(key);
+                    s.set_path_request_time(hash(key), now);
+                    s.set_local_client_known_dest(hash(key), now);
+                    s.set_reverse(
+                        hash(key),
+                        ReverseEntry {
+                            timestamp_ms: now,
+                            receiving_interface_index: 0,
+                            outbound_interface_index: 1,
+                            received_peer: ReverseEntry::NO_PEER,
+                        },
+                    );
+                    written_at[key] = Some(now);
+                    continue;
+                }
+                let mut expired = 0;
+                for at in &mut written_at {
+                    if at.is_some_and(|at| now - at >= MAX_AGE) {
+                        *at = None;
+                        expired += 1;
+                    }
+                }
+                s.expire_path_requests(now, MAX_AGE);
+                prop_assert_eq!(s.expire_local_client_known_dests(now, MAX_AGE), expired);
+                // This one keeps an entry that is exactly as old as its limit.
+                prop_assert_eq!(s.expire_reverses(now, MAX_AGE - 1), expired);
+                for (key, at) in written_at.iter().enumerate() {
+                    prop_assert_eq!(s.get_path_request_time(&hash(key)), *at);
+                    prop_assert_eq!(s.has_local_client_known_dest(&hash(key)), at.is_some());
+                    prop_assert_eq!(s.get_reverse(&hash(key)).map(|e| e.timestamp_ms), *at);
+                }
+            }
+        }
     }
 
     #[test]

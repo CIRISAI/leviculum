@@ -31,6 +31,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use leviculum_core::bounded_map::LruMap;
 use leviculum_core::direct_link::wire::{self, PunchKind, SessionId};
 use leviculum_core::direct_link::{ProbeProtocol, Reversal, Role};
 use leviculum_core::node::{DirectLinkJob, DirectLinkPolicy};
@@ -3991,40 +3992,35 @@ pub(crate) const FACILITATOR_SOURCES: usize = 4_096;
 
 /// Reply buckets for a facilitator port.
 pub(crate) struct ReplyLimit {
-    sources: HashMap<SocketAddr, Bucket>,
-    ips: HashMap<std::net::IpAddr, Bucket>,
+    sources: LruMap<SocketAddr, Bucket>,
+    ips: LruMap<std::net::IpAddr, Bucket>,
     global: Bucket,
 }
 
-/// Insert-or-get a bucket in a table bounded at `max`: when full, the
-/// least recently used eighth goes (amortised, so a flood of new sources
-/// costs a sort per 512 of them, not a scan per datagram).
-fn lru_bucket<K: std::hash::Hash + Eq + Copy>(
-    table: &mut HashMap<K, Bucket>,
+/// Take a token from the bucket of `key`, a full one if there is none yet.
+fn take_from<K: std::hash::Hash + Eq>(
+    buckets: &mut LruMap<K, Bucket>,
     key: K,
-    max: usize,
     rate: f64,
     now: std::time::Instant,
-) -> &mut Bucket {
-    if table.len() >= max && !table.contains_key(&key) {
-        let mut by_age: Vec<(std::time::Instant, K)> =
-            table.iter().map(|(k, b)| (b.at, *k)).collect();
-        by_age.sort_by_key(|(at, _)| *at);
-        for (_, k) in by_age.into_iter().take((max / 8).max(1)) {
-            table.remove(&k);
-        }
+) -> bool {
+    if let Some(bucket) = buckets.get_mut(&key) {
+        return bucket.take(rate, now);
     }
-    table.entry(key).or_insert(Bucket {
+    let mut bucket = Bucket {
         tokens: rate,
         at: now,
-    })
+    };
+    let granted = bucket.take(rate, now);
+    buckets.insert(key, bucket);
+    granted
 }
 
 impl ReplyLimit {
     pub(crate) fn new() -> Self {
         ReplyLimit {
-            sources: HashMap::new(),
-            ips: HashMap::new(),
+            sources: LruMap::new(FACILITATOR_SOURCES),
+            ips: LruMap::new(FACILITATOR_SOURCES),
             global: Bucket {
                 tokens: FACILITATOR_GLOBAL_REPLIES_PER_SEC,
                 at: std::time::Instant::now(),
@@ -4036,22 +4032,8 @@ impl ReplyLimit {
     /// then the port's; a refusal at one spends nothing further on.
     pub(crate) fn allow(&mut self, src: SocketAddr, now: std::time::Instant) -> bool {
         let src = canonical(src);
-        lru_bucket(
-            &mut self.sources,
-            src,
-            FACILITATOR_SOURCES,
-            FACILITATOR_REPLIES_PER_SEC,
-            now,
-        )
-        .take(FACILITATOR_REPLIES_PER_SEC, now)
-            && lru_bucket(
-                &mut self.ips,
-                src.ip(),
-                FACILITATOR_SOURCES,
-                FACILITATOR_IP_REPLIES_PER_SEC,
-                now,
-            )
-            .take(FACILITATOR_IP_REPLIES_PER_SEC, now)
+        take_from(&mut self.sources, src, FACILITATOR_REPLIES_PER_SEC, now)
+            && take_from(&mut self.ips, src.ip(), FACILITATOR_IP_REPLIES_PER_SEC, now)
             && self.global.take(FACILITATOR_GLOBAL_REPLIES_PER_SEC, now)
     }
 
@@ -6678,6 +6660,24 @@ mod tests {
             })
             .count();
         assert_eq!(total as f64, FACILITATOR_GLOBAL_REPLIES_PER_SEC);
+    }
+
+    /// +ciris (leviculum#124): a newcomer costs a full table one source, the
+    /// one unused for longest, and not an eighth of them.
+    #[test]
+    fn a_facilitator_forgets_one_source_for_a_newcomer() {
+        let mut limit = ReplyLimit::new();
+        let t0 = std::time::Instant::now();
+        let source = |i: u32| SocketAddr::new(IpAddr::from(i.to_be_bytes()), 1);
+        for i in 0..FACILITATOR_SOURCES as u32 {
+            limit.allow(source(i), t0 + Duration::from_millis(u64::from(i)));
+        }
+        let late = t0 + Duration::from_secs(10);
+        limit.allow(source(0), late);
+        limit.allow("203.0.113.200:9".parse().unwrap(), late);
+        assert_eq!(limit.tracked(), FACILITATOR_SOURCES);
+        assert!(limit.sources.contains_key(&source(0)), "used again");
+        assert!(!limit.sources.contains_key(&source(1)), "the oldest use");
     }
 
     /// +ciris (strategy review): the measuring sockets get OS-random local

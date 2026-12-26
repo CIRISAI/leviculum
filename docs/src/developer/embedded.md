@@ -254,7 +254,7 @@ is a large trait; you do not write it from scratch:
   `EmbeddedStorage::new()` at `:344`) — `heapless`-backed, fixed-capacity, the
   production choice for flash-constrained devices. This is what the nRF52
   firmware uses.
-- `MemoryStorage` (`leviculum-core/src/memory_storage.rs`) — BTreeMap-backed with
+- `MemoryStorage` (`leviculum-core/src/memory_storage.rs`) — bounded maps with
   configurable caps, for hosts with more memory.
 
 Implement `Storage` yourself only to add real persistence (e.g. to flash); the
