@@ -18,10 +18,20 @@ const ACK_EVERY: u32 = 2;
 /// Ranges of received packets remembered; a packet older than all of them
 /// is taken for a repeat.
 const SEEN_RANGES_MAX: usize = 64;
+/// Ranges of acknowledged packets remembered, to be done quickly with what an
+/// ACK names again. It names the newest few.
+const ACKED_RANGES_MAX: usize = 256;
+/// How far beyond the path's window frames may go that are no stream data. The
+/// peer's transfer waits for some of them, so they do not wait for ours; but
+/// they need an answer too, and a peer that gives none gets no more.
+const CONTROL_ROOM: u64 = 16 * 1024;
 /// How many newer packets have to be acknowledged before one counts as lost,
 /// to begin with, and at most once the path has shown that it reorders.
 const REORDER_FIRST: u64 = 3;
 const REORDER_MAX: u64 = 4096;
+/// Packets remembered that are not under way any more: lost ones may still
+/// turn out to have been overtaken.
+const SETTLED_MAX: usize = 2 * REORDER_MAX as usize;
 /// The clock's grain for loss and probe timers.
 const GRAIN_US: u64 = 1_000;
 /// The longest wait between two probes of a path that does not answer.
@@ -249,12 +259,13 @@ enum Fate {
     InFlight,
     Acked,
     Lost,
-    /// Nothing in it asks for an acknowledgement.
-    Quiet,
 }
 
+/// A packet that asks for an acknowledgement. One that does not is forgotten
+/// once it is sent.
 #[derive(Debug)]
 struct Sent {
+    number: u64,
     at: u64,
     size: u64,
     fate: Fate,
@@ -388,9 +399,8 @@ pub struct Session {
     // Packets sent.
     number: u64,
     log: VecDeque<Sent>,
-    /// The number of the log's first packet.
-    log_from: u64,
-    /// Numbers in the log that are acknowledged.
+    /// Numbers above the log's first that an ACK has named: no more than a way
+    /// to be done with them quickly when the next one names them again.
     acked: Ranges,
     /// Every packet below this has been acknowledged or taken for lost.
     settled: u64,
@@ -483,7 +493,6 @@ impl Session {
             events: VecDeque::new(),
             number: 0,
             log: VecDeque::new(),
-            log_from: 0,
             acked: Ranges::default(),
             settled: 0,
             largest_acked: None,
@@ -837,6 +846,12 @@ impl Session {
         self.waiting > 0
     }
 
+    /// What is remembered of packets sent, for the tests.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.log.len() + self.acked.len()
+    }
+
     /// Memory taken by what was received and not read, for the tests.
     #[cfg(test)]
     pub(super) fn held(&self) -> usize {
@@ -911,6 +926,7 @@ impl Session {
 
         let mut reader = reader;
         let mut asks = false;
+        let mut hello = None;
         // The stream frame that fills most of the packet keeps its buffer.
         let mut keep: Option<(u64, u64, bool, Range<usize>)> = None;
         while let Some(frame) = reader.frame() {
@@ -949,7 +965,13 @@ impl Session {
                     max_streams,
                     ..
                 } => {
-                    self.on_hello(max_data, max_stream_data, max_streams);
+                    // Once for the packet: it touches every stream.
+                    let (data, stream, streams) = hello.unwrap_or_default();
+                    hello = Some((
+                        max_data.max(data),
+                        max_stream_data.max(stream),
+                        max_streams.max(streams),
+                    ));
                     Ok(())
                 }
                 Frame::MaxData { max } => {
@@ -986,6 +1008,9 @@ impl Session {
                 self.close_due = true;
                 return Taken::Fresh;
             }
+        }
+        if let Some((max_data, max_stream_data, max_streams)) = hello {
+            self.on_hello(max_data, max_stream_data, max_streams);
         }
         if asks {
             self.unacked += 1;
@@ -1228,9 +1253,10 @@ impl Session {
         if largest >= self.number {
             return Err("acknowledged a packet that was never sent");
         }
+        let oldest = self.oldest();
         let mut fresh: Vec<(u64, u64)> = Vec::new();
         for (first, last) in ranges {
-            let first = first.max(self.log_from);
+            let first = first.max(oldest);
             if first > last {
                 break;
             }
@@ -1244,21 +1270,30 @@ impl Session {
             in_flight: self.in_flight,
             ..Default::default()
         };
-        // The newest packet this one is the first to name.
-        let newest = fresh.iter().map(|(_, end)| end - 1).max().unwrap_or(0);
         self.largest_acked = self.largest_acked.max(Some(largest));
+        // The newest packet this ACK is the first to name, of those that asked
+        // for it: the peer names the others too.
+        let mut newest = None;
         for (start, end) in fresh {
             self.acked.insert(start, end);
-            for number in start..end {
-                ack.bytes += self.on_acked(number);
+            let mut at = self.log.partition_point(|s| s.number < start);
+            while self.log.get(at).is_some_and(|s| s.number < end) {
+                if let Some(bytes) = self.on_acked(at) {
+                    ack.bytes += bytes;
+                    newest = newest.max(Some(at));
+                }
+                at += 1;
             }
         }
+        while self.acked.len() > ACKED_RANGES_MAX {
+            self.acked.pop_first();
+        }
         self.unanswered_over(now);
-        let sent = &self.log[(newest - self.log_from) as usize];
-        let (sent_at, mark) = (sent.at, sent.mark);
-        if sent.path == self.path && sent.fate == Fate::Acked {
+        let newest = newest.map(|at| &self.log[at]);
+        if let Some(sent) = newest.filter(|sent| sent.path == self.path) {
+            let (number, sent_at, mark) = (sent.number, sent.at, sent.mark);
             let rtt = now.saturating_sub(sent_at).max(1);
-            if newest == largest {
+            if number == largest {
                 self.measure(rtt, delay_us);
                 ack.rtt_us = Some(self.latest_rtt_us as u64);
             }
@@ -1278,7 +1313,8 @@ impl Session {
             self.control.on_ack(&ack);
         } else {
             self.delivered += ack.bytes;
-            self.find_lost(now);
+            let lost = self.find_lost(now);
+            self.control.on_lost(lost);
         }
         self.trim_log(now);
         Ok(())
@@ -1297,14 +1333,20 @@ impl Session {
         self.control.packet()
     }
 
-    /// Packet `number` arrived. Returns the bytes it takes out of flight.
-    fn on_acked(&mut self, number: u64) -> u64 {
-        let sent = &mut self.log[(number - self.log_from) as usize];
-        let before = sent.fate;
-        if before == Fate::Quiet {
-            return 0;
+    /// The oldest packet whose fate still matters.
+    fn oldest(&self) -> u64 {
+        self.log.front().map_or(self.number, |sent| sent.number)
+    }
+
+    /// The packet at `at` in the log arrived. Returns the bytes it takes out
+    /// of flight, `None` when that was known.
+    fn on_acked(&mut self, at: usize) -> Option<u64> {
+        let sent = &mut self.log[at];
+        let number = sent.number;
+        let before = core::mem::replace(&mut sent.fate, Fate::Acked);
+        if before == Fate::Acked {
+            return None;
         }
-        sent.fate = Fate::Acked;
         let bytes = if sent.path == self.path { sent.size } else { 0 };
         self.stats.delivered_bytes += sent.size;
         for item in core::mem::take(&mut sent.items).into_iter() {
@@ -1315,11 +1357,11 @@ impl Session {
             self.stats.overtaken_packets += 1;
             let newer = self.largest_acked.unwrap_or(number) - number + 1;
             self.reorder = self.reorder.max(newer.min(REORDER_MAX));
-            return 0;
+            return Some(0);
         }
         self.waiting -= 1;
         self.in_flight = self.in_flight.saturating_sub(bytes);
-        bytes
+        Some(bytes)
     }
 
     fn item_acked(&mut self, item: Item) {
@@ -1428,12 +1470,13 @@ impl Session {
         let srtt = self.srtt_us.unwrap_or(self.config.first_rtt_us as f64);
         let patience = ((srtt.max(self.latest_rtt_us) * 1.125) as u64).max(GRAIN_US);
         let mut bytes = 0;
-        self.settled = self.settled.max(self.log_from);
-        while self.settled < largest {
-            let sent = &mut self.log[(self.settled - self.log_from) as usize];
+        let mut at = self.log.partition_point(|s| s.number < self.settled);
+        self.settled = largest;
+        while let Some(sent) = self.log.get_mut(at).filter(|s| s.number < largest) {
             if sent.fate == Fate::InFlight {
-                if largest - self.settled < self.reorder && sent.at + patience > now {
+                if largest - sent.number < self.reorder && sent.at + patience > now {
                     self.lost_at = Some(sent.at + patience);
+                    self.settled = sent.number;
                     break;
                 }
                 sent.fate = Fate::Lost;
@@ -1450,7 +1493,7 @@ impl Session {
                     self.item_lost(item);
                 }
             }
-            self.settled += 1;
+            at += 1;
         }
         bytes
     }
@@ -1460,19 +1503,19 @@ impl Session {
         let keep = 3 * self.probe_wait();
         while let Some(sent) = self.log.front() {
             let done = match sent.fate {
-                Fate::Acked | Fate::Quiet => true,
-                Fate::Lost => sent.at + keep < now,
+                Fate::Acked => true,
+                Fate::Lost => sent.at + keep < now || self.log.len() - self.waiting > SETTLED_MAX,
                 Fate::InFlight => false,
             };
             if !done {
                 break;
             }
             self.log.pop_front();
-            self.log_from += 1;
         }
-        while let Some((start, end)) = self.acked.first().filter(|(s, _)| *s < self.log_from) {
+        let oldest = self.oldest();
+        while let Some((start, end)) = self.acked.first().filter(|(s, _)| *s < oldest) {
             self.acked.pop_first();
-            self.acked.insert(start.max(self.log_from), end);
+            self.acked.insert(start.max(oldest), end);
         }
     }
 
@@ -1508,6 +1551,13 @@ impl Session {
             || !self.stops_due.is_empty()
     }
 
+    /// Whether there are frames to send that are no stream data, and they may
+    /// go.
+    fn may_control(&self) -> bool {
+        let room = self.control.window() + CONTROL_ROOM;
+        self.has_control() && (self.probes > 0 || self.in_flight < room)
+    }
+
     fn has_streams(&self) -> bool {
         self.queues.iter().any(|q| !q.is_empty())
     }
@@ -1527,7 +1577,7 @@ impl Session {
             return self.close_due;
         }
         self.has_streams() && self.may_send(now_us)
-            || self.has_control()
+            || self.may_control()
             || self.probes > 0
             || self.ack_now
             || self.ack_at.is_some_and(|at| at <= now_us)
@@ -1552,7 +1602,8 @@ impl Session {
             return Some(Packet { len, quiet: true });
         }
         let data = self.has_streams() && self.may_send(now_us);
-        let asks = data || self.has_control() || self.probes > 0;
+        let control = self.may_control();
+        let asks = data || control || self.probes > 0;
         let answers = self.ack_now || self.ack_at.is_some_and(|at| at <= now_us);
         if !asks && !answers {
             return None;
@@ -1570,7 +1621,9 @@ impl Session {
             }
         }
         let quiet = w.len();
-        self.write_control(&mut w, &mut items);
+        if control {
+            self.write_control(&mut w, &mut items);
+        }
         if data {
             self.write_streams(&mut w, &mut items);
         }
@@ -1700,26 +1753,31 @@ impl Session {
 
     fn on_sent(&mut self, len: usize, asks: bool, items: Items, now: u64) {
         let size = len as u64;
+        let number = self.number;
+        self.number += 1;
         self.stats.sent_packets += 1;
         self.stats.sent_bytes += size;
-        if asks {
-            if self.in_flight == 0 {
-                self.first_sent_at = now;
-                self.delivered_at = now;
-            }
-            self.in_flight += size;
-            self.last_sent_at = now;
-            self.control.on_sent(size, now);
-            if !self.has_streams() {
-                // Nothing left to send: until this is delivered the rate says
-                // how much there was, not how much would go.
-                self.held_back_until = self.delivered + self.in_flight;
-            }
+        if !asks {
+            return;
         }
+        if self.in_flight == 0 {
+            self.first_sent_at = now;
+            self.delivered_at = now;
+        }
+        self.in_flight += size;
+        self.last_sent_at = now;
+        self.control.on_sent(size, now);
+        if !self.has_streams() {
+            // Nothing left to send: until this is delivered the rate says how
+            // much there was, not how much would go.
+            self.held_back_until = self.delivered + self.in_flight;
+        }
+        self.waiting += 1;
         self.log.push_back(Sent {
+            number,
             at: now,
             size,
-            fate: if asks { Fate::InFlight } else { Fate::Quiet },
+            fate: Fate::InFlight,
             path: self.path,
             items,
             mark: Mark {
@@ -1729,13 +1787,6 @@ impl Session {
                 held_back: self.delivered < self.held_back_until,
             },
         });
-        self.waiting += usize::from(asks);
-        self.number += 1;
-        if !asks && self.log.len() == 1 {
-            // An end that only receives keeps no log.
-            self.log.clear();
-            self.log_from = self.number;
-        }
     }
 
     // Time.

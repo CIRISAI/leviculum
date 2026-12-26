@@ -8,6 +8,8 @@ use super::sim::{share, Way, World, PACKET};
 use super::wire::{Frame, Reader, Writer, VARINT_MAX};
 use super::*;
 
+extern crate std;
+
 const SEC: u64 = 1_000_000;
 
 fn both(way: Way) -> [Way; 2] {
@@ -922,6 +924,81 @@ fn crumbs_cannot_fill_the_memory() {
         assert!(b.held() as u64 <= 2 * b.promised() + FIRST_CREDIT);
     }
     assert!(matches!(b.failure(), Some(Failure::Broken(_))));
+}
+
+/// A peer that goes on sending and acknowledges nothing, or only what this end
+/// does not ask about: what this end remembers of its own packets stays small.
+#[test]
+fn a_peer_that_acknowledges_nothing_costs_no_memory() {
+    for acknowledges in [false, true] {
+        let mut b = Session::new(false, Config::default(), PACKET, 2);
+        let mut buf = [0u8; PACKET];
+        let mut quiet = Vec::new();
+        let mut most = 0;
+        for n in 0..50_000u64 {
+            let now = n * 10;
+            // A stream of one byte, over at once: worth an answer, and leave
+            // to open another.
+            let p = packet(0, n, |w| {
+                w.stream(n << 1, 0, 1, true, |b| b.fill(1));
+                if acknowledges {
+                    // Every second one, so that nothing joins up.
+                    let every_second = quiet.iter().rev().step_by(2);
+                    w.ack(0, every_second.map(|number| (*number, *number)));
+                }
+            });
+            assert_eq!(b.handle(p, now), Taken::Fresh);
+            while b.next_event().is_some() {}
+            while let Read::Chunk(_) = b.read(n << 1) {}
+            if b.next_timeout().is_some_and(|at| at <= now) {
+                b.on_timeout(now);
+            }
+            while let Some(Packet { len, quiet: only }) = b.poll(now, &mut buf) {
+                let (_, number, _) = Reader::new(&buf[..len]).unwrap();
+                if only {
+                    quiet.push(number);
+                }
+            }
+            most = most.max(b.remembered());
+        }
+        assert_eq!(b.failure(), None);
+        // What may be under way, and what may turn out to have been overtaken.
+        assert!(most < 15_000, "{acknowledges}: {most} remembered");
+    }
+}
+
+/// HELLO is said once and repeated until it arrives. A packet full of them
+/// costs its receiver about as much as one, however many streams it has open.
+#[test]
+fn a_packet_full_of_hellos_is_cheap() {
+    let hellos = |count: u64| {
+        packet(1, count, |w| {
+            for n in 0..count {
+                assert!(w.control(&Frame::Hello {
+                    version: 1,
+                    max_data: 1000 + n,
+                    max_stream_data: 1000 + n,
+                    max_streams: 4000,
+                }));
+            }
+        })
+    };
+    let mut took = [u128::MAX; 2];
+    for _ in 0..5 {
+        for (count, took) in [1, 150].into_iter().zip(&mut took) {
+            let mut a = Session::new(true, Config::default(), PACKET, 1);
+            a.handle(hellos(2), 0);
+            while a.may_open() {
+                a.open(1);
+            }
+            let packet = hellos(count);
+            let start = std::time::Instant::now();
+            assert_eq!(a.handle(packet, 0), Taken::Fresh);
+            *took = (*took).min(start.elapsed().as_nanos());
+        }
+    }
+    let [one, many] = took;
+    assert!(many < 20 * one, "one takes {one} ns, 150 take {many} ns");
 }
 
 /// The packet a session writes never exceeds the buffer, and says which end
