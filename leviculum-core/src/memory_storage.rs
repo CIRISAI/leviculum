@@ -1917,11 +1917,12 @@ impl Storage for MemoryStorage {
     }
 
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+        self.look_at(self.discovery_path_requests.len());
         sorted(self.discovery_path_requests.keys())
     }
 
-    fn has_discovery_path_requests(&self) -> bool {
-        !self.discovery_path_requests.is_empty()
+    fn discovery_path_request_count(&self) -> usize {
+        self.discovery_path_requests.len()
     }
 
     // Sender-Side Ratchet Keys

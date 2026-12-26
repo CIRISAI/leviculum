@@ -233,6 +233,60 @@ fn a_relay_that_knows_much_is_as_fast_as_one_that_knows_little() {
     assert!(looked_at < 100_000, "{looked_at} in {turns} turns");
 }
 
+/// Nor does a packet cost more while the relay searches paths for others, and
+/// every search is still said again in time.
+#[test]
+fn a_relay_that_searches_much_is_as_fast_as_one_that_searches_little() {
+    const SEARCHES: usize = 5_000;
+    const OPENED_FOR_MS: u64 = crate::constants::DISCOVERY_TIMEOUT_MS;
+    let (mut relay, ids, sides) = relay_with(0, 100, TEST_TIME_MS);
+    let gateway = crate::traits::InterfaceMode::Gateway;
+    relay.set_interface_mode(sides[0].0, gateway);
+    let sought: Vec<Hash> = (0..SEARCHES).map(|_| hash()).collect();
+    for dest in &sought {
+        let expiry = TEST_TIME_MS + OPENED_FOR_MS;
+        let storage = relay.transport.storage_mut();
+        storage.set_discovery_path_request(*dest, sides[0].0, expiry);
+    }
+    let _ = relay.handle_timeout();
+    let looked_at = |relay: &Node| relay.transport().storage().looked_at.take();
+    looked_at(&relay);
+    for n in 0..1_000 {
+        let raw = link_packet(ids[n % 100], 0, 50);
+        assert_eq!(packets(&relay.handle_packet(sides[0], &raw)).len(), 1);
+    }
+    assert_eq!(looked_at(&relay), 0);
+
+    // Woken when it wants to be, it says each search again five times, less
+    // than a second late each time, and looks at them a few times a second.
+    let mut said = std::collections::BTreeMap::<Hash, Vec<u64>>::new();
+    loop {
+        let now = relay.transport().clock().now_ms();
+        let next = relay.next_deadline().unwrap().max(now + 1);
+        if next >= TEST_TIME_MS + OPENED_FOR_MS {
+            break;
+        }
+        relay.transport().clock().set(next);
+        for raw in packets(&relay.handle_timeout()) {
+            let packet = Packet::unpack(&raw).unwrap();
+            let dest: Hash = packet.data.as_slice()[..16].try_into().unwrap();
+            said.entry(dest).or_default().push(next - TEST_TIME_MS);
+        }
+    }
+    for dest in &sought {
+        let times = said.get(dest).expect("a search that was not said again");
+        assert_eq!(times.len(), 5, "{times:?}");
+        let gaps = times.windows(2).map(|pair| pair[1] - pair[0]);
+        assert!(
+            gaps.chain([times[0]])
+                .all(|gap| (5_000..6_000).contains(&gap)),
+            "{times:?}"
+        );
+    }
+    let looked_at = looked_at(&relay) / SEARCHES;
+    assert!(looked_at < 4 * 30, "looked through {looked_at} times");
+}
+
 /// Two relays between the same two shared channels hear each other's repeats
 /// on both. The answer of either is not said again and again.
 #[test]

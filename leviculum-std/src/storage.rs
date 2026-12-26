@@ -1767,8 +1767,9 @@ impl leviculum_core::traits::Storage for Storage {
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.inner.discovery_path_request_dest_hashes()
     }
-    fn has_discovery_path_requests(&self) -> bool {
-        self.inner.has_discovery_path_requests()
+
+    fn discovery_path_request_count(&self) -> usize {
+        self.inner.discovery_path_request_count()
     }
 
     // Sender-Side Ratchet Keys (write-through to disk)

@@ -28,6 +28,14 @@ git tag, not the version string. -->
 - The event loop keeps what this fork adds to it: access-code rotation, the
   per-peer circuit breaker, off-lock assembly, direct links and bulk streams.
 
+### Fixed
+
+- **A relay that searches many paths is as fast as an idle one** (#48). The
+  driver asks after every packet when the next search is to be repeated, and
+  that looked at all of them: 5,000 for each packet at 5,000 searches. Many are
+  now looked through a few times a second, so a repeat comes up to a second
+  later than it would.
+
 ## [0.35.0+ciris.8] — CIRIS fork
 
 ### Added

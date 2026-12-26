@@ -1276,6 +1276,10 @@ impl Storage for EmbeddedStorage {
         self.discovery_path_requests.keys().copied().collect()
     }
 
+    fn discovery_path_request_count(&self) -> usize {
+        self.discovery_path_requests.len()
+    }
+
     // Sender-Side Ratchet Keys
     fn store_dest_ratchet_keys(
         &mut self,

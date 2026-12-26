@@ -3383,6 +3383,9 @@ pub struct Transport<C: Clock, S: Storage> {
     last_path_entries_dump_ms: u64,
     /// When `poll` looks through whole tables next (+ciris leviculum#48).
     next_housekeeping_ms: u64,
+    /// When the discovery windows are looked through next, if there are more
+    /// than a few (+ciris leviculum#48).
+    next_discovery_round_ms: u64,
 
     /// Learned emission timebase for platforms without a wall clock
     /// (Codeberg #155): `(unix_secs, at_now_ms)` anchoring the highest
@@ -3833,6 +3836,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             last_drop_summary_signature: u32::MAX,
             last_path_entries_dump_ms: 0,
             next_housekeeping_ms: 0,
+            next_discovery_round_ms: 0,
             emission_floor: None,
             time_source: TimeSource::BuildFloor,
             own_wall_clock_warned: false,
@@ -15119,8 +15123,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// gets up to 6 attempts (original + up to 5 retries, at 5, 10, 15, 20
     /// and 25 s when every tick is on time; a late tick spaces the rest
     /// from it). At 40% per-packet LoRa loss, P(all 6 fail) = 0.4^6 = 0.4%.
+    ///
+    /// +ciris (leviculum#48): many windows are looked through at a pace of
+    /// their own, at least once a second, so some retry that much later.
     pub fn retry_pending_discoveries<R: rand_core::CryptoRngCore>(&mut self, rng: &mut R) {
         let now = self.clock.now_ms();
+        let pause = self.pause_between_discovery_rounds_ms();
+        if pause > 0 && now < self.next_discovery_round_ms {
+            return;
+        }
+        self.next_discovery_round_ms = now + pause;
         // Prune re-origination markers whose discovery entry is gone
         // (answered or expired), so the set stays bounded by the live
         // discovery table.
@@ -15274,8 +15286,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// The earliest instant a pending discovery window is due (LV-1200):
     /// one interval after its last send, for the windows where that lies
     /// before their expiry. After a tick it is after the tick, because the
-    /// tick served every window that was due.
+    /// tick served every window that was due. With many windows it is when
+    /// they are looked through next.
     fn next_discovery_retry_deadline(&self) -> Option<u64> {
+        if self.pause_between_discovery_rounds_ms() > 0 {
+            return Some(self.next_discovery_round_ms);
+        }
         self.storage
             .discovery_path_request_dest_hashes()
             .iter()
@@ -15287,6 +15303,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 (next < timeout_ms).then_some(next)
             })
             .min()
+    }
+
+    fn pause_between_discovery_rounds_ms(&self) -> u64 {
+        let windows = self.storage.discovery_path_request_count();
+        pause_after_ms(windows.max(self.discovery_extra_requesters.len()))
     }
 
     /// A discovery window's last send for the cadence: its last retry (or
@@ -15373,14 +15394,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 _ => continue,
             };
             self.discovery_request_peers.remove(&dest_hash);
-            let heir = self
-                .discovery_extra_requesters
-                .iter()
-                .find(|(d, _)| *d == dest_hash)
-                .copied();
+            let heir = self.extra_discovery_requesters(&dest_hash).next();
             match heir {
-                Some(entry @ (_, iface)) => {
-                    self.discovery_extra_requesters.remove(&entry);
+                Some(iface) => {
+                    self.discovery_extra_requesters.remove(&(dest_hash, iface));
                     // The store keeps a first request, so the entry is
                     // re-keyed by removing it first.
                     self.storage.remove_discovery_path_request(&dest_hash);
@@ -15402,11 +15419,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// `PR_PENDING_SUPPRESSED`, and the positive control the mvr reads.
     fn discovery_requester_count(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> usize {
         let own = usize::from(self.storage.get_discovery_path_request(dest_hash).is_some());
-        own + self
-            .discovery_extra_requesters
-            .iter()
-            .filter(|(d, _)| d == dest_hash)
-            .count()
+        own + self.extra_discovery_requesters(dest_hash).count()
+    }
+
+    /// The interfaces batched onto the pending discovery of `dest_hash`,
+    /// lowest first.
+    fn extra_discovery_requesters(
+        &self,
+        dest_hash: &[u8; TRUNCATED_HASHBYTES],
+    ) -> impl Iterator<Item = usize> + '_ {
+        let all = (*dest_hash, 0)..=(*dest_hash, usize::MAX);
+        let entries = self.discovery_extra_requesters.range(all);
+        entries.map(|(_, iface)| *iface)
     }
 
     /// Every interface a pending discovery's answer is owed to, the entry's
@@ -15417,15 +15441,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         requesting_iface: usize,
     ) -> Vec<usize> {
         let mut ifaces = alloc::vec![requesting_iface];
-        for (_, iface) in self
-            .discovery_extra_requesters
-            .iter()
-            .filter(|(d, _)| d == dest_hash)
-        {
-            if !ifaces.contains(iface) {
-                ifaces.push(*iface);
-            }
-        }
+        let others = self.extra_discovery_requesters(dest_hash);
+        ifaces.extend(others.filter(|iface| *iface != requesting_iface));
         ifaces
     }
 
@@ -15435,8 +15452,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.storage.remove_discovery_path_request(dest_hash);
         self.peer_link_reoriginations.remove(dest_hash);
         self.discovery_request_peers.remove(dest_hash);
-        self.discovery_extra_requesters
-            .retain(|(d, _)| d != dest_hash);
+        let extra: Vec<usize> = self.extra_discovery_requesters(dest_hash).collect();
+        for iface in extra {
+            self.discovery_extra_requesters.remove(&(*dest_hash, iface));
+        }
     }
 
     /// If a discovery path request is pending for this destination, send a
