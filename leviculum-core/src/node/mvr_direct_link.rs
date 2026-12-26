@@ -1355,9 +1355,8 @@ fn a_returned_peers_traffic_is_answered_over_the_relay_and_its_word_brings_the_e
     let _ = pair.a.take_direct_link_jobs();
     pair.b.transport.clock().advance(1_000);
     pair.a.transport.clock().advance(1_000);
-    // The word leaves on B's next call, and gets lost.
-    let _ = pair.b.handle_interface_down(InterfaceId(b_direct));
-    let lost = pair.b.handle_timeout();
+    // The word leaves at once, and gets lost.
+    let lost = pair.b.handle_interface_down(InterfaceId(b_direct));
     assert!(has_mesh_channel_packet(&lost, pair.b_mesh));
 
     for (text, wait) in [("early", 200), ("late", crate::node::FALLBACK_GRACE_MS)] {
@@ -1703,10 +1702,7 @@ fn a_dead_direct_interface_nudges_the_peer_over_the_relay() {
     let mut pair = Pair::new();
     let (a_direct, _) = established(&mut pair);
     pair.a.transport.clock().advance(1_000);
-    let _ = pair.a.handle_interface_down(InterfaceId(a_direct));
-    // The interface-down call returns events only; what it queued for the
-    // wire leaves with the node's next output.
-    let out = pair.a.handle_timeout();
+    let out = pair.a.handle_interface_down(InterfaceId(a_direct));
     assert!(
         has_mesh_channel_packet(&out, pair.a_mesh) || pair.a.direct_link_outbox_len() == 1,
         "the authenticated nudge goes out (or waits its turn) over the relay"
@@ -1856,11 +1852,14 @@ fn a_nudge_inside_the_grace_still_brings_the_peer_back() {
     // B loses its direct interface a second after the upgrade and nudges.
     pair.a.transport.clock().advance(1_000);
     pair.b.transport.clock().advance(1_000);
-    let _ = pair.b.handle_interface_down(InterfaceId(b_direct));
     let mut nudge = Vec::new();
-    for _ in 0..6 {
-        pair.b.transport.clock().advance(200);
-        let out = pair.b.handle_timeout();
+    for step in 0..6 {
+        let out = if step == 0 {
+            pair.b.handle_interface_down(InterfaceId(b_direct))
+        } else {
+            pair.b.transport.clock().advance(200);
+            pair.b.handle_timeout()
+        };
         nudge.extend(
             sent(&out)
                 .into_iter()
@@ -3459,6 +3458,28 @@ fn a_held_links_lost_interface_is_named_and_brings_the_moved_end_back() {
     let a = pair.a.links.get(&pair.link).unwrap();
     let b = pair.b.links.get(&pair.link).unwrap();
     assert_eq!(a.mdu(), b.mdu(), "both ends agree on the MDU");
+}
+
+/// What an end says about it leaves with the call that takes the interface
+/// down, and the host is told of the link by the id it knows: a link that was
+/// dialled again keeps its first one there.
+#[test]
+fn the_end_of_a_direct_path_is_said_at_once_and_of_the_link_the_host_knows() {
+    let mut pair = Pair::new();
+    let (paths, _) = held_for_good(&mut pair);
+    let known = LinkId::new([0x5A; 16]);
+    pair.a.link_origin_ids.insert(pair.link, known);
+    let out = pair.a.handle_interface_down(InterfaceId(paths.a_direct));
+    let told = out.events.iter().filter_map(|event| match event {
+        NodeEvent::DirectLinkFailed { link_id, .. } => Some(*link_id),
+        _ => None,
+    });
+    assert_eq!(told.collect::<Vec<_>>(), [known]);
+    let to_the_peer = sent(&out);
+    assert!(!to_the_peer.is_empty());
+    assert!(to_the_peer
+        .iter()
+        .all(|(iface, _)| *iface == Some(pair.a_mesh)));
 }
 
 /// The moved end loses its path while the other holds: the held end must not

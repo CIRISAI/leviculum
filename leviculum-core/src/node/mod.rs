@@ -3825,12 +3825,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // Emit the InterfaceDown event
         self.events.push(NodeEvent::InterfaceDown(iface_idx));
 
-        let next_deadline_ms = self.next_deadline();
-        crate::transport::TickOutput {
-            actions: Vec::new(),
-            events: core::mem::take(&mut self.events),
-            next_deadline_ms,
-        }
+        // +ciris (leviculum#136): the end of a direct path has something to
+        // say to the peer.
+        self.process_events_and_actions()
     }
 
     /// Notify core that the shared instance this node is a CLIENT of went

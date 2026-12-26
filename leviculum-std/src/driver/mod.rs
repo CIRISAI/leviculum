@@ -6584,10 +6584,6 @@ async fn run_event_loop(
                             core_processor.as_mut(),
                             &mut next_poll,
                         );
-                        // +ciris (leviculum#136): the end of a direct path has
-                        // left the core something to say and to dial, and the
-                        // next call takes it out.
-                        tighten_next_poll(&mut next_poll, Some(Duration::ZERO));
                         // Clear retry queue for disconnected interface. The legacy
                         // is_interface_congested flag was removed in Phase F;
                         // Transport's interface_next_slot_ms falls back to

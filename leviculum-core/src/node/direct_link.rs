@@ -3506,11 +3506,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         gone.extend(self.direct_links.deferred.values().map(|h| h.index));
         gone.extend(self.direct_links.committing.values().map(|d| d.1));
         gone.extend(self.direct_links.unowned.keys().copied());
+        let mut output = crate::transport::TickOutput::empty();
         for index in gone {
-            let out = self.handle_interface_down(crate::transport::InterfaceId(index));
-            self.events.extend(out.events);
+            output.merge(self.handle_interface_down(crate::transport::InterfaceId(index)));
         }
-        self.process_events_and_actions()
+        output.merge(self.process_events_and_actions());
+        output
     }
 }
 
