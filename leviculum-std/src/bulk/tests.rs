@@ -204,6 +204,7 @@ fn what_lies_unread_of_a_closed_link_is_counted() {
     }
     let mut came = talk([a, b]);
     assert_eq!(came.len(), 3);
+    came.iter_mut().for_each(BulkReader::take);
     let promised = b.promised();
     b.close(BulkError::LinkClosed, true);
     let held = b.promised();
@@ -231,8 +232,11 @@ fn a_broken_session_gives_everything_back() {
     assert!(b.promised() >= 150_000);
     // Stops a stream that b never opened.
     let broken = vec![0, 0x3f, 0x09, 0x21, 0];
-    b.state().session.handle(broken, b.now_us());
-    talk([a, b]);
+    let now = b.now_us();
+    let mut state = b.state();
+    state.session.handle(broken, now);
+    state.settle(now, true, &mut Happened::default());
+    drop(state);
     assert_eq!(b.promised(), 0);
     // What the reader had with the name, and no more.
     let first = poll(came[0].chunk());
