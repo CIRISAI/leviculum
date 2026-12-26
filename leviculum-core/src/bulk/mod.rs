@@ -30,6 +30,7 @@
 //! nothing runs unless a host makes a session: a board that never does pays
 //! nothing.
 
+mod company;
 mod control;
 mod ranges;
 mod session;
@@ -39,6 +40,7 @@ mod sim;
 mod tests;
 pub mod wire;
 
+pub use company::{Company, Flows, Traffic};
 pub use session::{Chunk, Config, Event, Failure, Packet, Read, Session, SessionStats, Taken};
 
 /// Bytes a stream, and a session, may send before the peer has said how much

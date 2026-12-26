@@ -92,6 +92,9 @@ pub(super) struct Host {
     pub(super) read: u64,
     pub(super) most_held: usize,
     pub(super) polled: u64,
+    /// How far its clock is ahead, and how fast it runs.
+    pub(super) ahead_us: u64,
+    pub(super) clock_rate: f64,
     inbox: VecDeque<Vec<u8>>,
     inbox_bytes: usize,
     free_at: u64,
@@ -148,8 +151,14 @@ pub(super) struct World {
     pub(super) entered: [u64; 2],
     /// Two for each session: the end that opened the link and the other.
     pub(super) hosts: Vec<Host>,
+    /// Which node each of them is part of. A node knows what all its sessions
+    /// have under way. Each its own, unless a test says otherwise.
+    pub(super) node: Vec<usize>,
+    company: BTreeMap<usize, Company>,
     /// How long a packet would have waited, sampled every millisecond.
     pub(super) queue_us: [Vec<f32>; 2],
+    /// What the path carries beside each packet's plaintext.
+    pub(super) headers: usize,
     pub(super) timer_ns: u64,
     events: BinaryHeap<Entry>,
     order: u64,
@@ -169,7 +178,10 @@ impl World {
             dropped: [0; 2],
             entered: [0; 2],
             hosts: Vec::new(),
+            node: (0..2 * pairs).collect(),
+            company: BTreeMap::new(),
             queue_us: Default::default(),
+            headers: 0,
             timer_ns: MS,
             events: BinaryHeap::new(),
             order: 0,
@@ -199,6 +211,8 @@ impl World {
                 read: 0,
                 most_held: 0,
                 polled: 0,
+                ahead_us: 0,
+                clock_rate: 1.0,
                 inbox: VecDeque::new(),
                 inbox_bytes: 0,
                 free_at: 0,
@@ -315,11 +329,12 @@ impl World {
         self.entered[way] += 1;
         let now = self.now as f64;
         let start = self.free_at[way].max(now);
-        if (start - now) * w.rate / 1e9 + packet.len() as f64 > w.buffer {
+        let size = (packet.len() + self.headers) as f64;
+        if (start - now) * w.rate / 1e9 + size > w.buffer {
             self.dropped[way] += 1;
             return;
         }
-        self.free_at[way] = start + packet.len() as f64 * 1e9 / w.rate;
+        self.free_at[way] = start + size * 1e9 / w.rate;
         let copies =
             usize::from(self.random() >= w.lost) * (1 + usize::from(self.random() < w.twice));
         for _ in 0..copies {
@@ -346,22 +361,28 @@ impl World {
             };
             host.inbox_bytes -= packet.len();
             t += host.cost_ns;
-            host.session.handle(packet, t / 1000);
+            host.session.handle(packet, host.clock(t));
         }
         for _ in 0..4 {
-            if host.session.next_timeout().is_some_and(|at| at <= t / 1000) {
-                host.session.on_timeout(t / 1000);
+            let clock = host.clock(t);
+            if host.session.next_timeout().is_some_and(|at| at <= clock) {
+                host.session.on_timeout(clock);
             }
         }
         host.app(&self.pattern, t / 1000);
+        let company = self.company.entry(self.node[h]).or_default();
+        let own = host.session.traffic(host.clock(t));
+        host.session
+            .set_company(company.meet(h as u64, own, t / 1000));
         host.most_held = host.most_held.max(host.session.held());
         let mut buf = [0u8; 9000];
         let mut sent = 0;
         let mut out = Vec::new();
         while sent < BATCH {
             let size = host.packet;
-            let due = host.session.is_due(t / 1000);
-            let packet = host.session.poll(t / 1000, &mut buf[..size]);
+            let clock = host.clock(t);
+            let due = host.session.is_due(clock);
+            let packet = host.session.poll(clock, &mut buf[..size]);
             assert!(due || packet.is_none(), "a host may ask before it polls");
             let Some(Packet { len, .. }) = packet else {
                 break;
@@ -374,7 +395,7 @@ impl World {
         host.polled += 1;
         host.free_at = t;
         let busy = sent == BATCH || !host.inbox.is_empty();
-        let next = host.session.next_timeout();
+        let next = host.session.next_timeout().map(|at| host.when(at));
         let job = host
             .jobs
             .iter()
@@ -388,7 +409,7 @@ impl World {
             self.wake(h, t);
         } else if let Some(at) = next {
             let grain = self.timer_ns;
-            self.wake(h, (at * 1000).max(t).div_ceil(grain) * grain);
+            self.wake(h, at.max(t).div_ceil(grain) * grain);
         }
         if let Some(at) = job {
             self.wake(h, at);
@@ -416,6 +437,16 @@ impl World {
         f64::from(all[at]) / 1e3
     }
 
+    /// Something else of this node has `traffic` under way, on a path of its
+    /// own.
+    pub(super) fn meet(&mut self, node: usize, traffic: Traffic) {
+        let now = self.now_us();
+        self.company
+            .entry(node)
+            .or_default()
+            .meet(u64::MAX, traffic, now);
+    }
+
     /// Whether no host waits for anything: nothing under way, no timer set.
     pub(super) fn quiet(&self) -> bool {
         self.hosts.iter().all(|h| {
@@ -425,6 +456,16 @@ impl World {
 }
 
 impl Host {
+    /// What its clock says at `ns` of the world's, microseconds, and when it
+    /// says so.
+    fn clock(&self, ns: u64) -> u64 {
+        self.ahead_us + (ns as f64 * self.clock_rate / 1e3) as u64
+    }
+
+    fn when(&self, clock_us: u64) -> u64 {
+        ((clock_us - self.ahead_us) as f64 * 1e3 / self.clock_rate).ceil() as u64
+    }
+
     fn app(&mut self, pattern: &[u8], now_us: u64) {
         while let Some(event) = self.session.next_event() {
             match event {

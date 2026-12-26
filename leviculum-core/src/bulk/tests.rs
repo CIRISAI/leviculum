@@ -89,6 +89,7 @@ proptest! {
         windows in (0u64..300_000, 0u64..2_000_000),
         streams in 0u64..40,
         socket in 20_000usize..4_000_000,
+        clocks in ((0u64..1 << 40, 0.999f64..1.001), (0u64..1 << 40, 0.999f64..1.001)),
         seed in any::<u64>(),
     ) {
         let config = Config {
@@ -99,8 +100,10 @@ proptest! {
         };
         let ways = [ways.0, ways.1];
         let mut w = World::new(ways, 1, config, seed);
-        for h in &mut w.hosts {
+        for (h, (ahead, rate)) in w.hosts.iter_mut().zip([clocks.0, clocks.1]) {
             h.socket = socket;
+            h.ahead_us = ahead;
+            h.clock_rate = rate;
         }
         for (host, at, bytes, priority) in &jobs {
             w.send(*host, *at, *bytes, *priority);
@@ -283,6 +286,8 @@ fn made_up() -> impl Strategy<Value = MadeUp> {
         1 => (0u64..40, big(), big()).prop_map(|(id, code, size)| MadeUp::Control(Frame::Reset { id, code, size })),
         1 => (0u64..12, big()).prop_map(|(id, code)| MadeUp::Control(Frame::Stop { id, code })),
         1 => Just(MadeUp::Control(Frame::Ping)),
+        1 => (big(), big()).prop_map(|(sends, gets)| MadeUp::Control(Frame::Traffic { sends, gets })),
+        1 => big().prop_map(|at_us| MadeUp::Control(Frame::Arrived { at_us })),
     ]
 }
 
@@ -455,7 +460,11 @@ fn a_transfer_outlives_a_silence() {
         way.lost = 0.0;
     }
     let read = w.hosts[1].read;
-    assert!(w.run(17 * SEC, |w| w.hosts[1].read > read + 1_000_000));
+    assert!(w.run(17 * SEC, |w| w.hosts[1].read > read));
+    // What got lost in the silence says nothing about the path after it: that
+    // is found full within a second, of which this takes four fifths.
+    let back = w.now_us();
+    assert!(w.run(back + SEC, |w| w.hosts[1].read > read + 5_000_000));
     assert!(w.run(30 * SEC, |w| w.hosts[0].all_delivered()));
 }
 
@@ -692,6 +701,261 @@ fn a_lost_last_packet_costs_one_wait() {
     let took = w.now_us() - SEC;
     // A round trip and its spread, a held-back answer, and half a round trip.
     assert!(took < 105_000, "{took} us");
+}
+
+// Who goes first.
+
+/// Pictures of `bytes`, thirty a second, from `host` between two times.
+fn pictures(w: &mut World, host: usize, from: u64, to: u64, bytes: u64) -> Vec<usize> {
+    (0..(to - from) * 30 / SEC)
+        .map(|n| w.send(host, from + n * SEC / 30, bytes, 1))
+        .collect()
+}
+
+/// How long pictures were on their way, milliseconds: 19 in 20 no longer than
+/// the first number, none longer than the second. All of them came.
+fn waits(w: &World, host: usize, pictures: &[usize]) -> (f64, f64) {
+    let mut all: Vec<f64> = pictures
+        .iter()
+        .map(|n| {
+            let job = &w.hosts[host].jobs[*n];
+            let got = &w.hosts[host ^ 1].got[&job.id.unwrap()];
+            (got.ended_us.unwrap() - job.at_us) as f64 / 1e3
+        })
+        .collect();
+    all.sort_by(f64::total_cmp);
+    (all[all.len() * 19 / 20], all[all.len() - 1])
+}
+
+const FILE: u64 = u64::MAX >> 8;
+
+/// A call and a file on two links that share the sender's uplink, or the
+/// receiver's downlink, and nothing else: the file makes room for the
+/// pictures, takes what they leave, and has it all when the call is over.
+#[test]
+fn a_file_makes_room_for_a_call_on_another_link() {
+    // Alone a picture takes 23, 63 and 32 ms.
+    for (mbit, rtt_ms, bytes, usual, longest) in [
+        (100.0, 20.0, 160_000, 60.0, 250.0),
+        (100.0, 100.0, 160_000, 90.0, 900.0),
+        (20.0, 40.0, 30_000, 60.0, 200.0),
+    ] {
+        for node in [vec![0, 1, 0, 2], vec![0, 1, 2, 1]] {
+            let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+            let mut w = World::new(both(way), 2, Config::default(), 3);
+            w.node = node;
+            w.send(2, 0, FILE, 3);
+            // The first pictures find the path full; later ones do not.
+            let first = pictures(&mut w, 0, 2 * SEC, 4 * SEC, bytes);
+            let rest = pictures(&mut w, 0, 4 * SEC, 12 * SEC, bytes);
+            w.run_until_us(4 * SEC);
+            let read = [w.hosts[1].read, w.hosts[3].read];
+            w.run_until_us(12 * SEC);
+            let read = [w.hosts[1].read - read[0], w.hosts[3].read - read[1]];
+            w.run_until_us(13 * SEC);
+            let name = std::format!("{mbit} Mbit/s, {rtt_ms} ms, nodes {:?}", w.node);
+            let start = waits(&w, 0, &first);
+            assert!(start.1 < longest, "{name}: {start:?} ms to begin with");
+            let took = waits(&w, 0, &rest);
+            assert!(took.0 < usual, "{name}: {took:?} ms");
+            let used = (read[0] + read[1]) as f64 / 8.0 / way.rate;
+            assert!(used > 0.7, "{name}: {used} used, {read:?}");
+            // Five seconds after the last picture the file may be sure, and
+            // then a few round trips do.
+            let read = w.hosts[3].read;
+            w.run_until_us(19 * SEC);
+            let before = w.hosts[3].read;
+            assert!(before > read);
+            w.run_until_us(22 * SEC);
+            let share = (w.hosts[3].read - before) as f64 / 3.0 / way.rate;
+            assert!(share > 0.9, "{name}: {share} after the call");
+        }
+    }
+}
+
+/// The same with twelve viewers, whose pictures take four fifths of the
+/// uplink, all of them at the same time.
+#[test]
+fn a_file_makes_room_for_a_call_with_many_viewers() {
+    let way = Way::new(100.0, 10.0, 500.0);
+    let bytes = (way.rate * 0.8 / 12.0 / 30.0) as u64;
+    for file in [false, true] {
+        let mut w = World::new(both(way), 13, Config::default(), 3);
+        w.node = (0..26).map(|h| if h % 2 == 0 { 0 } else { h }).collect();
+        if file {
+            w.send(24, 0, FILE, 3);
+        }
+        let sent: Vec<_> = (0..12)
+            .map(|v| pictures(&mut w, 2 * v, 2 * SEC, 8 * SEC, bytes))
+            .collect();
+        w.run_until_us(9 * SEC);
+        for (v, sent) in sent.iter().enumerate() {
+            // All twelve of a moment take 37 ms at the path's rate.
+            let took = waits(&w, 2 * v, sent);
+            assert!(took.0 < 50.0, "viewer {v}, file {file}: {took:?} ms");
+            assert!(took.1 < 150.0, "viewer {v}, file {file}: {took:?} ms");
+        }
+    }
+}
+
+/// Files of one priority on several links share the uplink, whoever began,
+/// and nobody makes room for his equals.
+#[test]
+fn equals_make_no_room_for_each_other() {
+    let way = Way::new(100.0, 10.0, 300.0);
+    let mut w = World::new(both(way), 2, Config::default(), 5);
+    w.node = vec![0, 1, 0, 2];
+    w.send(0, 0, FILE, 2);
+    w.send(2, SEC, FILE, 2);
+    w.run_until_us(8 * SEC);
+    let before = [w.hosts[1].read, w.hosts[3].read];
+    w.run_until_us(20 * SEC);
+    let share = |i: usize| (w.hosts[2 * i + 1].read - before[i]) as f64 / 12.0 / way.rate;
+    let shares = [share(0), share(1)];
+    assert!(shares[0] + shares[1] > 0.95, "{shares:?}");
+    assert!(shares[0].min(shares[1]) > 0.25, "{shares:?}");
+}
+
+/// Who uploads on a line that is slow one way still downloads at full speed,
+/// and the other way round: neither waits for the other's queue, and the
+/// answers to the download leave the upload its room.
+#[test]
+fn up_and_down_do_not_hold_each_other_up() {
+    // What a link, its token and UDP put around a plaintext, about.
+    const HEADERS: usize = 110;
+    for (down, up, rtt_ms) in [
+        (100.0, 5.0, 40.0),
+        (100.0, 10.0, 20.0),
+        (500.0, 20.0, 10.0),
+        (50.0, 50.0, 40.0),
+        (250.0, 25.0, 100.0),
+    ] {
+        let ways = [
+            Way::new(up, rtt_ms / 2.0, 500.0),
+            Way::new(down, rtt_ms / 2.0, 500.0),
+        ];
+        let mut w = World::new(ways, 1, Config::default(), 3);
+        w.headers = HEADERS;
+        w.send(0, 0, FILE, 2);
+        w.send(1, 0, FILE, 2);
+        w.run_until_us(3 * SEC);
+        let before = [w.hosts[1].read, w.hosts[0].read];
+        w.run_until_us(8 * SEC);
+        let after = [w.hosts[1].read, w.hosts[0].read];
+        let whole = 5.0 * PACKET as f64 / (PACKET + HEADERS) as f64;
+        let share = |i: usize| (after[i] - before[i]) as f64 / whole / ways[i].rate;
+        let shares = [share(0), share(1)];
+        let name = std::format!("{down} down, {up} up, {rtt_ms} ms");
+        assert!(shares[0] > 0.9, "{name}: {shares:?}");
+        assert!(shares[1] > 0.9, "{name}: {shares:?}");
+        for way in 0..2 {
+            let queue = w.queue_ms(way, 3 * SEC, 0.95);
+            assert!(queue < 70.0, "{name}: queue {queue} ms on way {way}");
+        }
+    }
+}
+
+/// The ends tell each other when packets arrived, each by a clock of its own.
+/// One that is hours ahead, or gains a tenth of a millisecond every second,
+/// looks like no queue and hides none.
+#[test]
+fn clocks_need_not_agree() {
+    for rate in [1.0, 1.0001, 0.9999] {
+        let way = Way::new(100.0, 10.0, 500.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        w.hosts[1].ahead_us = 20_000 * SEC;
+        w.hosts[1].clock_rate = rate;
+        let share = share(&mut w, 5 * SEC, 25 * SEC);
+        let queue = w.queue_ms(0, 5 * SEC, 0.95);
+        assert!(share > 0.95, "rate {rate}: {share}");
+        assert!(queue < 40.0, "rate {rate}: queue {queue} ms");
+    }
+}
+
+/// One end sleeps, and a clock that stood still meanwhile is a minute behind
+/// the other: that is no queue of a minute.
+#[test]
+fn a_clock_that_jumps_is_no_queue() {
+    for sleeper in 0..2 {
+        let way = Way::new(100.0, 10.0, 500.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        w.send(0, 0, FILE, 1);
+        w.run_until_us(3 * SEC);
+        w.hosts[1 - sleeper].ahead_us += 60 * SEC;
+        w.run_until_us(3 * SEC + SEC / 2);
+        let before = w.hosts[1].read;
+        w.run_until_us(5 * SEC);
+        let share = (w.hosts[1].read - before) as f64 / 1.5 / way.rate;
+        assert!(share > 0.9, "end {sleeper} slept: {share}");
+        let queue = w.queue_ms(0, 3 * SEC + SEC / 2, 0.95);
+        assert!(queue < 40.0, "end {sleeper} slept: queue {queue} ms");
+    }
+}
+
+/// A call elsewhere, that shares nothing with a file: the file cannot know,
+/// and keeps its queue short, but still fills its path.
+#[test]
+fn making_room_for_nobody_costs_little() {
+    for (mbit, rtt_ms) in [(20.0, 40.0), (100.0, 20.0), (100.0, 100.0), (1000.0, 4.0)] {
+        let way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        w.send(0, 0, FILE, 3);
+        let mut call = Traffic::default();
+        call.sends.add(1, false);
+        let mut read = 0;
+        for n in 0..100 {
+            w.meet(0, call);
+            w.run_until_us(n * SEC / 10);
+            if n == 40 {
+                read = w.hosts[1].read;
+            }
+        }
+        let share = (w.hosts[1].read - read) as f64 / 5.9 / way.rate;
+        assert!(share > 0.85, "{mbit} Mbit/s, {rtt_ms} ms: {share}");
+    }
+}
+
+/// A peer of the first version takes a packet with a frame that it does not
+/// know for no packet at all. It is sent none.
+#[test]
+fn an_older_peer_is_told_only_what_it_knows() {
+    for version in [1, 2] {
+        let mut s = Session::new(true, Config::default(), PACKET, 1);
+        let id = s.open(1).unwrap();
+        s.write(id, vec![5; 100_000]);
+        let hello = |w: &mut Writer<'_>| {
+            w.control(&Frame::Hello {
+                version,
+                max_data: 1 << 20,
+                max_stream_data: 1 << 20,
+                max_streams: 64,
+            });
+        };
+        s.handle(packet(1, 0, hello), 10);
+        let mut other = Flows::default();
+        other.add(0, false);
+        s.set_company(Traffic {
+            sends: other,
+            gets: other,
+        });
+        let mut news = 0;
+        let mut buf = [0u8; PACKET];
+        for number in 1..200 {
+            let now = 10 + number * 1000;
+            // Stream data, so that there is something to answer and to tell.
+            let data = |w: &mut Writer<'_>| w.stream(1, number - 1, 1, false, |out| out.fill(0));
+            s.handle(packet(1, number, data), now);
+            while let Some(Packet { len, .. }) = s.poll(now, &mut buf) {
+                let (_, _, mut reader) = Reader::new(&buf[..len]).unwrap();
+                while let Some(frame) = reader.frame() {
+                    let new = matches!(frame, Frame::Traffic { .. } | Frame::Arrived { .. });
+                    news += usize::from(new);
+                }
+            }
+        }
+        assert_eq!(news > 0, version > 1, "version {version}: {news}");
+        assert_eq!(s.failure(), None);
+    }
 }
 
 // The rules.

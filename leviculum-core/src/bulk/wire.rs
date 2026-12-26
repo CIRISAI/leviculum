@@ -14,8 +14,12 @@
 //! the first byte say how many bytes there are (1, 2, 4 or 8), the rest is
 //! the number, big-endian.
 
-/// The protocol version [`Frame::Hello`] names.
-pub(super) const VERSION: u64 = 1;
+/// The protocol version [`Frame::Hello`] names. A peer of an older one takes a
+/// packet with a frame it does not know for no packet at all, so it is sent
+/// none.
+pub(super) const VERSION: u64 = 2;
+/// The first version that knows [`Frame::Traffic`] and [`Frame::Arrived`].
+pub(super) const VERSION_TRAFFIC: u64 = 2;
 
 /// The largest number a varint holds.
 pub(super) const VARINT_MAX: u64 = (1 << 62) - 1;
@@ -39,6 +43,8 @@ mod kind {
     pub(super) const STOP: u8 = 0x09;
     pub(super) const PING: u8 = 0x0A;
     pub(super) const CLOSE: u8 = 0x0B;
+    pub(super) const TRAFFIC: u8 = 0x0C;
+    pub(super) const ARRIVED: u8 = 0x0D;
 }
 
 /// One thing a packet says.
@@ -80,6 +86,14 @@ pub(super) enum Frame<'a> {
     Close { code: u64 },
     /// Nothing but a reason to acknowledge.
     Ping,
+    /// What the sender has under way to this peer, and what reaches it from
+    /// others: a bit for each priority, and another four for those that are
+    /// short.
+    Traffic { sends: u64, gets: u64 },
+    /// When the newest packet of the ACK behind this arrived, in microseconds
+    /// on a clock of the sender's own. Two of them tell how much longer one
+    /// packet was on its way than another.
+    Arrived { at_us: u64 },
 }
 
 /// The packets one ACK names, as inclusive ranges `(first, last)`, newest
@@ -196,6 +210,8 @@ impl<'a> Writer<'a> {
             Frame::Stop { id, code } => self.numbers(kind::STOP, &[id, code]),
             Frame::Ping => self.numbers(kind::PING, &[]),
             Frame::Close { code } => self.numbers(kind::CLOSE, &[code]),
+            Frame::Traffic { sends, gets } => self.numbers(kind::TRAFFIC, &[sends, gets]),
+            Frame::Arrived { at_us } => self.numbers(kind::ARRIVED, &[at_us]),
             Frame::Stream { .. } | Frame::Ack { .. } => {
                 debug_assert!(false, "not a control frame");
                 false
@@ -375,6 +391,13 @@ impl<'a> Reader<'a> {
             kind::PING => Frame::Ping,
             kind::CLOSE => Frame::Close {
                 code: self.varint()?,
+            },
+            kind::TRAFFIC => Frame::Traffic {
+                sends: self.varint()?,
+                gets: self.varint()?,
+            },
+            kind::ARRIVED => Frame::Arrived {
+                at_us: self.varint()?,
             },
             _ => return None,
         })
