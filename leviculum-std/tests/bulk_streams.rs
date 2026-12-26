@@ -118,23 +118,20 @@ async fn a_file_crosses_a_direct_path() {
     a_file_crosses(Path::Direct, 6_000_001).await;
 }
 
-/// Whoever sees a link's packets knows its id. That is not enough to begin a
-/// session on it, which takes memory: only the peer can.
+/// Whoever passes a link's packets on knows its id. That is not enough to begin
+/// a session on it, which takes memory: only the peer can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stranger_begins_no_session() {
-    let pair = Pair::new(Path::Tcp).await;
+    let (pair, stranger) = Pair::with_someone_between().await;
     let mut incoming = pair.a.node.bulk_incoming();
-    let mut stranger = tokio::net::TcpStream::connect(pair.a.node.tcp_listen_addrs()[0])
-        .await
-        .expect("connect");
-    let mut framed = Vec::new();
     for seed in 0..5 {
         let mut packet = vec![0x0c, 0];
         packet.extend(pair.link.as_bytes());
         packet.push(0xf1);
         packet.extend(bytes(80, seed));
+        let mut framed = Vec::new();
         leviculum_core::framing::hdlc::frame(&packet, &mut framed);
-        stranger.write_all(&framed).await.expect("write");
+        stranger.send(framed).expect("somebody on the way");
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(pair.a.node.bulk_stats(&pair.link), None);

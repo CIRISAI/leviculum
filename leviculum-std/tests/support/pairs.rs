@@ -14,6 +14,9 @@ use leviculum_std::config::InterfaceConfig;
 use leviculum_std::direct_link::DirectLinkSettings;
 use leviculum_std::driver::{LinkHandle, ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::ports::{bound_tcp_addr, LOOPBACK_ANY_PORT};
 
@@ -184,6 +187,40 @@ impl Pair {
             pair.punch().await;
         }
         pair
+    }
+
+    /// A pair over TCP with somebody on the way: what is given to them they
+    /// say to `a` in `b`'s place.
+    pub async fn with_someone_between() -> (Pair, UnboundedSender<Vec<u8>>) {
+        let end = || ReticulumNodeBuilder::new().enable_transport(false);
+        let a = start(end().add_tcp_server(LOOPBACK_ANY_PORT)).await;
+        let listener = TcpListener::bind(LOOPBACK_ANY_PORT).await.expect("bind");
+        let between = listener.local_addr().expect("address");
+        let to = a.addr();
+        let (said, mut to_say) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (b, _) = listener.accept().await.expect("accept");
+            let a = TcpStream::connect(to).await.expect("connect");
+            let (mut from_b, mut to_b) = b.into_split();
+            let (mut from_a, mut to_a) = a.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_a, &mut to_b).await });
+            let mut heard = vec![0; 65_536];
+            loop {
+                let bytes = tokio::select! {
+                    got = from_b.read(&mut heard) => match got {
+                        Ok(len @ 1..) => heard[..len].to_vec(),
+                        _ => return,
+                    },
+                    Some(bytes) = to_say.recv() => bytes,
+                };
+                if to_a.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let b = start(end().add_tcp_client(between)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        (Self::link(a, b, None).await, said)
     }
 
     async fn link(a: TestNode, mut b: TestNode, relay: Option<TestNode>) -> Pair {
