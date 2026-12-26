@@ -1064,6 +1064,10 @@ fn apply_interface_key(iface: &mut InterfaceConfig, key: &str, value: &str) -> R
         // +ciris (leviculum#81): 0 is "not set", as in the reference. The range
         // is checked when the node is built.
         "fixed_mtu" | "hw_mtu" => iface.hw_mtu = Some(parse_whole(key, value)?).filter(|&n| n > 0),
+        // +ciris (leviculum#51, #48): whether the interface passes on what is
+        // for others. A misspelt value is an error rather than the default,
+        // which is yes.
+        "transit" => iface.transit = Some(parse_bool(key, value)?),
         // Unknown per-interface key: log and ignore. An unrecognised key (a
         // Backbone-only knob like `prioritise`, an IFAC field, a kernel device
         // bind, id_callsign, modulation, ...) must never make lnsd reject an
@@ -3917,6 +3921,23 @@ loglevel = 4
         assert_eq!(iface.interface_type, "TCPServerInterface");
         assert_eq!(iface.listen_port, Some(4242));
         assert_eq!(iface.listen_ip, Some("0.0.0.0".to_string()));
+    }
+
+    /// leviculum#48: a node told not to relay relayed all the same, because
+    /// this file format did not know the key.
+    #[test]
+    fn transit_is_read_48() {
+        let read = |line: &str| {
+            parse_ini(&format!(
+                "[interfaces]\n  [[Tcp]]\n    type = TCPServerInterface\n    {line}\n"
+            ))
+            .map(|config| config.interfaces["Tcp"].transit)
+        };
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read("transit = no"), Ok(Some(false)));
+        assert_eq!(read("transit = yes"), Ok(Some(true)));
+        let refused = read("transit = never").unwrap_err();
+        assert!(refused.contains("transit"), "{refused}");
     }
 
     /// leviculum#81: the reference's key, its 0 for "not set", and our name

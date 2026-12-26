@@ -332,10 +332,7 @@ impl Storage {
 
     /// Count validated relay entries without copying the relay table for RPC.
     pub(crate) fn active_link_entry_count(&self) -> usize {
-        self.inner
-            .link_entry_values()
-            .filter(|entry| entry.validated)
-            .count()
+        self.inner.validated_link_entry_count()
     }
 
     // Ratchet disk persistence
@@ -1287,6 +1284,12 @@ impl leviculum_core::traits::Storage for Storage {
     )> {
         self.inner.link_entries()
     }
+    fn for_each_link_entry(
+        &self,
+        f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &leviculum_core::storage_types::LinkEntry),
+    ) {
+        self.inner.for_each_link_entry(f)
+    }
     fn link_entry_count(&self) -> usize {
         self.inner.link_entry_count()
     }
@@ -1327,6 +1330,9 @@ impl leviculum_core::traits::Storage for Storage {
         ),
     ) {
         self.inner.for_each_announce(f)
+    }
+    fn earliest_announce_deadline(&self, now_ms: u64) -> Option<u64> {
+        self.inner.earliest_announce_deadline(now_ms)
     }
 
     // Announce Cache
@@ -1760,6 +1766,9 @@ impl leviculum_core::traits::Storage for Storage {
 
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.inner.discovery_path_request_dest_hashes()
+    }
+    fn has_discovery_path_requests(&self) -> bool {
+        self.inner.has_discovery_path_requests()
     }
 
     // Sender-Side Ratchet Keys (write-through to disk)

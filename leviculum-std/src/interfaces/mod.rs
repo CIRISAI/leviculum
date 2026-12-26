@@ -725,7 +725,7 @@ pub(crate) const fn hw_mtu_for_bitrate(bitrate: i64) -> Option<u32> {
 }
 
 /// Packet to send out through an interface
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct OutgoingPacket {
     /// The frame. Shared, not owned: a broadcast hands every interface the
     /// same allocation (`SharedFrame::share`, 513); a task that needs to

@@ -25,6 +25,10 @@ once, and an insert, a refresh, a removal or an eviction costs the same at any
 size. The index is keyed, because others choose the keys. Time is whatever the
 caller says it is.
 
+`evicted()` counts what had to go for another. A number that grows says that
+the limit is too small for what comes. `lnstatus -j --tables` shows it for the
+storage tables, and `publish_metrics` as `leviculum.table.evictions`.
+
 ## No order kept by hand
 
 A second collection that holds the order of the first has to follow every
@@ -39,8 +43,10 @@ slots and no allocation.
 
 ## The storage tables
 
-All of these are `BoundedMap`s in `MemoryStorage`, except the packet dedup, so
-each holds a key once and makes room at the same cost at any size. `TableCaps`
+All of these are `BoundedMap`s in `MemoryStorage`, except the packet dedup and
+the two for links, which are `LruMap`s. So each holds a key once, and all but
+those two make room at the same cost at any size, and one look more for each
+retained destination that is older than the one to go. `TableCaps`
 documents their limits and what an entry costs, and
 `leviculum-core/tests/storage_table_memory.rs` measures it on every run.
 
@@ -57,7 +63,8 @@ documents their limits and what an entry costs, and
 | `reverse_table` | packet forwarded | oldest | after 8 minutes, from the front |
 | packet dedup | packet | the older half, all at once | never |
 | `receipts` | packet sent | delivered or failed, then oldest, which still gets its timeout | each at its own time |
-| `link_table` | link through this node | not validated, then oldest | each at its own time |
+| `link_table` | link through this node | of the interface with the most links, the one unused for longest | 15 minutes after its last use, from the front |
+| `half_open_links` | request for such a link | of the interface with the most requests, the oldest | each at its own time, if its proof does not come |
 | `path_requests` | path request sent | oldest | after 20 seconds, from the front |
 | `path_request_tags` | path request heard | first come, first to go | never |
 | `discovery_path_requests` | path request passed on | first come, first to go: the first one counts | each at its own time |
@@ -69,6 +76,21 @@ A destination that has announced itself and has a path takes about 1,220 bytes
 in these tables, and took more than 1,880 before leviculum#124. A node with a
 storage on disk holds another 260 bytes and the application data of the
 announce in `known_dest_entries`.
+
+### What has run out
+
+The transport asks after every packet when it wants to be woken up next, and
+every timer looks for what has run out. Neither may look at every entry: with
+30,000 paths that took twenty times as long as the packet, and a stranger whose
+link requests ran out one after the other kept a relay busy with it. So
+(`leviculum-core/src/due.rs`):
+
+- A table whose entries have times of their own keeps the first one, `Due`. It
+  is found anew by the look at them all that it calls for.
+- After a look through a whole table the next one waits, the longer the more
+  there is to look at, up to a second.
+- The node's own links are a `DueMap`: each has its place by the time it needs
+  looking after, and is asked again when it may have changed.
 
 ## The rest
 
@@ -83,7 +105,7 @@ Each key is held once where the table does not say otherwise.
 | `interface_incoming_announce_times` and the like, `RateSlot` | samples | 48, 16 | one sample | announce, path request | Python works out a frequency from them |
 | `pending_local_path_requests` | expiry | 15 seconds | a walk on each poll | path request of a local client | boards have it too |
 | `shared_instance_first_hop_answers` | expiry | a minute | a walk on each write | answer of a shared instance | holds what was sent to in the last minute |
-| `tunnels` | expiry | 8 hours | a walk each minute | tunnel | each holds paths with times of their own |
+| `Tunnels` | expiry, and who has the most paths | one a connection, 1,024 of peers that are away, no more paths than `path_table` | a look at all | peer with a tunnel, path it announces | each holds paths with times of their own |
 | `RelayRoutes` | LRU with pins | 1,024 destinations, 4 relays each | a look at all | announce through a relay | each route has its own time, and which of four goes depends on their interfaces |
 | `ReceiptTracker` | expiry | 8 attempts a message | logarithmic, each hash is held four times | packet on a channel | each receipt has its own time |
 | `NatState::notes`, `DirectLinkOutcomes::recent` | FIFO | 32 | a look at all | direct link session | boards have the first, the second is read as a list |
@@ -140,3 +162,5 @@ To find these again after a merge from upstream:
 - `pop_oldest_while` in the three sweeps from the front, and `path_request_tags`
   as one map.
 - `CompletionRegistry` and `ReplyLimit` as above.
+- `Tunnels` in `tunnel.rs` holds the tunnels and their limits (leviculum#48).
+  `Transport` had them as a tree that only time emptied.

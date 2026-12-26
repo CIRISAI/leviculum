@@ -1037,6 +1037,12 @@ fn tcp_client_tunnel_hash(idx: usize) -> [u8; 32] {
     leviculum_core::crypto::full_hash(format!("tcp_client_{idx}").as_bytes())
 }
 
+/// +ciris (#109): the same for the WebSocket client at `idx`.
+#[cfg(feature = "websocket")]
+fn ws_client_tunnel_hash(idx: usize) -> [u8; 32] {
+    leviculum_core::crypto::full_hash(format!("ws_client_{idx}").as_bytes())
+}
+
 fn register_interface_config(core: &mut StdNodeCore, idx: usize, iface_config: &InterfaceConfig) {
     if iface_config.interface_type == "TCPServerInterface" {
         return; // IFAC passed to spawn_tcp_server in initialize_interfaces
@@ -1052,6 +1058,10 @@ fn register_interface_config(core: &mut StdNodeCore, idx: usize, iface_config: &
     // the driver; transport treats the hash as opaque bytes.
     if iface_config.interface_type == "TCPClientInterface" {
         core.register_tunnel_interface(idx, tcp_client_tunnel_hash(idx));
+    }
+    #[cfg(feature = "websocket")]
+    if iface_config.interface_type == interface_build::websocket::WS_CLIENT_TYPE {
+        core.register_tunnel_interface(idx, ws_client_tunnel_hash(idx));
     }
     if let Some(ifac) = build_ifac_config(iface_config) {
         core.set_ifac_config(idx, ifac);
@@ -2641,6 +2651,7 @@ impl ReticulumNode {
             .await;
         });
 
+        self.egress.run_on(runtime.handle().clone()); // +ciris
         self.bulk.start(run.action_dispatch_tx.clone()); // +ciris
         run.runner_handle = Some(runner_handle);
         run.running = Some(running);
@@ -3168,32 +3179,28 @@ impl ReticulumNode {
     /// several nodes in one process sum and a replacement node carries on.
     /// Takes the core lock once for all core snapshots.
     pub fn publish_metrics(&self) {
-        let (lifecycle, census, transport, known_evictions, heap) = {
+        use leviculum_core::traits::Storage as _;
+        let mirror = self.completions.established_len();
+        let mirror_alarms = &self.plane_counters.mirror_alarms;
+        let mirror_alarms = mirror_alarms.load(std::sync::atomic::Ordering::Relaxed);
+        let plane = self.plane_stats();
+        let snapshot = {
             let core = self.inner.lock_recover();
-            (
-                core.link_lifecycle(),
-                core.link_census(),
-                core.transport_stats(),
-                core.storage().identity_evictions(),
-                core.heap_census(),
-            )
+            crate::telemetry::Snapshot {
+                lifecycle: core.link_lifecycle(),
+                census: core.link_census(),
+                mirror,
+                mirror_alarms,
+                transport: core.transport_stats(),
+                known_evictions: core.storage().identity_evictions(),
+                tables: core.storage().collection_counts(),
+                refused_as_destination: core.link_refusals(),
+                refused_as_relay: core.forward_refusals(),
+                plane,
+                heap: core.heap_census(),
+            }
         };
-        crate::telemetry::record(
-            &crate::telemetry::Snapshot {
-                lifecycle,
-                census,
-                mirror: self.completions.established_len(),
-                mirror_alarms: self
-                    .plane_counters
-                    .mirror_alarms
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                transport,
-                known_evictions,
-                plane: self.plane_stats(),
-                heap,
-            },
-            &mut self.metrics_baseline.lock_recover(),
-        );
+        crate::telemetry::record(&snapshot, &mut self.metrics_baseline.lock_recover());
     }
 
     /// Live links by role, overall and per destination (CIRISEdge#819,
@@ -6563,6 +6570,10 @@ async fn run_event_loop(
                             core_processor.as_mut(),
                             &mut next_poll,
                         );
+                        // +ciris (leviculum#136): the end of a direct path has
+                        // left the core something to say and to dial, and the
+                        // next call takes it out.
+                        tighten_next_poll(&mut next_poll, Some(Duration::ZERO));
                         // Clear retry queue for disconnected interface. The legacy
                         // is_interface_congested flag was removed in Phase F;
                         // Transport's interface_next_slot_ms falls back to
@@ -8115,13 +8126,18 @@ fn dispatch_output(
     // whole-transfer event rather than slices.
     output.events = assembler.process(std::mem::take(&mut output.events));
     if let Some(egress) = registry.egress() {
-        // +ciris: a closed link's egress hint goes with it.
+        // +ciris: a closed link's egress hint goes with it, and streams make
+        // room for a call.
         for ev in &output.events {
-            if let NodeEvent::LinkClosed { link_id, .. } = ev {
-                egress.forget_link(link_id.as_bytes());
-                if let Some(bulk) = registry.bulk() {
-                    bulk.link_closed(link_id);
+            match (ev, registry.bulk()) {
+                (NodeEvent::LinkClosed { link_id, .. }, bulk) => {
+                    egress.forget_link(link_id.as_bytes());
+                    if let Some(bulk) = bulk {
+                        bulk.link_closed(link_id);
+                    }
                 }
+                (NodeEvent::LinkDatagramReceived { .. }, Some(bulk)) => bulk.heard_call(),
+                _ => {}
             }
         }
     }
@@ -12414,6 +12430,51 @@ mod tests {
             teardown: None,
         });
         out_rx
+    }
+
+    /// The peer's datagrams have streams make room for a call; nothing else that
+    /// comes over a link does (+ciris).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_datagram_from_a_peer_is_heard_as_a_call() {
+        let (core, _td) = shared_test_core();
+        let egress = crate::egress::EgressScheduler::new();
+        let hub = crate::bulk::Hub::new(Arc::clone(&core), Arc::clone(&egress));
+        let mut registry = InterfaceRegistry::with_egress(egress).with_bulk(Arc::clone(&hub));
+        let link_id = leviculum_core::LinkId::new([3; 16]);
+        let packet = NodeEvent::LinkDataReceived {
+            link_id,
+            data: vec![1],
+        };
+        let datagram = NodeEvent::LinkDatagramReceived {
+            link_id,
+            sequence: 0,
+            data: vec![1],
+        };
+        for (event, is_call) in [(packet, false), (datagram, true)] {
+            let mut output = TickOutput::empty();
+            output.events.push(event);
+            dispatch_output(
+                output,
+                &mut registry,
+                None,
+                &core,
+                &mut BTreeMap::new(),
+                &mut std::collections::BTreeSet::new(),
+                &mut BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+                &mut BTreeMap::new(),
+                &CompletionRegistry::new(),
+                &mut SegmentAssembler::new(segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE),
+                &PlaneCounters::default(),
+                &mut BTreeMap::new(),
+                None,
+                &mut tokio::time::Instant::now(),
+            );
+            assert_eq!(hub.has_heard_call(), is_call);
+        }
     }
 
     /// Constraint 2 of Codeberg #196, demonstrated rather than asserted from

@@ -227,6 +227,7 @@ impl IpcEndpoint {
                 *addr,
                 *instead,
                 std::net::TcpListener::bind,
+                |addr| connect_first(addr).is_ok(),
             )?),
         }
     }
@@ -285,13 +286,27 @@ fn tcp_stream(std_stream: std::net::TcpStream) -> io::Result<IpcStream> {
 /// `addr`: on Windows a bind in a reserved range fails with WSAEACCES (10013,
 /// `PermissionDenied`), whoever asks (leviculum#110). Nothing else moves the
 /// daemon. A port that is taken means the instance is running already.
+///
+/// Windows gives the same answer when somebody holds the port at another address,
+/// 0.0.0.0 for one. That may be another user, waiting for the clients that try
+/// `addr` first. A reserved port is refused at every address, and nobody answers
+/// there.
 fn bind_unless_reserved<T>(
     addr: SocketAddr,
     instead: SocketAddr,
     bind: impl Fn(SocketAddr) -> io::Result<T>,
+    answers: impl Fn(SocketAddr) -> bool,
 ) -> io::Result<T> {
     match bind(addr) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let everywhere = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
+            let refused = |e: io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+            if !bind(everywhere).is_err_and(refused) || answers(addr) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("another program holds port {}", addr.port()),
+                ));
+            }
             tracing::warn!(
                 "This system does not allow {addr}, using {instead} for the shared instance; \
                  a client that does not know of a second port will not find it"
@@ -304,8 +319,11 @@ fn bind_unless_reserved<T>(
 
 /// Dial the daemon wherever [`bind_unless_reserved`] let it listen.
 fn connect_either(addr: SocketAddr, instead: SocketAddr) -> io::Result<std::net::TcpStream> {
+    connect_first(addr).or_else(|_| std::net::TcpStream::connect(instead))
+}
+
+fn connect_first(addr: SocketAddr) -> io::Result<std::net::TcpStream> {
     std::net::TcpStream::connect_timeout(&addr, FIRST_PORT_BOUND)
-        .or_else(|_| std::net::TcpStream::connect(instead))
 }
 
 #[cfg(unix)]
@@ -572,7 +590,9 @@ mod tests {
             p => Ok(p),
         };
         match endpoint {
-            IpcEndpoint::TcpByName(addr, instead) => bind_unless_reserved(*addr, *instead, bind),
+            IpcEndpoint::TcpByName(addr, instead) => {
+                bind_unless_reserved(*addr, *instead, bind, |_| false)
+            }
             IpcEndpoint::Tcp(addr) => bind(*addr),
             #[cfg(unix)]
             IpcEndpoint::Unix(_) => unreachable!("no AF_UNIX here"),
@@ -625,6 +645,33 @@ mod tests {
         // The same with the first port reserved for both of them.
         let err = port_bound(&endpoint, |p| p == first, |_| true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    /// +ciris: another user of the machine holds the first port at 0.0.0.0, which
+    /// Windows answers like a reserved one. Moving on would leave the clients to
+    /// that user, who may pass everything on and read along.
+    #[test]
+    fn a_port_somebody_holds_everywhere_moves_nobody() {
+        let [first, second] = [49954, 40000].map(|p| SocketAddr::from((Ipv4Addr::LOCALHOST, p)));
+        let refused = || Err(io::ErrorKind::PermissionDenied.into());
+        let bound = |everywhere: fn() -> io::Result<SocketAddr>, answers: bool| {
+            let bind = |addr: SocketAddr| match addr {
+                a if a == second => Ok(a),
+                a if a == first => refused(),
+                _ => everywhere(),
+            };
+            bind_unless_reserved(first, second, bind, |_| answers)
+        };
+        let taken = || Err(io::ErrorKind::AddrInUse.into());
+        let free = || Ok(SocketAddr::from(([0, 0, 0, 0], 49954)));
+        for held in [
+            bound(taken, false),
+            bound(free, false),
+            bound(refused, true),
+        ] {
+            assert_eq!(held.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        }
+        assert_eq!(bound(refused, false).unwrap(), second);
     }
 
     /// A port the config names, and Python's own two, are where they are.

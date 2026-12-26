@@ -32,13 +32,23 @@ git tag, not the version string. -->
 
 ### Added
 
-- **Bulk streams**: reliable, ordered byte streams over a link, thousands side
-  by side, with priorities and a measured rate. One stream carries 3.5 Gbit/s
-  over a direct path, 5.3 over TCP and 3.0 through a relay (loopback, four
-  cores), where a resource carries 0.3 to 0.5. `ReticulumNode::open_bulk`,
-  `open_bulk_with_priority`, `bulk_incoming`, `bulk_stats`, `set_bulk_memory`;
+- **Bulk streams**: reliable, ordered byte streams over a link, up to a thousand
+  side by side, at a rate that is measured. One stream carries 3.4 Gbit/s over a
+  direct path, 5.3 over TCP or a WebSocket and 3.0 through a relay (loopback,
+  four cores), where a resource carries 0.3 to 0.5. `ReticulumNode::open_bulk`,
+  `open_bulk_with`, `bulk_incoming`, `bulk_stats`, `set_bulk_memory`;
   `BulkWriter`, `BulkReader`. Both ends need this version. See *Bulk streams*
-  in the book.
+  in the book, and *Edge: pictures and files on streams* for how a call uses
+  them.
+- **Who goes first, across links.** `BulkOptions` gives a stream a `priority`
+  (0 to 3, `BulkWriter::set_priority` changes it), which holds beside everything
+  the node sends to others and what others send to its peer. Of the streams of a
+  `group` the oldest goes first. `within` gives up a stream that is late, and
+  both ends are told. Where `set_egress_rate` says what the uplink takes, the
+  node's own queue sends the most important packet first, whichever peer it is
+  for: beside a file for somebody else, the pictures of a call with twelve
+  viewers on 100 Mbit/s take 12 ms in the middle and 25 at most, against 25 and
+  70 without that order.
 - **Bounded tables for hosts** (#124): `leviculum_core::bounded_map` offers
   `BoundedMap` with rules, `ExpiringMap`, `LruMap` and `RateWindow`. The node's
   own tables hold each key once: a path table entry takes 154 bytes instead of
@@ -59,8 +69,18 @@ git tag, not the version string. -->
   `propose_direct_link_via`; the configured ones stay the default.
 - **A TCP interface takes an MTU of its own** (#81), 500 to 524288 bytes:
   `fixed_mtu` in the config, `InterfaceConfig::hw_mtu`, `interface_hw_mtu()`.
+- **A WebSocket interface takes an MTU too**: `fixed_mtu`, as on TCP. The
+  benchmark has WebSocket rows, and the example `bulk_websocket` sends a file
+  over one.
 - **Port mapping finds the router on iPhones**, and a host can name it while
   the node runs: `ReticulumNode::set_port_mapping_gateway` (#125).
+- **What a full table gives up is counted** (#48): `BoundedMap::evicted()`,
+  `evicted` in `lnstatus -j --tables`, and the metrics
+  `leviculum.table.evictions` and `leviculum.link.refused`.
+- **A push guard for working copies of the fork** (#53, #119):
+  `git config core.hooksPath .githooks/ciris`. It lets nothing through to
+  upstream's own repository, no Claude files anywhere, and no AI credit to
+  Codeberg.
 
 ### Changed
 
@@ -71,6 +91,8 @@ git tag, not the version string. -->
 - An exhaustive `match` on `Error` or `AnnounceError` has new variants to name:
   `SharedInstancePortReserved`, `NoRouteToHop`, `HopNotDirect`,
   `AnnounceError::NeverAnnounced`.
+- TCP and WebSocket interfaces leave out frames of fewer than 19 bytes, which
+  are too short for any packet, as Python does.
 
 ### Fixed
 
@@ -79,6 +101,16 @@ git tag, not the version string. -->
   Channel message back delivered it to the application as the peer's. Each end
   now marks its packets in the IV and refuses its own. The wire format stays;
   only a peer with this version is protected.
+- **A WebSocket under full load loses no datagrams.** A third of those sent at
+  full speed over loopback were lost; now none are. The interface writes what is
+  queued at once instead of one packet at a time, reads while a write waits (two
+  ends that both sent hard could wait for each other for good), and keeps what
+  is queued when its connection ends.
+- **A full-size message gets across a WebSocket with an access code.** The
+  receiver closed the connection.
+- **The paths behind a WebSocket client come back with its connection.** After a
+  reconnect the server had none of them until their next announces, or for about
+  five seconds where somebody asked.
 - **A full-size message gets across a TCP interface with an access code**
   (#81). The receiver dropped it as oversized; the receiving end needs this
   version.
@@ -88,6 +120,16 @@ git tag, not the version string. -->
 - **A named shared instance on Windows whose port the system has reserved**
   listens on a second port, where clients look next (#110, #117). A daemon that
   cannot open its RPC channel no longer starts.
+- **A device on the network cannot hold a node up through the search for a
+  router** (#101). Anybody there can answer it and say it is the router, and what
+  it sent was read by a parser that writes out entities of the sender's own: 1 MB
+  could stand for 90 GB. The search is leviculum's own now, and finds the router
+  also behind a device that does not answer.
+- **A stranger with many links starts at most 64 direct connections at once**
+  (`MAX_ATTEMPTS_FOR_PEERS`) at a node that accepts them without asking its host.
+  Each takes a socket, and sends to addresses the stranger names.
+- **A peer cannot confirm larger packets than a link asked for.** It could name
+  up to 2 MB, and both ends' buffers follow that number.
 - **A packet that is only late on the relay no longer ends a good direct path**
   (#131): a link goes back when its peer says it did, or when the direct path
   is silent.
@@ -98,10 +140,22 @@ git tag, not the version string. -->
 - **A direct path whose size could not be measured while it was punched is
   asked again later**, and both ends raise the link's MTU to what it carries
   (#133). `NodeCore::direct_link_path_carries`.
+- **Both ends keep a direct path for the next link, or neither does** (#136).
+  Two links to one peer, and the one the path was punched for is closed as the
+  double: where the other had only just been dialled, or the punched one had not
+  moved yet, one end closed the path. The other link was dead then, and each end
+  found out by itself, one after two seconds and the other after up to twenty.
+  The path now stays for the link that is up on it, or comes up within two
+  seconds. Beside a peer without this version it can still happen.
+- **After a direct path the peer can be dialled again at once** (#136). The
+  route over the path had replaced the relay's and went with it, so a new link
+  got nowhere until somebody asked for the route. The relay's is back at once
+  (`PathFound`), and a link that was just being dialled over the path goes there.
 - **When no facilitator answers**, a direct link can still be made over IPv6 or
   a port a router opened, and otherwise fails at once; IPv6 is preferred where
-  both ends have it (#121). The addresses of every interface are offered to the
-  peer, VPN and second networks included.
+  both ends have it (#121). The peer is also told the private addresses of
+  interfaces beside the default route's, for where it is on that network too.
+  Their public ones it is not told: behind a VPN they are what the VPN hides.
 - **A link behind a long uplink queue stays up** (#113). A link whose uplink
   queued for longer than its stale time was closed with `ChannelExhausted`
   while its messages still arrived. A dead link is noticed as before, somewhat
@@ -112,6 +166,37 @@ git tag, not the version string. -->
 - **A link that moves to another path** (#119) no longer resends what the old
   path is still delivering, no longer wakes the node every millisecond for
   nothing, and gives a message a try on the new path before it gives up.
+- **A neighbour cannot fill the tunnel table** (#48). Every tunnel it named was
+  kept for eight hours, with all its paths, over a single connection. Now a
+  connection has one, 1,024 are kept for peers that are away, and all together
+  hold no more paths than the path table.
+- **Link requests that nobody answers do not end the links of others at a
+  relay** (#48). 8,192 of them filled its link table, and the links in use went
+  until 63 were left. What is not answered yet has an eighth of the table now and
+  makes room among its own. A request that came too far gets no entry, and one
+  heard again does not take the place of a link that is up.
+- **What a packet costs does not grow with what a node knows** (#48). After every
+  packet all paths and links were looked through for what runs out next, and a
+  stranger's link requests, a few a second, kept a large relay busy. With 30,000
+  paths a packet took 77 µs and takes 3.5; at a server with 4,000 links it took
+  267 µs and takes 5.6.
+- **Numbered packets do not circle between two relays** that share two media. One
+  was sent up to 63 times.
+- **A recorded packet to a destination is not delivered again under another
+  label.** With its type or its context changed it was, as often as somebody sent
+  it.
+- **Pinned contacts stay when the table of known destinations is full.** More than
+  64 of them at its old end went one by one, whatever else was in it.
+- **`transit` in the usual config file is read** (#48, #51). Only a TOML config
+  had it; `transit = no` elsewhere was ignored.
+- **A dead direct path is found on time however rare the keepalives** (#99). The
+  time was only looked at when one was due.
+- **A stranger's pings and crumbs no longer fill the memory.** A WebSocket client
+  that sent pings and read nothing had the answers pile up, and a read full of
+  the shortest HDLC frames took twenty times its size.
+- **Another user of a Windows machine cannot take the shared instance's place** by
+  holding its first port at another address. The daemon says that the port is
+  taken instead of moving to the second one, where clients look later.
 - A TCP interface no longer waits for a write, which let two ends that both
   sent hard wait for each other.
 - An egress pump whose runtime ended is replaced.

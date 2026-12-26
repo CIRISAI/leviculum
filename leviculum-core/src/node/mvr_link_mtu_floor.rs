@@ -39,14 +39,15 @@ use rand_core::OsRng;
 
 use crate::constants::LINK_MTU_MIN;
 use crate::destination::{Destination, DestinationHash, DestinationType, Direction, ProofStrategy};
+use crate::direct_link::DIRECT_LINK_MTU;
 use crate::identity::Identity;
 use crate::link::{Link, LinkCloseReason, LinkId, LinkState};
+use crate::memory_storage::MemoryStorage;
 use crate::node::{NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
-use crate::traits::NoStorage;
 use crate::transport::{Action, InterfaceId, TickOutput};
 
-type EndpointNode = NodeCore<OsRng, MockClock, NoStorage>;
+type EndpointNode = NodeCore<OsRng, MockClock, MemoryStorage>;
 
 /// Header of a LINK_REQUEST / PROOF packet: flags(1) + hops(1) +
 /// link or destination hash(16) + context(1).
@@ -104,7 +105,11 @@ fn pending_link_over(hw_mtu: u32) -> Pending {
     let identity = Identity::generate(&mut OsRng);
     let signing_key = identity.ed25519_verifying().to_bytes();
 
-    let mut receiver = NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
+    let mut receiver = NodeCoreBuilder::new().build(
+        OsRng,
+        MockClock::new(TEST_TIME_MS),
+        MemoryStorage::with_defaults(),
+    );
     let mut dest = Destination::new(
         Some(identity.clone()),
         Direction::In,
@@ -119,7 +124,11 @@ fn pending_link_over(hw_mtu: u32) -> Pending {
     receiver.register_destination(dest);
     let r_iface = add_iface(&mut receiver, "R_lora", hw_mtu);
 
-    let mut sender = NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
+    let mut sender = NodeCoreBuilder::new().build(
+        OsRng,
+        MockClock::new(TEST_TIME_MS),
+        MemoryStorage::with_defaults(),
+    );
     let s_iface = add_iface(&mut sender, "S_lora", hw_mtu);
 
     let announce = receiver
@@ -297,14 +306,27 @@ fn the_floor_itself_establishes_with_usable_derived_sizes() {
 /// produce such a proof. The proof here is therefore built by hand, signed
 /// by the destination identity the initiator learned from the announce, which
 /// is exactly what a foreign or buggy responder puts on the wire.
+///
+/// +ciris: nor does one that confirms more than it was asked for, to have this
+/// end set memory aside for packets of two megabytes. What a direct interface
+/// carries is always fine: it may have had a request of its own.
 #[test]
-fn a_peer_that_confirms_below_the_floor_gets_no_link() {
-    for (confirmed, expect_link) in [(LINK_MTU_MIN - 1, false), (LINK_MTU_MIN, true)] {
-        // A non-clamping medium, so the only value under test is the one the
-        // hand-built proof confirms. The real responder node never sees the
-        // request: the initiator has to still be pending when the hand-built
-        // proof arrives, which is the state the field case arrives in.
-        let mut attempt = pending_link_over(508);
+fn a_peer_that_confirms_what_nobody_asked_for_gets_no_link() {
+    for (hw_mtu, confirmed, expect_link) in [
+        (508, LINK_MTU_MIN - 1, false),
+        (508, LINK_MTU_MIN, true),
+        (508, 508, true),
+        (508, DIRECT_LINK_MTU, true),
+        (508, DIRECT_LINK_MTU + 1, false),
+        (16_384, 16_384, true),
+        (16_384, 16_385, false),
+        (16_384, (1 << 21) - 1, false),
+    ] {
+        // The only value under test is the one the hand-built proof confirms.
+        // The real responder node never sees the request: the initiator has to
+        // still be pending when the hand-built proof arrives, which is the
+        // state the field case arrives in.
+        let mut attempt = pending_link_over(hw_mtu);
         let request_data = &attempt.request_packet[HEADER_1_LEN..];
         let link_id = Link::calculate_link_id(&attempt.request_packet);
         assert_eq!(
@@ -317,9 +339,9 @@ fn a_peer_that_confirms_below_the_floor_gets_no_link() {
             link_id,
             attempt.dest_hash,
             &mut OsRng,
-            Some(508),
+            Some(hw_mtu),
         )
-        .expect("the hand-built responder is at the base MTU");
+        .expect("the hand-built responder is at the interface's MTU");
         let proof = responder
             .build_proof_packet(&attempt.identity, confirmed, 1)
             .expect("proof");
@@ -340,10 +362,15 @@ fn a_peer_that_confirms_below_the_floor_gets_no_link() {
                 }
             )
         });
-        std::eprintln!("confirmed={confirmed} established={established} closed={closed}");
+        std::eprintln!(
+            "asked={hw_mtu} confirmed={confirmed} established={established} closed={closed}"
+        );
 
         if expect_link {
-            assert!(established, "a proof at the floor must establish the link");
+            assert!(
+                established,
+                "a proof confirming {confirmed} must establish the link"
+            );
             assert_eq!(
                 attempt
                     .sender

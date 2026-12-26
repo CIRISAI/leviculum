@@ -57,6 +57,9 @@ pub enum NextHop {
     /// to it runs over, and to the one peer behind that interface if the path
     /// says which. The destination is one that does announce itself, such as
     /// the one a group member is known by.
+    ///
+    /// How far away it is, is what the nodes on the way say. One that lies can
+    /// pass for the neighbour and read the request.
     Neighbour(DestinationHash),
     /// On this interface, to whoever is on it.
     Interface(InterfaceId),
@@ -200,6 +203,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// was routed; `false` is a broadcast on every interface.
     pub(super) fn send_link_request(
         &mut self,
+        link_id: &LinkId,
         route: Option<&LinkRoute>,
         dest: &[u8; TRUNCATED_HASHBYTES],
         packet: &[u8],
@@ -218,6 +222,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 if !routed {
                     self.send_link_request_broadcast(packet);
                 }
+                self.direct_link_dialled(link_id, routed.then_some(dest)); // (leviculum#136)
                 routed
             }
         }

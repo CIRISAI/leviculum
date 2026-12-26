@@ -345,6 +345,58 @@ async fn a_client_reconnects_after_the_server_restarts() {
     client.node.stop().await.expect("client stop");
 }
 
+/// A server has the paths behind a client that dialled again back at once: the
+/// client says which one it was, as a TCP client does. Without that they come
+/// back with the next announces, seconds later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_keeps_the_paths_behind_a_client_that_redials() {
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut server = start(
+        ReticulumNodeBuilder::new()
+            .enable_transport(true)
+            .add_websocket_server(loopback),
+    )
+    .await;
+    let relay = start(
+        ReticulumNodeBuilder::new()
+            .enable_transport(true)
+            .add_websocket_interface(format!("ws://{}/", ws_addr(&server.node)))
+            .add_websocket_server(loopback),
+    )
+    .await;
+    let leaf = start(
+        ReticulumNodeBuilder::new()
+            .enable_transport(false)
+            .add_websocket_interface(format!("ws://{}/", ws_addr(&relay.node))),
+    )
+    .await;
+    let (_, hash) = register_dest(&leaf.node, "behind");
+    assert!(
+        announce_until_heard(&leaf, &hash, &mut server.rx, Duration::from_secs(15)).await,
+        "the server hears the leaf through the relay"
+    );
+    let interface = || {
+        let paths = server.node.path_table_entries();
+        let path = paths.iter().find(|p| p.hash == *hash.as_bytes());
+        path.map(|p| p.interface_index)
+    };
+    let before = interface().expect("a path to the leaf");
+
+    assert_eq!(relay.node.reconnect_all_clients(), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while interface().is_none_or(|now| now == before) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no path over the new connection: {:?}",
+            interface()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for mut node in [leaf, relay, server] {
+        node.node.stop().await.expect("stop");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_websocket_sections_come_from_a_config_file() {
     let dir = tempfile::tempdir().expect("tempdir");

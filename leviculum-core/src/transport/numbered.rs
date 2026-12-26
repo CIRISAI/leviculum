@@ -12,10 +12,11 @@
 //! proofs. Stock nodes exempt resource parts and Channel packets from the
 //! filter for a like reason (`Transport.py:1347-1352`).
 //!
-//! What ends a loop at a relay between two interfaces is the fixed pair of
-//! interfaces in its link entry, and the hop limit; both stay. Only a relay
-//! that repeats on the interface it hears on (one shared channel) needs the
-//! filter to know its own repeat, and it keeps it.
+//! What ends a loop is that a packet comes from either side with the number of
+//! hops the link was made with. Two relays between the same two shared
+//! channels hear each other's repeats on both, and a repeat has made more
+//! hops. A packet with another number goes the usual way, which remembers it,
+//! and so does every one at a relay that repeats on the interface it hears on.
 
 use alloc::boxed::Box;
 
@@ -64,8 +65,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         );
         let target = match interface_index {
             _ if near == far => return None,
-            i if i == far => near,
-            i if i == near => far,
+            i if i == far && packet.hops == entry.remaining_hops => near,
+            i if i == near && packet.hops == entry.hops => far,
             _ => return None,
         };
         let relays = self.config.enable_transport

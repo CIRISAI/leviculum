@@ -6,14 +6,15 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
+use std::time::Instant;
 
-use leviculum_core::bulk::Chunk;
+use leviculum_core::bulk::{Chunk, REFUSED};
 use leviculum_core::LinkId;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use super::lane::{self, Arrival, Lane};
-use super::BulkError;
+use super::{BulkError, BulkOptions};
 
 /// The most one call of `AsyncWrite` copies.
 const COPY_MAX: u64 = 1 << 20;
@@ -21,8 +22,8 @@ const COPY_MAX: u64 = 1 << 20;
 /// The streams peers open on this node's links, over all links.
 ///
 /// While there is one, streams are taken from every peer; dropped, they are
-/// refused. A stream not taken from here holds the few hundred kilobytes its
-/// writer may send ahead, and counts among the 64 a peer may have open.
+/// refused. A stream not taken from here holds what its writer may send
+/// ahead, and counts among the 1024 a peer may have open.
 pub struct BulkIncoming {
     pub(super) streams: mpsc::UnboundedReceiver<BulkReader>,
 }
@@ -32,12 +33,16 @@ impl BulkIncoming {
     /// [`bulk_incoming`](crate::ReticulumNode::bulk_incoming) has taken over,
     /// or the node is gone.
     pub async fn next(&mut self) -> Option<BulkReader> {
-        self.streams.recv().await
+        poll_fn(|cx| self.poll_next(cx)).await
     }
 
     /// [`next`](Self::next), for a caller that polls.
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<BulkReader>> {
-        self.streams.poll_recv(cx)
+        let mut stream = ready!(self.streams.poll_recv(cx));
+        if let Some(stream) = &mut stream {
+            stream.take();
+        }
+        Poll::Ready(stream)
     }
 }
 
@@ -50,11 +55,19 @@ pub struct BulkReader {
     ready: VecDeque<Chunk>,
     /// Nothing comes after `ready`: the stream has ended, or gone wrong.
     over: bool,
+    /// Bytes of its beginning that count against what the peer may send, as
+    /// long as nobody has taken the stream.
+    kept: u64,
 }
 
 impl BulkReader {
     pub(super) fn new(lane: Arc<Lane>, arrival: Arrival) -> Self {
-        let Arrival { id, meta, rest } = arrival;
+        let Arrival {
+            id,
+            meta,
+            rest,
+            kept,
+        } = arrival;
         BulkReader {
             lane,
             id,
@@ -64,6 +77,15 @@ impl BulkReader {
                 .into_iter()
                 .collect(),
             over: false,
+            kept,
+        }
+    }
+
+    /// Somebody has the stream now, or nobody ever will.
+    pub(super) fn take(&mut self) {
+        let kept = std::mem::take(&mut self.kept);
+        if kept > 0 {
+            self.lane.release(kept);
         }
     }
 
@@ -118,7 +140,7 @@ impl BulkReader {
 
     /// Nobody takes the stream.
     pub(super) fn refuse(mut self) {
-        self.stop_with(lane::REFUSED);
+        self.stop_with(REFUSED);
     }
 
     fn stop_with(&mut self, code: u64) {
@@ -131,6 +153,7 @@ impl BulkReader {
 impl Drop for BulkReader {
     fn drop(&mut self) {
         self.stop_with(0);
+        self.take();
     }
 }
 
@@ -168,14 +191,16 @@ pub struct BulkWriter {
 }
 
 impl BulkWriter {
-    /// Open a stream on `lane` once the peer takes one.
+    /// Open a stream on `lane` once the peer takes one, if that is before
+    /// `by`.
     pub(super) async fn open(
         lane: Arc<Lane>,
-        priority: u8,
         meta: &[u8],
+        options: BulkOptions,
+        by: Option<Instant>,
     ) -> Result<Self, BulkError> {
         let head = lane::head(meta)?;
-        let id = poll_fn(|cx| lane.poll_open(cx, priority)).await?;
+        let id = poll_fn(|cx| lane.poll_open(cx, options, by)).await?;
         lane.write(id, head);
         Ok(BulkWriter {
             lane,
@@ -184,9 +209,20 @@ impl BulkWriter {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The link the stream goes over.
     pub fn link_id(&self) -> LinkId {
         self.lane.link_id
+    }
+
+    /// Give the stream another [priority](BulkOptions::priority), with what of
+    /// it has not left yet.
+    pub fn set_priority(&self, priority: u8) {
+        self.lane.set_priority(self.id, priority);
     }
 
     /// Append `data`, waiting while the stream holds as much as the path can

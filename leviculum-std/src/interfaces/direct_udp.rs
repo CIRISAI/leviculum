@@ -266,6 +266,11 @@ async fn direct_io_task(
     };
     let mut keepalive_tick = tokio::time::interval(timing.keepalive);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Apart from the keepalives, which a host may send much more rarely than
+    // it wants to know that the path is dead (leviculum#99). Set when it is due
+    // and not for each packet.
+    let silence = tokio::time::sleep_until(ear.last_heard + timing.inactivity);
+    tokio::pin!(silence);
     udp_batch::receive_runs(&socket);
     let mut sender = RunSender::default();
     let mut leaving: Vec<OutgoingPacket> = Vec::with_capacity(BATCH);
@@ -280,7 +285,13 @@ async fn direct_io_task(
                     return;
                 }
                 let now = Instant::now();
-                while arrived.len() < BATCH {
+                let mut more = true;
+                // Counted by what is read, not by what is the peer's: anyone
+                // can send here without a pause.
+                for _ in 0..BATCH {
+                    if arrived.len() >= BATCH {
+                        break;
+                    }
                     let read = udp_batch::try_recv(&socket, |frame, src| {
                         match ear.hear(frame, src, now) {
                             Heard::Packet => arrived.push(frame.to_vec()),
@@ -290,7 +301,10 @@ async fn direct_io_task(
                     });
                     match read {
                         Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            more = false;
+                            break;
+                        }
                         Err(e) => {
                             // ICMP unreachable surfaces here on some platforms
                             // as a one-off error; the inactivity timer decides
@@ -317,6 +331,10 @@ async fn direct_io_task(
                         return;
                     }
                 }
+                if more {
+                    // The rest of the node has its turn before the next batch.
+                    tokio::task::yield_now().await;
+                }
             }
             taken = outgoing_rx.recv_many(&mut leaving, BATCH) => {
                 if taken == 0 {
@@ -334,15 +352,20 @@ async fn direct_io_task(
                 }
                 leaving.clear();
             }
-            _ = keepalive_tick.tick() => {
-                if ear.last_heard.elapsed() >= timing.inactivity {
-                    // No address in the line (review item 9).
-                    tracing::info!(
-                        "{name}: nothing from the peer for {:?}, direct path down",
-                        timing.inactivity
-                    );
-                    return;
+            () = &mut silence => {
+                let dead_at = ear.last_heard + timing.inactivity;
+                if Instant::now() < dead_at {
+                    silence.as_mut().reset(dead_at);
+                    continue;
                 }
+                // No address in the line (review item 9).
+                tracing::info!(
+                    "{name}: nothing from the peer for {:?}, direct path down",
+                    timing.inactivity
+                );
+                return;
+            }
+            _ = keepalive_tick.tick() => {
                 // Sequenced, the peer acks it, so silence means the path is
                 // gone even while the link has nothing to say.
                 let seq = if timing.sequenced {
@@ -600,6 +623,51 @@ mod tests {
         task.abort();
     }
 
+    /// Strangers who send to the port without a pause do not keep the rest of
+    /// the node from running: between two of the peer's packets with many
+    /// datagrams of others in between, other tasks have their turn.
+    #[tokio::test]
+    async fn what_strangers_send_does_not_hold_the_node_up() {
+        let bound = || UdpSocket::bind("127.0.0.1:0");
+        let iface = Arc::new(bound().await.unwrap());
+        let to = iface.local_addr().unwrap();
+        let peer = bound().await.unwrap();
+        // Two, so that the kernel makes no runs of what they send.
+        let strangers = [bound().await.unwrap(), bound().await.unwrap()];
+        peer.send_to(&[1; 100], to).await.unwrap();
+        for n in 0..BATCH * 5 / 2 {
+            strangers[n % 2].send_to(&[7; 20], to).await.unwrap();
+        }
+        peer.send_to(&[2; 100], to).await.unwrap();
+        let (mut handle, task) = spawn_direct_udp_interface(
+            InterfaceId(9),
+            iface,
+            peer.local_addr().unwrap(),
+            SESSION,
+            TOKEN,
+            Vec::new(),
+            DirectUdpTiming::default(),
+            None,
+            watch::channel(0).0,
+        );
+        let mut turns = Vec::new();
+        for n in [1, 2] {
+            let mut waited = 0;
+            let packet = loop {
+                match handle.incoming.try_recv() {
+                    Ok(packet) => break packet,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+                waited += 1;
+                assert!(waited < 1_000_000, "packet {n} is lost");
+            };
+            assert_eq!(packet.data[0], n);
+            turns.push(waited);
+        }
+        assert!(turns[1] > 1, "{turns:?}");
+        task.abort();
+    }
+
     /// The other direction: what the event loop queued leaves in order and is
     /// counted, a packet over the path's size among them.
     #[tokio::test]
@@ -655,6 +723,45 @@ mod tests {
             lens.iter().sum::<usize>() as u64
         );
         task.abort();
+    }
+
+    /// leviculum#99: with a long interval nothing is sent inside it, and a dead
+    /// path is still found in time. The limit used to be looked at only when a
+    /// keepalive was due.
+    #[tokio::test]
+    async fn a_dead_path_is_found_between_two_keepalives() {
+        let iface = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let to = iface.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        const LIMIT: Duration = Duration::from_millis(600);
+        let (mut handle, _task) = spawn_direct_udp_interface(
+            InterfaceId(9),
+            iface,
+            peer.local_addr().unwrap(),
+            SESSION,
+            TOKEN,
+            Vec::new(),
+            DirectUdpTiming::fast_with(Duration::from_secs(60), LIMIT),
+            None,
+            watch::channel(0).0,
+        );
+        // What the peer sends puts the end off.
+        for _ in 0..4 {
+            tokio::time::sleep(LIMIT / 3).await;
+            peer.send_to(&[7; 100], to).await.unwrap();
+            assert!(handle.incoming.recv().await.is_some());
+        }
+        let last = Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(10), handle.incoming.recv());
+        assert!(end.await.expect("a dead path ends").is_none());
+        let took = last.elapsed();
+        assert!(took > LIMIT * 9 / 10 && took < LIMIT * 5, "{took:?}");
+        let mut buf = [0; 2048];
+        let mut sent = 0;
+        while peer.try_recv(&mut buf).is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 1, "one keepalive when it began, and none since");
     }
 
     /// Would catch: a direct path that holds no more than the system gives a

@@ -3908,6 +3908,8 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "http-body-util",
+ "hyper-util",
  "if-addrs",
  "igd-next",
  "leviculum-alloc",
@@ -3945,6 +3947,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webpki-roots 1.0.8",
 ]
 

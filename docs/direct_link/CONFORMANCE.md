@@ -31,7 +31,7 @@ probes already gather:
 
 | row | in the code | still different from the model |
 |---|---|---|
-| R1 same network | first, alone for `Stop` | goes on being punched after its turn; carrier-side candidates are not told apart (step 11). Host addresses come from every interface, at most four |
+| R1 same network | first, alone for `Stop` | goes on being punched after its turn; carrier-side candidates are not told apart (step 11). Host addresses are those of the default route, then private ones of every other interface, at most four |
 | R2 both IPv6 | second, alone for `Stop`; a pair proven on the public address still waits 250 ms for one over IPv6 before the initiator nominates it (RFC 8305) | as R1 |
 | R3b one side reachable | reversal, on a router's port, no NAT, or the filtering test's word | needs an observer with a second IP to see open filtering |
 | R4 plain | the public address after R1 and R2 | also run where the classes say it cannot work |

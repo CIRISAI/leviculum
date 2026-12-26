@@ -19,7 +19,8 @@ use crate::destination::{Destination, DestinationType, Direction, ProofStrategy}
 use crate::identity::Identity;
 use crate::link::{LinkId, LinkState};
 use crate::memory_storage::MemoryStorage;
-use crate::node::{bulk_link_of, BulkLane, NodeCore, NodeCoreBuilder, NodeEvent, BULK_HEADER_LEN};
+use crate::node::{bulk_link_of, BULK_HEADER_LEN};
+use crate::node::{BulkLane, NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::packet::{packet_hash, PacketContext};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::traits::Storage;
@@ -312,7 +313,7 @@ fn two_hosts_run_a_session_over_a_link() {
         )
     });
     let sent: Vec<u8> = (0..300_000u32).map(|n| ((n * 31) >> 3) as u8).collect();
-    let id = sessions[0].open(1).unwrap();
+    let id = sessions[0].open(1, 0).unwrap();
     let mut left = &sent[..];
     let mut got = Vec::new();
     let mut buf = std::vec![0; route.mdu];

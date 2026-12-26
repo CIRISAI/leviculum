@@ -118,7 +118,7 @@ pub const REJECT_COOLING_DOWN: u8 = 0x14;
 pub const REJECT_NO_FACILITATOR_YET: u8 = 0x15;
 
 /// +ciris: REJECT reason of a host that holds as many undecided requests as it
-/// takes: not now.
+/// takes, or a node that has as many attempts under way: not now.
 pub const REJECT_TOO_MANY: u8 = 0x16;
 
 /// +ciris: REJECT reason of a request the host did not answer in time

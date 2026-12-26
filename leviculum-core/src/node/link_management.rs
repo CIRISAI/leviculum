@@ -14,6 +14,7 @@ use crate::constants::{
     PROOF_DATA_SIZE, TRAFFIC_TIMEOUT_FACTOR, TRAFFIC_TIMEOUT_MIN_MS, TRUNCATED_HASHBYTES,
 };
 use crate::destination::{DestinationHash, ProofStrategy};
+use crate::due::pause_after_ms;
 use crate::event_scalar::MsOrNone;
 use crate::hex_fmt::{HexFmt, HexShort};
 use crate::link::channel::{ChannelAction, ChannelError, Message, ReceiveOutcome};
@@ -41,6 +42,8 @@ pub(super) struct LinkRetryState {
     /// (Codeberg #327: a field log that showed one request and a death, with
     /// no way to tell that two more requests had gone out unlogged).
     pub attempt: u8,
+    /// +ciris (leviculum#136): the direct path the request depends on, if any.
+    pub over: Option<super::direct_link::DialledOver>,
 }
 
 /// The state of split request and response bodies (Codeberg #666), boxed
@@ -745,6 +748,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             LinkRetryState {
                 remaining: retries,
                 attempt: 1,
+                over: None,
             },
         );
 
@@ -761,7 +765,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .relay_routes_mut()
                 .pin(*dest_hash.as_bytes(), via.relay);
         }
-        let was_routed = self.send_link_request(route.as_ref(), dest_hash.as_bytes(), &packet);
+        let was_routed =
+            self.send_link_request(&link_id, route.as_ref(), dest_hash.as_bytes(), &packet);
 
         // Establishment packet-level instrumentation (initiator TX). Pairs with
         // LINK_REQUEST_RX / LINK_PROOF_TX / LINK_PROOF_RX so a hardware run can
@@ -1057,10 +1062,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // with that path, over UDP, and nothing says whether the notice
                 // got through. A peer that missed it kept the link for ten
                 // seconds and more. A copy goes over the relay the link came
-                // from; the peer takes it on either way, once.
-                if let Some(relay) = self.direct_link_fallback(link_id) {
-                    if let Err(e) = self.transport.send_on_interface(relay, &close_packet) {
-                        crate::tracing::debug!(%e, "close notice not sent over the relay");
+                // from, or (leviculum#136) over the path it was about to move
+                // to; the peer takes it on either way, once.
+                if let Some(other) = self.direct_link_other_way(link_id) {
+                    if let Err(e) = self.transport.send_on_interface(other, &close_packet) {
+                        crate::tracing::debug!(%e, "close notice not sent the other way");
                     }
                 }
             } else {
@@ -1503,6 +1509,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         }
 
+        // +ciris (leviculum#136): this end has given the direct path up, and a
+        // link on it would be gone in a moment.
+        if self.direct_links.is_closing(interface_index) {
+            crate::tracing::debug!(
+                iface = %self.transport.iface_name(interface_index),
+                "Link request ignored, its direct path is given up"
+            );
+            return;
+        }
+
         // Link IDs omit MTU signalling, unlike the full packet hash.
         let link_id = Link::calculate_link_id_from_packet(packet);
 
@@ -1698,6 +1714,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 return;
             }
             self.handle_resource_proof(link_id, proof_data, now_ms);
+            return;
+        }
+
+        // +ciris (leviculum#136): nor does a link come up on a direct path this
+        // end has given up. Its dial goes another way.
+        if self.direct_links.is_closing(interface_index) {
             return;
         }
 
@@ -1949,6 +1971,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 });
             }
         }
+        self.direct_link_came_up(link_id); // +ciris (leviculum#136)
     }
 
     /// Handle a data proof packet (PROVE_ALL response)
@@ -2368,6 +2391,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             is_initiator: false,
             destination_hash: *link.destination_hash(),
         });
+        self.direct_link_came_up(link_id); // +ciris (leviculum#136)
     }
 
     /// Keepalive packet, record activity and echo if requested
@@ -2696,17 +2720,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// for every link whose channel holds a message, from the timer: a
     /// message left buffered by a full host is delivered once the host has
     /// room even if its link stays quiet.
-    pub(super) fn drain_all_ready_channel_messages(&mut self) {
+    pub(super) fn drain_all_ready_channel_messages(&mut self, links: &[LinkId]) {
         if self.channel_delivery_budget == Some(0) {
             return;
         }
-        let holding: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, link)| link.channel().is_some_and(|ch| !ch.rx_ring_is_empty()))
-            .map(|(id, _)| *id)
-            .collect();
-        for link_id in holding {
+        let holds = |link: &Link| link.channel().is_some_and(|ch| !ch.rx_ring_is_empty());
+        for link_id in self.those_of(links, holds) {
             self.drain_ready_channel_messages(link_id);
         }
     }
@@ -4707,22 +4726,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
     // Internal: Timeout / Polling
     /// Check for handshake timeouts on pending links
-    pub(super) fn check_timeouts(&mut self, now_ms: u64) {
+    pub(super) fn check_timeouts(&mut self, now_ms: u64, links: &[LinkId]) {
         let timeout_override = self.transport_config().link_establishment_timeout_ms;
-        let timed_out: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, link)| {
-                let Some(started_at) = link.pending_since_ms() else {
-                    return false;
-                };
+        let timed_out = |link: &Link| {
+            link.pending_since_ms().is_some_and(|started_at| {
                 now_ms.saturating_sub(started_at)
                     > link.establishment_timeout_ms_with(timeout_override)
+                    || self.direct_link_dials_again(link) // +ciris (leviculum#136)
             })
-            .map(|(id, _)| *id)
-            .collect();
-
-        for link_id in timed_out {
+        };
+        for link_id in self.those_of(links, timed_out) {
             let (is_initiator, destination_hash) = self
                 .links
                 .get(&link_id)
@@ -4755,6 +4768,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         let (next_hop, hops) =
                             self.link_request_hop(route.as_ref(), &dest_hash_bytes);
                         let hw_mtu = self.link_request_hw_mtu(&dest_hash_bytes, route.as_ref());
+                        // +ciris (leviculum#136): the other way may be longer.
+                        if self.direct_link_dials_again(&link) {
+                            link.set_hops(hops);
+                        }
                         link.regenerate_ephemeral_keys(&mut self.rng);
                         // Codeberg #129: fresh timeout jitter per retry so
                         // concurrent initiators keep de-syncing instead of
@@ -4815,8 +4832,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
                         // Route the retried request (+ciris: the way the
                         // first one went, if the host chose it).
-                        let was_routed =
-                            self.send_link_request(route.as_ref(), &dest_hash_bytes, &packet);
+                        let was_routed = self.send_link_request(
+                            &new_link_id,
+                            route.as_ref(),
+                            &dest_hash_bytes,
+                            &packet,
+                        );
 
                         // Same target as LINK_REQUEST_TX, because a hardware
                         // run enables `leviculum_core::link` and nothing
@@ -4920,15 +4941,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Check if any active links need to send keepalives (initiator only)
-    pub(super) fn check_keepalives(&mut self, now_ms: u64) {
-        let need_keepalive: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, link)| link.is_initiator() && link.should_send_keepalive(now_ms))
-            .map(|(id, _)| *id)
-            .collect();
-
-        for link_id in need_keepalive {
+    pub(super) fn check_keepalives(&mut self, now_ms: u64, links: &[LinkId]) {
+        let need_keepalive =
+            |link: &Link| link.is_initiator() && link.should_send_keepalive(now_ms);
+        for link_id in self.those_of(links, need_keepalive) {
             if let Some(link) = self.links.get_mut(&link_id) {
                 if let Ok(packet) = link.build_keepalive_packet() {
                     crate::tracing::trace!(
@@ -4951,16 +4967,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Check for stale links and close them if timeout expired
-    pub(super) fn check_stale_links(&mut self, now_ms: u64) {
+    pub(super) fn check_stale_links(&mut self, now_ms: u64, links: &[LinkId]) {
         // First pass: Find links that are active but should become stale
-        let newly_stale: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, link)| link.state() == LinkState::Active && link.is_stale(now_ms))
-            .map(|(id, _)| *id)
-            .collect();
-
-        for link_id in newly_stale {
+        let newly_stale = |link: &Link| link.state() == LinkState::Active && link.is_stale(now_ms);
+        for link_id in self.those_of(links, newly_stale) {
             if let Some(link) = self.links.get_mut(&link_id) {
                 crate::tracing::debug!(
                     "Link <{}> marked stale, no activity",
@@ -4974,14 +4984,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         }
 
         // Second pass: Find stale links that should be closed
-        let should_close: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, link)| link.state() == LinkState::Stale && link.should_close(now_ms))
-            .map(|(id, _)| *id)
-            .collect();
-
-        for link_id in should_close {
+        let should_close =
+            |link: &Link| link.state() == LinkState::Stale && link.should_close(now_ms);
+        for link_id in self.those_of(links, should_close) {
             // Extract all data from link, build close packet, then drop borrow
             let close_info = if let Some(link) = self.links.get_mut(&link_id) {
                 let is_initiator = link.is_initiator();
@@ -5046,14 +5051,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Check for channel envelope timeouts and queue retransmissions
-    pub(super) fn check_channel_timeouts(&mut self, now_ms: u64) {
+    pub(super) fn check_channel_timeouts(&mut self, now_ms: u64, links: &[LinkId]) {
         // Collect link IDs that have channels
-        let channel_link_ids: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, link)| link.has_channel())
-            .map(|(id, _)| *id)
-            .collect();
+        let channel_link_ids = self.those_of(links, Link::has_channel);
 
         // +ciris (leviculum#113, form 1): the newest authenticated inbound
         // per PROVEN peer identity, over every link. Transition: a link
@@ -5226,17 +5226,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Check for resource transfer timeouts.
-    pub(super) fn check_resource_timeouts(&mut self, now_ms: u64) {
+    #[cfg(test)]
+    pub(super) fn check_all_resources(&mut self, now_ms: u64) {
+        let links: Vec<LinkId> = self.links.keys().copied().collect();
+        self.check_resource_timeouts(now_ms, &links);
+    }
+
+    pub(super) fn check_resource_timeouts(&mut self, now_ms: u64, links: &[LinkId]) {
         use crate::resource::outgoing::ResourcePollResult;
 
-        let resource_link_ids: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, l)| l.has_outgoing_resource() || l.has_incoming_resource())
-            .map(|(id, _)| *id)
-            .collect();
-
-        for link_id in resource_link_ids {
+        let has_resource = |l: &Link| l.has_outgoing_resource() || l.has_incoming_resource();
+        for link_id in self.those_of(links, has_resource) {
             let rtt_ms = self.links.get(&link_id).map(|l| l.rtt_ms()).unwrap_or(5000);
 
             // Poll outgoing resource, collect result into owned enum, release borrow
@@ -5430,6 +5430,53 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
     /// Compute the earliest deadline across all link-layer timers
     pub(super) fn link_next_deadline(&self, now_ms: u64) -> Option<u64> {
+        let links = self
+            .links
+            .next_due(now_ms, |link| self.link_due_ms(link, now_ms));
+        // +ciris (leviculum#136)
+        let again = self.direct_link_dials().next().map(|_| now_ms);
+        // Data receipt timeouts
+        let receipts = self.receipt_tracker.earliest_expiry();
+        // Pending request timeout deadlines
+        let requests = self.pending_requests.values().filter_map(|pr| {
+            let started = pr.response_started_at_ms?;
+            Some(started.saturating_add(pr.timeout_ms))
+        });
+        requests.chain(links).chain(again).chain(receipts).min()
+    }
+
+    /// The links a timer looks after (+ciris leviculum#48): those whose time
+    /// has come, and every one when the last look at them all is long enough
+    /// ago.
+    pub(super) fn links_to_check(&mut self, now_ms: u64) -> Vec<LinkId> {
+        if now_ms >= self.next_link_round_ms {
+            self.next_link_round_ms = now_ms + pause_after_ms(self.links.len());
+            #[cfg(test)]
+            self.links
+                .asked
+                .set(self.links.asked.get() + self.links.len());
+            return self.links.keys().copied().collect();
+        }
+        let mut due = self
+            .links
+            .due(now_ms, |link| self.link_due_ms(link, now_ms));
+        // +ciris (leviculum#136): no time of theirs says so.
+        for id in self.direct_link_dials() {
+            if !due.contains(&id) {
+                due.push(id);
+            }
+        }
+        due
+    }
+
+    /// Those of `links` that are still there and `wanted`.
+    fn those_of(&self, links: &[LinkId], wanted: impl Fn(&Link) -> bool) -> Vec<LinkId> {
+        let wanted = |id: &&LinkId| self.links.get(id).is_some_and(|link| wanted(link));
+        links.iter().filter(wanted).copied().collect()
+    }
+
+    /// When `link` needs looking after next.
+    fn link_due_ms(&self, link: &Link, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
 
         let mut update = |deadline_ms: u64| {
@@ -5440,84 +5487,67 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
 
         // Pending handshake timeouts
-        let timeout_override = self.transport_config().link_establishment_timeout_ms;
-        for link in self.links.values() {
-            if let Some(started_at) = link.pending_since_ms() {
-                update(
-                    started_at.saturating_add(link.establishment_timeout_ms_with(timeout_override)),
-                );
-            }
-        }
-
-        // Data receipt timeouts
-        if let Some(deadline) = self.receipt_tracker.earliest_expiry() {
-            update(deadline);
+        if let Some(started_at) = link.pending_since_ms() {
+            let timeout_override = self.transport_config().link_establishment_timeout_ms;
+            update(started_at.saturating_add(link.establishment_timeout_ms_with(timeout_override)));
         }
 
         // Active link keepalive and stale deadlines
-        for link in self.links.values() {
-            match link.state() {
-                LinkState::Active => {
-                    if link.is_initiator() {
-                        let base = if link.last_keepalive_ms() > 0 {
-                            link.last_keepalive_ms()
-                        } else {
-                            link.established_at_ms().unwrap_or(now_ms)
-                        };
-                        update(base.saturating_add(link.keepalive_ms()));
-                    }
-                    if link.last_inbound_ms() > 0 {
-                        // `is_stale` flips once the silence EXCEEDS the window.
-                        update(
-                            link.last_inbound_ms()
-                                .saturating_add(link.stale_time_ms())
-                                .saturating_add(1),
-                        );
-                    }
+        match link.state() {
+            LinkState::Active => {
+                if link.is_initiator() {
+                    let base = if link.last_keepalive_ms() > 0 {
+                        link.last_keepalive_ms()
+                    } else {
+                        link.established_at_ms().unwrap_or(now_ms)
+                    };
+                    update(base.saturating_add(link.keepalive_ms()));
                 }
-                LinkState::Stale => {
-                    update(now_ms.saturating_add(MS_PER_SECOND));
+                if link.last_inbound_ms() > 0 {
+                    // `is_stale` flips once the silence EXCEEDS the window.
+                    update(
+                        link.last_inbound_ms()
+                            .saturating_add(link.stale_time_ms())
+                            .saturating_add(1),
+                    );
                 }
-                _ => {}
             }
+            LinkState::Stale => {
+                // Likewise `should_close`.
+                update(
+                    link.last_inbound_ms()
+                        .saturating_add(link.stale_close_timeout_ms())
+                        .saturating_add(1),
+                );
+            }
+            _ => {}
         }
 
         // Channel deadlines (749): each envelope's computed retransmit time,
         // and a short look again while a message is held for a full host,
         // which the core cannot see drain. They used to be rounded up to the
         // next whole second, so a retry due after 150 ms left after 1000 ms.
-        for link in self.links.values() {
-            if let Some(ch) = link.channel() {
-                if let Some(due) = ch.next_retransmit_due_ms(link.rtt_ms()) {
-                    update(due);
-                }
-                if self.channel_delivery_budget.is_some() && ch.has_in_order_received() {
-                    update(now_ms.saturating_add(CHANNEL_HELD_DRAIN_POLL_MS));
-                }
+        if let Some(ch) = link.channel() {
+            if let Some(due) = ch.next_retransmit_due_ms(link.rtt_ms()) {
+                update(due);
             }
-        }
-
-        // Pending request timeout deadlines
-        for pr in self.pending_requests.values() {
-            if let Some(started) = pr.response_started_at_ms {
-                update(started.saturating_add(pr.timeout_ms));
+            if self.channel_delivery_budget.is_some() && ch.has_in_order_received() {
+                update(now_ms.saturating_add(CHANNEL_HELD_DRAIN_POLL_MS));
             }
         }
 
         // Resource transfer deadlines
-        for link in self.links.values() {
-            let rtt_ms = link.rtt_ms();
-            if let Some(res) = link.outgoing_resource() {
-                if let Some(deadline) = res.next_deadline(rtt_ms) {
-                    update(deadline);
-                }
+        let rtt_ms = link.rtt_ms();
+        if let Some(res) = link.outgoing_resource() {
+            if let Some(deadline) = res.next_deadline(rtt_ms) {
+                update(deadline);
             }
-            for res in link.incoming_resources() {
-                if let Some(deadline) =
-                    res.next_deadline(rtt_ms, link.frame_turnaround_ms(), link.acquisition_ms())
-                {
-                    update(deadline);
-                }
+        }
+        for res in link.incoming_resources() {
+            if let Some(deadline) =
+                res.next_deadline(rtt_ms, link.frame_turnaround_ms(), link.acquisition_ms())
+            {
+                update(deadline);
             }
         }
 

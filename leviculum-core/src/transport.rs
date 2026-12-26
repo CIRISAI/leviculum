@@ -57,6 +57,7 @@ use crate::constants::{
 use crate::announce::{emission_from_random_hash, max_emission_from_blobs, ReceivedAnnounce};
 use crate::crypto::truncated_hash;
 use crate::destination::{Destination, DestinationHash, DestinationType};
+use crate::due::pause_after_ms;
 use crate::hex_fmt::HexShort;
 use crate::identity::Identity;
 use crate::ifac::IfacConfig;
@@ -73,7 +74,7 @@ use crate::storage_types::{
 use crate::traits::{Clock, InterfaceKind, InterfaceMode, Storage};
 use crate::tunnel::{
     build_synthesize_payload, compute_tunnel_id, SynthesizePayload, TunnelEntry, TunnelPathEntry,
-    SYNTH_IFHASH_LEN, SYNTH_RANDHASH_LEN, TUNNEL_ID_LEN, TUNNEL_PATH_TIMEOUT_MS, TUNNEL_TIMEOUT_MS,
+    Tunnels, SYNTH_IFHASH_LEN, SYNTH_RANDHASH_LEN, TUNNEL_ID_LEN,
 };
 
 /// Number of announce timestamp samples per interface for frequency computation
@@ -3380,6 +3381,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// (`leviculum-nrf/heap-budget`) can put toward a link instead.
     last_drop_summary_signature: u32,
     last_path_entries_dump_ms: u64,
+    /// When `poll` looks through whole tables next (+ciris leviculum#48).
+    next_housekeeping_ms: u64,
 
     /// Learned emission timebase for platforms without a wall clock
     /// (Codeberg #155): `(unix_secs, at_now_ms)` anchoring the highest
@@ -3762,13 +3765,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Keyed by the 32-byte tunnel id. Holds paths learned over a reconnectable
     /// TCP peer so they survive socket drops and are restored on reconnect.
     /// In-memory only, no disk persistence.
-    tunnels: BTreeMap<[u8; TUNNEL_ID_LEN], TunnelEntry>,
-
-    /// Reverse map: interface index -> active tunnel id (Python
-    /// `interface.tunnel_id`, Transport.py:2346). Present only while an
-    /// interface currently carries an established tunnel; cleared when the
-    /// interface goes down (the tunnel entry itself persists for restore).
-    interface_tunnel_ids: IfaceMap<[u8; TUNNEL_ID_LEN]>,
+    tunnels: Tunnels,
 
     /// Monotonic timestamp of the last tunnel-table cull (ms). Throttles the
     /// expiry sweep to one pass per minute (`TUNNEL_CULL_INTERVAL_MS`).
@@ -3786,7 +3783,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// The tunnel id WE last advertised as initiator on each interface (Python
     /// computes but does not persist this; we keep it for observability and for
     /// tests to assert the initiator derived the same id a responder will).
-    /// This is distinct from `interface_tunnel_ids`, which holds tunnel ids of
+    /// This is distinct from `tunnels`, which holds tunnel ids of
     /// *peers* whose paths we restore.
     own_tunnel_ids: IfaceMap<[u8; TUNNEL_ID_LEN]>,
 
@@ -3814,6 +3811,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     pub fn new(config: TransportConfig, clock: C, storage: S, identity: Identity) -> Self {
         let path_request_hash = Self::compute_path_request_hash();
         let tunnel_synthesize_hash = Self::compute_tunnel_synthesize_hash();
+        let tunnels = Tunnels::new(storage.path_capacity());
         Self {
             config,
             clock,
@@ -3834,6 +3832,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             last_path_snapshot_ms: 0,
             last_drop_summary_signature: u32::MAX,
             last_path_entries_dump_ms: 0,
+            next_housekeeping_ms: 0,
             emission_floor: None,
             time_source: TimeSource::BuildFloor,
             own_wall_clock_warned: false,
@@ -3881,8 +3880,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             ifac_configs: BTreeMap::new(),
             blackholed_identities: BTreeMap::new(),
             blackhole_last_checked_ms: 0,
-            tunnels: BTreeMap::new(),
-            interface_tunnel_ids: IfaceMap::new(),
+            tunnels,
             tunnels_last_culled_ms: 0,
             tunnel_interface_hashes: IfaceMap::new(),
             own_tunnel_ids: IfaceMap::new(),
@@ -5512,12 +5510,20 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.expire_paths(now);
         self.clean_reverse_table(now);
         self.check_receipt_timeouts(now);
-        self.check_announce_rebroadcasts(now);
+        // +ciris (leviculum#48): what looks at every entry of a table has a
+        // pace of its own, whatever brought the timer about.
+        let keeps_house = now >= self.next_housekeeping_ms;
+        if keeps_house {
+            self.next_housekeeping_ms = now + pause_after_ms(self.storage.path_count());
+            self.check_announce_rebroadcasts(now);
+        }
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
         self.drive_owed_work();
         self.clean_link_table(now);
-        self.clean_path_states();
+        if keeps_house {
+            self.clean_path_states();
+        }
         self.expire_pending_local_path_requests(now);
 
         // Codeberg #87: drive the ingress-limit burst state machine on the poll
@@ -5716,14 +5722,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // (`schedule_own_announce_retry`) and its local clients'. Gating the
         // deadline but not the scheduler let those entries fire only when
         // some unrelated timer happened to wake the driver first.
-        // Walked by reference: a key list built here on every scan was the
-        // largest allocation by bytes on a relay holding thousands of
-        // announces (513).
-        self.storage.for_each_announce(&mut |_, entry| {
-            if let Some(retransmit_at) = entry.retransmit_at_ms {
-                update(retransmit_at);
-            }
-        });
+        // The storage remembers it: this is asked after every packet, and on
+        // a relay holding thousands of announces looking at them all took
+        // longer than the packet (+ciris leviculum#48).
+        if let Some(retransmit_at) = self.storage.earliest_announce_deadline(now) {
+            update(retransmit_at.max(self.next_housekeeping_ms));
+        }
 
         // Link table expiry deadlines
         if let Some(deadline) = self.storage.earliest_link_deadline(LINK_TIMEOUT_MS) {
@@ -5828,16 +5832,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // local_client + known_ratchets collections are now in Storage
         // and accounted for in Storage::diagnostic_dump()
 
-        // tunnels: BTreeMap<[u8; 32], TunnelEntry>, each holding its own
+        // tunnels: a map of `TunnelEntry`s, each holding its own
         // BTreeMap of path snapshots with a cloned random-blob window
         // (Codeberg #399: the miauhaus census said 158 MB while the process
         // held 1080 MB, and this table was not a line in it). Priced like
         // path_table: blob windows by CAPACITY, 3x for the BTree nodes.
         let n_tunnels = self.tunnels.len();
-        let mut n_tunnel_paths = 0usize;
+        let n_tunnel_paths = self.tunnels.paths();
         let mut raw_tn = 0u64;
-        for entry in self.tunnels.values() {
-            n_tunnel_paths += entry.paths.len();
+        for (_, entry) in self.tunnels.iter() {
             raw_tn += (TUNNEL_ID_LEN + core::mem::size_of::<TunnelEntry>()) as u64;
             for path in entry.paths.values() {
                 raw_tn += (TRUNCATED_HASHBYTES
@@ -6000,19 +6003,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + self.interface_max_airtime_ms.heap_bytes()
             + hc::btree_map_bytes(&self.ifac_configs)
             + hc::btree_map_bytes(&self.blackholed_identities)
-            + hc::btree_map_bytes(&self.tunnels)
-            + self
-                .tunnels
-                .values()
-                .map(|t| {
-                    hc::btree_map_bytes(&t.paths)
-                        + t.paths
-                            .values()
-                            .map(|p| p.random_blobs.capacity() * crate::constants::RANDOM_HASHBYTES)
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-            + self.interface_tunnel_ids.heap_bytes()
+            + self.tunnels.heap_bytes()
             + self.interface_ingress_burst.heap_bytes();
         for windows in [
             &self.interface_incoming_announce_times,
@@ -7053,33 +7044,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// `interface_index`, without waiting for a fresh announce.
     pub fn handle_tunnel(&mut self, interface_index: usize, tunnel_id: [u8; TUNNEL_ID_LEN]) {
         let now = self.clock.now_ms();
-        let expires = now.saturating_add(TUNNEL_TIMEOUT_MS);
-        self.interface_tunnel_ids.insert(interface_index, tunnel_id);
-
         // Reappearing tunnel: re-home it and snapshot its paths for restore.
         // A first-seen tunnel has no paths yet, so it takes the establish branch.
-        let restore_paths: Vec<([u8; TRUNCATED_HASHBYTES], TunnelPathEntry)> =
-            match self.tunnels.get_mut(&tunnel_id) {
-                Some(entry) => {
-                    entry.interface_index = Some(interface_index);
-                    entry.expires_ms = expires;
-                    entry
-                        .paths
-                        .iter()
-                        .map(|(dest, path)| (*dest, path.clone()))
-                        .collect()
-                }
-                None => {
-                    self.tunnels
-                        .insert(tunnel_id, TunnelEntry::new(Some(interface_index), expires));
-                    crate::tracing::debug!(
-                        event = "TUNNEL_ESTABLISHED",
-                        tunnel = %HexShort(&tunnel_id[..]),
-                        iface = %self.iface_name(interface_index),
-                    );
-                    return;
-                }
-            };
+        let Some(restore_paths) = self.tunnels.attach(interface_index, tunnel_id, now) else {
+            crate::tracing::debug!(
+                event = "TUNNEL_ESTABLISHED",
+                tunnel = %HexShort(&tunnel_id[..]),
+                iface = %self.iface_name(interface_index),
+            );
+            return;
+        };
 
         // BUG-1: structured fields only, no trailing free-text message. A
         // prose message renders under the `message` field, whose spaces split
@@ -7093,7 +7067,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             paths = restore_paths.len(),
         );
 
-        let mut deprecated: Vec<[u8; TRUNCATED_HASHBYTES]> = Vec::new();
         for (dest_hash, path) in restore_paths {
             if self.should_restore_tunnel_path(&dest_hash, &path, now) {
                 self.storage.set_path(
@@ -7119,15 +7092,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     source = "tunnel",
                 );
             } else {
-                deprecated.push(dest_hash);
-            }
-        }
-
-        if !deprecated.is_empty() {
-            if let Some(entry) = self.tunnels.get_mut(&tunnel_id) {
-                for dest in &deprecated {
-                    entry.paths.remove(dest);
-                }
+                self.tunnels.forget(&tunnel_id, &dest_hash);
             }
         }
     }
@@ -7172,22 +7137,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         entry: &PathEntry,
         now: u64,
     ) {
-        let tunnel_id = match self.interface_tunnel_ids.get(&interface_index) {
-            Some(id) => *id,
-            None => return,
+        if !self.tunnels.is_carried_by(interface_index) {
+            return;
+        }
+        let path = TunnelPathEntry {
+            hops: entry.hops,
+            expires_ms: entry.expires_ms,
+            random_blobs: entry.random_blobs.clone(),
+            next_hop: entry.next_hop,
+            timestamp_ms: now,
         };
-        if let Some(tunnel) = self.tunnels.get_mut(&tunnel_id) {
-            tunnel.paths.insert(
-                dest_hash,
-                TunnelPathEntry {
-                    hops: entry.hops,
-                    expires_ms: entry.expires_ms,
-                    random_blobs: entry.random_blobs.clone(),
-                    next_hop: entry.next_hop,
-                    timestamp_ms: now,
-                },
-            );
-            tunnel.expires_ms = now.saturating_add(TUNNEL_TIMEOUT_MS);
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        if let Some(tunnel_id) = self.tunnels.keep(interface_index, dest_hash, path) {
             // BUG-1: structured fields only (see TUNNEL_REAPPEARED above).
             // The miauhaus soak of 2026-09-20 logged this exact line as
             // `EVENT_FIELD_VIOLATION event=TUNNEL_PATH_ASSOCIATED field=message
@@ -7197,10 +7158,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 dst = %HexShort(&dest_hash),
                 tunnel = %HexShort(&tunnel_id[..]),
             );
-        } else {
-            // Reverse map referenced a tunnel that no longer exists; drop the
-            // stale mapping so we do not repeat the miss.
-            self.interface_tunnel_ids.remove(&interface_index);
         }
     }
 
@@ -7211,15 +7168,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// paths persist so they can be restored when the peer reconnects (on a new
     /// interface index) and re-runs the synthesize handshake.
     pub(crate) fn void_tunnel_for_interface(&mut self, interface_index: usize) {
-        if let Some(tunnel_id) = self.interface_tunnel_ids.remove(&interface_index) {
-            if let Some(tunnel) = self.tunnels.get_mut(&tunnel_id) {
-                tunnel.interface_index = None;
-                crate::tracing::debug!(
-                    event = "TUNNEL_VOIDED",
-                    tunnel = %HexShort(&tunnel_id[..]),
-                    iface = %self.iface_name(interface_index),
-                );
-            }
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        if let Some(tunnel_id) = self.tunnels.detach(interface_index) {
+            crate::tracing::debug!(
+                event = "TUNNEL_VOIDED",
+                tunnel = %HexShort(&tunnel_id[..]),
+                iface = %self.iface_name(interface_index),
+            );
         }
     }
 
@@ -7343,21 +7298,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             return;
         }
         self.tunnels_last_culled_ms = now;
-
-        let mut stale_tunnels: Vec<[u8; TUNNEL_ID_LEN]> = Vec::new();
-        for (tunnel_id, tunnel) in self.tunnels.iter_mut() {
-            if now > tunnel.expires_ms {
-                stale_tunnels.push(*tunnel_id);
-                continue;
-            }
-            tunnel
-                .paths
-                .retain(|_, path| now <= path.timestamp_ms.saturating_add(TUNNEL_PATH_TIMEOUT_MS));
-        }
-        for tunnel_id in stale_tunnels {
-            self.tunnels.remove(&tunnel_id);
-            self.interface_tunnel_ids.retain(|_, id| *id != tunnel_id);
-        }
+        self.tunnels.expire(now);
     }
 
     /// Number of live tunnels (test/introspection helper).
@@ -8646,6 +8587,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     return Ok(());
                 };
 
+            // +ciris (leviculum#48): the entry below lives by the hops the
+            // request says it has made, 26 minutes at 254 of them, so one
+            // that goes no further must not leave one.
+            if packet.hops > self.hop_ceiling() {
+                return self.refuse_hops(
+                    &packet,
+                    target_iface,
+                    Some(interface_index),
+                    ph8(&truncated_hash),
+                );
+            }
+
             let now = self.clock.now_ms();
             let link_id = Link::calculate_link_id(raw);
 
@@ -8658,11 +8611,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // the interface the first copy came in on is forwarded as
             // before: that is a pre-#66 client resending the same bytes
             // (see the dedup exemption for local-client link requests).
-            if self
-                .storage
-                .get_link_entry(link_id.as_bytes())
-                .is_some_and(|e| e.received_interface_index != interface_index)
-            {
+            let known = self.storage.get_link_entry(link_id.as_bytes());
+            // +ciris (leviculum#48): one whose proof has passed stays as it
+            // is. Anyone who heard the request can say it again with other
+            // signalling bytes, and an entry begun anew ran out for want of a
+            // second proof, with the link in use.
+            let is_live = known.is_some_and(|e| e.validated);
+            if known.is_some_and(|e| e.received_interface_index != interface_index) {
                 crate::tracing::debug!(
                     link = %HexShort(link_id.as_bytes()),
                     iface = %self.iface_name(interface_index),
@@ -8716,28 +8671,28 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 return Ok(());
             }
             // Insert link table entry for bidirectional routing
-            self.storage.set_link_entry(
-                *link_id.as_bytes(),
-                LinkEntry {
-                    timestamp_ms: now,
-                    next_hop_interface_index: target_iface,
-                    remaining_hops: path_hops,
-                    received_interface_index: interface_index,
-                    hops: packet.hops,
-                    validated: false,
-                    proof_timeout_ms: now
-                        + ((packet.hops as u64 + path_hops as u64 + 2)
-                            * crate::constants::DEFAULT_PER_HOP_TIMEOUT
-                            * MS_PER_SECOND),
-                    destination_hash: dest_hash,
-                    peer_signing_key,
-                    // #573: both peers are known here, the arrival's and
-                    // the path's, so a repeat of this link's traffic can
-                    // name its peer as path-table traffic does (#376).
-                    received_peer: self.ingress_peer,
-                    next_hop_peer: via_peer,
-                },
-            );
+            let entry = LinkEntry {
+                timestamp_ms: now,
+                next_hop_interface_index: target_iface,
+                remaining_hops: path_hops,
+                received_interface_index: interface_index,
+                hops: packet.hops,
+                validated: false,
+                proof_timeout_ms: now
+                    + ((packet.hops as u64 + path_hops as u64 + 2)
+                        * crate::constants::DEFAULT_PER_HOP_TIMEOUT
+                        * MS_PER_SECOND),
+                destination_hash: dest_hash,
+                peer_signing_key,
+                // #573: both peers are known here, the arrival's and
+                // the path's, so a repeat of this link's traffic can
+                // name its peer as path-table traffic does (#376).
+                received_peer: self.ingress_peer,
+                next_hop_peer: via_peer,
+            };
+            if !is_live {
+                self.storage.set_link_entry(*link_id.as_bytes(), entry);
+            }
 
             // Diagnostic: remaining_hops is frozen to the path's hop count at
             // link-request forward time. If the returning LRPROOF later arrives
@@ -9405,7 +9360,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     let reanchor = interface_index != link_entry.next_hop_interface_index
                         && self.is_local_client(interface_index)
                         && self.is_local_client(link_entry.next_hop_interface_index);
-                    if let Some(entry) = self.storage.get_link_entry_mut(&dest_hash) {
+                    if let Some(mut entry) = self.storage.get_link_entry(&dest_hash).cloned() {
                         entry.validated = true;
                         entry.timestamp_ms = now;
                         // #374: a redirected link request anchored the entry
@@ -9417,6 +9372,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             entry.next_hop_interface_index = interface_index;
                             entry.next_hop_peer = self.ingress_peer;
                         }
+                        self.storage.set_link_entry(dest_hash, entry);
                     }
                 }
 
@@ -9739,9 +9695,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // whose hop count differs from the relay's frozen counts;
                 // dropping it would break the link (priority 1). Log the
                 // mismatch, forward anyway (deviation from Python
-                // Transport.py:1664-1668); no self-echo exists across
-                // interfaces, and loops stay bounded by the global
-                // max_hops drop.
+                // Transport.py:1664-1668); loops stay bounded by the global
+                // max_hops drop. +ciris: they do exist, between two relays
+                // that share both interfaces' channels; what the filter
+                // knows ends sooner.
                 // Deliberate asymmetry vs the LRPROOF path: LRPROOF rewrites
                 // the forwarded hop count to the frozen count, link data does
                 // NOT (no rewrite_hops here), so "forwarding anyway" is
@@ -10208,6 +10165,35 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// suppression. TX timing on the shared air — the relayed echo colliding
     /// with a responder's reply — is the interface's concern (pre-TX jitter,
     /// firmware CSMA), never this media-agnostic core's.
+    /// Drop a packet that has made too many hops to be passed on.
+    fn refuse_hops(
+        &mut self,
+        packet: &Packet,
+        target_iface: usize,
+        receiving_iface: Option<usize>,
+        ph: [u8; PKT_PH_BYTES],
+    ) -> Result<(), TransportError> {
+        crate::tracing::debug!(
+            "Dropped packet on {}, max hops exceeded (hops={}, max={})",
+            self.iface_name(target_iface),
+            packet.hops,
+            self.hop_ceiling()
+        );
+        crate::tracing::debug!(
+            target: PKT_EVENT_TARGET,
+            event = "PKT_DROP",
+            ph = %HexShort(&ph),
+            dst = %HexShort(&packet.destination_hash),
+            r#type = ?packet.flags.packet_type,
+            hops = packet.hops,
+            iface_in = %self.iface_name_opt(receiving_iface),
+            reason = DropReason::ForwardMaxHops.kebab(),
+        );
+        self.push_relay_decision(packet, &ph, RelayOutcome::MaxHops, None);
+        self.stats.record_drop(DropReason::ForwardMaxHops);
+        Ok(())
+    }
+
     fn forward_on_interface_from(
         &mut self,
         target_iface: usize,
@@ -10217,25 +10203,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         peer: Option<[u8; TRUNCATED_HASHBYTES]>,
     ) -> Result<(), TransportError> {
         if packet.hops > self.hop_ceiling() {
-            crate::tracing::debug!(
-                "Dropped packet on {}, max hops exceeded (hops={}, max={})",
-                self.iface_name(target_iface),
-                packet.hops,
-                self.hop_ceiling()
-            );
-            crate::tracing::debug!(
-                target: PKT_EVENT_TARGET,
-                event = "PKT_DROP",
-                ph = %HexShort(&ph),
-                dst = %HexShort(&packet.destination_hash),
-                r#type = ?packet.flags.packet_type,
-                hops = packet.hops,
-                iface_in = %self.iface_name_opt(receiving_iface),
-                reason = DropReason::ForwardMaxHops.kebab(),
-            );
-            self.push_relay_decision(packet, &ph, RelayOutcome::MaxHops, None);
-            self.stats.record_drop(DropReason::ForwardMaxHops);
-            return Ok(());
+            return self.refuse_hops(packet, target_iface, receiving_iface, ph);
         }
 
         // Central relay journey event: every single-interface relay
@@ -15087,9 +15055,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// 1672 — on miauhaus the first of two requests expired 1.6 s after
     /// the second one's proof came back over the same next hop).
     fn link_proven_since(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES], since_ms: u64) -> bool {
-        self.storage.link_entries().iter().any(|(_, e)| {
-            &e.destination_hash == dest_hash && e.validated && e.timestamp_ms >= since_ms
-        })
+        let mut proven = false;
+        self.storage.for_each_link_entry(&mut |_, e| {
+            proven |= &e.destination_hash == dest_hash && e.validated && e.timestamp_ms >= since_ms;
+        });
+        proven
     }
 
     /// Remove path_states and announce_rate entries for destinations no longer in path_table.
@@ -21573,9 +21543,10 @@ mod tests {
             // the code flow reached the signing-key lookup.
             let link_entry = transport
                 .storage()
-                .link_entry_values()
-                .next()
-                .expect("Should have a link table entry");
+                .link_entries()
+                .pop()
+                .expect("Should have a link table entry")
+                .1;
 
             assert!(
                 link_entry.peer_signing_key.is_some(),
@@ -24356,7 +24327,7 @@ mod tests {
             );
 
             // All link table entries should point to interface 1 as next hop
-            for entry in transport.storage().link_entry_values() {
+            for (_, entry) in transport.storage().link_entries() {
                 assert_eq!(
                     entry.next_hop_interface_index, 1,
                     "Link entry should route toward if1"
@@ -40315,6 +40286,23 @@ mod tunnel_restore_tests {
         assert_eq!(tunnels[0].paths[0].hops, learned.hops);
     }
 
+    /// +ciris (leviculum#48). A signature is all a tunnel costs its peer, and
+    /// each used to stay for eight hours.
+    #[test]
+    fn one_connection_does_not_fill_the_tunnel_table() {
+        let mut t = enabled_transport();
+        let flood = t.register_interface(Box::new(MockInterface::new("tcp[flood]", 1)));
+        let peer = Identity::generate(&mut OsRng);
+        for n in 0..200u8 {
+            let payload = build_synthesize_payload(&peer, &[n; 32], &[n; 16]).unwrap();
+            t.process_incoming(flood, &synthesize_packet_raw(&payload))
+                .unwrap();
+        }
+        assert_eq!(t.tunnel_count(), 1);
+        let last = compute_tunnel_id(&peer.public_key_bytes(), &[199; 32]);
+        assert_eq!(t.tunnel_path_count(&last), Some(0));
+    }
+
     /// Codeberg #399: the miauhaus census said 158 MB while the process held
     /// 1080 MB, and the tunnel table — path snapshots with cloned blob
     /// windows, one set per reconnectable peer — was not a line in the dump
@@ -40889,6 +40877,69 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// +ciris (leviculum#91): the relay table, to pin and unpin rows.
     pub fn relay_routes_mut(&mut self) -> &mut crate::relay_routes::RelayRoutes {
         &mut self.relay_routes
+    }
+
+    /// +ciris (leviculum#136): interface `id` is a direct path that ends: no
+    /// route goes there any more. Returns each destination that had one, with
+    /// what [`Self::leave_route`] left it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn leave_routes_over(
+        &mut self,
+        id: usize,
+    ) -> Vec<(
+        [u8; TRUNCATED_HASHBYTES],
+        Option<crate::relay_routes::RelayRoute>,
+    )> {
+        self.relay_routes.interface_down(id);
+        let mut routes = self.storage.path_entries();
+        routes.retain(|(_, path)| path.interface_index == id);
+        let routes = routes.into_iter();
+        routes
+            .map(|(dest, _)| (dest, self.leave_route(&dest, id)))
+            .collect()
+    }
+
+    /// +ciris (leviculum#136): the route to `dest`, if it goes over `id`, goes
+    /// through the relay the destination was heard through last: a direct path
+    /// had taken that route's place in the table. `None` if there is no such
+    /// relay, and then the route is gone. The replay memory stays, so an
+    /// announce from before is not taken for a new one.
+    pub(crate) fn leave_route(
+        &mut self,
+        dest: &[u8; TRUNCATED_HASHBYTES],
+        id: usize,
+    ) -> Option<crate::relay_routes::RelayRoute> {
+        self.storage
+            .get_path(dest)
+            .filter(|path| path.interface_index == id)?;
+        let path = self.storage.remove_path(dest)?;
+        let now = self.clock.now_ms();
+        let relayed = self.relay_routes.routes(dest, now);
+        let route = relayed.into_iter().find(|route| {
+            route.interface_index != id
+                && route.expires_ms > now
+                && self.interface_usable(route.interface_index)
+        })?;
+        crate::tracing::debug!(
+            dest = %HexShort(dest),
+            relay = %HexShort(&route.relay),
+            iface = %self.iface_name(route.interface_index),
+            hops = route.hops,
+            "a direct path ends: the route goes through the relay again"
+        );
+        self.storage.set_path(
+            *dest,
+            PathEntry {
+                hops: route.hops,
+                expires_ms: route.expires_ms,
+                interface_index: route.interface_index,
+                next_hop: Some(route.relay),
+                via_peer: None,
+                ..path
+            },
+        );
+        self.mark_path_unknown_state(dest);
+        Some(route)
     }
 }
 

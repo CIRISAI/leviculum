@@ -178,6 +178,7 @@ pub(crate) fn default_gateway_v6() -> Option<(Ipv6Addr, u32)> {
 
 /// The gateway of the lowest-metric default route in `/proc/net/route`
 /// (fields are little-endian hex).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn parse_proc_net_route(text: &str) -> Option<Ipv4Addr> {
     const RTF_UP: u32 = 0x1;
     const RTF_GATEWAY: u32 = 0x2;
@@ -209,6 +210,7 @@ pub(crate) fn parse_proc_net_route(text: &str) -> Option<Ipv4Addr> {
 
 /// The next hop and interface of the default route in
 /// `/proc/net/ipv6_route` (`::/0` with a non-zero next hop).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn parse_proc_ipv6_route(text: &str) -> Option<(Ipv6Addr, String)> {
     let mut best: Option<(u32, Ipv6Addr, String)> = None;
     for line in text.lines() {

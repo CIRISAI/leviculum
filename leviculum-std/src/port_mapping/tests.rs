@@ -1389,6 +1389,10 @@ pub(crate) mod against_fakes {
         delete_refuses: bool,
         /// Never answer DeletePortMapping.
         delete_hangs: bool,
+        /// Answer at this path with [`bomb`].
+        bomb: Option<&'static str>,
+        /// The port of another device, which answers the search first.
+        ahead: Option<u16>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -1485,6 +1489,16 @@ pub(crate) mod against_fakes {
                 &["NewRemoteHost", "NewExternalPort", "NewProtocol"]
             ),
             action("GetExternalIPAddress", &[]),
+        )
+    }
+
+    /// 300 KB that stand for 100 MB: an entity of the sender's own, named
+    /// again and again.
+    fn bomb() -> String {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "{}">]><r>{}</r>"#,
+            "a".repeat(1_000),
+            "&a;".repeat(100_000)
         )
     }
 
@@ -1622,7 +1636,9 @@ pub(crate) mod against_fakes {
         }
         let body = String::from_utf8_lossy(&body).to_string();
         let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-        let (status, text) = if head.starts_with("GET") && path == "/desc.xml" {
+        let (status, text) = if b.bomb == Some(path.as_str()) {
+            (200, bomb())
+        } else if head.starts_with("GET") && path == "/desc.xml" {
             (200, device_xml())
         } else if head.starts_with("GET") && path == "/scpd.xml" {
             (200, scpd_xml())
@@ -1668,6 +1684,7 @@ pub(crate) mod against_fakes {
             let ssdp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let ssdp_addr = ssdp.local_addr().unwrap();
             let actions = Arc::new(Mutex::new(Vec::new()));
+            let ahead = b.ahead;
             let ssdp_task = tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 loop {
@@ -1677,10 +1694,12 @@ pub(crate) mod against_fakes {
                     if !String::from_utf8_lossy(&buf[..n]).starts_with("M-SEARCH") {
                         continue;
                     }
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nUSN: uuid:fake::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nEXT:\r\nSERVER: fake/1 UPnP/1.1 fake/1\r\nLOCATION: http://127.0.0.1:{http_port}/desc.xml\r\n\r\n"
-                    );
-                    let _ = ssdp.send_to(resp.as_bytes(), from).await;
+                    for port in ahead.into_iter().chain([http_port]) {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nUSN: uuid:fake::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nEXT:\r\nSERVER: fake/1 UPnP/1.1 fake/1\r\nLOCATION: http://127.0.0.1:{port}/desc.xml\r\n\r\n"
+                        );
+                        let _ = ssdp.send_to(resp.as_bytes(), from).await;
+                    }
                 }
             });
             let log = Arc::clone(&actions);
@@ -1833,6 +1852,54 @@ pub(crate) mod against_fakes {
             "replaced, not added beside"
         );
         assert!(!igd.actions().iter().any(|a| a.starts_with("Delete")));
+    }
+
+    /// Any device on the network can answer the search and say it is the
+    /// router. What it sends must not keep the node's only thread busy.
+    #[tokio::test]
+    async fn what_a_device_sends_does_not_hold_the_node_up() {
+        for path in ["/desc.xml", "/scpd.xml", "/ctl"] {
+            let igd = FakeIgd::start(IgdBehaviour {
+                bomb: Some(path),
+                ..Default::default()
+            })
+            .await;
+            let longest = Arc::new(Mutex::new(Duration::ZERO));
+            let seen = Arc::clone(&longest);
+            let ticker = tokio::spawn(async move {
+                let mut last = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let gap = last.elapsed();
+                    last = std::time::Instant::now();
+                    let mut longest = seen.lock_recover();
+                    *longest = gap.max(*longest);
+                }
+            });
+            let mapped = upnp(&igd, &[4242]).map(&req(4242)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ticker.abort();
+            let longest = *longest.lock_recover();
+            assert!(mapped.is_err(), "{path}: {mapped:?}");
+            assert!(
+                longest < Duration::from_secs(1),
+                "{path}: nothing else ran for {longest:?}"
+            );
+        }
+    }
+
+    /// Devices are asked side by side: one that takes the call and says
+    /// nothing does not keep the router from being found.
+    #[tokio::test]
+    async fn a_device_that_says_nothing_does_not_hide_the_router() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let igd = FakeIgd::start(IgdBehaviour {
+            ahead: Some(silent.local_addr().unwrap().port()),
+            ..Default::default()
+        })
+        .await;
+        let mapped = upnp(&igd, &[4242]).map(&req(4242)).await;
+        mapped.expect("UPnP maps");
     }
 
     #[tokio::test]
@@ -2243,11 +2310,9 @@ async fn real_router() {
     .await;
     println!("NAT-PMP external address: {ext:?}");
     // Read-only: SSDP search and GetExternalIPAddress.
-    let mut search = igd_next::SearchOptions::default();
-    search.bind_addr = SocketAddr::new(IpAddr::V4(local), 0);
-    search.timeout = Some(Duration::from_secs(3));
-    match igd_next::aio::tokio::search_gateway(search).await {
-        Ok(igd) => {
+    let ssdp = "239.255.255.250:1900".parse().unwrap();
+    match crate::port_mapping::upnp::search(local, ssdp, &[], Duration::from_secs(3)).await {
+        Ok(Some(igd)) => {
             println!("UPnP gateway {} service {}", igd.addr, igd.service_type);
             let ip = igd.get_external_ip().await;
             println!(
@@ -2259,7 +2324,7 @@ async fn real_router() {
                 }
             );
         }
-        Err(e) => println!("UPnP: {e}"),
+        other => println!("UPnP: no router ({:?})", other.err()),
     }
     if std::env::var("LEVICULUM_REAL_ROUTER_MAP").as_deref() != Ok("1") {
         return;
@@ -2274,7 +2339,7 @@ async fn real_router() {
         Arc::new(NatPmpClient::new(gw)),
         Arc::new(UpnpClient::new(
             local,
-            "239.255.255.250:1900".parse().unwrap(),
+            ssdp,
             crate::port_mapping::upnp_tag(b"real_router test"),
             vec![(MappingProtocol::Tcp, 47123)],
         )),

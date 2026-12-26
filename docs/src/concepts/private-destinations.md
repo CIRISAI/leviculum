@@ -146,6 +146,12 @@ An interface is what it was configured to be. When a TCP client has lost its
 connection, whoever answers at its address next is on that interface. For one of
 `lnsd`'s automatic servers that is the next one on its list.
 
+`NextHop::Neighbour(known)` goes by the length of the path to `known`, and that
+is what the nodes on the way say it is: nobody signs it. A relay that passes an
+announce on as if the announcer were its neighbour's neighbour is taken for it,
+and reads the address. Where a relay must not, name the line itself with
+`NextHop::Interface(id)`.
+
 ## What it does not hide
 
 - **Whoever knows the hash can use it.** The destination answers a link request

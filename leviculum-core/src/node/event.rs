@@ -54,6 +54,9 @@ pub enum NodeEvent {
     },
 
     /// Path to a destination was found (from announce)
+    ///
+    /// +ciris (leviculum#136): or a direct path ended, and the path leads
+    /// through a relay again.
     PathFound {
         /// Destination hash
         destination_hash: DestinationHash,

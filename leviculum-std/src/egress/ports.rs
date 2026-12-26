@@ -3,8 +3,9 @@
 //! A bulk session seals its packets away from the node ([`crate::bulk`]) and
 //! hands them over here: past the event loop and `dispatch_actions`, which
 //! take one packet at a time, but not past the scheduler. With a rate set, or
-//! with anything of its class or above waiting, a bulk packet queues like any
-//! other. Otherwise a batch goes to the interface's channel under one lock.
+//! with anything waiting for the interface, they queue by the priority of
+//! their streams ([`super::lanes`]). Otherwise a batch goes to the
+//! interface's channel under one lock.
 //!
 //! Such a session always has more to send. Left alone it would keep the
 //! channel full, and a full channel refuses the node's own packets and in the
@@ -16,12 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use leviculum_core::egress::{FrameClass, FrameHint};
-use leviculum_core::traits::{InterfaceError, InterfaceKind};
+use leviculum_core::traits::InterfaceKind;
 use leviculum_core::transport::InterfaceId;
 use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
-use super::{class_bound_bytes, exempt, EgressClass, EgressScheduler};
+use super::{exempt, Desk, EgressClass, EgressScheduler, Left, State, StreamPacket};
 use crate::interfaces::{InterfaceCounters, InterfaceHandle, OutgoingPacket};
 use crate::sync_ext::MutexRecover;
 
@@ -41,9 +42,9 @@ pub(crate) struct Port {
 /// What became of packets offered to an interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Offered {
-    /// It took them all.
+    /// It, or its queue, took them all.
     All,
-    /// It took some or none; the rest waits for [`Port::room`].
+    /// Its channel took some or none; the rest waits for [`Port::room`].
     Some,
     /// It is gone.
     Gone,
@@ -54,49 +55,46 @@ impl Port {
         self.kind
     }
 
+    #[cfg(test)]
+    pub(super) fn channel(&self) -> mpsc::Sender<OutgoingPacket> {
+        self.tx.clone()
+    }
+
+    /// What bulk leaves of the channel to others.
+    fn half(&self) -> usize {
+        self.tx.max_capacity() / 2
+    }
+
     /// Whether bulk could go into the channel now.
     pub(crate) fn has_room(&self) -> bool {
-        self.tx.capacity() > self.tx.max_capacity() / 2
+        self.tx.capacity() > self.half()
     }
 
     /// Resolves when the interface has next taken packets off its channel.
-    /// Not every kind says so, and what queues in the scheduler does not: a
-    /// caller waits a millisecond at most and looks again.
+    /// Not every kind says so: a caller waits a millisecond at most and looks
+    /// again.
     pub(crate) fn room(&self) -> Notified<'_> {
         self.counters.room()
     }
 
-    /// Send what `class` may have of the channel now, with how many packets
-    /// went and their bytes.
-    fn fill(&self, class: EgressClass, packets: &mut VecDeque<Arc<[u8]>>) -> (Offered, u64, usize) {
-        let keep = match class {
-            EgressClass::Bulk => self.tx.max_capacity() / 2,
-            _ => 0,
-        };
-        let (mut sent, mut bytes) = (0, 0);
-        while let Some(data) = packets.pop_front() {
+    /// Send of `packets`, in their order, what the channel takes until it has
+    /// room for `keep` only. Says how many went, and leaves them there.
+    fn fill(&self, keep: usize, packets: &VecDeque<StreamPacket>) -> (Offered, usize) {
+        for (sent, packet) in packets.iter().enumerate() {
             if self.tx.capacity() <= keep {
-                packets.push_front(data);
-                return (Offered::Some, sent, bytes);
+                return (Offered::Some, sent);
             }
-            let len = data.len();
-            match self.tx.try_send(outgoing(data)) {
-                Ok(()) => {
-                    sent += 1;
-                    bytes += len;
-                }
-                Err(TrySendError::Full(back)) => {
-                    packets.push_front(back.data);
-                    return (Offered::Some, sent, bytes);
-                }
-                Err(TrySendError::Closed(_)) => return (Offered::Gone, sent, bytes),
+            match self.tx.try_send(outgoing(Arc::clone(&packet.data))) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => return (Offered::Some, sent),
+                Err(TrySendError::Closed(_)) => return (Offered::Gone, sent),
             }
         }
-        (Offered::All, sent, bytes)
+        (Offered::All, packets.len())
     }
 }
 
-fn outgoing(data: Arc<[u8]>) -> OutgoingPacket {
+pub(super) fn outgoing(data: Arc<[u8]>) -> OutgoingPacket {
     OutgoingPacket {
         data,
         high_priority: false,
@@ -126,71 +124,133 @@ impl EgressScheduler {
         self.ports.lock_recover().get(&id).cloned()
     }
 
-    /// Hand `packets` to an interface in their order, as `class`: `Bulk`, or
-    /// `Proof` for what only acknowledges. What it does not take stays in
-    /// `packets`.
+    /// For the session at `desk`, once it has what arrived and before it
+    /// looks at that: hand it what of its packets left, and say how many
+    /// bytes of streams the queue takes from it. `None`: nothing waits, what
+    /// is offered goes on to the interface.
+    pub(crate) fn look(
+        &self,
+        port: Option<&Port>,
+        desk: &Desk,
+        left: &mut Vec<Left>,
+    ) -> Option<usize> {
+        let st = self.state.lock_recover();
+        let room = desk.look(st.rate_bps.map(|r| r as f64 / 8.0), left);
+        room.filter(|_| port.is_some_and(|port| !exempt(port.kind)))
+    }
+
+    /// Hand the packets of the session at `desk` to an interface, in their
+    /// order. What its channel does not take stays in `packets`; if anything
+    /// has to wait here, all of them do.
     pub(crate) fn offer(
         &self,
         port: &Port,
-        class: EgressClass,
-        packets: &mut VecDeque<Arc<[u8]>>,
+        desk: &Arc<Desk>,
+        packets: &mut VecDeque<StreamPacket>,
     ) -> Offered {
+        self.offer_at(Instant::now(), port, desk, packets)
+    }
+
+    pub(super) fn offer_at(
+        &self,
+        now: Instant,
+        port: &Port,
+        desk: &Arc<Desk>,
+        packets: &mut VecDeque<StreamPacket>,
+    ) -> Offered {
+        if packets.is_empty() {
+            return Offered::All;
+        }
         if exempt(port.kind) {
-            return port.fill(class, packets).0;
+            let (offered, sent) = port.fill(port.half(), packets);
+            desk.pass(packets.range(..sent));
+            packets.drain(..sent);
+            return offered;
         }
-        {
-            let mut st = self.state.lock_recover();
-            st.refill(Instant::now());
-            let ahead = st
-                .ifaces
-                .iter()
-                .any(|q| q.id == port.id && q.queued_at_or_above(class.tier()));
-            if st.rate_bps.is_none() && !ahead {
-                let (offered, sent, bytes) = port.fill(class, packets);
-                if sent > 0 {
-                    st.on_sent(class, bytes);
-                    st.stats.classes[class.index()].sent_packets += sent - 1;
-                    st.stats.direct_packets += sent;
-                }
-                return offered;
-            }
+        let mut st = self.state.lock_recover();
+        st.refill(now);
+        if st.goes_straight(port) {
+            let (offered, sent) = port.fill(port.half(), packets);
+            st.passed(EgressClass::Bulk, packets.range(..sent));
+            desk.pass(packets.range(..sent));
+            packets.drain(..sent);
+            return offered;
         }
-        let hint = FrameHint {
-            class: match class {
-                EgressClass::Bulk => FrameClass::Bulk,
-                _ => FrameClass::Proof,
-            },
-            dst: [0; 16],
-            fingerprint: 0,
-        };
-        while let Some(data) = packets.front() {
-            // Asked first, so that waiting does not count as being refused.
-            if !self.has_room(port.id, class, data.len()) {
-                return Offered::Some;
-            }
-            match self.submit(port.id, &port.tx, Some(hint), outgoing(Arc::clone(data))) {
-                Ok(()) => packets.pop_front(),
-                Err(InterfaceError::BufferFull) => return Offered::Some,
-                Err(InterfaceError::Disconnected) => return Offered::Gone,
-            };
+        if port.tx.is_closed() {
+            return Offered::Gone;
+        }
+        let i = st.queue_for(port.id, &port.tx);
+        for packet in packets.drain(..) {
+            st.push_stream(i, desk, packet, now);
+        }
+        // What may go does so here, and the pump sees to the rest.
+        if st.run(now).next.is_some() {
+            self.ensure_pump();
+            drop(st);
+            self.notify.notify_one();
         }
         Offered::All
     }
 
-    /// Whether a queue takes `len` bytes more of `class`.
-    fn has_room(&self, id: InterfaceId, class: EgressClass, len: usize) -> bool {
-        let st = self.state.lock_recover();
-        let queued = st.ifaces.iter().find(|q| q.id == id);
-        queued.is_none_or(|q| q.bytes[class.index()] + len <= class_bound_bytes(class))
+    /// Hand over packets that only acknowledge, ahead of all that is not as
+    /// urgent as they are. What is not taken is dropped, for the next one says
+    /// the same and more.
+    pub(crate) fn answer(&self, port: &Port, packets: &mut VecDeque<StreamPacket>) -> Offered {
+        let answers = std::mem::take(packets);
+        if exempt(port.kind) {
+            return port.fill(0, &answers).0;
+        }
+        {
+            let mut st = self.state.lock_recover();
+            if st.goes_straight(port) {
+                let (offered, sent) = port.fill(0, &answers);
+                st.passed(EgressClass::Proof, answers.range(..sent));
+                return offered;
+            }
+        }
+        let hint = FrameHint {
+            class: FrameClass::Proof,
+            dst: [0; 16],
+            fingerprint: 0,
+        };
+        for packet in answers {
+            let packet = outgoing(packet.data);
+            if self.submit(port.id, &port.tx, Some(hint), packet).is_err() {
+                break;
+            }
+        }
+        match port.tx.is_closed() {
+            true => Offered::Gone,
+            false => Offered::All,
+        }
+    }
+}
+
+impl State {
+    /// Whether what is for `port` need not wait here for anything.
+    fn goes_straight(&self, port: &Port) -> bool {
+        self.rate_bps.is_none() && !self.ifaces.iter().any(|q| q.id == port.id)
+    }
+
+    /// `packets` went straight to their interface.
+    fn passed<'a>(
+        &mut self,
+        class: EgressClass,
+        packets: impl IntoIterator<Item = &'a StreamPacket>,
+    ) {
+        for packet in packets {
+            self.on_sent(class, class.tier(), packet.data.len());
+            self.stats.direct_packets += 1;
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::interfaces::{InterfaceRegistry, ReadySignal};
 
-    fn handle(
+    pub(crate) fn handle(
         id: usize,
         kind: InterfaceKind,
         depth: usize,
@@ -228,11 +288,21 @@ mod tests {
         (handle, rx)
     }
 
-    fn packets(n: u8) -> VecDeque<Arc<[u8]>> {
-        (0..n).map(|i| Arc::from([i; 100])).collect()
+    /// A packet of `len` bytes, all of them `mark`.
+    pub(crate) fn packet(mark: u8, len: usize, priority: u8) -> StreamPacket {
+        StreamPacket {
+            data: Arc::from(vec![mark; len]),
+            number: Some(u64::from(mark)),
+            priority,
+            since: None,
+        }
     }
 
-    fn drain(rx: &mut mpsc::Receiver<OutgoingPacket>) -> Vec<u8> {
+    fn packets(n: u8) -> VecDeque<StreamPacket> {
+        (0..n).map(|i| packet(i, 100, 2)).collect()
+    }
+
+    pub(crate) fn drain(rx: &mut mpsc::Receiver<OutgoingPacket>) -> Vec<u8> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .map(|p| p.data[0])
             .collect()
@@ -249,17 +319,27 @@ mod tests {
             registry.register(h);
             let port = egress.port(InterfaceId(3)).expect("a registered interface");
             assert_eq!((port.id, port.kind()), (InterfaceId(3), kind));
+            let desk = Desk::new(Arc::default());
 
             let mut left = packets(6);
-            let offered = egress.offer(&port, EgressClass::Bulk, &mut left);
+            let offered = egress.offer(&port, &desk, &mut left);
             assert_eq!((offered, left.len()), (Offered::Some, 2));
             let mut quick = packets(5);
-            let offered = egress.offer(&port, EgressClass::Proof, &mut quick);
-            assert_eq!((offered, quick.len()), (Offered::Some, 1));
+            let offered = egress.answer(&port, &mut quick);
+            assert_eq!((offered, quick.len()), (Offered::Some, 0));
             assert_eq!(drain(&mut rx), [0, 1, 2, 3, 0, 1, 2, 3]);
-            let offered = egress.offer(&port, EgressClass::Bulk, &mut left);
+            let offered = egress.offer(&port, &desk, &mut left);
             assert_eq!((offered, left.len()), (Offered::All, 0));
             assert_eq!(drain(&mut rx), [4, 5]);
+            // Without a rate nothing waits, and all have left.
+            let mut left = Vec::new();
+            assert_eq!(egress.look(Some(&port), &desk, &mut left), None);
+            let left: Vec<u64> = left.iter().map(|left| left.number).collect();
+            assert_eq!(left, [0, 1, 2, 3, 4, 5]);
+            // With one they do, unless they never go through the uplink.
+            egress.set_rate(Some(8_000_000));
+            let room = egress.look(Some(&port), &desk, &mut Vec::new());
+            assert_eq!(room.is_some(), kind == InterfaceKind::Tcp);
             if kind == InterfaceKind::Tcp {
                 let stats = egress.stats();
                 let bulk = stats.class(EgressClass::Bulk);
@@ -270,8 +350,7 @@ mod tests {
         }
     }
 
-    /// With a rate, bulk goes through the queue: it waits its turn there, is
-    /// told when the queue has had enough, and is not counted as refused.
+    /// With a rate, bulk goes through the queue and waits its turn there.
     #[tokio::test]
     async fn bulk_is_paced_when_a_rate_is_set() {
         let egress = EgressScheduler::new();
@@ -280,15 +359,20 @@ mod tests {
         let (h, mut rx) = handle(3, InterfaceKind::Udp, 4096);
         registry.register(h);
         let port = egress.port(InterfaceId(3)).unwrap();
-        let mut left: VecDeque<Arc<[u8]>> = (0..300).map(|_| Arc::from(vec![1u8; 1000])).collect();
-        assert_eq!(
-            egress.offer(&port, EgressClass::Bulk, &mut left),
-            Offered::Some
-        );
-        let queued = egress.depth().class(EgressClass::Bulk).queued_bytes;
-        assert!((200_000..=256 * 1024).contains(&queued), "{queued}");
-        assert!(drain(&mut rx).len() <= 3, "the rate holds");
+        let desk = Desk::new(Arc::default());
+        let mut left: VecDeque<StreamPacket> = (0..100).map(|n| packet(n, 1000, 2)).collect();
+        assert_eq!(egress.offer(&port, &desk, &mut left), Offered::All);
+        assert!(left.is_empty());
+        let sent = drain(&mut rx).len() as u64;
+        assert!((1..=3).contains(&sent), "the rate holds: {sent}");
+        let depth = egress.depth().class(EgressClass::Bulk);
+        assert_eq!(depth.queued_bytes, (100 - sent) * 1000);
+        assert_eq!(depth.queued_packets, 100 - sent);
         assert_eq!(egress.stats().class(EgressClass::Bulk).refused_packets, 0);
+        // More would only wait.
+        let mut left = Vec::new();
+        assert_eq!(egress.look(Some(&port), &desk, &mut left), Some(0));
+        assert_eq!(left.len() as u64, sent);
     }
 
     /// A removed interface is gone from here too, its channel with it.
@@ -311,9 +395,12 @@ mod tests {
         registry.register(h);
         let port = egress.port(InterfaceId(4)).unwrap();
         drop(rx);
-        assert_eq!(
-            egress.offer(&port, EgressClass::Bulk, &mut packets(1)),
-            Offered::Gone
-        );
+        let desk = Desk::new(Arc::default());
+        for rate in [None, Some(1_000_000)] {
+            egress.set_rate(rate);
+            let offered = egress.offer(&port, &desk, &mut packets(1));
+            assert_eq!(offered, Offered::Gone);
+            assert_eq!(egress.answer(&port, &mut packets(1)), Offered::Gone);
+        }
     }
 }

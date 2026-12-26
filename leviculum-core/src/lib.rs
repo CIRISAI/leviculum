@@ -109,6 +109,7 @@ pub mod constants;
 pub mod crypto;
 pub(crate) mod destination;
 pub mod discovery;
+pub(crate) mod due;
 pub mod embedded_storage;
 pub mod envelope;
 pub mod event_scalar;

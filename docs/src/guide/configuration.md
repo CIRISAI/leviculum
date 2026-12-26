@@ -105,7 +105,7 @@ Core daemon settings. Every key below is parsed in
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `enable_transport` | bool | `true` | Route announces and serve paths for other peers. `lnsd` defaults this to `true` (it is a daemon); the Python *library* default is `false`. A config that omits the key gets one INFO line from `lnsd` at startup saying which default it took and that `rnsd` would take the other: `CONFIG_DEFAULT key=enable_transport rnsd=false value=true`. (`config.rs:49-50`, `366`, `494`) |
+| `enable_transport` | bool | `true` | Route announces and serve paths for other peers. `lnsd` defaults this to `true` (it is a daemon, and relaying by default is on purpose here); the Python *library* default is `false`. A config that omits the key gets one INFO line from `lnsd` at startup saying which default it took and that `rnsd` would take the other: `CONFIG_DEFAULT key=enable_transport rnsd=false value=true`. (`config.rs:49-50`, `366`, `494`) |
 | `use_implicit_proof` | bool | `true` | Send packet proofs in the implicit form, the 64-byte signature alone, as `rnsd` does by default; `false` sends the explicit form, packet hash plus signature, 96 bytes. Both stacks accept both, so this is only a size choice: at 869.463 MHz, BW 125 kHz, SF8, CR 4/5 a proof frame takes 288 ms implicit and 370 ms explicit. Proofs over a link stay explicit either way, as in `rnsd`. (`config.rs:53-59`, `468`; `ini_config.rs:494-496`) |
 | `share_instance` | bool | `false` | Listen on the abstract Unix socket `\0rns/<instance_name>` for local clients. Required for `lnstest diag`, `rnstatus`, Sideband etc. to attach. (`config.rs:37-40`, `205`; key `share_instance` → `shared_instance`, `ini_config.rs:443-445`) |
 | `instance_name` | string | `default` | Names the shared-instance socket: `\0rns/<instance_name>`. Use a unique name to run two daemons side by side. On Windows, which has no such sockets, the two channels are TCP loopback ports: 37428 and 37429 for `default`, for any other name one hashed from it. Where Windows has the hashed port reserved (Hyper-V, WSL and Docker take whole blocks from 49152 up), the daemon listens on a second one below that and says so in its log, and clients look there next. `shared_instance_port` and `instance_control_port` set the ports by hand; both ends must read them. A daemon that can serve only one of its two channels does not start. (`config.rs:41-44`, `206`; `ini_config.rs:367-373`) |
@@ -355,8 +355,9 @@ is `InterfaceConfig` (`config.rs:18-510`).
 | `type` | string | (required) | Interface type, one of the twelve above. (`type` (`ini_config.rs:797`)) |
 | `enabled` | bool | `true` | Bring this interface up; the legacy spelling `interface_enabled` is honoured too. (`enabled` (`ini_config.rs:801`); `InterfaceConfig::enabled` (`config.rs:788-790`)) |
 | `outgoing` | bool | `true` | Allow sending outgoing packets. (`outgoing` (`ini_config.rs:802`); `InterfaceConfig::outgoing` (`config.rs:810-812`)) |
+| `transit` (+ciris, leviculum#51) | bool | `true` | Pass on through this interface what is for others. `no` makes it a leaf: only what starts or ends at this node crosses it, and no announce of another is repeated on it, so nobody finds a path through it. A node that must not relay at all says `enable_transport = false`. (`InterfaceConfig::transit`) |
 | `bitrate` | u64 (bps) | per type | Override the interface's own bitrate figure, which feeds announce bandwidth capping and timing. Values below `MINIMUM_BITRATE` (`leviculum-core/src/constants.rs#MINIMUM_BITRATE`), 5 bps, are ignored. (`bitrate` (`ini_config.rs:859-865`); `InterfaceConfig::bitrate` (`config.rs:801-806`)) |
-| `buffer_size` | usize | per type | Channel buffer size. (`buffer_size` (`ini_config.rs:903`); `InterfaceConfig::buffer_size` (`config.rs:979-980`)) |
+| `buffer_size` | usize | per type | Channel buffer size. (`buffer_size` (`ini_config.rs:903`); `InterfaceConfig::buffer_size` (`config.rs:980-981`)) |
 
 ### TCP server (`TCPServerInterface`)
 
@@ -459,8 +460,8 @@ accepted connection inherits the listener's mode, as in the reference
 #### The MTU of a TCP interface (+ciris, leviculum#81)
 
 A link's packets are as large as the smallest MTU on its way, and a TCP
-interface's is 16384 bytes. `fixed_mtu` on a server or a client (`hw_mtu` is
-the same key) sets another:
+interface's is 16384 bytes, a WebSocket's too. `fixed_mtu` on a server or a
+client of either (`hw_mtu` is the same key) sets another:
 
 - One end is enough to make a link smaller. With 500, a link over loopback has
   the sizes of a radio link: 431 bytes in a packet, 425 in a Channel message.
@@ -817,19 +818,21 @@ public address from a *facilitator*, the two swap addresses over the link
 they already share, and both send at once. When the punch works the link moves
 onto a new point-to-point interface; when it does not (symmetric NAT, common
 on cellular) the link stays where it was. The wire protocol is rns-rs's
-DirectLink, so a leviculum node can upgrade a link to an rns-rs node and use
-an rns-rs facilitator. The feature is off unless configured:
+DirectLink as of rns-net 0.13, so a leviculum node can upgrade a link to an
+rns-rs node of that version and use its facilitator. rns-net 0.14 changed the
+wire; leviculum does not speak that form. The feature is off unless configured:
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `probe_port` | u16 | unset | Run a facilitator on this UDP port (all IPv4 addresses). It answers RNSP and STUN Binding requests with the address each request came from, and holds no state. Put it on a node with a public address, usually the transport node. |
 | `probe_addr` | `host:port` | unset | The facilitator this node probes when it proposes an upgrade. Without it a proposal has to name its own (`propose_direct_link_via`); one that names it asks that one first. |
 | `probe_protocol` | `rnsp`/`stun` | `rnsp` | `stun` lets any public STUN server stand in for the facilitator. |
-| `direct_connect_policy` | `reject`/`accept_all`/`identified_only`/`ask_host` | `reject` | Which peers' proposals to accept. Accepting tells the peer this node's public address; `identified_only` accepts only from a peer that identified itself on the link; `ask_host` holds each proposal and raises `DirectLinkRequested` for the host to answer with `accept_direct_link` or `reject_direct_link` (no answer within 5 s refuses it, and nothing is probed before an accept). |
+| `direct_connect_policy` | `reject`/`accept_all`/`identified_only`/`ask_host` | `reject` | Which peers' proposals to accept. Accepting tells the peer this node's public address and the ones it has on private networks; `identified_only` accepts only from a peer that identified itself on the link; `ask_host` holds each proposal and raises `DirectLinkRequested` for the host to answer with `accept_direct_link` or `reject_direct_link` (no answer within 5 s refuses it, and nothing is probed before an accept). |
 
 An upgrade is never automatic: the application calls
 `ReticulumNode::propose_direct_link` and gets `DirectLinkEstablished` or
-`DirectLinkFailed`. Only propose to a peer known to run leviculum or rns-rs. A
+`DirectLinkFailed`. Only propose to a peer known to run leviculum, or rns-rs
+with rns-net up to 0.13. A
 Python RNS peer cannot skip the request, and every later channel message on
 that link stalls behind it.
 
@@ -856,9 +859,18 @@ busy right then, the link moves at 500 bytes. It is then asked again after 5 s,
 it answers, if both run a leviculum that knows how. So read the link's MDU
 (`link_mdu`) when you cut something to it, and do not remember it.
 
+Other links to the peer may run over the direct path too: one opened after the
+move takes it by itself. When the link the path was made for is closed, a link
+that is up there keeps the path. If none is, the path stays for two more
+seconds, because one may be on its way there at either end, and then both ends
+close it. When the path itself is given up, because it is silent or was retired,
+the links opened over it are closed with it, and one that is still being opened
+goes another way.
+
 The route to the peer's destination that was learned over the direct path goes
-with it. The link does not need one, but before you open another link, ask for
-the route again (`wait_for_path`).
+with it, and the one through the relay is back at once (`PathFound`). Only where
+the node knows no relay for that destination (`PathLost`), ask for the route
+before you open another link (`wait_for_path`).
 
 ```ini
 [reticulum]

@@ -10,9 +10,13 @@ use std::time::Duration;
 use leviculum_core::direct_link::ProbeProtocol;
 use leviculum_core::node::DirectLinkPolicy;
 use leviculum_core::{Destination, DestinationHash, DestinationType, Direction, Identity, LinkId};
+use leviculum_std::config::InterfaceConfig;
 use leviculum_std::direct_link::DirectLinkSettings;
 use leviculum_std::driver::{LinkHandle, ReticulumNode, ReticulumNodeBuilder};
 use leviculum_std::{EventReceiver, NodeEvent};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::ports::{bound_tcp_addr, LOOPBACK_ANY_PORT};
 
@@ -31,6 +35,10 @@ pub enum Path {
     /// The same with an access code on the interface: every packet passes
     /// through the node to get it on or off.
     Coded,
+    /// b dials a's WebSocket server.
+    WebSocket,
+    /// The same with an access code on the interface.
+    CodedWebSocket,
     /// Both dial a transport node.
     Relayed,
     /// Over the transport node until a punch, then between their own UDP
@@ -116,6 +124,36 @@ impl Pair {
                 let b = start(end().add_tcp_client_ifac(a.addr(), code.0, code.1, code.2)).await;
                 (a, b, None)
             }
+            Path::WebSocket => {
+                let a = start(end().add_websocket_server(LOOPBACK_ANY_PORT)).await;
+                let url = format!("ws://{}/", a.node.websocket_listen_addrs()[0]);
+                let b = start(end().add_websocket_interface(url)).await;
+                (a, b, None)
+            }
+            Path::CodedWebSocket => {
+                let coded = |kind: &str| InterfaceConfig {
+                    name: "pairs".to_string(),
+                    interface_type: format!("WebSocket{kind}Interface"),
+                    networkname: Some("pairs".to_string()),
+                    passphrase: Some("an access code".to_string()),
+                    ifac_size: Some(16),
+                    ..Default::default()
+                };
+                let a = start(end().add_interface_config(InterfaceConfig {
+                    listen_ip: Some("127.0.0.1".to_string()),
+                    listen_port: Some(0),
+                    ..coded("Server")
+                }))
+                .await;
+                let to = a.node.websocket_listen_addrs()[0];
+                let b = start(end().add_interface_config(InterfaceConfig {
+                    target_host: Some(to.ip().to_string()),
+                    target_port: Some(to.port()),
+                    ..coded("Client")
+                }))
+                .await;
+                (a, b, None)
+            }
             Path::Relayed | Path::Direct => {
                 // port-handoff: the leaves are told the facilitator's UDP port
                 // before anything could report it back.
@@ -151,41 +189,46 @@ impl Pair {
         pair
     }
 
+    /// A pair over TCP with somebody on the way: what is given to them they
+    /// say to `a` in `b`'s place.
+    pub async fn with_someone_between() -> (Pair, UnboundedSender<Vec<u8>>) {
+        let end = || ReticulumNodeBuilder::new().enable_transport(false);
+        let a = start(end().add_tcp_server(LOOPBACK_ANY_PORT)).await;
+        let listener = TcpListener::bind(LOOPBACK_ANY_PORT).await.expect("bind");
+        let between = listener.local_addr().expect("address");
+        let to = a.addr();
+        let (said, mut to_say) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (b, _) = listener.accept().await.expect("accept");
+            let a = TcpStream::connect(to).await.expect("connect");
+            let (mut from_b, mut to_b) = b.into_split();
+            let (mut from_a, mut to_a) = a.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_a, &mut to_b).await });
+            let mut heard = vec![0; 65_536];
+            loop {
+                let bytes = tokio::select! {
+                    got = from_b.read(&mut heard) => match got {
+                        Ok(len @ 1..) => heard[..len].to_vec(),
+                        _ => return,
+                    },
+                    Some(bytes) = to_say.recv() => bytes,
+                };
+                if to_a.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let b = start(end().add_tcp_client(between)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        (Self::link(a, b, None).await, said)
+    }
+
     async fn link(a: TestNode, mut b: TestNode, relay: Option<TestNode>) -> Pair {
-        let identity = Identity::generate(&mut rand_core::OsRng);
-        let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
-        let mut dest = Destination::new(
-            Some(identity),
-            Direction::In,
-            DestinationType::Single,
-            "pairs",
-            &["link"],
-        )
-        .expect("destination");
-        dest.set_accepts_links(true);
-        let hash = *dest.hash();
-        a.node.register_destination(dest);
-        a.node
-            .announce_destination(&hash, Some(b"a"))
-            .await
-            .expect("announce");
-        b.next(Duration::from_secs(8), |ev| {
-            matches!(ev, NodeEvent::AnnounceReceived { announce, .. }
-                if *announce.destination_hash() == *hash.as_bytes())
-        })
-        .await
-        .expect("b learns a's destination");
-        let handle = b.node.connect(&hash, &key).await.expect("connect");
-        for end in [&b, &a] {
-            end.node
-                .await_link_established(handle.link_id())
-                .await
-                .expect("link");
-        }
+        let (handle, dest) = join(&a, &mut b).await;
         Pair {
             link: *handle.link_id(),
             handle,
-            dest: hash,
+            dest,
             a,
             b,
             relay,
@@ -223,5 +266,68 @@ impl Pair {
             Some(1),
             "on the direct path"
         );
+    }
+}
+
+/// A link from `b` to a new destination of `a`'s, and that destination.
+async fn join(a: &TestNode, b: &mut TestNode) -> (LinkHandle, DestinationHash) {
+    let identity = Identity::generate(&mut rand_core::OsRng);
+    let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
+    let mut dest = Destination::new(
+        Some(identity),
+        Direction::In,
+        DestinationType::Single,
+        "pairs",
+        &["link"],
+    )
+    .expect("destination");
+    dest.set_accepts_links(true);
+    let hash = *dest.hash();
+    a.node.register_destination(dest);
+    a.node
+        .announce_destination(&hash, Some(b"a"))
+        .await
+        .expect("announce");
+    b.next(Duration::from_secs(8), |ev| {
+        matches!(ev, NodeEvent::AnnounceReceived { announce, .. }
+            if *announce.destination_hash() == *hash.as_bytes())
+    })
+    .await
+    .expect("b learns a's destination");
+    let handle = b.node.connect(&hash, &key).await.expect("connect");
+    for end in [&b.node, &a.node] {
+        end.await_link_established(handle.link_id())
+            .await
+            .expect("link");
+    }
+    (handle, hash)
+}
+
+/// One node with a link to each of several others, over TCP connections of
+/// their own.
+pub struct Star {
+    pub middle: TestNode,
+    /// Each with the middle's end of its link.
+    pub others: Vec<(TestNode, LinkHandle)>,
+}
+
+impl Star {
+    pub async fn new(others: usize) -> Star {
+        let end = || ReticulumNodeBuilder::new().enable_transport(false);
+        let mut middle = end();
+        let mut nodes = Vec::new();
+        for _ in 0..others {
+            let node = start(end().add_tcp_server(LOOPBACK_ANY_PORT)).await;
+            middle = middle.add_tcp_client(node.addr());
+            nodes.push(node);
+        }
+        let mut middle = start(middle).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut others = Vec::new();
+        for node in nodes {
+            let (handle, _) = join(&node, &mut middle).await;
+            others.push((node, handle));
+        }
+        Star { middle, others }
     }
 }

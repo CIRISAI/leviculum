@@ -531,12 +531,13 @@ where
         seq
     }
 
-    /// Key of the oldest entry (greatest age under wrapping arithmetic), or
-    /// `None` if empty. O(N) scan.
-    fn oldest_key(&self) -> Option<K> {
+    /// Key of the oldest entry (greatest age under wrapping arithmetic) that
+    /// `may_go`, or `None` if there is none. O(N) scan.
+    fn oldest_key(&self, may_go: impl Fn(&V) -> bool) -> Option<K> {
         let next = self.next_seq;
         self.map
             .iter()
+            .filter(|(_, (_, value))| may_go(value))
             .max_by_key(|(_, (seq, _))| next.wrapping_sub(*seq))
             .map(|(k, _)| *k)
     }
@@ -585,6 +586,12 @@ where
     /// - full + new key: drop the oldest entry, then insert as newest;
     /// - otherwise: insert as newest.
     fn insert(&mut self, key: K, value: V) {
+        self.insert_preferring(key, value, |_| true);
+    }
+
+    /// [`Self::insert`], but the oldest entry that `goes_first` is dropped
+    /// before any other.
+    fn insert_preferring(&mut self, key: K, value: V, goes_first: impl Fn(&V) -> bool) {
         let seq = self.bump_seq();
         if let Some(slot) = self.map.get_mut(&key) {
             // In-place value update + refresh to newest.
@@ -592,7 +599,8 @@ where
             return;
         }
         if self.map.len() >= N {
-            if let Some(oldest) = self.oldest_key() {
+            let oldest = self.oldest_key(goes_first);
+            if let Some(oldest) = oldest.or_else(|| self.oldest_key(|_| true)) {
                 self.map.swap_remove(&oldest);
             }
         }
@@ -886,7 +894,10 @@ impl Storage for EmbeddedStorage {
     }
 
     fn set_link_entry(&mut self, link_id: [u8; TRUNCATED_HASHBYTES], entry: LinkEntry) {
-        self.link_table.insert(link_id, entry);
+        // +ciris (leviculum#48): requests nobody answers replace each other,
+        // and take the place of no more than one link that is up.
+        self.link_table
+            .insert_preferring(link_id, entry, |e| !e.validated);
     }
 
     fn link_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], LinkEntry)> {
@@ -1887,6 +1898,29 @@ mod tests {
             .filter(|i| s.get_link_entry(&key_th(*i)).is_some())
             .count();
         assert_eq!(live, cap);
+    }
+
+    /// +ciris (leviculum#48).
+    #[test]
+    fn requests_nobody_answers_replace_each_other() {
+        let mut s = EmbeddedStorage::new();
+        let up = |i| LinkEntry {
+            validated: true,
+            ..mk_link(i)
+        };
+        let is_up = |s: &EmbeddedStorage, i| s.get_link_entry(&key_th(i)).is_some();
+        for i in 0..8 {
+            s.set_link_entry(key_th(i), up(i as u8));
+        }
+        for i in 8..100 {
+            s.set_link_entry(key_th(i), mk_link(i as u8));
+            assert!((1..8).all(|i| is_up(&s, i)));
+            assert!(is_up(&s, i) && !is_up(&s, 0));
+            assert!(i == 8 || !is_up(&s, i - 1));
+        }
+        // The next one that is up takes the request's place.
+        s.set_link_entry(key_th(100), up(100));
+        assert!((1..8).all(|i| is_up(&s, i)) && is_up(&s, 100));
     }
 
     #[test]

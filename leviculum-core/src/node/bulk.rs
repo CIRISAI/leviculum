@@ -70,21 +70,19 @@ impl BulkLane {
     }
 }
 
-/// The link a raw packet belongs to if it is a bulk packet with an open
-/// header (no access code, not on its way through a transport node by path):
-/// one whose token begins at [`BULK_HEADER_LEN`].
+/// The link a raw packet belongs to if it is a bulk packet whose token begins
+/// at [`BULK_HEADER_LEN`]; others come through the node. Those have an access
+/// code, or are on their way through a transport node by path.
 pub fn bulk_link_of(raw: &[u8]) -> Option<LinkId> {
-    let (header, _) = raw.split_first_chunk::<BULK_HEADER_LEN>()?;
-    if header[BULK_HEADER_LEN - 1] != PacketContext::Bulk.to_byte() {
-        return None;
-    }
+    let header = raw.first_chunk::<BULK_HEADER_LEN>()?;
+    let id = header[2..].first_chunk::<TRUNCATED_HASHBYTES>()?;
     let flags = PacketFlags::from_byte(header[0]).ok()?;
-    let ours = !flags.ifac_flag
+    let is_bulk = header[BULK_HEADER_LEN - 1] == PacketContext::Bulk.to_byte()
+        && !flags.ifac_flag
         && flags.header_type == HeaderType::Type1
         && flags.dest_type == DestinationType::Link
         && flags.packet_type == PacketType::Data;
-    let id = header[2..].first_chunk::<TRUNCATED_HASHBYTES>()?;
-    ours.then(|| LinkId::new(*id))
+    is_bulk.then(|| LinkId::new(*id))
 }
 
 /// Where a link's packets go at the moment.

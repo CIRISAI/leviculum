@@ -20,8 +20,8 @@ host, a server in another language) build against them:
 
 | Subprotocol | Binary messages carry |
 |---|---|
-| `rns.raw` | One Reticulum packet per message, exactly as the transport hands it to an interface, IFAC included when configured. No HDLC or KISS framing inside. A message longer than the hardware MTU (16384 bytes, the TCP interface's) ends the connection with close code 1009. |
-| `rns.hdlc` | A byte stream with the same HDLC framing as the TCP interface (flag `0x7E`, escape `0x7D`, no CRC). Message boundaries are not significant: a frame may span messages, and a message may hold several frames. A frame longer than the hardware MTU is discarded, as on TCP. |
+| `rns.raw` | One Reticulum packet per message, exactly as the transport hands it to an interface, IFAC included when configured. No HDLC or KISS framing inside. A message longer than the hardware MTU (16384 bytes, or `fixed_mtu`) and an access code ends the connection with close code 1009. |
+| `rns.hdlc` | A byte stream with the same HDLC framing as the TCP interface (flag `0x7E`, escape `0x7D`, no CRC). Message boundaries are not significant: a frame may span messages, and a message may hold several frames. A frame longer than that is discarded, as on TCP. |
 
 Negotiation:
 
@@ -49,10 +49,10 @@ The rest applies to both framings:
 - The server accepts any request path. The client sends the configured
   `path`.
 
-The hardware MTU and bitrate are the TCP interface's: 16384 bytes, and the
-10 Mbps guess. Both sides report the medium kind `InterfaceKind::WebSocket`
-(`websocket`). A WebSocket runs over one TCP stream, so the resource
-window's by-medium policy treats it as it treats TCP.
+The hardware MTU and bitrate are the TCP interface's: 16384 bytes unless
+`fixed_mtu` says otherwise, and the 10 Mbps guess. Both sides report the medium
+kind `InterfaceKind::WebSocket` (`websocket`). A WebSocket runs over one TCP
+stream, so the resource window's by-medium policy treats it as it treats TCP.
 
 ## Configuration
 
@@ -83,6 +83,7 @@ window's by-medium policy treats it as it treats TCP.
 | `framing` | client | `raw` | `raw` asks for `rns.raw`, `hdlc` for `rns.hdlc`. Any other value is a config error. |
 | `reconnect_interval_secs`, `max_reconnect_tries` | client | 5, never give up | Redial pacing, as on a TCP client. |
 | `tcp_keepalive_*`, `tcp_user_timeout_secs` | both | TCP's | Keepalive and user timeout of the TCP socket underneath. |
+| `fixed_mtu` | both | 16384 | The largest packet, as on a [TCP interface](../guide/configuration.md#the-mtu-of-a-tcp-interface-ciris-leviculum81). To raise it, set it on both ends. |
 | `mode`, `transit`, `ingress_control`, `networkname`/`passphrase`, `announce_rate_*`, `buffer_size` | both | as TCP | Every accepted connection inherits the listener's values, as a TCP server's do. |
 
 Ingress control defaults to on for the server, because it accepts
@@ -98,6 +99,31 @@ signature. A URL that does not parse is an error when the node builds. For
 `framing = hdlc` from code, pass an `InterfaceConfig` to
 `add_interface_config`. With the feature
 off, a WebSocket section is a configuration error that names the feature.
+
+## Speed
+
+A WebSocket carries as much as the TCP interface does. The packets of a
+[bulk stream](bulk-streams.md) go to the connection without passing the node's
+event loop, and media packets go ahead of the rest, as on TCP. Whatever is
+queued goes out in one write of about 64 KiB, and a write that has to wait
+never keeps the node from reading: two ends that both send at full speed would
+otherwise wait for each other. An end whose writes never wait still reads at the
+pace it writes.
+
+`leviculum-std/tests/high_rate_bench.rs` measures it beside the other paths
+(rows `ws/...`), and the example `bulk_websocket` sends 256 MiB from one node
+to another.
+
+Messages are not compressed (`permessage-deflate`): what they carry is
+encrypted, and does not get smaller.
+
+## Reconnecting
+
+A client whose connection ended dials again after `reconnect_interval_secs`.
+What it had queued goes over the next connection, except for the last write. As
+a TCP client does, it then says which tunnel it is, and the server moves the
+paths behind it to the new connection at once. Without that they come back only
+with their next announces.
 
 ## Admission
 
@@ -149,9 +175,6 @@ location /reticulum {
 
 ## Not yet
 
-- No tunnel synthesis on the client. A `TCPClientInterface` starts the
-  tunnel handshake on every connect. A WebSocket client does not, so its
-  paths are relearned from announces after a reconnect.
 - No built-in server TLS, and no `X-Forwarded-For` (see above).
 - No `wss://` test against a local server. The loopback tests run plain
   `ws://`, and a unit test checks that the TLS connector builds.

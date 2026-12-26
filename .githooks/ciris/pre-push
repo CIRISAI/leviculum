@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# The fork's push guard (leviculum#53). Switch it on in each clone with
+#
+#   git config core.hooksPath .githooks/ciris
+#
+# Upstream's guard, one directory up, allows only upstream's own branch on a
+# remote called `origin`, which here is the fork's. This one says:
+#
+#   1. Nothing goes to upstream's own repository.
+#   2. No Claude files go anywhere. What is published cannot be taken back.
+#   3. No commit with an AI credit line goes to Codeberg, where contributions
+#      to upstream start.
+#
+# scripts/ciris-check-push-hook.sh tries each of them.
+set -euo pipefail
+
+remote="${1:-}"
+url="${2:-$remote}"
+shopt -s nocasematch
+
+refuse() {
+    printf 'pre-push: REFUSED: %s\n' "$@" >&2
+    exit 1
+}
+
+if [[ "$url" =~ codeberg\.org(:[0-9]+)?[:/]+Lew_Palm/ ]]; then
+    refuse "this is upstream's own repository." \
+        "A contribution starts from a fork of it on Codeberg."
+fi
+
+# The commits a push adds: `new_commits LOG_ARGS -- WHAT_IS_THERE_ALREADY`.
+# If they cannot be listed, nobody can say that they are clean.
+new_commits() {
+    git -c core.quotepath=false log "$@" 2>/dev/null ||
+        refuse "cannot tell which commits this push would add." \
+            "Fetch from '$remote' and try again."
+}
+
+claude_files='(^|/)CLAUDE\.md|(^|/)\.mcp\.json$|(^|/)\.claude/'
+makers='claude|anthropic|gpt|copilot|gemini'
+credit="^(co-authored-by:.*($makers)|claude-session:|(🤖 *)?generated with.*($makers))"
+
+while read -r _local_ref new remote_ref old; do
+    # Nothing is published by a deletion, whose commit is all zeros.
+    [[ "$new" =~ [^0] ]] || continue
+    if [[ "$old" =~ [^0] ]]; then
+        added=("$old..$new")
+    else
+        added=("$new" --not --remotes)
+    fi
+
+    # `-m` for what a merge itself brings in, which is how it happened once.
+    files="$(new_commits -m --format= --name-only --no-renames "${added[@]}" --)"
+    hits="$(grep -Ei "$claude_files" <<<"$files" | sort -u || true)"
+    [ -z "$hits" ] || refuse "'$remote_ref' would publish Claude files:" "$hits"
+
+    if [[ "$url" =~ codeberg\.org ]]; then
+        # Commits that GitHub has already count as well: only what upstream or
+        # this remote has does not.
+        there=(--not --remotes=upstream "--remotes=${remote:-upstream}")
+        hits="$(new_commits -i -E --grep="$credit" --format='%h %s' "$new" "${there[@]}" --)"
+        [ -z "$hits" ] || refuse "these carry an AI credit line, which upstream does not want:" "$hits"
+    fi
+done

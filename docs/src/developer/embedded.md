@@ -27,6 +27,19 @@ No `std`, no tokio. You bring your own executor (Embassy, RTIC, a bare loop) and
 your own allocator. The reference firmware `leviculum-nrf` targets
 `thumbv7em-none-eabihf` and uses [Embassy](https://embassy.dev).
 
+A UEFI program (`x86_64-unknown-uefi`) needs two flags for the crates behind the
+cryptography. It is a soft-float target, and the compiler crashes on their vector
+code there:
+
+```toml
+# .cargo/config.toml of your own workspace
+[target.x86_64-unknown-uefi]
+rustflags = [
+    "--cfg", "aes_force_soft",
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]
+```
+
 ## The sans-IO contract
 
 The core is a state machine with exactly three ways in, and one way out. The way

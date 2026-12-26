@@ -7,8 +7,10 @@
 //! is a plain FIFO the kernel then drains in arrival order:
 //!
 //! * **priority**: strict, by [`EgressClass`] (Control and Proof, then
-//!   LinkSetup, Audio, Video, Announce, Bulk), with a floor that guarantees
-//!   Announce and Bulk together a minimum share so they never starve;
+//!   LinkSetup, Audio, Video, Announce, Bulk), and for the packets of bulk
+//!   sessions by that of their streams ([`lanes`]), with a floor that
+//!   guarantees Announce and Bulk together a minimum share so they never
+//!   starve;
 //! * **pacing** at a rate the owner sets ([`EgressScheduler::set_rate`]);
 //!   with none set nothing is paced and packets leave as fast as the
 //!   interfaces take them;
@@ -26,7 +28,7 @@
 //! loopback client at the uplink's rate would be wrong.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -39,7 +41,10 @@ use tokio::sync::Notify;
 use crate::interfaces::OutgoingPacket;
 use crate::sync_ext::MutexRecover;
 
+mod lanes;
 mod ports;
+pub(crate) use lanes::{Desk, Left, StreamPacket};
+use lanes::{LaneQueue, Rank, Tiers};
 pub(crate) use ports::{Offered, Port};
 
 /// How many classes there are; the length of every per-class array here.
@@ -112,15 +117,11 @@ impl EgressClass {
             EgressClass::Control | EgressClass::Proof => 0,
             EgressClass::LinkSetup => 1,
             EgressClass::Audio => 2,
-            EgressClass::Video => 3,
-            EgressClass::Announce => 4,
-            EgressClass::Bulk => 5,
+            // 3 is for the most important streams of bulk sessions ([`lanes`]).
+            EgressClass::Video => 4,
+            EgressClass::Announce => 5,
+            EgressClass::Bulk => 6,
         }
-    }
-
-    /// The two lowest tiers, which the floor protects.
-    const fn is_low(self) -> bool {
-        self.tier() >= LOW_TIER
     }
 }
 
@@ -252,9 +253,11 @@ pub const DEFAULT_MEDIA_AGE_BOUND: Duration = Duration::from_millis(800);
 pub const MIN_RATE_BPS: u64 = 1_000;
 
 /// First tier the floor protects (Announce).
-const LOW_TIER: usize = 4;
-/// Tiers, Control/Proof being one.
-const TIERS: usize = 6;
+const LOW_TIER: usize = 5;
+/// Tiers, Control/Proof being one. Two are for streams of bulk sessions only,
+/// the last of all among them; the others share theirs with a class
+/// ([`lanes`]).
+const TIERS: usize = 8;
 /// The smallest token bucket, bytes: room for a full-MTU frame over UDP
 /// and its IFAC.
 const BURST_MIN_BYTES: f64 = 1_500.0;
@@ -313,7 +316,23 @@ struct IfaceQueue {
     tx: mpsc::Sender<OutgoingPacket>,
     q: [VecDeque<Entry>; EGRESS_CLASSES],
     bytes: [usize; EGRESS_CLASSES],
+    /// The bulk sessions that have packets here.
+    lanes: Vec<LaneQueue>,
     blocked_until: Option<Instant>,
+}
+
+/// A queue of an interface.
+#[derive(Clone, Copy)]
+enum Source {
+    Class(EgressClass),
+    Lane(usize),
+}
+
+/// The first packet of one.
+struct Head {
+    iface: usize,
+    source: Source,
+    len: usize,
 }
 
 impl IfaceQueue {
@@ -323,19 +342,39 @@ impl IfaceQueue {
             tx,
             q: Default::default(),
             bytes: [0; EGRESS_CLASSES],
+            lanes: Vec::new(),
             blocked_until: None,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.q.iter().all(VecDeque::is_empty)
+        self.q.iter().all(VecDeque::is_empty) && self.lanes.is_empty()
+    }
+
+    /// The first packet of each queue: where it stands, when it was handed
+    /// over, and its bytes.
+    fn heads(&self) -> impl Iterator<Item = (Rank, u64, Source, usize)> + '_ {
+        let classes = EgressClass::ALL.into_iter().filter_map(|class| {
+            let head = self.q[class.index()].front()?;
+            let rank = (class.tier(), head.at);
+            Some((rank, head.seq, Source::Class(class), head.len))
+        });
+        let lanes = self.lanes.iter().enumerate().filter_map(|(l, lane)| {
+            let (rank, seq, data) = lane.head()?;
+            Some((rank, seq, Source::Lane(l), data.len()))
+        });
+        classes.chain(lanes)
     }
 
     /// Anything queued at `tier` or above.
     fn queued_at_or_above(&self, tier: usize) -> bool {
-        EgressClass::ALL
-            .iter()
-            .any(|c| c.tier() <= tier && !self.q[c.index()].is_empty())
+        self.heads().any(|((t, _), ..)| t <= tier)
+    }
+
+    /// Its channel was full at `now`.
+    fn block(&mut self, now: Instant) {
+        self.blocked_until = Some(now + BLOCKED_POLL);
+        self.lanes.iter_mut().for_each(LaneQueue::block);
     }
 
     fn blocked(&self, now: Instant) -> bool {
@@ -354,6 +393,9 @@ struct State {
     low_credit: f64,
     media_bound: [Duration; 2],
     ifaces: Vec<IfaceQueue>,
+    tiers: Tiers,
+    /// Bytes handed to the interfaces, of all classes.
+    sent: u64,
     depth_pkts: [u64; EGRESS_CLASSES],
     depth_bytes: [u64; EGRESS_CLASSES],
     stats: EgressStats,
@@ -371,8 +413,15 @@ struct State {
 pub(crate) struct EgressScheduler {
     state: Mutex<State>,
     ports: ports::Ports,
+    born: Instant,
+    /// When the last audio and the last video datagram came by, milliseconds
+    /// after `born`, plus one; 0 for none.
+    media_at: [AtomicU64; 2],
     /// Changed with `state` locked, except by a pump that dies ([`Pumping`]).
     pump_running: AtomicBool,
+    /// Where the pump runs; `None`: where the first packet that waits is
+    /// handed over.
+    home: Mutex<Option<tokio::runtime::Handle>>,
     notify: Notify,
     me: Weak<EgressScheduler>,
 }
@@ -397,6 +446,8 @@ impl EgressScheduler {
                 low_credit: 0.0,
                 media_bound: [DEFAULT_MEDIA_AGE_BOUND; 2],
                 ifaces: Vec::new(),
+                tiers: [0; TIERS],
+                sent: 0,
                 depth_pkts: [0; EGRESS_CLASSES],
                 depth_bytes: [0; EGRESS_CLASSES],
                 stats: EgressStats::default(),
@@ -406,10 +457,20 @@ impl EgressScheduler {
                 next_seq: 0,
             }),
             ports: Default::default(),
+            born: Instant::now(),
+            media_at: Default::default(),
             pump_running: AtomicBool::new(false),
+            home: Mutex::default(),
             notify: Notify::new(),
             me: me.clone(),
         })
+    }
+
+    /// The node runs on `home`: what waits here is sent from there, and not
+    /// from a thread that is busy with something else or belongs to somebody
+    /// else.
+    pub(crate) fn run_on(&self, home: tokio::runtime::Handle) {
+        *self.home.lock_recover() = Some(home);
     }
 
     /// Set the pacing rate, bits per second; `None` stops pacing. A rate
@@ -493,6 +554,28 @@ impl EgressScheduler {
         st.media_hint_order.push_back(fingerprint);
     }
 
+    /// A packet of `class` came by at `now`.
+    pub(crate) fn note_media(&self, class: EgressClass, now: Instant) {
+        let at = match class {
+            EgressClass::Audio => &self.media_at[0],
+            EgressClass::Video => &self.media_at[1],
+            _ => return,
+        };
+        let ms = now.saturating_duration_since(self.born).as_millis() as u64;
+        at.store(ms + 1, Ordering::Relaxed);
+    }
+
+    /// Whether audio and video datagrams came by in the last `span`: whether
+    /// there is a call.
+    pub(crate) fn media_within(&self, span: Duration) -> [bool; 2] {
+        let now = self.born.elapsed().as_millis() as u64 + 1;
+        let since = now.saturating_sub(span.as_millis() as u64);
+        [0, 1].map(|kind| match self.media_at[kind].load(Ordering::Relaxed) {
+            0 => false,
+            at => at >= since,
+        })
+    }
+
     /// The queue depth now.
     pub(crate) fn depth(&self) -> EgressDepth {
         self.depth_at(Instant::now())
@@ -512,8 +595,7 @@ impl EgressScheduler {
         self.abandon(id);
         let mut st = self.state.lock_recover();
         if let Some(i) = st.ifaces.iter().position(|q| q.id == id) {
-            let q = st.ifaces.swap_remove(i);
-            st.discard(q);
+            st.discard(i, Instant::now());
         }
     }
 
@@ -542,6 +624,7 @@ impl EgressScheduler {
     ) -> Result<(), InterfaceError> {
         let mut st = self.state.lock_recover();
         let (class, droppable) = st.resolve(hint, &pkt.data);
+        self.note_media(class, now);
         let len = pkt.data.len();
         st.refill(now);
         let idx = st.ifaces.iter().position(|q| q.id == id);
@@ -554,7 +637,7 @@ impl EgressScheduler {
         if !ahead && rate_ok {
             match tx.try_send(pkt) {
                 Ok(()) => {
-                    st.on_sent(class, len);
+                    st.on_sent(class, class.tier(), len);
                     st.stats.direct_packets += 1;
                     return Ok(());
                 }
@@ -571,13 +654,7 @@ impl EgressScheduler {
                 }
             }
         }
-        let i = match idx {
-            Some(i) => i,
-            None => {
-                st.ifaces.push(IfaceQueue::new(id, tx.clone()));
-                st.ifaces.len() - 1
-            }
-        };
+        let i = idx.unwrap_or_else(|| st.queue_for(id, tx));
         let c = class.index();
         if st.ifaces[i].bytes[c] + len > class_bound_bytes(class) {
             st.stats.classes[c].refused_packets += 1;
@@ -590,7 +667,7 @@ impl EgressScheduler {
         st.next_seq += 1;
         let q = &mut st.ifaces[i];
         if was_full {
-            q.blocked_until = Some(now + BLOCKED_POLL);
+            q.block(now);
         }
         q.q[c].push_back(Entry {
             pkt,
@@ -600,6 +677,7 @@ impl EgressScheduler {
             droppable,
         });
         q.bytes[c] += len;
+        st.tiers[class.tier()] += 1;
         st.depth_pkts[c] += 1;
         st.depth_bytes[c] += len as u64;
         st.stats.queued_packets += 1;
@@ -619,7 +697,8 @@ impl EgressScheduler {
         if self.pump_running.load(Ordering::Relaxed) {
             return;
         }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let home = self.home.lock_recover().clone();
+        if let Some(rt) = home.or_else(|| tokio::runtime::Handle::try_current().ok()) {
             self.pump_running.store(true, Ordering::Relaxed);
             rt.spawn(pump(Pumping(self.me.clone())));
         }
@@ -670,6 +749,14 @@ async fn pump(mut pumping: Pumping) {
     }
 }
 
+/// What went wrong, without the packet.
+fn without_it<T>(e: TrySendError<T>) -> TrySendError<()> {
+    match e {
+        TrySendError::Full(_) => TrySendError::Full(()),
+        TrySendError::Closed(_) => TrySendError::Closed(()),
+    }
+}
+
 impl State {
     fn bucket_cap(&self) -> f64 {
         match self.rate_bps {
@@ -701,16 +788,12 @@ impl State {
     }
 
     fn low_queued(&self) -> bool {
-        EgressClass::ALL
-            .iter()
-            .any(|c| c.is_low() && self.depth_pkts[c.index()] > 0)
+        self.tiers[LOW_TIER..].iter().any(|n| *n > 0)
     }
 
     /// Anything queued anywhere at `tier` or above.
     fn queued_at_or_above(&self, tier: usize) -> bool {
-        EgressClass::ALL
-            .iter()
-            .any(|c| c.tier() <= tier && self.depth_pkts[c.index()] > 0)
+        self.tiers[..=tier].iter().any(|n| *n > 0)
     }
 
     /// The low classes have earned a turn ahead of everything else.
@@ -718,7 +801,33 @@ impl State {
         self.low_queued()
             && self
                 .best_head(LOW_TIER..TIERS, None)
-                .is_some_and(|(i, c)| self.low_credit >= self.ifaces[i].q[c][0].len as f64)
+                .is_some_and(|head| self.low_credit >= head.len as f64)
+    }
+
+    /// The queue of an interface whose channel is `tx`.
+    fn queue_for(&mut self, id: InterfaceId, tx: &mpsc::Sender<OutgoingPacket>) -> usize {
+        let there = self.ifaces.iter().position(|q| q.id == id);
+        there.unwrap_or_else(|| {
+            self.ifaces.push(IfaceQueue::new(id, tx.clone()));
+            self.ifaces.len() - 1
+        })
+    }
+
+    /// Queue a packet of the bulk session at `desk`.
+    fn push_stream(&mut self, i: usize, desk: &Arc<Desk>, packet: StreamPacket, now: Instant) {
+        let c = EgressClass::Bulk.index();
+        self.depth_pkts[c] += 1;
+        self.depth_bytes[c] += packet.data.len() as u64;
+        self.stats.queued_packets += 1;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let q = &mut self.ifaces[i];
+        let l = q.lanes.iter().position(|lane| lane.is_of(desk));
+        let l = l.unwrap_or_else(|| {
+            q.lanes.push(LaneQueue::new(Arc::clone(desk), self.sent));
+            q.lanes.len() - 1
+        });
+        q.lanes[l].push(packet, now, seq, &mut self.tiers);
     }
 
     fn resolve(&mut self, hint: Option<FrameHint>, data: &[u8]) -> (EgressClass, bool) {
@@ -764,14 +873,15 @@ impl State {
         }
     }
 
-    fn on_sent(&mut self, class: EgressClass, len: usize) {
+    fn on_sent(&mut self, class: EgressClass, tier: usize, len: usize) {
         let c = &mut self.stats.classes[class.index()];
         c.sent_packets += 1;
         c.sent_bytes += len as u64;
+        self.sent += len as u64;
         if self.rate_bps.is_some() {
             self.tokens -= len as f64;
         }
-        if !class.is_low() && self.low_queued() {
+        if tier < LOW_TIER && self.low_queued() {
             let share = f64::from(self.floor.share_percent);
             self.low_credit += len as f64 * share / (100.0 - share);
         }
@@ -785,42 +895,74 @@ impl State {
         }
     }
 
-    /// The (interface, class) whose head goes next among `tiers`, or `None`.
-    /// Oldest (first handed) head first within a tier; a blocked interface is skipped when
-    /// `now` is given.
-    fn best_head(
-        &self,
-        tiers: core::ops::Range<usize>,
-        now: Option<Instant>,
-    ) -> Option<(usize, usize)> {
-        for tier in tiers {
-            let mut best: Option<(usize, usize, u64)> = None;
-            for (i, q) in self.ifaces.iter().enumerate() {
-                if now.is_some_and(|n| q.blocked(n)) {
-                    continue;
-                }
-                for class in EgressClass::ALL.iter().filter(|c| c.tier() == tier) {
-                    let c = class.index();
-                    if let Some(head) = q.q[c].front() {
-                        if best.is_none_or(|(_, _, seq)| head.seq < seq) {
-                            best = Some((i, c, head.seq));
-                        }
-                    }
-                }
+    /// Whose head goes next among `tiers`, or `None`: the oldest of the
+    /// first of them that has any. A blocked interface is skipped when `now`
+    /// is given.
+    fn best_head(&self, tiers: core::ops::Range<usize>, now: Option<Instant>) -> Option<Head> {
+        let mut best: Option<(Rank, u64, Head)> = None;
+        for (iface, q) in self.ifaces.iter().enumerate() {
+            if now.is_some_and(|n| q.blocked(n)) {
+                continue;
             }
-            if let Some((i, c, _)) = best {
-                return Some((i, c));
+            for (rank, seq, source, len) in q.heads() {
+                let first = best.as_ref().is_none_or(|(r, s, _)| (rank, seq) < (*r, *s));
+                if first && tiers.contains(&rank.0) {
+                    best = Some((rank, seq, Head { iface, source, len }));
+                }
             }
         }
-        None
+        best.map(|(_, _, head)| head)
     }
 
-    fn pop(&mut self, i: usize, c: usize) -> Entry {
-        let e = self.ifaces[i].q[c].pop_front().expect("head exists");
+    fn pop(&mut self, i: usize, class: EgressClass) -> Option<Entry> {
+        let c = class.index();
+        let e = self.ifaces[i].q[c].pop_front()?;
         self.ifaces[i].bytes[c] -= e.len;
+        self.tiers[class.tier()] -= 1;
         self.depth_pkts[c] -= 1;
         self.depth_bytes[c] -= e.len as u64;
-        e
+        Some(e)
+    }
+
+    /// The first packet of lane `l` was sent, or thrown away.
+    fn pop_stream(&mut self, i: usize, l: usize, now: Instant) {
+        let rate = self.rate_bps.map(|r| r as f64 / 8.0);
+        let q = &mut self.ifaces[i];
+        let len = q.lanes[l].head().map_or(0, |(_, _, data)| data.len());
+        q.lanes[l].pop(now, self.sent, rate, &mut self.tiers);
+        if q.lanes[l].is_empty() {
+            q.lanes.swap_remove(l);
+        }
+        let c = EgressClass::Bulk.index();
+        self.depth_pkts[c] -= 1;
+        self.depth_bytes[c] -= len as u64;
+    }
+
+    /// Hand `head` to its interface.
+    fn send(&mut self, head: &Head, now: Instant) -> Result<(), TrySendError<()>> {
+        let i = head.iface;
+        match head.source {
+            Source::Class(class) => {
+                let c = class.index();
+                let Some(entry) = self.ifaces[i].q[c].front() else {
+                    return Ok(());
+                };
+                let pkt = entry.pkt.clone();
+                self.ifaces[i].tx.try_send(pkt).map_err(without_it)?;
+                self.pop(i, class);
+                self.on_sent(class, class.tier(), head.len);
+            }
+            Source::Lane(l) => {
+                let Some(((tier, _), _, data)) = self.ifaces[i].lanes[l].head() else {
+                    return Ok(());
+                };
+                let pkt = ports::outgoing(Arc::clone(data));
+                self.ifaces[i].tx.try_send(pkt).map_err(without_it)?;
+                self.pop_stream(i, l, now);
+                self.on_sent(EgressClass::Bulk, tier, head.len);
+            }
+        }
+        Ok(())
     }
 
     /// Head-drop by age: every media queue's stale head is dropped.
@@ -836,7 +978,9 @@ impl State {
                     if !head.droppable || now.saturating_duration_since(head.at) <= bound {
                         break;
                     }
-                    let e = self.pop(i, c);
+                    let Some(e) = self.pop(i, class) else {
+                        break;
+                    };
                     let s = &mut self.stats.classes[c];
                     s.dropped_packets += 1;
                     s.dropped_bytes += e.len as u64;
@@ -847,16 +991,28 @@ impl State {
         dropped
     }
 
-    fn discard(&mut self, q: IfaceQueue) {
-        for (c, queue) in q.q.into_iter().enumerate() {
-            for e in queue {
-                self.depth_pkts[c] -= 1;
-                self.depth_bytes[c] -= e.len as u64;
-                let s = &mut self.stats.classes[c];
-                s.dropped_packets += 1;
-                s.dropped_bytes += e.len as u64;
-            }
+    /// Interface `i` is gone, and what it had queued with it.
+    fn discard(&mut self, i: usize, now: Instant) {
+        loop {
+            let head = self.ifaces[i].heads().next();
+            let Some((_, _, source, len)) = head else {
+                break;
+            };
+            let class = match source {
+                Source::Class(class) => {
+                    self.pop(i, class);
+                    class
+                }
+                Source::Lane(l) => {
+                    self.pop_stream(i, l, now);
+                    EgressClass::Bulk
+                }
+            };
+            let s = &mut self.stats.classes[class.index()];
+            s.dropped_packets += 1;
+            s.dropped_bytes += len as u64;
         }
+        self.ifaces.swap_remove(i);
     }
 
     fn run(&mut self, now: Instant) -> RunOutcome {
@@ -870,54 +1026,26 @@ impl State {
             let high = self.best_head(0..LOW_TIER, Some(now));
             let low = self.best_head(LOW_TIER..TIERS, Some(now));
             let (pick, floor_turn) = match (high, low) {
-                (Some(_), Some((i, c))) if self.low_credit >= self.ifaces[i].q[c][0].len as f64 => {
-                    ((i, c), true)
-                }
+                (Some(_), Some(l)) if self.low_credit >= l.len as f64 => (l, true),
                 (Some(h), _) => (h, false),
                 (None, Some(l)) => (l, false),
                 (None, None) => break,
             };
-            let (i, c) = pick;
-            let Entry {
-                pkt,
-                len,
-                at,
-                seq,
-                droppable,
-            } = self.pop(i, c);
-            match self.ifaces[i].tx.try_send(pkt) {
+            match self.send(&pick, now) {
                 Ok(()) => {
-                    self.on_sent(EgressClass::ALL[c], len);
                     if floor_turn {
-                        self.low_credit = (self.low_credit - len as f64).max(0.0);
+                        self.low_credit = (self.low_credit - pick.len as f64).max(0.0);
                     }
                     out.sent += 1;
                 }
-                Err(TrySendError::Full(pkt)) => {
-                    // Back at the head, in order; the interface is skipped
-                    // until it has had time to drain.
-                    let q = &mut self.ifaces[i];
-                    q.q[c].push_front(Entry {
-                        pkt,
-                        len,
-                        at,
-                        seq,
-                        droppable,
-                    });
-                    q.bytes[c] += len;
-                    q.blocked_until = Some(now + BLOCKED_POLL);
-                    self.depth_pkts[c] += 1;
-                    self.depth_bytes[c] += len as u64;
-                }
-                Err(TrySendError::Closed(_)) => {
-                    let q = self.ifaces.swap_remove(i);
-                    self.discard(q);
-                }
+                // Skipped until it has had time to drain.
+                Err(TrySendError::Full(())) => self.ifaces[pick.iface].block(now),
+                Err(TrySendError::Closed(())) => self.discard(pick.iface, now),
             }
         }
         // Bank no more floor credit than the next low frame needs.
         let cap = match self.best_head(LOW_TIER..TIERS, None) {
-            Some((i, c)) => (self.ifaces[i].q[c][0].len as f64).max(FLOOR_BURST_BYTES),
+            Some(head) => (head.len as f64).max(FLOOR_BURST_BYTES),
             None => FLOOR_BURST_BYTES,
         };
         if !self.low_queued() {
@@ -977,10 +1105,12 @@ impl State {
         };
         for class in EgressClass::ALL {
             let c = class.index();
-            let oldest = self
-                .ifaces
-                .iter()
-                .filter_map(|q| q.q[c].front().map(|e| e.at))
+            let heads = self.ifaces.iter().filter_map(|q| q.q[c].front());
+            let streams = self.ifaces.iter().flat_map(|q| &q.lanes);
+            let streams = streams.filter(|_| class == EgressClass::Bulk);
+            let oldest = heads
+                .map(|e| e.at)
+                .chain(streams.filter_map(LaneQueue::oldest))
                 .min();
             d.classes[c] = EgressClassDepth {
                 queued_packets: self.depth_pkts[c],
@@ -1391,6 +1521,34 @@ mod tests {
         }
         let got: Vec<Vec<u8>> = got.iter().map(|d| d.to_vec()).collect();
         assert_eq!(got, frames);
+    }
+
+    /// Datagrams of a call are remembered for a while, by kind, and nothing
+    /// else is.
+    #[test]
+    fn a_call_shows_while_its_datagrams_come_by() {
+        let s = EgressScheduler::new();
+        let (tx, _rx) = mpsc::channel(8);
+        let send = |class: EgressClass, ms: u64| {
+            let frame = pkt(frame_of(class, 100, ms as u8));
+            let hint = hint(&frame.data);
+            if let (EgressClass::Audio, Some(hint)) = (class, &hint) {
+                s.hint_media(hint.fingerprint, MediaKind::Audio);
+            }
+            let at = s.born + Duration::from_millis(ms);
+            s.submit_at(at, InterfaceId(1), &tx, hint, frame).unwrap();
+        };
+        let long = Duration::from_secs(3600);
+        send(EgressClass::Bulk, 0);
+        send(EgressClass::Control, 0);
+        assert_eq!(s.media_within(long), [false; 2]);
+        send(EgressClass::Audio, 0);
+        assert_eq!(s.media_within(long), [true, false]);
+        send(EgressClass::Video, 0);
+        assert_eq!(s.media_within(long), [true; 2]);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(s.media_within(Duration::from_millis(10)), [false; 2]);
+        assert_eq!(s.media_within(long), [true; 2]);
     }
 
     /// Per-send and per-link hints: an audio-tagged datagram is Audio, an
