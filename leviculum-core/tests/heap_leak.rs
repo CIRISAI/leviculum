@@ -41,8 +41,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rand_core::OsRng;
 
 use leviculum_core::constants::MTU;
-use leviculum_core::traits::Clock;
-use leviculum_core::transport::{Transport, TransportConfig};
+use leviculum_core::ifac::IfacConfig;
+use leviculum_core::node::Teardown;
+use leviculum_core::traits::{Clock, InterfaceKind, InterfaceMode};
+use leviculum_core::transport::{
+    AnnounceRateConfig, LinkProfile, PathChoice, Transport, TransportConfig,
+};
 use leviculum_core::{
     Action, Destination, DestinationHash, DestinationType, Direction, Identity, InterfaceId,
     LinkId, MemoryStorage, NoStorage, NodeCore, NodeCoreBuilder, ProofStrategy, SendError,
@@ -591,4 +595,81 @@ fn data_packet_live_bytes() {
         net_bytes: net,
     }
     .assert_flat();
+}
+
+// ----------------------------------------------------------------------------
+// Activity 4: interfaces that come and go (+ciris, leviculum#131).
+// ----------------------------------------------------------------------------
+
+/// A server gets a new interface for every connection it accepts, under an index
+/// it never had. What one leaves behind adds up for as long as the node runs.
+#[test]
+fn interfaces_that_come_and_go_live_bytes() {
+    let _guard = measure_guard();
+    let clock = StepClock::new(START_MS);
+    let mut node = NodeCoreBuilder::new().enable_transport(true).build(
+        OsRng,
+        clock.clone(),
+        NoStorage,
+    );
+    let mut come_and_go = |indices: std::ops::Range<usize>| {
+        for i in indices {
+            declare_all(&mut node, i);
+            let _ = node.handle_interface_up(i);
+            clock.advance(100);
+            let _ = node.handle_timeout();
+            let _ = node.handle_interface_teardown(InterfaceId(i), Teardown::Final);
+        }
+    };
+    let (warmup, iters) = (2_000, 8_000);
+    come_and_go(0..warmup);
+    let before = live_bytes();
+    come_and_go(warmup..warmup + iters);
+    let sample = Sample {
+        label: "interface_up_down",
+        warmup: warmup as u64,
+        iters: iters as u64,
+        net_bytes: live_bytes() - before,
+    };
+    sample.report();
+    // Eight bytes for each are a table that nobody clears.
+    assert!(sample.per_iter() < 1.0, "each leaves something behind");
+}
+
+/// Everything a driver can say about an interface.
+fn declare_all(node: &mut EndpointNode, i: usize) {
+    node.set_interface_name(i, format!("tcp_server/{i}"));
+    node.set_interface_hw_mtu(i, 1064);
+    node.set_interface_local_client(i, true);
+    node.set_interface_next_slot_ms(i, 5);
+    node.set_interface_frame_turnaround_ms(i, 5);
+    node.set_interface_acquisition_ms(i, 5);
+    node.set_interface_max_airtime_ms(i, 5);
+    node.set_ifac_config(i, IfacConfig::new(Some("net"), None, 16).unwrap());
+    node.set_interface_mode(i, InterfaceMode::AccessPoint);
+    node.set_interface_transit(i, false);
+    node.set_interface_kind(i, InterfaceKind::Tcp);
+    node.set_interface_carries_tunnel(i, true);
+    node.set_interface_path_choice(i, PathChoice::HopsAndLoss);
+    node.set_interface_ingress_control(i, false);
+    node.set_interface_egress_control(i, true);
+    let rate = AnnounceRateConfig {
+        target: Some(60),
+        penalty: None,
+        grace: None,
+    };
+    node.set_announce_rate_config(i, rate);
+    node.register_interface_bitrate(i, 1_000_000);
+    node.register_tunnel_interface(i, [7; 32]);
+    let _ = node.send_tunnel_synthesize(i);
+    node.set_interface_online(i, false);
+    node.set_interface_duty_hold(i, true);
+    node.set_interface_peer_count(i, 3);
+    let profile = LinkProfile {
+        bitrate_bps: 5_000,
+        tx_jitter_max_ms: Some(100),
+        tx_hold_spread_max_ms: None,
+        acquisition: None,
+    };
+    node.register_interface_link_profile(i, profile);
 }

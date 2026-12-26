@@ -40,6 +40,9 @@ git tag, not the version string. -->
   new connection its paths again. On a medium that many send on, such as LoRa or
   a local network, the paths are not one peer's. A host that drives the core
   itself declares its connections with `set_interface_carries_tunnel`.
+- **A connection that closes leaves nothing behind** (#131). Every connection a
+  server accepts is a new interface to it, and of each it kept about 160 bytes
+  for as long as it ran.
 - **Two ends that send much at once do not wait for each other for good.** The
   socket of a shared instance, a pipe, a byte channel and an I2P tunnel read
   nothing while a write of theirs waited, and it waited until the other end

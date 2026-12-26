@@ -156,6 +156,9 @@ const IC_DEQUE_MIN_SAMPLE: usize = 2;
 /// destinations still overwrite (Python MAX_HELD_ANNOUNCES /
 /// ic_max_held_announces = 256, Interface.py:70, hold_announce Interface.py:228-232).
 const MAX_HELD_ANNOUNCES: usize = 256;
+/// +ciris (leviculum#131): of how many interfaces that are gone the index is
+/// remembered, see `Transport::torn_down_interfaces`.
+const TORN_DOWN_INTERFACES_MAX: usize = 1024;
 
 /// Cap on remembered loop refusals ([`LoopRefusal`]). One entry exists per
 /// destination whose route a returning relay proved circular, until the
@@ -5986,6 +5989,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             })
             + self.interface_modes.heap_bytes()
             + self.interface_kinds.heap_bytes()
+            + self.interface_transit.heap_bytes()
             + self.interface_ingress_control.heap_bytes()
             + self.interface_egress_control.heap_bytes()
             + self.interface_hw_mtus.heap_bytes()
@@ -6004,6 +6008,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + self.interface_announce_rate_configs.heap_bytes()
             + self.interface_next_slot_ms.heap_bytes()
             + self.interface_turnaround_ms.heap_bytes()
+            + self.interface_acquisition_ms.heap_bytes()
             + self.interface_max_airtime_ms.heap_bytes()
             + hc::btree_map_bytes(&self.ifac_configs)
             + hc::btree_map_bytes(&self.blackholed_identities)
@@ -10766,9 +10771,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// [`Self::interface_torn_down`]. Called by
     /// `NodeCore::handle_interface_teardown` beside the name removal.
     pub fn mark_interface_torn_down(&mut self, id: usize) {
-        self.torn_down_interfaces
-            .get_or_insert_with(Box::default)
-            .insert(id);
+        let torn_down = self.torn_down_interfaces.get_or_insert_with(Box::default);
+        torn_down.insert(id);
+        // +ciris (leviculum#131): a server has a new index for every connection
+        // it accepts. The notifications for the oldest have long come through.
+        if torn_down.len() > TORN_DOWN_INTERFACES_MAX {
+            if let Some(oldest) = torn_down.iter().next().copied() {
+                torn_down.remove(&oldest);
+            }
+        }
     }
 
     /// Whether `id` was torn down and not registered again (981). An
@@ -11941,6 +11952,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// measurably useful, extend the cache shape.
     pub fn set_interface_max_airtime_ms(&mut self, iface_idx: usize, ms: u64) {
         self.interface_max_airtime_ms.insert(iface_idx, ms);
+    }
+
+    /// +ciris (leviculum#131): forget what the driver mirrored of an interface's
+    /// timing (interface teardown cleanup).
+    pub(crate) fn remove_interface_timing(&mut self, iface_idx: usize) {
+        self.interface_next_slot_ms.remove(&iface_idx);
+        self.interface_turnaround_ms.remove(&iface_idx);
+        self.interface_acquisition_ms.remove(&iface_idx);
+        self.interface_max_airtime_ms.remove(&iface_idx);
     }
 
     /// Compute the announce jitter ceiling, in milliseconds, for the

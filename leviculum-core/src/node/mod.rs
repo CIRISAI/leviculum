@@ -3812,6 +3812,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.mark_interface_torn_down(iface_idx);
         self.transport.remove_interface_mode(iface_idx);
         self.transport.remove_interface_kind(iface_idx);
+        self.transport.remove_interface_transit(iface_idx);
+        self.transport.remove_interface_timing(iface_idx);
         self.transport.remove_interface_path_choice(iface_idx);
         self.transport.remove_interface_hw_mtu(iface_idx);
         self.transport.remove_interface_link_profile(iface_idx);
