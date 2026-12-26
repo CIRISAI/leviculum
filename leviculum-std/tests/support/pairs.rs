@@ -85,6 +85,11 @@ impl TestNode {
     fn addr(&self) -> SocketAddr {
         bound_tcp_addr(&self.node.tcp_listen_addrs())
     }
+
+    /// The node, its events, and what has to outlive the node.
+    pub fn split(self) -> (ReticulumNode, EventReceiver, tempfile::TempDir) {
+        (self.node, self.rx, self._storage)
+    }
 }
 
 impl Pair {

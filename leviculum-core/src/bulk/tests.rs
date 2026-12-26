@@ -950,3 +950,90 @@ fn packets_are_numbered_and_fit() {
     }
     assert!(next > 32);
 }
+
+/// Eight streams of three windows each, read one after another, with a host
+/// that gives a waiting reader room (`relieves`) or does not. Says how many
+/// streams were read to their end, and the most the reader held unread.
+fn read_one_at_a_time(relieves: bool) -> (usize, usize) {
+    let window = FIRST_CREDIT;
+    let config = Config {
+        first_window: window,
+        window,
+        ..Config::default()
+    };
+    let mut a = Session::new(true, config, PACKET, 1);
+    let mut b = Session::new(false, config, PACKET, 2);
+    // b speaks first, or a may open nothing.
+    let mut buf = [0u8; PACKET];
+    let mut ids = Vec::new();
+    let mut incoming = Vec::new();
+    let (mut done, mut most) = (0, 0);
+    for now in (0..60 * SEC).step_by(1000) {
+        for a_sends in [true, false] {
+            let (from, to) = match a_sends {
+                true => (&mut a, &mut b),
+                false => (&mut b, &mut a),
+            };
+            if from.next_timeout().is_some_and(|at| at <= now) {
+                from.on_timeout(now);
+            }
+            while let Some(Packet { len, .. }) = from.poll(now, &mut buf) {
+                to.handle(buf[..len].to_vec(), now);
+            }
+        }
+        while ids.len() < 8 && a.answered() {
+            let Some(id) = a.open(2) else { break };
+            a.write(id, vec![ids.len() as u8; 3 * window as usize]);
+            a.finish(id);
+            ids.push(id);
+        }
+        while let Some(event) = b.next_event() {
+            if let Event::Incoming(id) = event {
+                incoming.push(id);
+            }
+        }
+        most = most.max(b.held());
+        // The last stream first: the others arrive and lie unread.
+        while let Some(id) = incoming
+            .last()
+            .copied()
+            .filter(|_| incoming.len() + done == 8)
+        {
+            match b.read(id) {
+                Read::Chunk(_) => {}
+                Read::End => {
+                    incoming.pop();
+                    done += 1;
+                    if done == 8 {
+                        assert_eq!(b.relief(), 0, "what was given is read");
+                        return (done, most);
+                    }
+                }
+                Read::Pending => {
+                    if let Some(bytes) = b.starved(id).filter(|_| relieves) {
+                        assert_eq!(bytes, window);
+                        b.relieve(bytes);
+                    }
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    (done, most)
+}
+
+/// A reader that takes its streams one after another: what lies unread of
+/// the others uses up all the session takes, and the stream it waits for
+/// gets nothing, for ever. A host that gives it room is asked for no more
+/// than the streams hold, and gets it back.
+#[test]
+fn a_reader_of_one_stream_at_a_time_is_given_room() {
+    let window = FIRST_CREDIT as usize;
+    let (done, _) = read_one_at_a_time(false);
+    assert!(done < 8, "no longer needs the host: {done}");
+    let (done, most) = read_one_at_a_time(true);
+    assert_eq!(done, 8);
+    // Seven streams of a window each lie unread at the most, and their cost.
+    assert!(most <= 2 * 8 * window, "{most}");
+}

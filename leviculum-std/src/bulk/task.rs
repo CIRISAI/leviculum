@@ -181,6 +181,7 @@ impl Worker {
                 }
             }
             state.widen();
+            state.relieve();
             let silent = state.is_silent(now);
             // One batch at a time: what waits here was sent as far as the
             // session knows, and ages.

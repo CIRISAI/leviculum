@@ -456,6 +456,10 @@ pub struct Session {
     /// The last time the host mentioned.
     now: u64,
     credit_due: bool,
+    /// Taken beyond the window for a reader that waited ([`Self::relieve`]),
+    /// and the most that ever was.
+    relief: u64,
+    relief_most: u64,
     streams_due: bool,
     stream_credit_due: Vec<u64>,
     stops_due: Vec<u64>,
@@ -527,6 +531,8 @@ impl Session {
             epoch_from: 0,
             now: 0,
             credit_due: false,
+            relief: 0,
+            relief_most: 0,
             streams_due: false,
             stream_credit_due: Vec::new(),
             stops_due: Vec::new(),
@@ -727,11 +733,41 @@ impl Session {
 
     fn consume(&mut self, bytes: u64) {
         self.consumed += bytes;
+        // What a reader that waited was given beyond the window is not
+        // given again: the credit stands still until that much was read.
+        self.relief -= self.relief.min(bytes);
         let window = in_all(self.window);
-        if self.consumed + window - self.max_data >= window / 4 {
-            self.max_data = self.consumed + window;
+        let max = self.consumed + window + self.relief;
+        if max.saturating_sub(self.max_data) >= window / 4 {
+            self.max_data = max;
             self.credit_due = true;
         }
+    }
+
+    /// Whether the reader of stream `id` waits in vain: nothing of it is
+    /// here, and the peer cannot send any, because what the session takes
+    /// in all is used up by other streams that nobody has read yet. A reader
+    /// that takes its streams one after another gets there. Says how many
+    /// bytes more would let the peer go on; a host that has them calls
+    /// [`Self::relieve`].
+    pub fn starved(&self, id: u64) -> Option<u64> {
+        let stream = self.recvs.get(&id)?;
+        let waits = stream.size.is_none() && stream.stop.is_none() && !stream.is_readable();
+        let room = self.max_data - self.arrived;
+        (waits && self.held > 0 && room < self.control.packet()).then_some(self.window)
+    }
+
+    /// Take `bytes` more than the window allows, until as much was read.
+    pub fn relieve(&mut self, bytes: u64) {
+        self.relief += bytes;
+        self.relief_most = self.relief_most.max(self.relief);
+        self.max_data += bytes;
+        self.credit_due = true;
+    }
+
+    /// What [`Self::relieve`] gave that was not read since.
+    pub fn relief(&self) -> u64 {
+        self.relief
     }
 
     /// Count what arrives in a round trip: the windows have to hold several
@@ -1057,7 +1093,7 @@ impl Session {
         }
         // A piece is held in a buffer at most twice its size, so only pieces
         // that repeat each other, or none worth its keep, get this far.
-        if self.held as u64 > 2 * in_all(self.window) + FIRST_CREDIT {
+        if self.held as u64 > 2 * (in_all(self.window) + self.relief_most) + FIRST_CREDIT {
             return Err("cut its streams into pieces that cannot be held");
         }
         if stopped {

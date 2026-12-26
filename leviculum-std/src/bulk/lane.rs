@@ -70,6 +70,8 @@ pub(super) struct State {
     pub(super) session: Session,
     /// What the session has promised to hold, of what the node may.
     share: Share,
+    /// Of that, what a reader that waited was given beyond the windows.
+    relieved: u64,
     /// The link is gone, or the node.
     ended: Option<BulkError>,
     /// Until when the task sleeps if nobody wakes it.
@@ -134,6 +136,7 @@ impl Lane {
             state: Mutex::new(State {
                 session,
                 share,
+                relieved: 0,
                 ended: None,
                 sleeps_until: 0,
                 answer_by: None,
@@ -340,6 +343,7 @@ impl Lane {
                         break Poll::Ready(Err(why));
                     }
                     state.readers.entry(id).or_default().waker = Some(cx.waker().clone());
+                    state.relieve();
                     break Poll::Pending;
                 }
                 Read::End => {
@@ -403,6 +407,24 @@ impl State {
         let wanted = self.session.window_wanted();
         if wanted.is_some_and(|bytes| self.share.grow(bytes)) {
             self.session.widen();
+        }
+    }
+
+    /// A reader that waits for a stream while what lies unread of others
+    /// uses up all the session takes would wait for ever: it reads its
+    /// streams one after another. Give it room, as long as the node has
+    /// memory to promise, and take back what was read since.
+    pub(super) fn relieve(&mut self) {
+        let left = self.session.relief();
+        self.share.shrink(self.relieved.saturating_sub(left));
+        self.relieved = left;
+        let waiting = self.readers.iter().filter(|(_, r)| r.waker.is_some());
+        let wanted = waiting
+            .map(|(id, _)| *id)
+            .find_map(|id| self.session.starved(id));
+        if let Some(bytes) = wanted.filter(|bytes| self.share.grow(*bytes)) {
+            self.session.relieve(bytes);
+            self.relieved += bytes;
         }
     }
 

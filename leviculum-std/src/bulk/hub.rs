@@ -92,6 +92,13 @@ impl Share {
         self.bytes += bytes;
     }
 
+    /// `bytes` of it are no longer needed.
+    pub(super) fn shrink(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        self.memory.promised.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     /// The session has ended: all of it, and no more is given.
     pub(super) fn give_back(&mut self) {
         self.over = true;
