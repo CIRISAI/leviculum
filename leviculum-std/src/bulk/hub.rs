@@ -498,6 +498,13 @@ impl Drop for Sorter<'_> {
 }
 
 #[cfg(test)]
+impl Hub {
+    pub(crate) fn has_heard_call(&self) -> bool {
+        self.called_at.load(Ordering::Relaxed) > 0
+    }
+}
+
+#[cfg(test)]
 impl Share {
     /// `bytes` in a node that promises nothing else.
     pub(super) fn alone(bytes: u64) -> Self {

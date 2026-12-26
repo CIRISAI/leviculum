@@ -11945,6 +11945,50 @@ mod tests {
         out_rx
     }
 
+    /// The peer's datagrams have streams make room for a call; nothing else that
+    /// comes over a link does (+ciris).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_datagram_from_a_peer_is_heard_as_a_call() {
+        let (core, _td) = shared_test_core();
+        let egress = crate::egress::EgressScheduler::new();
+        let hub = crate::bulk::Hub::new(Arc::clone(&core), Arc::clone(&egress));
+        let mut registry = InterfaceRegistry::with_egress(egress).with_bulk(Arc::clone(&hub));
+        let link_id = leviculum_core::LinkId::new([3; 16]);
+        let packet = NodeEvent::LinkDataReceived {
+            link_id,
+            data: vec![1],
+        };
+        let datagram = NodeEvent::LinkDatagramReceived {
+            link_id,
+            sequence: 0,
+            data: vec![1],
+        };
+        for (event, is_call) in [(packet, false), (datagram, true)] {
+            let mut output = TickOutput::empty();
+            output.events.push(event);
+            dispatch_output(
+                output,
+                &mut registry,
+                None,
+                &core,
+                &mut BTreeMap::new(),
+                &mut std::collections::BTreeSet::new(),
+                &mut BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+                &mut BTreeMap::new(),
+                &CompletionRegistry::new(),
+                &mut SegmentAssembler::new(segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE),
+                &PlaneCounters::default(),
+                &mut BTreeMap::new(),
+                None,
+            );
+            assert_eq!(hub.has_heard_call(), is_call);
+        }
+    }
+
     /// Constraint 2 of Codeberg #196, demonstrated rather than asserted from
     /// the code: the processor must observe an event that the lossy sink DROPS
     /// in the same run.

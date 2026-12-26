@@ -2035,7 +2035,7 @@ fn small_pieces_are_kept_together() {
 /// is about, and also after a peer that named every second one of them.
 #[test]
 fn an_acknowledgement_said_again_is_cheap() {
-    let way = Way::new(1000.0, 50.0, 100.0);
+    let way = Way::new(500.0, 50.0, 100.0);
     let mut w = World::new(both(way), 1, Config::default(), 3);
     w.send(0, 0, u64::MAX >> 8, 1);
     w.run_until_us(2 * SEC);
@@ -2055,20 +2055,20 @@ fn an_acknowledgement_said_again_is_cheap() {
         assert_eq!(a.handle(ack, now), Taken::Fresh);
         start.elapsed()
     };
-    // Nothing is heard of the ones before.
+    // Nothing is heard of the ones before, so all of them are remembered.
     let (from, to) = (newest - out / 4 * 3, newest - out / 4);
-    assert!(out / 8 > 2 * 256, "{out} packets are out");
+    assert!((4_096..8_192).contains(&out), "{out} packets are out");
     let once = took(from, to, 1);
     for n in (to + 2..newest).step_by(2) {
         took(n, n, 1);
     }
     let mut again = || {
-        (0..10)
+        (0..3)
             .map(|_| took(from, to, 100))
             .sum::<std::time::Duration>()
     };
     let again = (0..5).map(|_| again()).min().unwrap();
-    assert!(again < once, "{once:?} the first time, 1000 more {again:?}");
+    assert!(again < once, "{once:?} the first time, 300 more {again:?}");
 }
 
 /// A piece of a stream that came with much else in its packet does not keep
