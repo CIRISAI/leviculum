@@ -131,7 +131,7 @@ fn decrypt_link_payload(node: &EndpointNode, link_id: &LinkId, wire: &[u8]) -> V
     let payload = &wire[19..];
     let mut buf = std::vec![0u8; payload.len()];
     let n = link
-        .decrypt(payload, &mut buf)
+        .decrypt_from_either_end(payload, &mut buf)
         .expect("link payload must decrypt");
     buf.truncate(n);
     buf

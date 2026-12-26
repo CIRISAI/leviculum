@@ -39,6 +39,7 @@
 
 pub mod channel;
 pub mod datagram;
+mod own_mark;
 
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
@@ -2557,8 +2558,8 @@ impl Link {
         use crate::crypto::encrypt_token;
 
         let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
-        let mut iv = [0u8; 16];
-        rng.fill_bytes(&mut iv);
+        // +ciris: the IV says which end sealed this, see `own_mark`.
+        let iv = own_mark::OwnMark::new(&token_key, self.initiator).iv(rng);
 
         encrypt_token(&token_key, &iv, plaintext, output).map_err(|_| LinkError::KeyExchangeFailed)
     }
@@ -2569,6 +2570,23 @@ impl Link {
     ///
     /// Returns the plaintext length written to output.
     pub fn decrypt(&self, token: &[u8], output: &mut [u8]) -> Result<usize, LinkError> {
+        let len = self.decrypt_from_either_end(token, output)?;
+        // +ciris: a packet this end sealed itself was handed back, and is not
+        // the peer's, see `own_mark`. Only asked of a token that is genuine.
+        let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
+        if own_mark::OwnMark::new(&token_key, self.initiator).is_own(token) {
+            return Err(LinkError::InvalidProof);
+        }
+        Ok(len)
+    }
+
+    /// +ciris: [`Self::decrypt`] without asking which end sealed the token,
+    /// for whoever looks at what this very end wrote, as tests do.
+    pub fn decrypt_from_either_end(
+        &self,
+        token: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, LinkError> {
         use crate::crypto::decrypt_token;
 
         let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
@@ -3313,7 +3331,7 @@ mod tests {
 
         let mut decrypted = vec![0u8; plaintext.len() + 16];
         let dec_len = initiator
-            .decrypt(&encrypted[..enc_len], &mut decrypted)
+            .decrypt_from_either_end(&encrypted[..enc_len], &mut decrypted)
             .unwrap();
 
         assert_eq!(dec_len, plaintext.len());
@@ -3383,7 +3401,9 @@ mod tests {
         // Decrypt payload to verify round-trip
         let encrypted_data = &packet[19..];
         let mut decrypted = vec![0u8; message.len() + 16];
-        let dec_len = initiator.decrypt(encrypted_data, &mut decrypted).unwrap();
+        let dec_len = initiator
+            .decrypt_from_either_end(encrypted_data, &mut decrypted)
+            .unwrap();
         assert_eq!(dec_len, message.len());
         assert_eq!(&decrypted[..dec_len], message);
     }

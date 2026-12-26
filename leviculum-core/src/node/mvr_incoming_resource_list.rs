@@ -304,7 +304,7 @@ fn mark_compressed(pair: &Pair, adv: &[u8]) -> Vec<u8> {
     let packet = Packet::unpack(adv).expect("advertisement packet");
     let mut plain = std::vec![0u8; packet.data.len()];
     let len = link
-        .decrypt(packet.data.as_slice(), &mut plain)
+        .decrypt_from_either_end(packet.data.as_slice(), &mut plain)
         .expect("decrypt advertisement");
     plain.truncate(len);
     let mut parsed = ResourceAdvertisement::unpack(&plain).expect("advertisement");

@@ -32,7 +32,7 @@ use crate::traits::Storage as _;
 use crate::transport::{Action, InterfaceId, TickOutput};
 
 /// Real storage, so the transport's packet-hash dedup runs as in the field.
-type Node = NodeCore<OsRng, MockClock, MemoryStorage>;
+pub(super) type Node = NodeCore<OsRng, MockClock, MemoryStorage>;
 
 fn add_iface(node: &mut Node, name: &'static str) -> usize {
     let idx = node
@@ -43,7 +43,7 @@ fn add_iface(node: &mut Node, name: &'static str) -> usize {
     idx
 }
 
-fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
+pub(super) fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
     output
         .actions
         .iter()
@@ -53,17 +53,17 @@ fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
         .collect()
 }
 
-struct Pair {
-    sender: Node,
-    receiver: Node,
-    s_iface: usize,
-    r_iface: usize,
-    link_id: LinkId,
+pub(super) struct Pair {
+    pub(super) sender: Node,
+    pub(super) receiver: Node,
+    pub(super) s_iface: usize,
+    pub(super) r_iface: usize,
+    pub(super) link_id: LinkId,
 }
 
 /// An established link from `sender` to a destination on `receiver` that
 /// proves every plain packet, so a datagram that drew a proof would show.
-fn linked_pair() -> Pair {
+pub(super) fn linked_pair() -> Pair {
     let identity = Identity::generate(&mut OsRng);
     let signing_key = identity.ed25519_verifying().to_bytes();
     let mut receiver = NodeCoreBuilder::new().build(

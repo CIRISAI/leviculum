@@ -2987,7 +2987,9 @@ mod tests {
             .expect("an exhausted REQ must be answered with an HMU packet");
 
         let mut buf = vec![0u8; hmu_wire.len()];
-        let n = peer.decrypt(&hmu_wire[19..], &mut buf).unwrap();
+        let n = peer
+            .decrypt_from_either_end(&hmu_wire[19..], &mut buf)
+            .unwrap();
         buf.truncate(n);
 
         assert_eq!(&buf[..32], &adv.resource_hash, "HMU must lead with h");

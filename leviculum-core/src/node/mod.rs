@@ -15229,6 +15229,8 @@ mod timed;
 mod datagram;
 #[cfg(test)]
 mod mvr_link_datagram;
+#[cfg(test)]
+mod mvr_link_reflection;
 pub use crate::link::datagram::{DatagramStats, ReplayWindow, WindowVerdict};
 pub use datagram::{datagram_sink_reserve_for, DATAGRAM_SINK_RESERVE};
 // Bulk packets handled by the host (+ciris).
