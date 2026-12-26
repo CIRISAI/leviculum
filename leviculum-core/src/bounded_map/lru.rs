@@ -78,6 +78,12 @@ impl<K, V> LruMap<K, V> {
         self.len() == 0
     }
 
+    /// How many entries had to go for another since the map was made. See
+    /// [`BoundedMap::evicted`](super::BoundedMap::evicted).
+    pub fn evicted(&self) -> u64 {
+        self.table.evicted
+    }
+
     /// What the entries weigh together. 0 without a [`Self::max_weight`].
     pub fn weight(&self) -> usize {
         self.table.entries.weight()
@@ -91,6 +97,13 @@ impl<K, V> LruMap<K, V> {
 
     pub fn clear(&mut self) {
         self.table.clear();
+    }
+
+    /// The entry unused for longest, without using it. A pinned one is none.
+    pub fn peek_lru(&self) -> Option<(&K, &V)> {
+        let entries = &self.table.entries;
+        let at = entries.oldest()?;
+        Some((entries.key(at), entries.value(at)))
     }
 
     /// Every entry, without using it: first the pinned ones, in no particular
@@ -168,7 +181,23 @@ impl<K: Hash + Eq, V> LruMap<K, V> {
         let at = entries
             .in_order()
             .find(|&at| may_go(entries.key(at), entries.value(at)))?;
+        self.table.evicted += 1;
         Some(entries.remove(at))
+    }
+
+    /// Take out the entries unused for longest for as long as `may_go` accepts
+    /// them, which costs what comes out and one look more. A pinned entry is
+    /// not asked for. See
+    /// [`BoundedMap::pop_oldest_while`](super::BoundedMap::pop_oldest_while).
+    pub fn pop_lru_while<'a>(
+        &'a mut self,
+        mut may_go: impl FnMut(&K, &V) -> bool + 'a,
+    ) -> impl Iterator<Item = (K, V)> + 'a {
+        core::iter::from_fn(move || {
+            let entries = &mut self.table.entries;
+            let at = entries.oldest()?;
+            may_go(entries.key(at), entries.value(at)).then(|| entries.remove(at))
+        })
     }
 
     /// Keep an entry until it is unpinned or removed. An insert under its key
@@ -233,6 +262,8 @@ mod tests {
         Remove(u16),
         /// Evicts an entry whose value the number divides.
         EvictWhere(u16),
+        /// Takes out what the number does not divide, up to the first it does.
+        PopWhile(u16),
         Pin(u16),
         Unpin(u16),
         /// Keeps the values that leave a remainder.
@@ -252,6 +283,7 @@ mod tests {
             3 => pair().prop_map(|(k, v)| Op::Update(k, v)),
             1 => key().prop_map(Op::Remove),
             3 => (1u16..4).prop_map(Op::EvictWhere),
+            1 => (2u16..5).prop_map(Op::PopWhile),
             2 => key().prop_map(Op::Pin),
             2 => key().prop_map(Op::Unpin),
             1 => (2u16..5).prop_map(Op::Retain),
@@ -274,6 +306,8 @@ mod tests {
             let held = model.position(key).map(|at| model.entries[at]);
             prop_assert_eq!(map.is_pinned(&key), held.is_some_and(|e| e.pinned));
         }
+        let oldest = model.entries.iter().find(|e| !e.pinned).map(|e| e.pair());
+        prop_assert_eq!(map.peek_lru().map(|(k, v)| (*k, *v)), oldest);
         assert_lists(map.iter().map(|(k, v)| (*k, *v)).collect(), model)
     }
 
@@ -329,6 +363,16 @@ mod tests {
                     }
                     prop_assert_eq!(map.evict_lru_where(|_, v| v % n == 0), victim);
                 }
+                Op::PopWhile(n) => {
+                    let others = model.entries.iter().filter(|e| !e.pinned);
+                    let gone = others.take_while(|e| !e.value.is_multiple_of(n));
+                    let gone: Vec<_> = gone.map(|e| e.pair()).collect();
+                    for (key, _) in &gone {
+                        model.remove(*key);
+                    }
+                    let popped: Vec<_> = map.pop_lru_while(|_, v| v % n != 0).collect();
+                    prop_assert_eq!(popped, gone);
+                }
                 Op::Pin(k) => {
                     let found = model.position(k);
                     if let Some(at) = found {
@@ -356,6 +400,20 @@ mod tests {
             assert_same(&map, &model)?;
         }
         Ok(())
+    }
+
+    /// +ciris (leviculum#48).
+    #[test]
+    fn what_goes_for_another_is_counted() {
+        let mut map = LruMap::new(2);
+        for n in 0..4 {
+            map.insert(n, ());
+        }
+        assert_eq!(map.evicted(), 2);
+        assert_eq!(map.evict_lru_where(|_, _| true), Some((2, ())));
+        assert_eq!(map.evicted(), 3, "the caller made room");
+        assert_eq!(map.pop_lru_while(|_, _| true).count(), 1);
+        assert_eq!(map.evicted(), 3, "it ran out");
     }
 
     proptest! {

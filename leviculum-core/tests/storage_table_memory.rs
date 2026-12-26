@@ -138,24 +138,29 @@ fn a_table_entry_costs_what_table_caps_documents() {
             },
         )
     });
-    check("link_table", caps.link_cap, |s, k| {
-        s.set_link_entry(
-            k,
-            LinkEntry {
-                timestamp_ms: 0,
-                next_hop_interface_index: 0,
-                remaining_hops: 1,
-                received_interface_index: 0,
-                hops: 1,
-                validated: false,
-                proof_timeout_ms: 0,
-                destination_hash: k,
-                peer_signing_key: None,
-                received_peer: None,
-                next_hop_peer: None,
-            },
-        )
-    });
+    for (name, validated, cap) in [
+        ("link_table", true, caps.link_cap),
+        ("half_open_links", false, caps.link_cap / 8),
+    ] {
+        check(name, cap, |s, k| {
+            s.set_link_entry(
+                k,
+                LinkEntry {
+                    timestamp_ms: 0,
+                    next_hop_interface_index: 0,
+                    remaining_hops: 1,
+                    received_interface_index: 0,
+                    hops: 1,
+                    validated,
+                    proof_timeout_ms: 0,
+                    destination_hash: k,
+                    peer_signing_key: None,
+                    received_peer: None,
+                    next_hop_peer: None,
+                },
+            )
+        });
+    }
     check("announce_table", caps.announce_cap, |s, k| {
         s.set_announce(
             k,
@@ -189,7 +194,10 @@ fn a_table_entry_costs_what_table_caps_documents() {
         s.remember_known_ratchet(k, [0; RATCHET_SIZE], 0)
     });
     check("known_dest_use", caps.destination_cap, |s, k| {
-        s.seed_retained_known_dest(k)
+        // Only what is known is used.
+        s.set_announce_cache(k, Vec::new());
+        s.used_known_dest(&k, 0);
+        s.remove_announce_cache(&k);
     });
     check("local_client_dest_map", caps.local_dest_cap, |s, k| {
         s.add_local_client_dest(0, k);

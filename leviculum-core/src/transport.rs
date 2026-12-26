@@ -57,6 +57,7 @@ use crate::constants::{
 use crate::announce::{emission_from_random_hash, max_emission_from_blobs, ReceivedAnnounce};
 use crate::crypto::truncated_hash;
 use crate::destination::{Destination, DestinationHash, DestinationType};
+use crate::due::pause_after_ms;
 use crate::hex_fmt::HexShort;
 use crate::identity::Identity;
 use crate::ifac::IfacConfig;
@@ -3317,6 +3318,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Timestamp of last path table snapshot log (for diagnostic tracing)
     last_path_snapshot_ms: u64,
     last_path_entries_dump_ms: u64,
+    /// When `poll` looks through whole tables next (+ciris leviculum#48).
+    next_housekeeping_ms: u64,
 
     /// Learned emission timebase for platforms without a wall clock
     /// (Codeberg #155): `(unix_secs, at_now_ms)` anchoring the highest
@@ -3751,6 +3754,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             stats: TransportStats::default(),
             last_path_snapshot_ms: 0,
             last_path_entries_dump_ms: 0,
+            next_housekeeping_ms: 0,
             emission_floor: None,
             time_source: TimeSource::BuildFloor,
             own_wall_clock_warned: false,
@@ -5428,11 +5432,19 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.expire_paths(now);
         self.clean_reverse_table(now);
         self.check_receipt_timeouts(now);
-        self.check_announce_rebroadcasts(now);
+        // +ciris (leviculum#48): what looks at every entry of a table has a
+        // pace of its own, whatever brought the timer about.
+        let keeps_house = now >= self.next_housekeeping_ms;
+        if keeps_house {
+            self.next_housekeeping_ms = now + pause_after_ms(self.storage.path_count());
+            self.check_announce_rebroadcasts(now);
+        }
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
         self.clean_link_table(now);
-        self.clean_path_states();
+        if keeps_house {
+            self.clean_path_states();
+        }
         self.expire_pending_local_path_requests(now);
 
         // Codeberg #87: drive the ingress-limit burst state machine on the poll
@@ -5607,14 +5619,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // (`schedule_own_announce_retry`) and its local clients'. Gating the
         // deadline but not the scheduler let those entries fire only when
         // some unrelated timer happened to wake the driver first.
-        // Walked by reference: a key list built here on every scan was the
-        // largest allocation by bytes on a relay holding thousands of
-        // announces (513).
-        self.storage.for_each_announce(&mut |_, entry| {
-            if let Some(retransmit_at) = entry.retransmit_at_ms {
-                update(retransmit_at);
-            }
-        });
+        // The storage remembers it: this is asked after every packet, and on
+        // a relay holding thousands of announces looking at them all took
+        // longer than the packet (+ciris leviculum#48).
+        if let Some(retransmit_at) = self.storage.earliest_announce_deadline(now) {
+            update(retransmit_at.max(self.next_housekeeping_ms));
+        }
 
         // Link table expiry deadlines
         if let Some(deadline) = self.storage.earliest_link_deadline(LINK_TIMEOUT_MS) {
@@ -5632,7 +5642,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
 
         // Discovery path request retry deadline
-        if !self.storage.discovery_path_request_dest_hashes().is_empty() {
+        if self.storage.has_discovery_path_requests() {
             update(self.last_discovery_retry_ms + DISCOVERY_RETRY_INTERVAL_MS);
         }
 
@@ -8464,6 +8474,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     return Ok(());
                 };
 
+            // +ciris (leviculum#48): the entry below lives by the hops the
+            // request says it has made, 26 minutes at 254 of them, so one
+            // that goes no further must not leave one.
+            if packet.hops > self.hop_ceiling() {
+                return self.refuse_hops(
+                    &packet,
+                    target_iface,
+                    Some(interface_index),
+                    ph8(&truncated_hash),
+                );
+            }
+
             let now = self.clock.now_ms();
             let link_id = Link::calculate_link_id(raw);
 
@@ -8476,11 +8498,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // the interface the first copy came in on is forwarded as
             // before: that is a pre-#66 client resending the same bytes
             // (see the dedup exemption for local-client link requests).
-            if self
-                .storage
-                .get_link_entry(link_id.as_bytes())
-                .is_some_and(|e| e.received_interface_index != interface_index)
-            {
+            let known = self.storage.get_link_entry(link_id.as_bytes());
+            // +ciris (leviculum#48): one whose proof has passed stays as it
+            // is. Anyone who heard the request can say it again with other
+            // signalling bytes, and an entry begun anew ran out for want of a
+            // second proof, with the link in use.
+            let is_live = known.is_some_and(|e| e.validated);
+            if known.is_some_and(|e| e.received_interface_index != interface_index) {
                 crate::tracing::debug!(
                     link = %HexShort(link_id.as_bytes()),
                     iface = %self.iface_name(interface_index),
@@ -8534,28 +8558,28 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 return Ok(());
             }
             // Insert link table entry for bidirectional routing
-            self.storage.set_link_entry(
-                *link_id.as_bytes(),
-                LinkEntry {
-                    timestamp_ms: now,
-                    next_hop_interface_index: target_iface,
-                    remaining_hops: path_hops,
-                    received_interface_index: interface_index,
-                    hops: packet.hops,
-                    validated: false,
-                    proof_timeout_ms: now
-                        + ((packet.hops as u64 + path_hops as u64 + 2)
-                            * crate::constants::DEFAULT_PER_HOP_TIMEOUT
-                            * MS_PER_SECOND),
-                    destination_hash: dest_hash,
-                    peer_signing_key,
-                    // #573: both peers are known here, the arrival's and
-                    // the path's, so a repeat of this link's traffic can
-                    // name its peer as path-table traffic does (#376).
-                    received_peer: self.ingress_peer,
-                    next_hop_peer: via_peer,
-                },
-            );
+            let entry = LinkEntry {
+                timestamp_ms: now,
+                next_hop_interface_index: target_iface,
+                remaining_hops: path_hops,
+                received_interface_index: interface_index,
+                hops: packet.hops,
+                validated: false,
+                proof_timeout_ms: now
+                    + ((packet.hops as u64 + path_hops as u64 + 2)
+                        * crate::constants::DEFAULT_PER_HOP_TIMEOUT
+                        * MS_PER_SECOND),
+                destination_hash: dest_hash,
+                peer_signing_key,
+                // #573: both peers are known here, the arrival's and
+                // the path's, so a repeat of this link's traffic can
+                // name its peer as path-table traffic does (#376).
+                received_peer: self.ingress_peer,
+                next_hop_peer: via_peer,
+            };
+            if !is_live {
+                self.storage.set_link_entry(*link_id.as_bytes(), entry);
+            }
 
             // Diagnostic: remaining_hops is frozen to the path's hop count at
             // link-request forward time. If the returning LRPROOF later arrives
@@ -9223,7 +9247,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     let reanchor = interface_index != link_entry.next_hop_interface_index
                         && self.is_local_client(interface_index)
                         && self.is_local_client(link_entry.next_hop_interface_index);
-                    if let Some(entry) = self.storage.get_link_entry_mut(&dest_hash) {
+                    if let Some(mut entry) = self.storage.get_link_entry(&dest_hash).cloned() {
                         entry.validated = true;
                         entry.timestamp_ms = now;
                         // #374: a redirected link request anchored the entry
@@ -9235,6 +9259,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             entry.next_hop_interface_index = interface_index;
                             entry.next_hop_peer = self.ingress_peer;
                         }
+                        self.storage.set_link_entry(dest_hash, entry);
                     }
                 }
 
@@ -9557,9 +9582,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // whose hop count differs from the relay's frozen counts;
                 // dropping it would break the link (priority 1). Log the
                 // mismatch, forward anyway (deviation from Python
-                // Transport.py:1664-1668); no self-echo exists across
-                // interfaces, and loops stay bounded by the global
-                // max_hops drop.
+                // Transport.py:1664-1668); loops stay bounded by the global
+                // max_hops drop. +ciris: they do exist, between two relays
+                // that share both interfaces' channels; what the filter
+                // knows ends sooner.
                 // Deliberate asymmetry vs the LRPROOF path: LRPROOF rewrites
                 // the forwarded hop count to the frozen count, link data does
                 // NOT (no rewrite_hops here), so "forwarding anyway" is
@@ -10026,6 +10052,35 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// suppression. TX timing on the shared air — the relayed echo colliding
     /// with a responder's reply — is the interface's concern (pre-TX jitter,
     /// firmware CSMA), never this media-agnostic core's.
+    /// Drop a packet that has made too many hops to be passed on.
+    fn refuse_hops(
+        &mut self,
+        packet: &Packet,
+        target_iface: usize,
+        receiving_iface: Option<usize>,
+        ph: [u8; PKT_PH_BYTES],
+    ) -> Result<(), TransportError> {
+        crate::tracing::debug!(
+            "Dropped packet on {}, max hops exceeded (hops={}, max={})",
+            self.iface_name(target_iface),
+            packet.hops,
+            self.hop_ceiling()
+        );
+        crate::tracing::debug!(
+            target: PKT_EVENT_TARGET,
+            event = "PKT_DROP",
+            ph = %HexShort(&ph),
+            dst = %HexShort(&packet.destination_hash),
+            r#type = ?packet.flags.packet_type,
+            hops = packet.hops,
+            iface_in = %self.iface_name_opt(receiving_iface),
+            reason = DropReason::ForwardMaxHops.kebab(),
+        );
+        self.push_relay_decision(packet, &ph, RelayOutcome::MaxHops, None);
+        self.stats.record_drop(DropReason::ForwardMaxHops);
+        Ok(())
+    }
+
     fn forward_on_interface_from(
         &mut self,
         target_iface: usize,
@@ -10035,25 +10090,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         peer: Option<[u8; TRUNCATED_HASHBYTES]>,
     ) -> Result<(), TransportError> {
         if packet.hops > self.hop_ceiling() {
-            crate::tracing::debug!(
-                "Dropped packet on {}, max hops exceeded (hops={}, max={})",
-                self.iface_name(target_iface),
-                packet.hops,
-                self.hop_ceiling()
-            );
-            crate::tracing::debug!(
-                target: PKT_EVENT_TARGET,
-                event = "PKT_DROP",
-                ph = %HexShort(&ph),
-                dst = %HexShort(&packet.destination_hash),
-                r#type = ?packet.flags.packet_type,
-                hops = packet.hops,
-                iface_in = %self.iface_name_opt(receiving_iface),
-                reason = DropReason::ForwardMaxHops.kebab(),
-            );
-            self.push_relay_decision(packet, &ph, RelayOutcome::MaxHops, None);
-            self.stats.record_drop(DropReason::ForwardMaxHops);
-            return Ok(());
+            return self.refuse_hops(packet, target_iface, receiving_iface, ph);
         }
 
         // Central relay journey event: every single-interface relay
@@ -14702,9 +14739,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// 1672 — on miauhaus the first of two requests expired 1.6 s after
     /// the second one's proof came back over the same next hop).
     fn link_proven_since(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES], since_ms: u64) -> bool {
-        self.storage.link_entries().iter().any(|(_, e)| {
-            &e.destination_hash == dest_hash && e.validated && e.timestamp_ms >= since_ms
-        })
+        let mut proven = false;
+        self.storage.for_each_link_entry(&mut |_, e| {
+            proven |= &e.destination_hash == dest_hash && e.validated && e.timestamp_ms >= since_ms;
+        });
+        proven
     }
 
     /// Remove path_states and announce_rate entries for destinations no longer in path_table.
@@ -21038,9 +21077,10 @@ mod tests {
             // the code flow reached the signing-key lookup.
             let link_entry = transport
                 .storage()
-                .link_entry_values()
-                .next()
-                .expect("Should have a link table entry");
+                .link_entries()
+                .pop()
+                .expect("Should have a link table entry")
+                .1;
 
             assert!(
                 link_entry.peer_signing_key.is_some(),
@@ -23689,7 +23729,7 @@ mod tests {
             );
 
             // All link table entries should point to interface 1 as next hop
-            for entry in transport.storage().link_entry_values() {
+            for (_, entry) in transport.storage().link_entries() {
                 assert_eq!(
                     entry.next_hop_interface_index, 1,
                     "Link entry should route toward if1"

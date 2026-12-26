@@ -36,7 +36,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::bounded_map::BoundedMap;
+use crate::bounded_map::{BoundedMap, LruMap};
 
 /// One collection's live size, named as the field that holds it.
 ///
@@ -86,6 +86,14 @@ impl CollectionCount {
             ..Self::bounded(name, map.len(), map.capacity())
         }
     }
+
+    /// [`Self::of`] for a map that keeps what was used last.
+    pub fn of_lru<K, V>(name: &'static str, map: &LruMap<K, V>) -> Self {
+        Self {
+            evicted: Some(map.evicted()),
+            ..Self::bounded(name, map.len(), map.capacity())
+        }
+    }
 }
 
 /// Field names of every collection-typed field of `struct_name` in `source`.
@@ -126,8 +134,9 @@ pub fn collection_fields(source: &str, struct_name: &str) -> Option<Vec<String>>
 /// Type names that make a field a collection for census purposes. A field
 /// whose type mentions one of these holds an unbounded-in-principle number of
 /// entries and therefore owes the report a count.
-const COLLECTION_TYPES: [&str; 11] = [
+const COLLECTION_TYPES: [&str; 12] = [
     "BoundedMap",
+    "LruMap",
     "BTreeMap",
     "BTreeSet",
     "VecDeque",

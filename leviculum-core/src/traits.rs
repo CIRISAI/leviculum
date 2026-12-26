@@ -655,6 +655,11 @@ pub trait Storage {
     fn expire_paths(&mut self, now_ms: u64) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
 
     /// Earliest path expiry timestamp, or None if table is empty
+    ///
+    /// Like the other deadlines below it may be too early, for the transport
+    /// asks for it after every packet and looking at every path takes longer
+    /// than most packets do (+ciris leviculum#48). [`Self::expire_paths`]
+    /// makes it exact again.
     fn earliest_path_expiry(&self) -> Option<u64>;
 
     /// Check if a path exists
@@ -693,6 +698,9 @@ pub trait Storage {
     fn get_link_entry(&self, link_id: &[u8; TRUNCATED_HASHBYTES]) -> Option<&LinkEntry>;
 
     /// Look up a mutable link table entry
+    ///
+    /// Not for `validated`: a storage may keep half-open entries apart, and
+    /// only [`Self::set_link_entry`] moves one over (+ciris leviculum#48).
     fn get_link_entry_mut(&mut self, link_id: &[u8; TRUNCATED_HASHBYTES])
         -> Option<&mut LinkEntry>;
 
@@ -706,6 +714,14 @@ pub trait Storage {
 
     /// Return owned copies of all link table entries (for RPC export).
     fn link_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], LinkEntry)>;
+
+    /// Visit every link table entry by reference, in the storage's order
+    /// (+ciris leviculum#48). The default builds the list.
+    fn for_each_link_entry(&self, f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &LinkEntry)) {
+        for (link_id, entry) in self.link_entries() {
+            f(&link_id, &entry);
+        }
+    }
 
     /// Count relay entries without allocating an export table.
     fn link_entry_count(&self) -> usize;
@@ -744,6 +760,24 @@ pub trait Storage {
                 f(&key, entry);
             }
         }
+    }
+
+    /// When the next announce has to go out again, or `None` if none has to
+    /// (+ciris leviculum#48).
+    ///
+    /// The transport asks after every packet. A storage that holds thousands
+    /// may answer from memory as long as that time is after `now_ms`, and too
+    /// early if need be, but never too late. The default looks at them all.
+    fn earliest_announce_deadline(&self, now_ms: u64) -> Option<u64> {
+        let _ = now_ms;
+        let mut earliest = None;
+        self.for_each_announce(&mut |_, entry| {
+            earliest = match (earliest, entry.retransmit_at_ms) {
+                (Some(a), Some(b)) => Some(core::cmp::min::<u64>(a, b)),
+                (a, b) => a.or(b),
+            };
+        });
+        earliest
     }
 
     // Announce Cache
@@ -962,6 +996,12 @@ pub trait Storage {
     /// Used by the retry mechanism to iterate entries without exposing
     /// the internal collection.
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
+
+    /// Whether any discovery path request is pending (+ciris leviculum#48).
+    /// Asked after every packet; the default builds the list.
+    fn has_discovery_path_requests(&self) -> bool {
+        !self.discovery_path_request_dest_hashes().is_empty()
+    }
 
     // Sender-Side Ratchet Keys (Destination private keys)
     /// Persist serialized ratchet private keys for a destination.

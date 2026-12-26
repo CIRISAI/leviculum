@@ -121,6 +121,22 @@ git tag, not the version string. -->
   kept for eight hours, with all its paths, over a single connection. Now a
   connection has one, 1,024 are kept for peers that are away, and all together
   hold no more paths than the path table.
+- **Link requests that nobody answers do not end the links of others at a
+  relay** (#48). 8,192 of them filled its link table, and the links in use went
+  until 63 were left. What is not answered yet has an eighth of the table now and
+  makes room among its own. A request that came too far gets no entry, and one
+  heard again does not take the place of a link that is up.
+- **What a packet costs does not grow with what a node knows** (#48). After every
+  packet all paths and links were looked through for what runs out next, and a
+  stranger's link requests, a few a second, kept a large relay busy. With 30,000
+  paths a packet took 77 µs and takes 3.5; at a server with 4,000 links it took
+  267 µs and takes 5.6.
+- **Numbered packets do not circle between two relays** that share two media. One
+  was sent up to 63 times.
+- **A recorded packet to a destination is not delivered again as a link's.** With
+  its type changed it was, as often as somebody sent it.
+- **Pinned contacts stay when the table of known destinations is full.** More than
+  64 of them at its old end went one by one, whatever else was in it.
 - **`transit` in the usual config file is read** (#48, #51). Only a TOML config
   had it; `transit = no` elsewhere was ignored.
 - **A dead direct path is found on time however rare the keepalives** (#99). The

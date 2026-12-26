@@ -43,8 +43,10 @@ slots and no allocation.
 
 ## The storage tables
 
-All of these are `BoundedMap`s in `MemoryStorage`, except the packet dedup, so
-each holds a key once and makes room at the same cost at any size. `TableCaps`
+All of these are `BoundedMap`s in `MemoryStorage`, except the packet dedup and
+the two for links, which are `LruMap`s. So each holds a key once, and all but
+those two make room at the same cost at any size, and one look more for each
+retained destination that is older than the one to go. `TableCaps`
 documents their limits and what an entry costs, and
 `leviculum-core/tests/storage_table_memory.rs` measures it on every run.
 
@@ -61,7 +63,8 @@ documents their limits and what an entry costs, and
 | `reverse_table` | packet forwarded | oldest | after 8 minutes, from the front |
 | packet dedup | packet | the older half, all at once | never |
 | `receipts` | packet sent | delivered or failed, then oldest, which still gets its timeout | each at its own time |
-| `link_table` | link through this node | not validated, then oldest | each at its own time |
+| `link_table` | link through this node | of the interface with the most links, the one unused for longest | 15 minutes after its last use, from the front |
+| `half_open_links` | request for such a link | of the interface with the most requests, the oldest | each at its own time, if its proof does not come |
 | `path_requests` | path request sent | oldest | after 20 seconds, from the front |
 | `path_request_tags` | path request heard | first come, first to go | never |
 | `discovery_path_requests` | path request passed on | first come, first to go: the first one counts | each at its own time |
@@ -73,6 +76,21 @@ A destination that has announced itself and has a path takes about 1,220 bytes
 in these tables, and took more than 1,880 before leviculum#124. A node with a
 storage on disk holds another 260 bytes and the application data of the
 announce in `known_dest_entries`.
+
+### What has run out
+
+The transport asks after every packet when it wants to be woken up next, and
+every timer looks for what has run out. Neither may look at every entry: with
+30,000 paths that took twenty times as long as the packet, and a stranger whose
+link requests ran out one after the other kept a relay busy with it. So
+(`leviculum-core/src/due.rs`):
+
+- A table whose entries have times of their own keeps the first one, `Due`. It
+  is found anew by the look at them all that it calls for.
+- After a look through a whole table the next one waits, the longer the more
+  there is to look at, up to a second.
+- The node's own links are a `DueMap`: each has its place by the time it needs
+  looking after, and is asked again when it may have changed.
 
 ## The rest
 

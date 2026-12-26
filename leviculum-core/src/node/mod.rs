@@ -218,6 +218,8 @@ mod mvr_reboot_relay_nopath_solicit;
 #[cfg(test)]
 mod mvr_relay_endpoint_announce_loss;
 #[cfg(test)]
+mod mvr_relay_load;
+#[cfg(test)]
 mod mvr_relay_pr_from_next_hop;
 #[cfg(test)]
 mod mvr_renamed_client_before_teardown;
@@ -271,6 +273,7 @@ use alloc::vec::Vec;
 use crate::announce::{AnnounceControl, AnnounceError};
 use crate::constants::{RATCHET_SIZE, TRUNCATED_HASHBYTES};
 use crate::destination::{Destination, DestinationHash, Direction, ProofStrategy};
+use crate::due::DueMap;
 use crate::identity::Identity;
 use crate::link::{Link, LinkId};
 use crate::traits::{Clock, Storage};
@@ -606,7 +609,9 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     /// firmware's 96 KiB heap. Boxed, a node costs 11 pointers and each
     /// live link pays exactly one `size_of::<Link>()` block; the census
     /// (`links=` / `n_links=`) counts both.
-    links: BTreeMap<LinkId, Box<Link>>,
+    links: DueMap<LinkId, Box<Link>>,
+    /// When a timer looks after every link the next time, whatever they need.
+    next_link_round_ms: u64,
     /// Tracks channel message receipts awaiting delivery proofs
     receipt_tracker: link_management::ReceiptTracker,
     /// +ciris (leviculum#113, review 6 finding 6): how many times the
@@ -834,7 +839,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // We don't store identity separately - Transport owns it
             // Access via transport.identity()
             transport,
-            links: BTreeMap::new(),
+            links: DueMap::new(),
+            next_link_round_ms: 0,
             receipt_tracker: link_management::ReceiptTracker::new(),
             #[cfg(test)]
             peer_evidence_scans: 0,
@@ -3229,12 +3235,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.retry_pending_discoveries(&mut self.rng);
 
         // Run link-layer periodic tasks
-        self.check_timeouts(now_ms);
-        self.check_keepalives(now_ms);
-        self.check_stale_links(now_ms);
-        self.check_channel_timeouts(now_ms);
-        self.drain_all_ready_channel_messages();
-        self.check_resource_timeouts(now_ms);
+        let links = self.links_to_check(now_ms);
+        self.check_timeouts(now_ms, &links);
+        self.check_keepalives(now_ms, &links);
+        self.check_stale_links(now_ms, &links);
+        self.check_channel_timeouts(now_ms, &links);
+        self.drain_all_ready_channel_messages(&links);
+        self.check_resource_timeouts(now_ms, &links);
         self.check_request_timeouts(now_ms);
         self.check_direct_link_timeouts(now_ms);
 
@@ -4616,7 +4623,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // Map nodes (the value slot is a Box pointer since #388) plus one
         // `size_of::<Link>()` block per live link — the Box target — plus
         // what each link's content hangs on the heap.
-        let mut links = hc::btree_map_bytes(&self.links)
+        let mut links = self.links.heap_bytes()
             + self.links.len() * core::mem::size_of::<Link>()
             + self.direct_link_heap_bytes();
         let mut resources = 0usize;
@@ -5177,7 +5184,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                             None
                         }
                     };
-                    let plaintext = if let Some(dest) = self.destinations.get(&dest_hash_typed) {
+                    // +ciris (leviculum#48): the type is part of the address,
+                    // as in the reference (Transport.inbound compares both).
+                    // It is part of the packet's hash too, so a packet
+                    // recorded and labelled otherwise is new to the duplicate
+                    // filter, and as a numbered one it never meets it.
+                    let is_meant = |dest: &&Destination| dest.dest_type() == packet.flags.dest_type;
+                    let dest = self.destinations.get(&dest_hash_typed).filter(is_meant);
+                    let plaintext = if let Some(dest) = dest {
                         match dest.dest_type() {
                             crate::destination::DestinationType::Single => {
                                 if let Some(m) = memo_plaintext {
@@ -14341,7 +14355,7 @@ mod tests {
         for _ in 0..crate::resource::RESOURCE_MAX_ADV_RETRIES {
             pair.initiator.transport().clock().advance(100_000);
             let now_ms = pair.initiator.transport().clock().now_ms();
-            pair.initiator.check_resource_timeouts(now_ms);
+            pair.initiator.check_all_resources(now_ms);
             events.extend(pair.initiator.process_events_and_actions().events);
         }
 
@@ -14440,7 +14454,7 @@ mod tests {
         for _ in 0..=crate::resource::RESOURCE_MAX_ADV_RETRIES {
             pair.initiator.transport().clock().advance(100_000);
             let now_ms = pair.initiator.transport().clock().now_ms();
-            pair.initiator.check_resource_timeouts(now_ms);
+            pair.initiator.check_all_resources(now_ms);
             let output = pair.initiator.process_events_and_actions();
             let failed = output.events.iter().any(|event| {
                 matches!(
@@ -14539,7 +14553,7 @@ mod tests {
         for _ in 0..20 {
             pair.responder.transport().clock().advance(100_000);
             let now_ms = pair.responder.transport().clock().now_ms();
-            pair.responder.check_resource_timeouts(now_ms);
+            pair.responder.check_all_resources(now_ms);
             let output = pair.responder.process_events_and_actions();
             let failed = output.events.iter().any(|event| {
                 matches!(
@@ -14635,7 +14649,7 @@ mod tests {
         for _ in 0..crate::resource::RESOURCE_MAX_RETRIES {
             pair.initiator.transport().clock().advance(100_000);
             let now_ms = pair.initiator.transport().clock().now_ms();
-            pair.initiator.check_resource_timeouts(now_ms);
+            pair.initiator.check_all_resources(now_ms);
             events.extend(pair.initiator.process_events_and_actions().events);
         }
 
@@ -14677,7 +14691,7 @@ mod tests {
         // correlation and pending request have been consumed.
         pair.initiator.transport().clock().advance(120_000);
         let now_ms = pair.initiator.transport().clock().now_ms();
-        pair.initiator.check_resource_timeouts(now_ms);
+        pair.initiator.check_all_resources(now_ms);
         pair.initiator.check_request_timeouts(now_ms);
         let output = pair.initiator.process_events_and_actions();
         assert!(!output.events.iter().any(|event| matches!(

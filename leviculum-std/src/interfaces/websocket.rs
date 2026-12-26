@@ -1546,15 +1546,19 @@ mod tests {
         let (a, b) = tokio::io::duplex(PIPE);
         let (out, _in) = end(a, Role::Server, WsFraming::Raw, 500).await;
         let mut peer = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
-        for _ in 0..PINGS {
+        for sent in 0..PINGS {
+            if sent == PINGS / 2 {
+                // As large as they come, so it needs the room the answers
+                // take, and it has to wait for it.
+                out.try_send(OutgoingPacket {
+                    data: vec![9; 500].into(),
+                    ..Default::default()
+                })
+                .expect("room in the queue");
+            }
             let ping = Message::Ping(vec![7; PING].into());
             peer.send(ping).await.expect("the other end reads on");
         }
-        out.try_send(OutgoingPacket {
-            data: vec![9; 100].into(),
-            ..Default::default()
-        })
-        .expect("room in the queue");
         let mut answers = 0;
         loop {
             let next = tokio::time::timeout(Duration::from_secs(10), peer.next()).await;
