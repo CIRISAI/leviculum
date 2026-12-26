@@ -39,7 +39,7 @@ answers:
 |---|---|---|
 | PCP (RFC 6887) | the default gateway, UDP 5351 | `crab_nat` |
 | NAT-PMP (RFC 6886) | the default gateway, UDP 5351 | `crab_nat` |
-| UPnP-IGD | whatever answers SSDP on the LAN (WANIPConnection v2 or v1, or WANPPPConnection) | `igd-next` |
+| UPnP-IGD | whatever answers SSDP on the LAN (WANIPConnection v2 or v1, or WANPPPConnection) | `igd-next`, with a search and a reader of our own: any device on the network can answer |
 
 A gateway that does not answer one protocol costs under two seconds before
 the next is tried, and that protocol is skipped for the other ports in the

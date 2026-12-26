@@ -2055,20 +2055,17 @@ fn an_acknowledgement_said_again_is_cheap() {
         assert_eq!(a.handle(ack, now), Taken::Fresh);
         start.elapsed()
     };
-    // Nothing is heard of the ones before, so all of them are remembered.
-    let (from, to) = (newest - out / 4 * 3, newest - out / 4);
-    assert!((4_096..8_192).contains(&out), "{out} packets are out");
+    // Of the ones before nothing is heard, so the log still has them, and
+    // these behind them.
+    let (from, to) = (newest - out / 4 * 3, newest - out / 8);
+    assert!((5_000..8_192).contains(&out), "{out} packets are out");
     let once = took(from, to, 1);
-    for n in (to + 2..newest).step_by(2) {
+    // The newest first: their round trips are short, and would be the rule.
+    for n in (1..out / 16).map(|k| newest - 2 * k) {
         took(n, n, 1);
     }
-    let mut again = || {
-        (0..3)
-            .map(|_| took(from, to, 100))
-            .sum::<std::time::Duration>()
-    };
-    let again = (0..5).map(|_| again()).min().unwrap();
-    assert!(again < once, "{once:?} the first time, 300 more {again:?}");
+    let again = (0..5).map(|_| took(from, to, 100)).min().unwrap();
+    assert!(again < once, "{once:?} the first time, 100 more {again:?}");
 }
 
 /// A piece of a stream that came with much else in its packet does not keep
