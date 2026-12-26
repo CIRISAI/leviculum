@@ -34,8 +34,9 @@ git tag, not the version string. -->
 - **A direct path's socket holds a large picture** (CIRISEdge#1251). A picture of a
   4K call is a thousand packets in a few hundredths of a second, and a socket
   holds what a system gives by itself: 64 KB on Windows, 212 KB on Linux. On the
-  first a reader that is away for 4 ms loses some. 4 MB are asked for now, both
-  ways; a system may give less.
+  first a reader that is away for 4 ms loses some. 4 MB are asked for now, for
+  what comes; a system may give less. What goes out keeps the system's own size: on
+  a narrow line a large buffer is seconds of a picture, with the sound behind it.
 
 ## [0.35.0+ciris.6] — CIRIS fork
 

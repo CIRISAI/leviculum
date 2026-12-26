@@ -120,15 +120,13 @@ impl Default for DirectUdpTiming {
 /// first a reader that is away for 4 ms loses some.
 const SOCKET_BUFFER: usize = 4 << 20;
 
-/// Ask for [`SOCKET_BUFFER`] both ways. A system may give less, and a path works
-/// with less.
-fn enlarge_buffers(socket: &UdpSocket) {
-    let socket = socket2::SockRef::from(socket);
-    let asked = socket
-        .set_recv_buffer_size(SOCKET_BUFFER)
-        .and_then(|()| socket.set_send_buffer_size(SOCKET_BUFFER));
+/// Ask for [`SOCKET_BUFFER`] for what comes. A system may give less, and a path
+/// works with less. What goes out keeps the system's own size: on a narrow line a
+/// large buffer is seconds of a picture, and the sound stands behind it.
+fn enlarge_receive_buffer(socket: &UdpSocket) {
+    let asked = socket2::SockRef::from(socket).set_recv_buffer_size(SOCKET_BUFFER);
     if let Err(e) = asked {
-        tracing::debug!("direct link: the socket keeps its buffers: {e}");
+        tracing::debug!("direct link: the socket keeps its buffer: {e}");
     }
 }
 
@@ -158,7 +156,7 @@ pub(crate) fn spawn_direct_udp_interface(
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_DEPTH);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(CHANNEL_DEPTH);
     let counters = Arc::new(InterfaceCounters::new());
-    enlarge_buffers(&socket);
+    enlarge_receive_buffer(&socket);
 
     let task = tokio::spawn(direct_io_task(
         name.clone(),
@@ -391,6 +389,8 @@ mod tests {
         let has = socket2::SockRef::from(&*socket).recv_buffer_size().unwrap();
         assert_eq!(has, other.recv_buffer_size().unwrap());
         assert!(has >= plain);
+        let sends = |s: &socket2::SockRef<'_>| s.send_buffer_size().unwrap();
+        assert_eq!(sends(&socket2::SockRef::from(&*socket)), sends(&other));
         task.abort();
     }
 }
