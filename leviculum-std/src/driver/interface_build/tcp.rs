@@ -8,15 +8,16 @@ use crate::config::InterfaceConfig;
 use crate::error::Error;
 use crate::interfaces::inventory::{self, InterfaceIdentity};
 use crate::interfaces::tcp::{
-    spawn_tcp_client_with_reconnect, spawn_tcp_server, TcpClientConfig, TcpLiveness,
+    spawn_tcp_client_with_mtu, spawn_tcp_server_with_mtu, TcpClientConfig, TcpLiveness,
     TcpServerConfig, TcpTarget, DEFAULT_RECONNECT_MAX_INTERVAL, DEFAULT_TCP_CONNECT_TIMEOUT,
-    TCP_DEFAULT_BUFFER_SIZE,
+    MAX_TCP_HW_MTU, TCP_DEFAULT_BUFFER_SIZE, TCP_HW_MTU,
 };
 use crate::interfaces::tcp_admission::{
     AdmissionConfig, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
     DEFAULT_PRESSURE_FRACTION, DEFAULT_SILENT_TIMEOUT_PRESSURE_SECS, DEFAULT_SILENT_TIMEOUT_SECS,
 };
 use crate::sync_ext::MutexRecover;
+use leviculum_core::constants::MTU;
 use leviculum_core::transport::InterfaceId;
 
 use super::super::{build_announce_rate_config, build_ifac_config};
@@ -55,11 +56,12 @@ pub(super) fn build_client(
     let buffer_size = config.buffer_size.unwrap_or(TCP_DEFAULT_BUFFER_SIZE);
     let reconnect_interval = Duration::from_secs(config.reconnect_interval_secs.unwrap_or(5));
     let liveness = liveness_config(config)?;
+    let hw_mtu = hw_mtu_config(config)?;
 
     // TCP interfaces don't register a bitrate cap (bitrate=0 means unlimited).
     // Future LoRa/serial interfaces should call register_interface_bitrate(id,
     // bitrate) after registration to enable per-interface announce caps.
-    let handle = spawn_tcp_client_with_reconnect(TcpClientConfig {
+    let tcp = TcpClientConfig {
         id,
         name: iface_name,
         target: target.clone(),
@@ -80,7 +82,8 @@ pub(super) fn build_client(
         outbound_socket_hook: ctx.outbound_socket_hook.clone(),
         liveness,
         failover: config.server_slot.clone(),
-    });
+    };
+    let handle = spawn_tcp_client_with_mtu(tcp, hw_mtu);
     // The reference names this interface `TCPInterface[<name>/<host>:<port>]`
     // in every answer (D8 of the 2026-10-11 shared-instance audit); the
     // driver's `tcp_client_<idx>` stays the internal id, and the tunnel hash
@@ -127,6 +130,7 @@ pub(super) fn build_server(
     };
 
     let buffer_size = config.buffer_size.unwrap_or(TCP_DEFAULT_BUFFER_SIZE);
+    let hw_mtu = hw_mtu_config(config)?;
     let ifac = build_ifac_config(config);
     // Codeberg #104: resolve the listener's configured mode so each accepted
     // child inherits it (the listener itself does not register as an interface;
@@ -151,7 +155,7 @@ pub(super) fn build_server(
             .take()
     });
 
-    spawn_tcp_server(TcpServerConfig {
+    let tcp = TcpServerConfig {
         bind_addr: addr,
         prebound,
         section: config.name.clone(),
@@ -182,7 +186,8 @@ pub(super) fn build_server(
         // takes its mode: the section is the only place a config file has
         // for an accepted connection (1176).
         liveness: liveness_config(config)?,
-    })?;
+    };
+    spawn_tcp_server_with_mtu(tcp, hw_mtu)?;
     Ok(Built::SelfManaged)
 }
 
@@ -230,6 +235,18 @@ pub(super) fn liveness_config(config: &InterfaceConfig) -> Result<TcpLiveness, E
         config.tcp_user_timeout_secs,
     )
     .map_err(|detail| Error::Config(format!("interface '{}': {detail}", config.name)))
+}
+
+/// +ciris (leviculum#81): the MTU of a TCP client or server.
+pub(in crate::driver) fn hw_mtu_config(config: &InterfaceConfig) -> Result<u32, Error> {
+    let hw_mtu = config.hw_mtu.unwrap_or(TCP_HW_MTU);
+    if !(MTU as u32..=MAX_TCP_HW_MTU).contains(&hw_mtu) {
+        return Err(Error::Config(format!(
+            "{} '{}': fixed_mtu must be {MTU} to {MAX_TCP_HW_MTU} bytes, not {hw_mtu}",
+            config.interface_type, config.name
+        )));
+    }
+    Ok(hw_mtu)
 }
 
 #[cfg(test)]

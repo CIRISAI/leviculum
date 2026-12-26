@@ -28,6 +28,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::ReticulumConfig;
+use crate::error::Error;
 use crate::sync_ext::MutexRecover;
 
 /// Python's `local_interface_port`, the data channel's default TCP port
@@ -37,6 +38,11 @@ pub(crate) const DEFAULT_DATA_PORT: u16 = 37428;
 /// Python's `local_control_port`, the RPC channel's default TCP port
 /// (`reference/Reticulum/RNS/Reticulum.py:285`).
 pub(crate) const DEFAULT_CONTROL_PORT: u16 = 37429;
+
+/// How long a client waits on the first of two ports before it asks the
+/// second. A listener answers a loopback connect at once, and Windows takes
+/// two seconds to say that there is none.
+const FIRST_PORT_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How a process serves or reaches a shared instance.
 ///
@@ -74,13 +80,36 @@ impl SharedInstanceTransport {
             #[cfg(unix)]
             IpcEndpoint::Unix(name) => connect_unix(&name).is_ok(),
             IpcEndpoint::Tcp(addr) => std::net::TcpStream::connect(addr).is_ok(),
+            IpcEndpoint::TcpByName(addr, instead) => connect_either(addr, instead).is_ok(),
         }
+    }
+
+    /// What a failed bind of the channel `abstract_name` means to whoever
+    /// runs the daemon: where it was to listen, and the key that moves it.
+    pub(crate) fn bind_error(&self, abstract_name: &str, source: io::Error) -> Error {
+        let endpoint = self.endpoint(abstract_name);
+        if !self.tcp && !cfg!(windows) {
+            let message = format!("cannot listen on {endpoint}: {source}");
+            return Error::Io(io::Error::new(source.kind(), message));
+        }
+        let key = if abstract_name.ends_with("/rpc") {
+            "instance_control_port"
+        } else {
+            "shared_instance_port"
+        };
+        if source.kind() == io::ErrorKind::PermissionDenied {
+            let endpoint = endpoint.to_string();
+            return Error::SharedInstancePortReserved { endpoint, key };
+        }
+        let message = format!("cannot listen on {endpoint} ({key}): {source}");
+        Error::Io(io::Error::new(source.kind(), message))
     }
 
     /// The address of the channel `abstract_name` (`rns/<instance>` or
     /// `rns/<instance>/rpc`) as an operator reads it: `@rns/<name>` for the
     /// Linux abstract socket, the file on another Unix, `127.0.0.1:<port>`
-    /// on the TCP path. For a client tool's failure message.
+    /// on the TCP path, two of them where the second port is a fallback. For
+    /// a client tool's failure message.
     pub fn describe(&self, abstract_name: &str) -> String {
         self.endpoint(abstract_name).to_string()
     }
@@ -101,16 +130,26 @@ impl SharedInstanceTransport {
         }
         #[cfg(windows)]
         {
-            let port = super::local::resolve_loopback_port(
-                abstract_name,
-                self.data_port.unwrap_or(0),
-                self.control_port.unwrap_or(0),
-            );
-            IpcEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            self.endpoint_without_af_unix(abstract_name)
         }
         #[cfg(unix)]
         {
             IpcEndpoint::Unix(abstract_name.to_string())
+        }
+    }
+
+    /// The endpoint where there is no AF_UNIX (Windows) and the config does
+    /// not say `tcp`.
+    #[cfg_attr(not(any(test, windows)), allow(dead_code))]
+    fn endpoint_without_af_unix(&self, abstract_name: &str) -> IpcEndpoint {
+        use super::local::{resolve_loopback_port, second_loopback_port};
+        let data = self.data_port.unwrap_or(0);
+        let control = self.control_port.unwrap_or(0);
+        let at = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let first = at(resolve_loopback_port(abstract_name, data, control));
+        match second_loopback_port(abstract_name, data, control) {
+            Some(second) => IpcEndpoint::TcpByName(first, at(second)),
+            None => IpcEndpoint::Tcp(first),
         }
     }
 }
@@ -147,6 +186,10 @@ pub(crate) enum IpcEndpoint {
     Unix(String),
     /// TCP loopback.
     Tcp(SocketAddr),
+    /// TCP loopback at a port hashed from the instance name, and where to go
+    /// instead when the system has that port reserved (leviculum#110).
+    #[cfg_attr(not(any(test, windows)), allow(dead_code))]
+    TcpByName(SocketAddr, SocketAddr),
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -165,6 +208,7 @@ impl std::fmt::Display for IpcEndpoint {
             #[cfg(all(unix, not(target_os = "linux")))]
             IpcEndpoint::Unix(name) => write!(f, "{}", filesystem_socket_path(name).display()),
             IpcEndpoint::Tcp(addr) => write!(f, "{addr}"),
+            IpcEndpoint::TcpByName(addr, instead) => write!(f, "{addr} or {instead}"),
         }
     }
 }
@@ -181,13 +225,12 @@ impl IpcEndpoint {
                     std_listener,
                 )?))
             }
-            IpcEndpoint::Tcp(addr) => {
-                let std_listener = std::net::TcpListener::bind(addr)?;
-                std_listener.set_nonblocking(true)?;
-                Ok(IpcListener::Tcp(tokio::net::TcpListener::from_std(
-                    std_listener,
-                )?))
-            }
+            IpcEndpoint::Tcp(addr) => tcp_listener(std::net::TcpListener::bind(addr)?),
+            IpcEndpoint::TcpByName(addr, instead) => tcp_listener(bind_unless_reserved(
+                *addr,
+                *instead,
+                std::net::TcpListener::bind,
+            )?),
         }
     }
 
@@ -203,16 +246,52 @@ impl IpcEndpoint {
                     std_stream,
                 )?))
             }
-            IpcEndpoint::Tcp(addr) => {
-                let std_stream = std::net::TcpStream::connect(addr)?;
-                // Python sets TCP_NODELAY on the IPC socket
-                // (`reference/Reticulum/RNS/Interfaces/LocalInterface.py:99`).
-                std_stream.set_nodelay(true)?;
-                std_stream.set_nonblocking(true)?;
-                Ok(IpcStream::Tcp(tokio::net::TcpStream::from_std(std_stream)?))
-            }
+            IpcEndpoint::Tcp(addr) => tcp_stream(std::net::TcpStream::connect(addr)?),
+            IpcEndpoint::TcpByName(addr, instead) => tcp_stream(connect_either(*addr, *instead)?),
         }
     }
+}
+
+fn tcp_listener(std_listener: std::net::TcpListener) -> io::Result<IpcListener> {
+    std_listener.set_nonblocking(true)?;
+    Ok(IpcListener::Tcp(tokio::net::TcpListener::from_std(
+        std_listener,
+    )?))
+}
+
+fn tcp_stream(std_stream: std::net::TcpStream) -> io::Result<IpcStream> {
+    // Python sets TCP_NODELAY on the IPC socket
+    // (`reference/Reticulum/RNS/Interfaces/LocalInterface.py:99`).
+    std_stream.set_nodelay(true)?;
+    std_stream.set_nonblocking(true)?;
+    Ok(IpcStream::Tcp(tokio::net::TcpStream::from_std(std_stream)?))
+}
+
+/// Listen at `addr`, or at `instead` when the system lets nobody listen at
+/// `addr`: on Windows a bind in a reserved range fails with WSAEACCES (10013,
+/// `PermissionDenied`), whoever asks (leviculum#110). Nothing else moves the
+/// daemon. A port that is taken means the instance is running already.
+fn bind_unless_reserved<T>(
+    addr: SocketAddr,
+    instead: SocketAddr,
+    bind: impl Fn(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    match bind(addr) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            tracing::warn!(
+                "This system does not allow {addr}, using {instead} for the shared instance; \
+                 a client that does not know of a second port will not find it"
+            );
+            bind(instead)
+        }
+        bound => bound,
+    }
+}
+
+/// Dial the daemon wherever [`bind_unless_reserved`] let it listen.
+fn connect_either(addr: SocketAddr, instead: SocketAddr) -> io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect_timeout(&addr, FIRST_PORT_BOUND)
+        .or_else(|_| std::net::TcpStream::connect(instead))
 }
 
 #[cfg(unix)]
@@ -449,5 +528,140 @@ mod tests {
         let mut buf = [0u8; 4];
         server.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
+    }
+
+    /// What Windows does to a bind in a range it has reserved, on any system:
+    /// `bind_unless_reserved` over ports, with `reserved` and `taken` ones.
+    fn port_bound(
+        endpoint: &IpcEndpoint,
+        reserved: impl Fn(u16) -> bool,
+        taken: impl Fn(u16) -> bool,
+    ) -> io::Result<u16> {
+        let bind = |addr: SocketAddr| match addr.port() {
+            p if reserved(p) => Err(io::ErrorKind::PermissionDenied.into()),
+            p if taken(p) => Err(io::ErrorKind::AddrInUse.into()),
+            p => Ok(p),
+        };
+        match endpoint {
+            IpcEndpoint::TcpByName(addr, instead) => bind_unless_reserved(*addr, *instead, bind),
+            IpcEndpoint::Tcp(addr) => bind(*addr),
+            #[cfg(unix)]
+            IpcEndpoint::Unix(_) => unreachable!("no AF_UNIX here"),
+        }
+    }
+
+    /// Leviculum#117, from the log of the run that failed: this channel's
+    /// port is 49954, and Windows had it reserved. The daemon goes to a port
+    /// below the dynamic range, the second place a client looks.
+    #[test]
+    fn a_reserved_port_moves_a_named_instance_below_the_dynamic_range() {
+        let t = SharedInstanceTransport::default();
+        let endpoint = t.endpoint_without_af_unix("rns/firsthop_receipt_5448/rpc");
+        let IpcEndpoint::TcpByName(first, second) = &endpoint else {
+            panic!("{endpoint:?}");
+        };
+        assert_eq!(first.port(), 49954, "older daemons and clients are there");
+        let free = |_| false;
+        assert_eq!(port_bound(&endpoint, free, free).unwrap(), first.port());
+        let dynamic = |p| p >= 49152;
+        assert_eq!(port_bound(&endpoint, dynamic, free).unwrap(), second.port());
+        assert_eq!(endpoint.to_string(), format!("{first} or {second}"));
+    }
+
+    /// No name is left without a port by Windows reserving all it may, and
+    /// none has moved where nothing is reserved.
+    #[test]
+    fn every_name_has_a_port_windows_does_not_reserve() {
+        let t = SharedInstanceTransport::default();
+        for i in 0..5000 {
+            for name in [format!("rns/instance{i}"), format!("rns/instance{i}/rpc")] {
+                let endpoint = t.endpoint_without_af_unix(&name);
+                let port = port_bound(&endpoint, |p| p >= 49152, |_| false).unwrap();
+                assert!((37430..49152).contains(&port), "{name}: {port}");
+                let hash = super::super::local::name_to_port(&name);
+                assert_eq!(port_bound(&endpoint, |_| false, |_| false).unwrap(), hash);
+            }
+        }
+    }
+
+    /// A port that is taken is not a reason to move: that is the instance
+    /// itself, already running, and a second daemon of its name must fail.
+    #[test]
+    fn a_taken_port_moves_nobody() {
+        let t = SharedInstanceTransport::default();
+        let endpoint = t.endpoint_without_af_unix("rns/alpha");
+        let first = super::super::local::name_to_port("rns/alpha");
+        let err = port_bound(&endpoint, |_| false, |p| p == first).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        // The same with the first port reserved for both of them.
+        let err = port_bound(&endpoint, |p| p == first, |_| true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    /// A port the config names, and Python's own two, are where they are.
+    #[test]
+    fn a_port_that_is_no_hash_has_no_second() {
+        let plain = SharedInstanceTransport::default();
+        let ports = SharedInstanceTransport {
+            tcp: false,
+            data_port: Some(50001),
+            control_port: Some(50002),
+        };
+        for (transport, name, port) in [
+            (&plain, "rns/default", 37428),
+            (&plain, "rns/default/rpc", 37429),
+            (&ports, "rns/alpha", 50001),
+            (&ports, "rns/alpha/rpc", 50002),
+        ] {
+            let endpoint = transport.endpoint_without_af_unix(name);
+            assert_eq!(
+                endpoint,
+                IpcEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            );
+            let err = port_bound(&endpoint, |p| p == port, |_| false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    /// A client finds the daemon at either port, and the first one first.
+    #[tokio::test]
+    async fn a_client_finds_the_daemon_at_either_port() {
+        let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (one, other) = (listen(), listen());
+        let (first, second) = (one.local_addr().unwrap(), other.local_addr().unwrap());
+        let endpoint = IpcEndpoint::TcpByName(first, second);
+        let reached = || match endpoint.connect() {
+            Ok(IpcStream::Tcp(s)) => s.peer_addr().ok(),
+            _ => None,
+        };
+        assert_eq!(reached(), Some(first));
+        drop(one);
+        assert_eq!(reached(), Some(second));
+        drop(other);
+        assert_eq!(reached(), None);
+    }
+
+    /// Whoever runs the daemon reads where it was to listen and which key
+    /// moves it.
+    #[test]
+    fn a_failed_bind_says_where_and_which_key_moves_it() {
+        let t = tcp(None, Some(40002));
+        let reserved = t.bind_error("rns/x/rpc", io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(
+            &reserved,
+            Error::SharedInstancePortReserved { endpoint, key }
+                if endpoint == "127.0.0.1:40002" && *key == "instance_control_port"
+        ));
+        let text = reserved.to_string();
+        assert!(text.contains("excludedportrange"), "{text}");
+        assert!(text.contains("Set instance_control_port"), "{text}");
+
+        let taken = t.bind_error("rns/x", io::ErrorKind::AddrInUse.into());
+        assert!(matches!(&taken, Error::Io(e) if e.kind() == io::ErrorKind::AddrInUse));
+        let text = taken.to_string();
+        assert!(
+            text.contains("127.0.0.1:37428 (shared_instance_port)"),
+            "{text}"
+        );
     }
 }

@@ -93,3 +93,45 @@ async fn second_daemon_on_a_taken_instance_name_says_so() {
         "the raw io error must not be what reaches the operator, got: {message}"
     );
 }
+
+/// Leviculum#117: a daemon whose RPC channel could not be bound logged an
+/// error and ran on. It looked healthy, while `rnstatus` and `lnstatus` had
+/// nothing to ask and every client priced its first hop with a guess.
+/// Python's rnsd does not start then either.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_daemon_that_cannot_serve_its_rpc_channel_does_not_start() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+    let name = format!("rpc_taken_{}", std::process::id());
+    let at = |channel: String| SocketAddr::from_abstract_name(channel.as_bytes()).unwrap();
+    let rpc = format!("rns/{name}/rpc");
+    let taken = UnixListener::bind_addr(&at(rpc.clone())).expect("somebody has the RPC channel");
+
+    let storage = tempfile::tempdir().expect("temp storage");
+    let mut daemon = daemon_for(&name, &storage).await;
+    let err = daemon
+        .start()
+        .await
+        .expect_err("a daemon without its RPC channel must not start");
+    assert!(
+        err.to_string().contains(&rpc),
+        "the message must name the channel, got: {err}"
+    );
+    assert!(!daemon.is_running());
+
+    // Nothing of the failed start is left: once the channel is free the same
+    // node serves both.
+    drop(taken);
+    let data = at(format!("rns/{name}"));
+    let freed = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while UnixStream::connect_addr(&data).is_ok() {
+        assert!(std::time::Instant::now() < freed, "still listening");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    daemon.start().await.expect("both channels are free now");
+    UnixStream::connect_addr(&data).expect("the data channel answers");
+    UnixStream::connect_addr(&at(rpc)).expect("the RPC channel answers");
+    daemon.stop().await.expect("stop");
+}

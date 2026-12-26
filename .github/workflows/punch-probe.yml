@@ -122,12 +122,10 @@ jobs:
           IN_PROTO: ${{ inputs.protocol }}
           JOB: ${{ matrix.job }}
           TARGET: ${{ matrix.target }}
-          ATTEMPTS_OVERRIDE: ${{ matrix.attempts }}
         run: |
           trap 'rm -f "$RUNNER_TEMP/runner.key"' EXIT
           ROLE=$IN_ROLE DEST=$IN_DEST KEY=$IN_KEY RELAY=$IN_RELAY
           ATTEMPTS=$IN_ATTEMPTS LISTEN_SECS=$IN_LISTEN_SECS STUN=$IN_STUN FAC2=$IN_FAC2
-          if [ -n "$ATTEMPTS_OVERRIDE" ]; then ATTEMPTS=$ATTEMPTS_OVERRIDE; fi
           extra=()
           if [ -n "$STUN" ]; then extra+=(--stun "$STUN"); fi
           if [ -n "$FAC2" ]; then extra+=(--facilitator2 "$FAC2" --protocol2 stun); fi

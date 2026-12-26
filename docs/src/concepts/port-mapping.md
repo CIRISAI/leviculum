@@ -26,8 +26,9 @@ With port mapping on, each run of the node asks for:
 A listener bound to a loopback address is skipped. A listener bound to an
 IPv6 address (or `::`) also gets an IPv6 entry; see below.
 
-The UDP sockets of direct-link sessions are not mapped. Each session binds an
-ephemeral port and punches its own path, so a mapping would not help.
+The UDP sockets of direct-link sessions are not mapped, unless
+`punch_port_mapping` is on: see
+[Punch port mapping](punch-port-mapping.md).
 
 ## How
 
@@ -65,14 +66,45 @@ lease dies.
 On a clean stop (`stop` or `stop_shared`) the node deletes every mapping it
 holds and waits up to 12 seconds for the router to confirm. A stop sends no
 new request: it waits for at most the one already in flight (a few seconds
-on a silent network), so a mapping is never made behind its back. After an unclean
-exit a leased mapping lapses with its lease. A permanent UPnP mapping does
+on a silent network), so a mapping is never made behind its back. A host that
+gives up on the stop sooner, by dropping its future, leaves the router 0.7
+seconds more; a deletion not confirmed by then reads `RemoveFailed`. After an
+unclean exit a leased mapping lapses with its lease. A permanent UPnP mapping does
 not lapse: delete it on the router, or start the node again and stop it
 cleanly.
 
 The gateway for PCP and NAT-PMP comes from the routing table
-(`/proc/net/route` on Linux, `route -n get default` on macOS and the BSDs,
-`route print` on Windows), or from `port_mapping_gateway`.
+(`/proc/net/route` on Linux, `sysctl` on macOS and iOS,
+`route -n get default` on the BSDs, `route print` on Windows), or from the
+host: `port_mapping_gateway` in the config, or
+`ReticulumNode::set_port_mapping_gateway` while the node runs.
+
+## The gateway on a phone
+
+Android has shown an app no routing table since version 10, so there the host
+names the gateway (leviculum#125). It has the router in the `LinkProperties` of
+its network: the IPv4 gateway of the default route. It passes that on with
+`set_port_mapping_gateway(Some(ip))`, again whenever these properties change,
+and `None` on cellular, where no home router is in the way.
+
+A new name is acted on at once, for the listeners' mappings and for those of
+direct links: what the last gateway holds is reported lost and lapses there with
+its lease, and the listeners are asked for at the new one, without waiting for
+the next round. The same name again does nothing. The name holds across a later
+stop and start, and `None` leaves the choice to the routing table again.
+
+An iPhone shows its routing table, so its host has nothing to do. Where a phone
+finds no gateway in either way, it guesses the first address on its own link
+(192.168.1.1 for a phone at 192.168.1.24/24), if that is a private one. The guess
+decides only who gets the PCP and NAT-PMP datagrams. UPnP takes the router that
+answers its search, whatever was named or guessed.
+
+iOS counts those datagrams as access to the local network, unless the router is
+also the phone's DNS server. The first one makes the system ask the user, and it
+may be refused while the question is open; the node's next round tries again. So
+an app that leaves port mapping on gives its reason in
+`NSLocalNetworkUsageDescription`. UPnP's search is multicast, for which Apple
+also wants the multicast entitlement.
 
 ## Stale mappings after a crash
 
@@ -188,14 +220,15 @@ a home can be a parent only if it is reachable.
 [reticulum]
   # On by default; this turns it off:
   port_mapping = no
-  # Optional: the PCP/NAT-PMP gateway, instead of the default route's.
+  # Optional: the PCP/NAT-PMP gateway, instead of the default route's. A
+  # running node takes another from its host (set_port_mapping_gateway).
   port_mapping_gateway = 192.168.1.1
 ```
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `port_mapping` | yes/no | yes | Ask the router to open this node's listening ports. Any other word is a config error. In TOML, a boolean or a string. |
-| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP. UPnP finds its gateway by SSDP either way. |
+| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP, for the listeners and for direct links. UPnP finds its gateway by SSDP either way. |
 
 A build without the `port-mapping` feature maps nothing by default, and
 refuses an explicit `port_mapping = yes`.

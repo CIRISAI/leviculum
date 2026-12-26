@@ -1273,6 +1273,13 @@ pub struct InterfaceConfig {
     /// `target_host`, `target_port`, `path` and `tls`. No reference key.
     #[serde(default, alias = "url")]
     pub websocket_url: Option<String>,
+    /// +ciris (leviculum#81): the largest packet of a TCP client or server in
+    /// bytes, 500 to 524288, config key `fixed_mtu`. Absent is 16384. A link is
+    /// negotiated down to the smallest MTU on its way; a longer packet from the
+    /// peer is dropped. The reference has the key on a client alone, and no
+    /// upper end.
+    #[serde(default, alias = "fixed_mtu")]
+    pub hw_mtu: Option<u32>,
 }
 
 /// A single vport subinterface of an `RNodeMultiInterface`, parsed from a
@@ -1444,6 +1451,7 @@ impl Default for InterfaceConfig {
             websocket_tls: None,
             websocket_framing: None,
             websocket_url: None,
+            hw_mtu: None,
         }
     }
 }

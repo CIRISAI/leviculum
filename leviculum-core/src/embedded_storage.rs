@@ -14,8 +14,8 @@ use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use heapless::FnvIndexMap;
-use heapless::FnvIndexSet;
+use heapless::index_map::FnvIndexMap;
+use heapless::index_set::FnvIndexSet;
 
 use crate::constants::{RATCHET_SIZE, RECEIPT_RETENTION_MS, TRUNCATED_HASHBYTES};
 
@@ -575,7 +575,7 @@ where
     }
 
     fn remove(&mut self, key: &K) -> Option<V> {
-        self.map.remove(key).map(|(_, v)| v)
+        self.map.swap_remove(key).map(|(_, v)| v)
     }
 
     /// Insert with FIFO eviction and refresh-on-re-insert semantics:
@@ -593,7 +593,7 @@ where
         }
         if self.map.len() >= N {
             if let Some(oldest) = self.oldest_key() {
-                self.map.remove(&oldest);
+                self.map.swap_remove(&oldest);
             }
         }
         let _ = self.map.insert(key, (seq, value));
@@ -616,7 +616,7 @@ where
         }
         let mut removed = Vec::new();
         for k in &drop_keys {
-            if let Some((_, v)) = self.map.remove(k) {
+            if let Some((_, v)) = self.map.swap_remove(k) {
                 removed.push((*k, v));
             }
         }
@@ -680,7 +680,7 @@ where
         self.next_seq = self.next_seq.wrapping_add(1);
         if self.set.len() >= N {
             if let Some(oldest) = self.oldest_key() {
-                self.set.remove(&oldest);
+                self.set.swap_remove(&oldest);
             }
         }
         let _ = self.set.insert(key, seq);
@@ -1413,7 +1413,6 @@ mod tests {
         // Consequence for the fix: remove(K) + insert(K) guarantees K ends
         // up at the BACK (last to be evicted by FIFO), even though the
         // intermediate state rearranges other keys due to swap_remove.
-        use heapless::FnvIndexMap;
         let mut m: FnvIndexMap<u32, u32, 4> = FnvIndexMap::new();
         m.insert(1, 10).unwrap();
         m.insert(2, 20).unwrap();
@@ -1429,7 +1428,7 @@ mod tests {
         );
 
         // remove(1) + insert(1), 1 must end up at the back.
-        m.remove(&1);
+        m.swap_remove(&1);
         m.insert(1, 12).unwrap();
         assert_eq!(
             *m.keys().last().unwrap(),

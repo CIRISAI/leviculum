@@ -26,7 +26,10 @@ Declared versions, read from the manifests; the resolved version is what
 stratum, takes executor, sync and time at these pins and nothing else of
 embassy. The LR11xx driver is its own workspace, but the
 firmware pulls it by path, so its `embassy-time` resolves in this graph
-and the rule covers it.
+and the rule covers it. `leviculum-ble-tx` names `embassy-sync` behind
+its `drain` feature, on by default; `leviculum-std` takes the crate
+without it, so that a host build holds none of these pins
+(leviculum#115).
 
 One second copy is in the lock and is not ours: `nrf-softdevice` at its
 git pin (see the exception below) brings `embassy-sync` 0.6.2 for its own internals. The rule is

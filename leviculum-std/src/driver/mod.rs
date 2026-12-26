@@ -1903,18 +1903,18 @@ impl Drop for ReticulumNode {
         // the node from one of its tasks), where a blocking await would panic.
         // The node owns a separate worker thread, so the polling sleep here does
         // not stall its event loop / interface tasks.
-        let run = std::mem::replace(
+        let mut run = std::mem::replace(
             &mut *self.run.lock_recover(),
             lifecycle::RunState::new(ActionTx::detached(mpsc::channel(1).0)),
         );
         self.bulk.shut(); // +ciris
-        if let Some(counter) = run.traffic_counter {
+        if let Some(counter) = run.traffic_counter.take() {
             counter.end();
         }
-        if let Some(tx) = run.shutdown_tx {
+        if let Some(tx) = run.shutdown_tx.take() {
             let _ = tx.send(lifecycle::StopSignal::Stop);
         }
-        if let Some(handle) = run.runner_handle {
+        if let Some(handle) = run.runner_handle.take() {
             let deadline = std::time::Instant::now() + DROP_FLUSH_BOUND;
             while !handle.is_finished() && std::time::Instant::now() < deadline {
                 std::thread::sleep(SHUTDOWN_FLUSH_POLL);
@@ -1926,7 +1926,7 @@ impl Drop for ReticulumNode {
         // host dropping the node from one of its own tasks).
         // `shutdown_background` aborts the event loop + interface tasks and
         // returns immediately.
-        if let Some(runtime) = run.runtime {
+        if let Some(runtime) = run.runtime.take() {
             runtime.shutdown_background();
         }
     }
@@ -2220,10 +2220,13 @@ impl ReticulumNode {
     /// phone app suspending the node while backgrounded. A stopped node
     /// starts again with its identity, destinations, configured interfaces
     /// and event channel; it re-announces as on a first start.
+    ///
+    /// A stop still at work, given up on or not, is waited for first: its
+    /// run has the ports bound until it ends (leviculum#132).
     pub async fn start_shared(&self) -> Result<(), Error> {
         // One run at a time: the lock is held for the whole (synchronous)
         // start, so a concurrent start or stop waits for it (leviculum#90).
-        let mut run = self.run.lock_recover();
+        let mut run = self.run_at_rest().await;
         if run.runner_handle.is_some() {
             return Err(Error::Config("node already running".to_string()));
         }
@@ -2847,7 +2850,9 @@ impl ReticulumNode {
                 std::io::ErrorKind::AddrInUse => Error::SharedInstanceNameInUse {
                     name: instance_name.clone(),
                 },
-                _ => Error::Io(e),
+                _ => self
+                    .shared_instance_transport
+                    .bind_error(&format!("rns/{instance_name}"), e),
             })?;
 
             // Start RPC server for Python CLI tool compatibility (rnstatus, rnpath, rnprobe)
@@ -2864,7 +2869,10 @@ impl ReticulumNode {
                     }
                 }
             };
-            if let Err(e) = crate::rpc::spawn_rpc_server(
+            // Fatal, as in the reference (`Reticulum.py:359`): a daemon without
+            // its RPC server looks healthy, and every client of it guesses or
+            // fails (leviculum#117).
+            crate::rpc::spawn_rpc_server(
                 instance_name,
                 &self.shared_instance_transport,
                 Arc::clone(&self.inner),
@@ -2875,11 +2883,11 @@ impl ReticulumNode {
                 self.auto_peer_count.clone(),
                 Some(self.discovery_storage_root()),
                 Arc::clone(&self.radio_cache),
-            ) {
-                // leviculum#117: an ERROR, not a WARN: the daemon then runs
-                // without its RPC server and every client falls back.
-                tracing::error!("Failed to start RPC server: {}", e);
-            }
+            )
+            .map_err(|e| {
+                self.shared_instance_transport
+                    .bind_error(&format!("rns/{instance_name}/rpc"), e)
+            })?;
         }
 
         Ok(registry)
@@ -2888,7 +2896,8 @@ impl ReticulumNode {
     /// Stop the node
     ///
     /// This signals the event loop to stop, waits for completion, and persists
-    /// known destinations to disk.
+    /// known destinations to disk. It may be given up on, as
+    /// [`stop_shared`](Self::stop_shared) says.
     pub async fn stop(&mut self) -> Result<(), Error> {
         self.stop_run(lifecycle::StopSignal::Stop).await
     }
@@ -2903,77 +2912,109 @@ impl ReticulumNode {
     /// that need a running node then fail as not running until the next
     /// [`start_shared`](Self::start_shared). Stopping a stopped node is a
     /// no-op.
+    ///
+    /// # Giving up on it
+    ///
+    /// The future may be dropped at any point, by a timeout for example
+    /// (+ciris, leviculum#132). The stop runs on a thread of its own and is
+    /// not undone: it has 0.7 seconds left, as a dropped node has, and then
+    /// closes every socket whatever it was still waiting for. What the node
+    /// learnt is written to disk all the same, while the process lives.
+    ///
+    /// Where that was not enough, a router that has not confirmed a deletion
+    /// holds the mapping until its lease runs out
+    /// ([`port_mappings`](Self::port_mappings) then says `RemoveFailed`), a
+    /// radio may miss its goodbye, and links the event loop did not get to
+    /// stay in the table, as after `stop`.
+    ///
+    /// The node counts as stopped from the first poll. To know when nothing
+    /// is left of the run, call `stop_shared` again, which waits for that
+    /// and no longer; `start_shared` does so by itself. Dropping the node
+    /// does not wait.
     pub async fn stop_shared(&self) -> Result<(), Error> {
         self.stop_run(lifecycle::StopSignal::StopClosingLinks).await
     }
 
-    async fn stop_run(&self, signal: lifecycle::StopSignal) -> Result<(), Error> {
-        // Take the whole run out under the lock, then tear it down without
-        // it: the waits below are awaits (leviculum#90).
-        let run = {
-            let mut guard = self.run.lock_recover();
-            self.bulk.pause(); // +ciris: what waits to leave is the node's own
-            let dispatch = ActionTx::detached(mpsc::channel(1).0);
-            std::mem::replace(&mut *guard, lifecycle::RunState::new(dispatch))
-        };
-
+    /// The stop itself, on the thread `stop_run` gives it. `patience` is the
+    /// host's: once that is gone, waiting for others ends (leviculum#132).
+    async fn wind_down(
+        mut run: lifecycle::RunState,
+        signal: lifecycle::StopSignal,
+        inner: &Arc<Mutex<StdNodeCore>>,
+        goodbyes: &crate::interfaces::RadioGoodbyes,
+        mut patience: lifecycle::Patience,
+    ) -> Result<(), Error> {
         // Signal shutdown
-        if let Some(tx) = run.shutdown_tx {
+        if let Some(tx) = run.shutdown_tx.take() {
             let _ = tx.send(signal);
         }
 
         // Wait for runner to finish
-        if let Some(handle) = run.runner_handle {
-            handle
-                .await
-                .map_err(|e| Error::Config(format!("runner panicked: {}", e)))?;
+        let mut result = Ok(());
+        // On its way out the loop joins the storage flush it has in flight.
+        // Cut off, it leaves that one writing, and a second must not start
+        // beside it.
+        let mut flush_joined = true;
+        if let Some(handle) = run.runner_handle.take() {
+            let joined = patience.wait_for(handle).await;
+            flush_joined = matches!(joined, Some(Ok(())));
+            if let Some(Err(e)) = joined {
+                result = Err(Error::Config(format!("runner panicked: {}", e)));
+            }
         }
-        port_mapping::stop(run.port_mapping, run.runtime.as_ref()).await; // +ciris leviculum#101
+
+        // Persist state to disk, beside the waits below: they may take
+        // seconds, and a host that gives up on them may be about to exit.
+        let flush = if flush_joined {
+            begin_flush(inner)
+        } else {
+            None
+        };
+        port_mapping::stop(
+            run.port_mapping.take(),
+            run.runtime.as_ref(),
+            patience.run_out(),
+        )
+        .await; // +ciris leviculum#101
 
         // The event loop is gone, so every radio interface is writing its
         // board the goodbye (radio off, leave) on its own task. Let those
         // writes land before the runtime below is torn down: on the rig
         // (1567) a stop without this wait reached two RNodes of four, and the
         // other two kept their radios on.
-        // The wait runs on the node's own runtime: the host's may have no
-        // timer (an embedder's IO-only runtime), and a node without radios
-        // asks no timer at all.
-        if let Some(runtime) = run.runtime.as_ref() {
-            if self.goodbyes.outstanding() > 0 {
-                let goodbyes = self.goodbyes.clone();
-                let waited = runtime
-                    .spawn(async move { goodbyes.wait(crate::interfaces::GOODBYE_BOUND).await })
-                    .await;
-                if let Ok(Err(left)) = waited {
-                    tracing::warn!(
-                        "{} radio interface(s) did not say goodbye within {} ms; stopping anyway",
-                        left,
-                        crate::interfaces::GOODBYE_BOUND.as_millis()
-                    );
-                }
-            }
+        let said = goodbyes.wait(crate::interfaces::GOODBYE_BOUND);
+        if patience.wait_for(said).await != Some(Ok(())) {
+            tracing::warn!(
+                "{} radio interface(s) did not say goodbye in time; stopping anyway",
+                goodbyes.outstanding()
+            );
         }
-
-        // Persist state to disk
-        shutdown_flush(&self.inner).await;
 
         // Close every socket and listener before returning (leviculum#90): a
         // suspended phone must hold none. The runtime is shut down on a
         // blocking thread, where its bounded shutdown may wait for its tasks
         // to drop their sockets; dropping it inline here would block (or
         // panic) inside the caller's async context.
-        if let Some(runtime) = run.runtime {
-            let _ = tokio::task::spawn_blocking(move || {
-                runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
-            })
-            .await;
+        let all_ended = tokio::task::spawn_blocking(move || run.end())
+            .await
+            .unwrap_or(false);
+
+        // Again for what a host or an RPC client changed since the flush
+        // above began. With nothing changed it writes nothing.
+        if let Some(flush) = flush {
+            settle_flush(inner, flush.await);
         }
-        if let Some(counter) = run.traffic_counter {
-            let _ = tokio::task::spawn_blocking(move || counter.end()).await;
+        if flush_joined || all_ended {
+            shutdown_flush(inner).await;
+        } else {
+            tracing::warn!(
+                "a storage flush may still be writing; what was learnt since is written by the \
+                 next stop"
+            );
         }
 
         tracing::info!("ReticulumNode stopped");
-        Ok(())
+        result
     }
 
     /// Enable shared instance with the given instance name.
@@ -5709,6 +5750,7 @@ async fn run_event_loop(
     direct_links.configure(&direct_link, direct_link_extras);
     // +ciris (gap 1): punch port mapping, when the host turned it on.
     direct_links.set_port_map_counters(punch_port_map);
+    direct_links.set_named_gateway(punch_switch.named_gateway());
     if direct_link_active {
         let identity_hash = *inner.lock_recover().identity().hash();
         direct_links.set_port_mapping(punch_switch.on(), &identity_hash);

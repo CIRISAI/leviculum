@@ -8,7 +8,7 @@
 //! paused clock.
 
 use std::future::Future;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -114,6 +114,52 @@ pub(crate) struct Discovered {
 /// laptop that changed networks is looked at afresh.
 pub(crate) trait Discover: Send + Sync {
     fn discover(&self) -> BoxFut<'_, Discovered>;
+
+    /// +ciris (leviculum#125): the host's word on the gateway, for whoever
+    /// holds a mapping to look again as soon as it changes.
+    fn named_gateway(&self) -> NamedGateway {
+        NamedGateway::default()
+    }
+}
+
+/// +ciris (leviculum#125): one reader's view of the gateway the host names, in
+/// the config or while the node runs. The node has the other end
+/// ([`super::session::Switch`]).
+#[derive(Debug, Clone)]
+pub(crate) struct NamedGateway(watch::Receiver<Option<IpAddr>>);
+
+impl NamedGateway {
+    pub(super) fn of(node: &watch::Sender<Option<IpAddr>>) -> Self {
+        NamedGateway(node.subscribe())
+    }
+
+    /// The one named now. Android writes 0.0.0.0 for a route that has none.
+    pub(crate) fn now(&self) -> Option<IpAddr> {
+        self.0.borrow().filter(|ip| !ip.is_unspecified())
+    }
+
+    /// Another reader, to whom what is named now is no change.
+    pub(crate) fn new_reader(&self) -> Self {
+        let mut rx = self.0.clone();
+        rx.mark_unchanged();
+        NamedGateway(rx)
+    }
+
+    /// Resolves once it changed since the last time, also where that was
+    /// before the call.
+    pub(crate) async fn changed(&mut self) {
+        if self.0.changed().await.is_err() {
+            // The node is gone, and names no other.
+            std::future::pending().await
+        }
+    }
+}
+
+impl Default for NamedGateway {
+    /// Nobody names one.
+    fn default() -> Self {
+        NamedGateway(watch::channel(None).1)
+    }
 }
 
 /// What the engine shares with the node: the statuses and the IPv6 facts.
@@ -217,6 +263,7 @@ impl Engine {
     /// every held mapping.
     pub(crate) async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         self.stop = Some(shutdown.clone());
+        let mut gateway = self.discover.named_gateway();
         loop {
             if *shutdown.borrow() {
                 break;
@@ -229,6 +276,7 @@ impl Engine {
             };
             tokio::select! {
                 _ = tokio::time::sleep_until(next) => {}
+                () = gateway.changed() => self.look_again(),
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
@@ -243,6 +291,16 @@ impl Engine {
     /// at most the one in flight.
     fn stopping(&self) -> bool {
         self.stop.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    /// +ciris (leviculum#125): the host named another gateway. Every entry is
+    /// due, and none waits out the backoff the last gateway earned it.
+    fn look_again(&mut self) {
+        let now = Instant::now();
+        for e in &mut self.entries {
+            e.next = now;
+            e.failures = 0;
+        }
     }
 
     /// Work every entry that is due.

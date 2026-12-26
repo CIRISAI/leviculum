@@ -14,7 +14,7 @@
 //! router, and a network with no gateway costs nothing.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,8 +23,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::engine::{
-    renew_after, timed_within, Discover, Lease, MapError, MapRequest, MappingClient, PortKey,
-    OP_TIMEOUT,
+    renew_after, timed_within, Discover, Lease, MapError, MapRequest, MappingClient, NamedGateway,
+    PortKey, OP_TIMEOUT,
 };
 use super::{netinfo, FailReason, MappingMethod, MappingProtocol, PunchPortMapStats};
 use crate::sync_ext::MutexRecover;
@@ -80,13 +80,16 @@ impl MapPhase {
 pub(crate) struct Switch {
     on: AtomicBool,
     changed: tokio::sync::Notify,
+    /// +ciris (leviculum#125): the gateway the host names, in the config or
+    /// since. The listeners' mapping goes by it too.
+    gateway: watch::Sender<Option<IpAddr>>,
 }
 
 impl Switch {
     pub(crate) fn new(on: bool) -> Self {
         Switch {
             on: AtomicBool::new(on),
-            changed: tokio::sync::Notify::new(),
+            ..Default::default()
         }
     }
 
@@ -104,6 +107,20 @@ impl Switch {
     /// Resolves once per change; one made before the wait is not lost.
     pub(crate) async fn changed(&self) {
         self.changed.notified().await;
+    }
+
+    /// Name the gateway, and wake whoever holds a mapping when that is
+    /// another than before. Says whether it is.
+    pub(crate) fn name_gateway(&self, gateway: Option<IpAddr>) -> bool {
+        self.gateway.send_if_modified(|named| {
+            let changed = *named != gateway;
+            *named = gateway;
+            changed
+        })
+    }
+
+    pub(crate) fn named_gateway(&self) -> NamedGateway {
+        NamedGateway::of(&self.gateway)
     }
 }
 
@@ -296,6 +313,7 @@ impl SessionPortMapper {
             },
             lease_secs: self.lease_secs,
             discover: Arc::clone(&self.discover),
+            gateway: self.discover.named_gateway(),
             memory: Arc::clone(&self.memory),
             counters: Arc::clone(&self.counters),
             tx,
@@ -403,6 +421,7 @@ struct Job {
     key: PortKey,
     lease_secs: u32,
     discover: Arc<dyn Discover>,
+    gateway: NamedGateway,
     memory: Arc<Mutex<MethodMemory>>,
     counters: Arc<Counters>,
     tx: watch::Sender<MapPhase>,
@@ -519,6 +538,9 @@ impl Job {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(next) => {}
+                // +ciris (leviculum#125): the host named another gateway. The
+                // look at the network below says whether that moved it.
+                () = self.gateway.changed() => {}
                 _ = self.stop.changed() => {}
             }
             if self.stopping() {
@@ -531,6 +553,9 @@ impl Job {
             if self.discover.discover().await.network != network {
                 self.lost("the network changed");
                 return;
+            }
+            if Instant::now() < next {
+                continue;
             }
             let req = MapRequest {
                 key: self.key,

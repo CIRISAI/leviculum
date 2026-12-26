@@ -10,9 +10,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::engine::{
-    BoxFut, Discover, Discovered, Engine, Lease, MapError, MapRequest, MappingClient, PortKey,
-    Shared,
+    BoxFut, Discover, Discovered, Engine, Lease, MapError, MapRequest, MappingClient, NamedGateway,
+    PortKey, Shared,
 };
+use super::session::{MapPhase, SessionPortMapper, Switch};
 use super::*;
 use crate::sync_ext::MutexRecover;
 
@@ -105,9 +106,12 @@ type ClientList = Arc<Mutex<Vec<Arc<dyn MappingClient>>>>;
 
 /// The clients the network offers now; a test swaps them to move the host
 /// to another gateway.
-struct MockDiscover(ClientList);
+struct MockDiscover(ClientList, NamedGateway);
 
 impl Discover for MockDiscover {
+    fn named_gateway(&self) -> NamedGateway {
+        self.1.new_reader()
+    }
     fn discover(&self) -> BoxFut<'_, Discovered> {
         let clients = self.0.lock_recover().clone();
         Box::pin(async move {
@@ -160,21 +164,28 @@ struct Rig {
 
 impl Rig {
     fn start(keys: Vec<PortKey>, lease_secs: u32, clients: Vec<Arc<dyn MappingClient>>) -> Rig {
+        let network: ClientList = Arc::new(Mutex::new(clients));
+        let discover = MockDiscover(Arc::clone(&network), NamedGateway::default());
+        Rig {
+            network,
+            ..Rig::with(keys, lease_secs, discover)
+        }
+    }
+    fn with(keys: Vec<PortKey>, lease_secs: u32, discover: impl Discover + 'static) -> Rig {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = Arc::clone(&events);
-        let network: ClientList = Arc::new(Mutex::new(clients));
         let engine = Engine::new(
             keys,
             lease_secs,
-            Box::new(MockDiscover(Arc::clone(&network))),
+            Box::new(discover),
             Arc::clone(&shared),
             Box::new(move |s| sink_events.lock_recover().push(s.clone())),
         );
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(engine.run(rx));
         Rig {
-            network,
+            network: ClientList::default(),
             shared,
             events,
             stop,
@@ -630,10 +641,200 @@ fn validation_refuses_what_cannot_work() {
     assert!(c.validate().is_err());
 }
 
+// The gateway the host names (leviculum#125)
+
+/// Three gateways. The node sees one of them: the one the host names, or the
+/// first, the routing table's, where it names none.
+#[derive(Clone)]
+struct Gateways {
+    named: NamedGateway,
+    routers: [Arc<Router>; 3],
+}
+
+/// Takes two steps to answer, with an external address of its own.
+struct Router(Ipv4Addr);
+
+const STEP: Duration = Duration::from_millis(2);
+const NAMES: [Option<IpAddr>; 3] = [
+    None,
+    Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+    Some(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1))),
+];
+
+impl Gateways {
+    fn of(host: &Switch) -> Self {
+        Gateways {
+            named: host.named_gateway(),
+            routers: [1, 2, 3].map(|n| Arc::new(Router(Ipv4Addr::new(203, 0, 113, n)))),
+        }
+    }
+    fn seen(&self) -> usize {
+        let named = self.named.now();
+        NAMES.iter().position(|n| *n == named).unwrap()
+    }
+    /// What the router seen now gives `port`.
+    fn external(&self, port: u16) -> SocketAddr {
+        SocketAddr::new(self.routers[self.seen()].0.into(), port)
+    }
+}
+
+impl Discover for Gateways {
+    fn named_gateway(&self) -> NamedGateway {
+        self.named.new_reader()
+    }
+    fn discover(&self) -> BoxFut<'_, Discovered> {
+        Box::pin(async move {
+            let seen = self.seen();
+            // Asking the system takes a moment, in which the host may name
+            // another.
+            tokio::time::sleep(STEP).await;
+            Discovered {
+                clients: vec![self.routers[seen].clone()],
+                global_v6: Vec::new(),
+                network: seen as u64,
+            }
+        })
+    }
+}
+
+impl MappingClient for Router {
+    fn method(&self) -> MappingMethod {
+        MappingMethod::NatPmp
+    }
+    fn v6(&self) -> bool {
+        false
+    }
+    fn map<'a>(&'a self, req: &'a MapRequest) -> BoxFut<'a, Result<Lease, MapError>> {
+        Box::pin(async move {
+            tokio::time::sleep(2 * STEP).await;
+            grant(self.0, req.key.internal_port, 7200)
+        })
+    }
+    fn unmap<'a>(&'a self, _: PortKey, _: &'a Lease) -> BoxFut<'a, Result<(), MapError>> {
+        Box::pin(async {
+            tokio::time::sleep(STEP).await;
+            Ok(())
+        })
+    }
+}
+
+/// Every way of naming two gateways one after the other, at and between all
+/// steps of the first rounds. Whenever that is, two rounds after the last one
+/// the listeners are mapped at that gateway, and a direct link's socket is
+/// there too or known to be lost: never left at a router the host does not
+/// sit behind any more.
+#[tokio::test(start_paused = true)]
+async fn whenever_the_host_names_a_gateway_no_mapping_stays_at_another() {
+    // The network is read in one step, and each of two ports takes two.
+    let round = 5 * STEP;
+    let half_steps = 2 * 3 * 5;
+    let (mut held, mut lost) = (0, 0);
+    for first in 0..half_steps {
+        for second in first..half_steps {
+            for names in 0..27 {
+                let [start, one, two] = [names / 9, names / 3 % 3, names % 3].map(|n| NAMES[n]);
+                let host = Switch::default();
+                host.name_gateway(start);
+                let gateways = Gateways::of(&host);
+                let rig = Rig::with(vec![tcp(4242), tcp(8765)], 7200, gateways.clone());
+                let mapper = SessionPortMapper::new(Arc::new(gateways.clone()), Arc::default());
+                let session = mapper.map(50_000);
+
+                tokio::time::sleep(first * STEP / 2).await;
+                host.name_gateway(one);
+                tokio::time::sleep((second - first) * STEP / 2).await;
+                host.name_gateway(two);
+                tokio::time::sleep(2 * round).await;
+
+                let case = format!("{start:?}, {one:?} at {first}, {two:?} at {second}");
+                for (i, port) in [4242, 8765].into_iter().enumerate() {
+                    let status = rig.status(i);
+                    assert_eq!(status.state, MappingState::Mapped, "{case}");
+                    assert_eq!(status.external, Some(gateways.external(port)), "{case}");
+                }
+                match session.phase() {
+                    MapPhase::Mapped { external, .. } => {
+                        assert_eq!(external, gateways.external(50_000), "{case}");
+                        held += 1;
+                    }
+                    MapPhase::Lost => lost += 1,
+                    other => panic!("{case}: {other:?}"),
+                }
+                drop(session);
+                rig.finish().await;
+            }
+        }
+    }
+    assert!(held > 0 && lost > 0, "{held} held, {lost} lost");
+}
+
+/// The same name again, or one that comes to the same gateway, loses nothing.
+#[tokio::test(start_paused = true)]
+async fn naming_the_gateway_already_asked_keeps_the_mapping() {
+    let host = Switch::default();
+    let gateways = Gateways::of(&host);
+    let rig = Rig::with(vec![tcp(4242)], 7200, gateways.clone());
+    let mapper = SessionPortMapper::new(Arc::new(gateways.clone()), Arc::default());
+    let session = mapper.map(50_000);
+    settle().await;
+    assert!(!host.name_gateway(None), "no other than before");
+    // What Android gives for a route without a router.
+    assert!(host.name_gateway(Some(Ipv4Addr::UNSPECIFIED.into())));
+    settle().await;
+    assert!(matches!(session.phase(), MapPhase::Mapped { .. }));
+    assert_eq!(mapper.counters().snapshot().renewed, 0);
+    assert_eq!(rig.events().len(), 1, "mapped once, never lost");
+    rig.finish().await;
+}
+
+/// A gateway named after a day without one gets the short first wait too,
+/// not the hour the rounds had come to.
+#[tokio::test(start_paused = true)]
+async fn a_newly_named_gateway_starts_with_the_first_backoff() {
+    let host = Switch::default();
+    let pmp = MockClient::new(MappingMethod::NatPmp, silent());
+    let network: ClientList = Arc::new(Mutex::new(vec![pmp.clone()]));
+    let rig = Rig::with(
+        vec![tcp(4242)],
+        7200,
+        MockDiscover(network, host.named_gateway()),
+    );
+    tokio::time::sleep(Duration::from_secs(86_400)).await;
+    let before = pmp.map_count();
+    host.name_gateway(NAMES[1]);
+    settle().await;
+    assert_eq!(pmp.map_count(), before + 1, "asked at once");
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(pmp.map_count(), before + 2, "and again a minute later");
+    rig.finish().await;
+}
+
+/// A session is IPv4 only: a gateway named for IPv6 pinholes leaves it the
+/// default route.
+#[cfg(feature = "port-mapping")]
+#[test]
+fn an_ipv6_gateway_is_not_named_to_the_sessions() {
+    use crate::port_mapping::clients::{ReclaimOnce, SystemDiscover};
+    let host = Switch::default();
+    let methods = vec![MappingMethod::Pcp];
+    let tag = String::new();
+    let reclaim = Arc::<ReclaimOnce>::default();
+    let config = PortMappingConfig::default();
+    let sessions =
+        SystemDiscover::for_sessions(host.named_gateway(), methods, tag.clone(), reclaim);
+    let listeners = SystemDiscover::new(config, host.named_gateway(), true, tag, Vec::new());
+    let v6: IpAddr = "fe80::1".parse().unwrap();
+    for (named, to_sessions) in [(None, None), (NAMES[1], NAMES[1]), (Some(v6), None)] {
+        host.name_gateway(named);
+        assert_eq!(listeners.named(), named);
+        assert_eq!(sessions.named(), to_sessions);
+    }
+}
+
 // The real clients against fake gateways on loopback
 
 #[cfg(feature = "port-mapping")]
-mod against_fakes {
+pub(crate) mod against_fakes {
     use super::*;
     use crate::port_mapping::clients::{NatPmpClient, PcpClient, ReclaimOnce, UpnpClient};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -641,20 +842,20 @@ mod against_fakes {
 
     /// The fake NAT-PMP/PCP gateway needs UDP 5351 on loopback, which only
     /// one test can hold at a time.
-    static PMP_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static PMP_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[derive(Clone)]
-    struct PmpBehaviour {
-        speaks_pcp: bool,
-        external: Ipv4Addr,
+    pub(crate) struct PmpBehaviour {
+        pub(crate) speaks_pcp: bool,
+        pub(crate) external: Ipv4Addr,
         /// Assign this external port instead of the suggested one.
-        assign: Option<u16>,
-        lifetime: u32,
+        pub(crate) assign: Option<u16>,
+        pub(crate) lifetime: u32,
     }
 
     /// A NAT-PMP (RFC 6886) and PCP (RFC 6887) responder on
     /// 127.0.0.1:5351. Records every request.
-    struct FakePmp {
+    pub(crate) struct FakePmp {
         requests: Arc<Mutex<Vec<Vec<u8>>>>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -676,7 +877,7 @@ mod against_fakes {
     }
 
     impl FakePmp {
-        async fn start(b: PmpBehaviour) -> Option<FakePmp> {
+        pub(crate) async fn start(b: PmpBehaviour) -> Option<FakePmp> {
             let Some(socket) = bind_5351().await else {
                 eprintln!("UDP 127.0.0.1:5351 is taken on this host; skipping");
                 return None;
@@ -698,7 +899,7 @@ mod against_fakes {
             });
             Some(FakePmp { requests, task })
         }
-        fn requests(&self) -> Vec<Vec<u8>> {
+        pub(crate) fn requests(&self) -> Vec<Vec<u8>> {
             self.requests.lock_recover().clone()
         }
     }
@@ -947,6 +1148,210 @@ mod against_fakes {
             &[0, 0, 0, 0],
             "the stop deleted the mapping"
         );
+    }
+
+    /// leviculum#125: the gateway the host names is asked for a direct link's
+    /// socket as for a listener, and naming another while the link is up is
+    /// noticed at once. B proposes a direct link to A over the relay T.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_link_asks_the_gateway_the_host_names() {
+        let _port = PMP_PORT.lock().await;
+        let Some(fake) = FakePmp::start(PmpBehaviour {
+            speaks_pcp: false,
+            external: PUBLIC,
+            assign: None,
+            lifetime: 7200,
+        })
+        .await
+        else {
+            return;
+        };
+        let Some(mesh) = DirectLinkMesh::start(Some(LOOPBACK.into())).await else {
+            return;
+        };
+        let b = &mesh.b;
+        b.propose_direct_link(&mesh.link).await.unwrap();
+        let stats = || b.punch_port_mapping_stats();
+        assert!(within_10s(|| stats().held == 1).await, "{:?}", stats());
+        assert!(
+            fake.requests().iter().any(|r| r[..2] == [0, 1]),
+            "a UDP port was asked for at the named gateway"
+        );
+
+        b.set_port_mapping_gateway(Some(NOBODY.into()));
+        assert!(within_10s(|| stats().lost == 1).await, "{:?}", stats());
+        assert_eq!(stats().held, 0);
+    }
+
+    /// A and B linked through the relay T, on loopback, with punch port
+    /// mapping on at B.
+    struct DirectLinkMesh {
+        _t: crate::driver::ReticulumNode,
+        _a: crate::driver::ReticulumNode,
+        b: crate::driver::ReticulumNode,
+        link: leviculum_core::LinkId,
+        _dirs: Vec<tempfile::TempDir>,
+    }
+
+    impl DirectLinkMesh {
+        /// `None` on a machine without a network.
+        async fn start(gateway: Option<IpAddr>) -> Option<Self> {
+            use crate::direct_link::DirectLinkSettings;
+            use crate::driver::ReticulumNodeBuilder as Builder;
+            use leviculum_core::{Destination, DestinationType, Direction, Identity};
+            // A facilitator on loopback would mean that no router stands
+            // between the ends, and nothing would be mapped.
+            let Some(own) = netinfo::local_address_toward(SocketAddr::from(([192, 0, 2, 1], 9)))
+            else {
+                eprintln!("this host has no network; skipping");
+                return None;
+            };
+            let socket = UdpSocket::bind((own, 0)).await.unwrap();
+            let facilitator = socket.local_addr().unwrap().to_string();
+            crate::direct_link::serve_facilitator(socket);
+            let settings = || DirectLinkSettings {
+                facilitator: Some(facilitator.clone()),
+                ..Default::default()
+            };
+
+            let mut dirs = Vec::new();
+            let mut start = async |builder: Builder| {
+                let dir = tempfile::tempdir().unwrap();
+                let builder = builder.storage_path(dir.path().to_path_buf());
+                dirs.push(dir);
+                let node = builder.without_events().build().await.unwrap();
+                node.start_shared().await.unwrap();
+                node
+            };
+            let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let relay_addr = relay.local_addr().unwrap();
+            let t = Builder::new()
+                .enable_transport(true)
+                .add_tcp_server_listener(relay);
+            let t = start(t).await;
+            let leaf = || {
+                Builder::new()
+                    .enable_transport(false)
+                    .add_tcp_client(relay_addr)
+            };
+            let mut accepts = settings();
+            accepts.policy = leviculum_core::node::DirectLinkPolicy::AcceptAll;
+            let a = start(leaf().direct_link(accepts)).await;
+            let mut maps = settings();
+            maps.punch_port_mapping = true;
+            let listeners = PortMappingConfig {
+                enabled: false,
+                gateway,
+                ..PortMappingConfig::default()
+            };
+            let b = start(leaf().direct_link(maps).port_mapping(listeners)).await;
+
+            let identity = Identity::generate(&mut rand_core::OsRng);
+            let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
+            let mut dest = Destination::new(
+                Some(identity),
+                Direction::In,
+                DestinationType::Single,
+                "portmap",
+                &["direct"],
+            )
+            .unwrap();
+            dest.set_accepts_links(true);
+            let hash = *dest.hash();
+            a.register_destination(dest);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while b.hops_to(&hash).is_none() {
+                assert!(tokio::time::Instant::now() < deadline, "B learns of A");
+                let _ = a.announce_destination(&hash, None).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let handle = b.connect(&hash, &key).await.unwrap();
+            let link = *handle.link_id();
+            b.await_link_established(&link).await.unwrap();
+            Some(DirectLinkMesh {
+                _t: t,
+                _a: a,
+                b,
+                link,
+                _dirs: dirs,
+            })
+        }
+    }
+
+    /// A loopback address where nothing answers UDP 5351.
+    const NOBODY: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+    /// Far less than the first wait between two rounds, and than half a lease.
+    async fn within_10s(done: impl Fn() -> bool) -> bool {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .is_ok()
+    }
+
+    /// leviculum#125: a host that learns the gateway while the node runs, as
+    /// on Android, names it then: the listener is mapped there at once, not
+    /// after the wait that the rounds without one led to. The name holds
+    /// across a stop and start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gateway_named_while_the_node_runs_is_asked_at_once() {
+        use leviculum_core::node::NodeEvent;
+        let _port = PMP_PORT.lock().await;
+        let Some(_fake) = FakePmp::start(PmpBehaviour {
+            speaks_pcp: false,
+            external: PUBLIC,
+            assign: None,
+            lifetime: 7200,
+        })
+        .await
+        else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let external = SocketAddr::new(PUBLIC.into(), listener.local_addr().unwrap().port());
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = crate::driver::ReticulumNodeBuilder::new()
+            .storage_path(dir.path().to_path_buf())
+            .add_tcp_server_listener(listener)
+            .port_mapping(PortMappingConfig {
+                gateway: Some(NOBODY.into()),
+                methods: vec![MappingMethod::Pcp, MappingMethod::NatPmp],
+                ..PortMappingConfig::enabled()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut events = node.take_event_receiver().unwrap();
+        node.start_shared().await.unwrap();
+        let state = || node.port_mappings()[0].state.clone();
+        assert!(
+            within_10s(|| state() == MappingState::NoGateway).await,
+            "{:?}",
+            state()
+        );
+
+        node.set_port_mapping_gateway(Some(LOOPBACK.into()));
+        assert!(within_10s(|| state().is_held()).await, "{:?}", state());
+        node.set_port_mapping_gateway(Some(NOBODY.into()));
+        assert!(within_10s(|| !state().is_held()).await, "{:?}", state());
+        for want in [Some(external), None] {
+            let NodeEvent::PortMappingChanged { external, .. } =
+                next_mapping_event(&mut events).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(external, want);
+        }
+
+        node.set_port_mapping_gateway(Some(LOOPBACK.into()));
+        node.stop_shared().await.unwrap();
+        node.start_shared().await.unwrap();
+        assert!(within_10s(|| state().is_held()).await, "{:?}", state());
+        node.stop_shared().await.unwrap();
     }
 
     async fn next_mapping_event(

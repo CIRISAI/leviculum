@@ -6,6 +6,14 @@ authors = ["Lew Palm"]
 license = "AGPL-3.0-or-later"
 description = "Pure BLE notification flow-control policy for leviculum-nrf, host-testable"
 
+[features]
+default = ["drain"]
+# +ciris (leviculum#115): the drain slots, the one part that needs embassy. Its
+# version is the firmware's to choose (docs/src/firmware/embassy-pins.md), and
+# 0.7 brings a heapless with nine advisories; leviculum-std, which has no use
+# for the slots, leaves them out.
+drain = ["dep:embassy-sync"]
+
 [dependencies]
 # The per-connection drain slots (`drain.rs`) are `Signal`s, so this
 # crate is no longer dependency-free. It stays host-testable: embassy-sync
@@ -13,7 +21,7 @@ description = "Pure BLE notification flow-control policy for leviculum-nrf, host
 # `critical-section` implementation, which the dev-dependency below
 # supplies for `cargo test` alone. The firmware gets its implementation
 # from nrf-softdevice, as before.
-embassy-sync = "0.7"
+embassy-sync = { version = "0.7", optional = true }
 # For the node-name policy (`leviculum_core::node_name`): the length and
 # character rules, and the codepoint-boundary truncation `gap_name` applies.
 # The policy is needed off the board as well — `lnflash`'s scripted firmware

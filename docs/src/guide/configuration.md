@@ -108,7 +108,7 @@ Core daemon settings. Every key below is parsed in
 | `enable_transport` | bool | `true` | Route announces and serve paths for other peers. `lnsd` defaults this to `true` (it is a daemon); the Python *library* default is `false`. A config that omits the key gets one INFO line from `lnsd` at startup saying which default it took and that `rnsd` would take the other: `CONFIG_DEFAULT key=enable_transport rnsd=false value=true`. (`config.rs:49-50`, `366`, `494`) |
 | `use_implicit_proof` | bool | `true` | Send packet proofs in the implicit form, the 64-byte signature alone, as `rnsd` does by default; `false` sends the explicit form, packet hash plus signature, 96 bytes. Both stacks accept both, so this is only a size choice: at 869.463 MHz, BW 125 kHz, SF8, CR 4/5 a proof frame takes 288 ms implicit and 370 ms explicit. Proofs over a link stay explicit either way, as in `rnsd`. (`config.rs:53-59`, `468`; `ini_config.rs:494-496`) |
 | `share_instance` | bool | `false` | Listen on the abstract Unix socket `\0rns/<instance_name>` for local clients. Required for `lnstest diag`, `rnstatus`, Sideband etc. to attach. (`config.rs:37-40`, `205`; key `share_instance` → `shared_instance`, `ini_config.rs:443-445`) |
-| `instance_name` | string | `default` | Names the shared-instance socket: `\0rns/<instance_name>`. Use a unique name to run two daemons side by side. (`config.rs:41-44`, `206`; `ini_config.rs:367-373`) |
+| `instance_name` | string | `default` | Names the shared-instance socket: `\0rns/<instance_name>`. Use a unique name to run two daemons side by side. On Windows, which has no such sockets, the two channels are TCP loopback ports: 37428 and 37429 for `default`, for any other name one hashed from it. Where Windows has the hashed port reserved (Hyper-V, WSL and Docker take whole blocks from 49152 up), the daemon listens on a second one below that and says so in its log, and clients look there next. `shared_instance_port` and `instance_control_port` set the ports by hand; both ends must read them. A daemon that can serve only one of its two channels does not start. (`config.rs:41-44`, `206`; `ini_config.rs:367-373`) |
 | `shared_instance_type` | `unix`/`tcp` | unset | Parsed for `rnsd` compatibility. Only `tcp`/`unix` are stored; `tcp` clears `shared_instance_socket` (tcp disables AF_UNIX upstream) and moves both shared-instance channels, data and RPC, to TCP loopback at `shared_instance_port` and `instance_control_port` (37428/37429 by default), on Linux as on every platform, as `rnsd` does: `lnsd` listens there and the client tools reading the same file dial there (audit D2). (`config.rs:45-52`; `ini_config.rs:449-457`, `284-289`) |
 | `rpc_key` | hex | unset | Key for the shared-instance RPC handshake, read with Python's `bytes.fromhex`. When set, `lnsd`'s RPC listener and every client tool reading the same config (`rnstatus`, `lnstatus`, ...) use it instead of the hash of the transport identity; an unparseable value logs an error and falls back to the default, as `rnsd` does. (audit D1) |
 | `shared_instance_socket` | path | unset | Explicit AF_UNIX socket path (RNS 1.3.x). Parsed for compatibility; cleared when `shared_instance_type = tcp`. (`config.rs:53-58`; `ini_config.rs:459-461`) |
@@ -373,6 +373,7 @@ is `InterfaceConfig` (`config.rs:18-510`).
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`ini_config.rs:1056`); `InterfaceConfig::tcp_keepalive_interval_secs` (`config.rs:1230-1232`)) |
 | `tcp_keepalive_probes` | u32 | `12` | Unanswered probes before the kernel drops the connection (`TCP_KEEPCNT`), 1 to 127. (`tcp_keepalive_probes` (`ini_config.rs:1057`); `InterfaceConfig::tcp_keepalive_probes` (`config.rs:1233-1235`)) |
 | `tcp_user_timeout_secs` | u64 (sec) | `24` | Longest time sent data may stay unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`, Linux and Android). `0` leaves the kernel default. (`tcp_user_timeout_secs` (`ini_config.rs:1058`); `InterfaceConfig::tcp_user_timeout_secs` (`config.rs:1236-1239`)) |
+| `fixed_mtu` | u32 (bytes) | `16384` | Largest packet the interface carries, 500 to 524288; see [below](#the-mtu-of-a-tcp-interface-ciris-leviculum81). Every accepted connection takes it. (`fixed_mtu` (`ini_config.rs:1066`); `InterfaceConfig::hw_mtu` (`config.rs:1276-1282`)) |
 
 Why these exist: on 2026-10-31 one address held 972 of the 1 135
 connections on a public lnsd's TCP server, and almost none of them ever
@@ -444,6 +445,7 @@ accepted connection inherits the listener's mode, as in the reference
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`ini_config.rs:1056`); `InterfaceConfig::tcp_keepalive_interval_secs` (`config.rs:1230-1232`)) |
 | `tcp_keepalive_probes` | u32 | `12` | Unanswered probes before the kernel drops the connection (`TCP_KEEPCNT`), 1 to 127. (`tcp_keepalive_probes` (`ini_config.rs:1057`); `InterfaceConfig::tcp_keepalive_probes` (`config.rs:1233-1235`)) |
 | `tcp_user_timeout_secs` | u64 (sec) | `24` | Longest time sent data may stay unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`, Linux and Android). `0` leaves the kernel default. (`tcp_user_timeout_secs` (`ini_config.rs:1058`); `InterfaceConfig::tcp_user_timeout_secs` (`config.rs:1236-1239`)) |
+| `fixed_mtu` | u32 (bytes) | `16384` | Largest packet the interface carries, 500 to 524288; see [below](#the-mtu-of-a-tcp-interface-ciris-leviculum81). (`fixed_mtu` (`ini_config.rs:1066`); `InterfaceConfig::hw_mtu` (`config.rs:1276-1282`)) |
 
 ```ini
 [interfaces]
@@ -453,6 +455,23 @@ accepted connection inherits the listener's mode, as in the reference
     target_host = 193.26.158.230
     target_port = 4965
 ```
+
+#### The MTU of a TCP interface (+ciris, leviculum#81)
+
+A link's packets are as large as the smallest MTU on its way, and a TCP
+interface's is 16384 bytes. `fixed_mtu` on a server or a client (`hw_mtu` is
+the same key) sets another:
+
+- One end is enough to make a link smaller. With 500, a link over loopback has
+  the sizes of a radio link: 431 bytes in a packet, 425 in a Channel message.
+- To make it larger, for a fast network, both ends have to set the key, and
+  every hop between them.
+
+An interface drops a longer packet than its own MTU, so the key also decides
+how much memory a peer can make it hold: each of its two queues has room for
+`buffer_size` packets (256 by default) of that size. Below 500 or above 524288
+the node does not start; `0` is the same as no key. Python Reticulum reads the
+key on a client only, and ignores it on a server.
 
 ### UDP (`UDPInterface`)
 
@@ -836,7 +855,7 @@ address is logged at debug only. See [Port mapping](../concepts/port-mapping.md)
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `port_mapping` | yes/no | yes | Ask the router to open this node's listening ports. Any other word is a config error. |
-| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP. UPnP finds its gateway by SSDP either way. |
+| `port_mapping_gateway` | IP address | default route | The gateway asked over PCP and NAT-PMP, for the listeners and for direct links. UPnP finds its gateway by SSDP either way. |
 
 ```ini
 [reticulum]
