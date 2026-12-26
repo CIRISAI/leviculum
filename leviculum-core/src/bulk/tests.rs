@@ -2150,12 +2150,19 @@ fn many_streams_share_what_is_written_ahead() {
     let first = a.open(1, 0).unwrap();
     let alone = write(&mut a, first);
     assert!(alone >= 200_000, "{alone}");
+    let mut last = first;
     for _ in 0..500 {
-        let id = a.open(1, 0).unwrap();
+        last = a.open(1, 0).unwrap();
         // Enough to go on with.
-        assert!(write(&mut a, id) >= 10_000);
+        assert!(write(&mut a, last) >= 10_000);
     }
     assert!(written < 10_000_000, "{written} bytes");
+    // What is given up takes nothing from the next.
+    for id in (first..=last).step_by(2) {
+        a.reset(id, 1);
+    }
+    let next = a.open(1, 0).unwrap();
+    assert_eq!(a.room(next), Some(alone));
 }
 
 /// Packets that each leave one out are not answered one by one: an answer to
@@ -2180,6 +2187,38 @@ fn gaps_draw_no_flood_of_answers() {
         // In half a second.
         assert!((50..150).contains(&answers), "{answers}");
     }
+}
+
+/// What the sender waits to hear is said at once if nothing was said just
+/// before: that a packet is missing, that it was only late, that a stream is
+/// whole. That one more came in its order waits for the next.
+#[test]
+fn news_is_answered_at_once() {
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    let mut buf = [0u8; PACKET];
+    let mut now = 0;
+    let mut answered = |number: u64, fin: bool| {
+        now += 20_000;
+        let sent = b.stats().sent_packets;
+        let p = packet(0, number, |w| {
+            assert!(sent == 0 || w.ack(0, [(0, sent - 1)].into_iter()));
+            w.stream(0, number, 1, fin, |b| b.fill(1));
+        });
+        assert_eq!(b.handle(p, now), Taken::Fresh);
+        let mut answers = 0;
+        for later in [now, now + 15_000] {
+            b.on_timeout(later);
+            while let Some(packet) = b.poll(later, &mut buf) {
+                answers += u32::from(packet.quiet && later == now);
+            }
+        }
+        answers > 0
+    };
+    answered(0, false);
+    assert!(!answered(1, false), "it came in its order");
+    assert!(answered(3, false), "one is missing");
+    assert!(answered(2, false), "it was only late");
+    assert!(answered(4, true), "the end");
 }
 
 /// Pieces far smaller than their packets, or that overlap each other, are
