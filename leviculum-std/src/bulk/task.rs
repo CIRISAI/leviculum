@@ -66,12 +66,14 @@ pub(super) async fn run(hub: Arc<Hub>, lane: Arc<Lane>, actions: ActionTx) {
         let blocked = worker.send().await;
         match next {
             Next::Ended => return,
-            // Other sessions on this thread get their turn.
-            Next::Now => tokio::task::yield_now().await,
-            Next::Batch if blocked == Blocked::No => tokio::task::yield_now().await,
+            Next::Now => {}
+            Next::Batch if blocked == Blocked::No => {}
             Next::Batch => worker.rest(None, blocked).await,
             Next::At(at) => worker.rest(at, blocked).await,
         }
+        // Others on this thread get their turn, also when what this one waited
+        // for was there already: in a busy session it always is.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -93,6 +95,8 @@ enum Blocked {
     No,
     /// The interface has no room.
     Full,
+    /// The queue for the node's uplink has none.
+    Queued,
     /// There is no interface.
     Gone,
 }
@@ -285,6 +289,7 @@ impl Worker {
         match egress.offer(port, EgressClass::Bulk, &mut self.leaving) {
             Offered::All => Blocked::No,
             Offered::Some => Blocked::Full,
+            Offered::Later => Blocked::Queued,
             Offered::Gone => self.lose(),
         }
     }
@@ -349,7 +354,7 @@ impl Worker {
         // While nothing can leave, the session's own times do not matter.
         let mut until = match blocked {
             Blocked::No => at.map(|us| Instant::from_std(self.lane.at(us))),
-            Blocked::Full => Some(Instant::now() + ROOM_WAIT),
+            Blocked::Full | Blocked::Queued => Some(Instant::now() + ROOM_WAIT),
             Blocked::Gone => Some(Instant::now() + GONE_WAIT),
         };
         if self.is_news() {

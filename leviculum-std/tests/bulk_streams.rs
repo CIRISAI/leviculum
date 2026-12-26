@@ -22,7 +22,7 @@ mod ports;
 #[allow(dead_code)]
 mod pairs;
 
-use pairs::{Pair, Path};
+use pairs::{Pair, Path, Star};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -466,4 +466,39 @@ async fn a_node_that_stops_leaves_nobody_waiting() {
 
     drop(pair.a);
     assert!(within("the end", incoming.next()).await.is_none());
+}
+
+/// Streams on more links than there are threads for them all wait for a slow
+/// uplink. None of them keeps the others from it, or what empties the queue
+/// from its work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_links_share_a_slow_uplink() {
+    const LEN: usize = 200_000;
+    let star = Star::new(6).await;
+    let node = &star.middle.node;
+    // All six take 2.4 seconds.
+    node.set_egress_rate(Some(4_000_000));
+    let files = star.others.iter().map(|(other, handle)| async move {
+        let mut incoming = other.node.bulk_incoming();
+        let send = async {
+            let mut stream = node.open_bulk(handle.link_id(), b"").await?;
+            stream.write(vec![3; LEN]).await?;
+            stream.finish().await
+        };
+        let take = async { whole(incoming.next().await.unwrap()).await.len() };
+        tokio::join!(send, take)
+    });
+    let at = Instant::now();
+    let done = futures::future::join_all(files);
+    let done = tokio::time::timeout(LIMIT / 3, done).await;
+    let stats = [0, 1, 2, 3, 4, 5].map(|n| node.bulk_stats(star.others[n].1.link_id()));
+    let done = done.unwrap_or_else(|_| panic!("not done: {:?} {stats:#?}", node.egress_depth()));
+    for (sent, got) in done {
+        assert_eq!((sent, got), (Ok(()), LEN));
+    }
+    let took = at.elapsed();
+    assert!(
+        took > Duration::from_secs(2),
+        "faster than allowed: {took:?}"
+    );
 }

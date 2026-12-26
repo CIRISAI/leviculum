@@ -2646,6 +2646,7 @@ impl ReticulumNode {
             .await;
         });
 
+        self.egress.run_on(runtime.handle().clone()); // +ciris
         self.bulk.start(run.action_dispatch_tx.clone()); // +ciris
         run.runner_handle = Some(runner_handle);
         run.running = Some(running);

@@ -187,40 +187,11 @@ impl Pair {
     }
 
     async fn link(a: TestNode, mut b: TestNode, relay: Option<TestNode>) -> Pair {
-        let identity = Identity::generate(&mut rand_core::OsRng);
-        let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
-        let mut dest = Destination::new(
-            Some(identity),
-            Direction::In,
-            DestinationType::Single,
-            "pairs",
-            &["link"],
-        )
-        .expect("destination");
-        dest.set_accepts_links(true);
-        let hash = *dest.hash();
-        a.node.register_destination(dest);
-        a.node
-            .announce_destination(&hash, Some(b"a"))
-            .await
-            .expect("announce");
-        b.next(Duration::from_secs(8), |ev| {
-            matches!(ev, NodeEvent::AnnounceReceived { announce, .. }
-                if *announce.destination_hash() == *hash.as_bytes())
-        })
-        .await
-        .expect("b learns a's destination");
-        let handle = b.node.connect(&hash, &key).await.expect("connect");
-        for end in [&b, &a] {
-            end.node
-                .await_link_established(handle.link_id())
-                .await
-                .expect("link");
-        }
+        let (handle, dest) = join(&a, &mut b).await;
         Pair {
             link: *handle.link_id(),
             handle,
-            dest: hash,
+            dest,
             a,
             b,
             relay,
@@ -258,5 +229,68 @@ impl Pair {
             Some(1),
             "on the direct path"
         );
+    }
+}
+
+/// A link from `b` to a new destination of `a`'s, and that destination.
+async fn join(a: &TestNode, b: &mut TestNode) -> (LinkHandle, DestinationHash) {
+    let identity = Identity::generate(&mut rand_core::OsRng);
+    let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
+    let mut dest = Destination::new(
+        Some(identity),
+        Direction::In,
+        DestinationType::Single,
+        "pairs",
+        &["link"],
+    )
+    .expect("destination");
+    dest.set_accepts_links(true);
+    let hash = *dest.hash();
+    a.node.register_destination(dest);
+    a.node
+        .announce_destination(&hash, Some(b"a"))
+        .await
+        .expect("announce");
+    b.next(Duration::from_secs(8), |ev| {
+        matches!(ev, NodeEvent::AnnounceReceived { announce, .. }
+            if *announce.destination_hash() == *hash.as_bytes())
+    })
+    .await
+    .expect("b learns a's destination");
+    let handle = b.node.connect(&hash, &key).await.expect("connect");
+    for end in [&b.node, &a.node] {
+        end.await_link_established(handle.link_id())
+            .await
+            .expect("link");
+    }
+    (handle, hash)
+}
+
+/// One node with a link to each of several others, over TCP connections of
+/// their own.
+pub struct Star {
+    pub middle: TestNode,
+    /// Each with the middle's end of its link.
+    pub others: Vec<(TestNode, LinkHandle)>,
+}
+
+impl Star {
+    pub async fn new(others: usize) -> Star {
+        let end = || ReticulumNodeBuilder::new().enable_transport(false);
+        let mut middle = end();
+        let mut nodes = Vec::new();
+        for _ in 0..others {
+            let node = start(end().add_tcp_server(LOOPBACK_ANY_PORT)).await;
+            middle = middle.add_tcp_client(node.addr());
+            nodes.push(node);
+        }
+        let mut middle = start(middle).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut others = Vec::new();
+        for node in nodes {
+            let (handle, _) = join(&node, &mut middle).await;
+            others.push((node, handle));
+        }
+        Star { middle, others }
     }
 }

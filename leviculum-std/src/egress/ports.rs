@@ -43,8 +43,11 @@ pub(crate) struct Port {
 pub(crate) enum Offered {
     /// It took them all.
     All,
-    /// It took some or none; the rest waits for [`Port::room`].
+    /// Its channel took some or none; the rest waits for [`Port::room`].
     Some,
+    /// Its queue took some or none. That empties at the node's rate, and says
+    /// nothing when it has.
+    Later,
     /// It is gone.
     Gone,
 }
@@ -60,8 +63,8 @@ impl Port {
     }
 
     /// Resolves when the interface has next taken packets off its channel.
-    /// Not every kind says so, and what queues in the scheduler does not: a
-    /// caller waits a millisecond at most and looks again.
+    /// Not every kind says so: a caller waits a millisecond at most and looks
+    /// again.
     pub(crate) fn room(&self) -> Notified<'_> {
         self.counters.room()
     }
@@ -166,11 +169,11 @@ impl EgressScheduler {
         while let Some(data) = packets.front() {
             // Asked first, so that waiting does not count as being refused.
             if !self.has_room(port.id, class, data.len()) {
-                return Offered::Some;
+                return Offered::Later;
             }
             match self.submit(port.id, &port.tx, Some(hint), outgoing(Arc::clone(data))) {
                 Ok(()) => packets.pop_front(),
-                Err(InterfaceError::BufferFull) => return Offered::Some,
+                Err(InterfaceError::BufferFull) => return Offered::Later,
                 Err(InterfaceError::Disconnected) => return Offered::Gone,
             };
         }
@@ -283,7 +286,7 @@ mod tests {
         let mut left: VecDeque<Arc<[u8]>> = (0..300).map(|_| Arc::from(vec![1u8; 1000])).collect();
         assert_eq!(
             egress.offer(&port, EgressClass::Bulk, &mut left),
-            Offered::Some
+            Offered::Later
         );
         let queued = egress.depth().class(EgressClass::Bulk).queued_bytes;
         assert!((200_000..=256 * 1024).contains(&queued), "{queued}");

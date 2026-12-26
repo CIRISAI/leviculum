@@ -373,6 +373,9 @@ pub(crate) struct EgressScheduler {
     ports: ports::Ports,
     /// Changed with `state` locked, except by a pump that dies ([`Pumping`]).
     pump_running: AtomicBool,
+    /// Where the pump runs; `None`: where the first packet that waits is
+    /// handed over.
+    home: Mutex<Option<tokio::runtime::Handle>>,
     notify: Notify,
     me: Weak<EgressScheduler>,
 }
@@ -407,9 +410,17 @@ impl EgressScheduler {
             }),
             ports: Default::default(),
             pump_running: AtomicBool::new(false),
+            home: Mutex::default(),
             notify: Notify::new(),
             me: me.clone(),
         })
+    }
+
+    /// The node runs on `home`: what waits here is sent from there, and not
+    /// from a thread that is busy with something else or belongs to somebody
+    /// else.
+    pub(crate) fn run_on(&self, home: tokio::runtime::Handle) {
+        *self.home.lock_recover() = Some(home);
     }
 
     /// Set the pacing rate, bits per second; `None` stops pacing. A rate
@@ -619,7 +630,8 @@ impl EgressScheduler {
         if self.pump_running.load(Ordering::Relaxed) {
             return;
         }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let home = self.home.lock_recover().clone();
+        if let Some(rt) = home.or_else(|| tokio::runtime::Handle::try_current().ok()) {
             self.pump_running.store(true, Ordering::Relaxed);
             rt.spawn(pump(Pumping(self.me.clone())));
         }
