@@ -338,7 +338,8 @@ fn a_link_among_many_is_looked_after_on_time() {
 }
 
 /// A packet to a destination, recorded and said again as one of a link: its
-/// hash is another, and one with a number does not meet the filter at all.
+/// hash is another, and one with a number does not meet the filter at all. The
+/// same goes for its context, which says nothing but on a link.
 #[test]
 fn a_packet_said_again_under_another_label_is_not_delivered() {
     let mut server = node(false);
@@ -367,22 +368,24 @@ fn a_packet_said_again_under_another_label_is_not_delivered() {
     let (_, out) = client.send_single_packet(&dest_hash, b"pay once").unwrap();
     let raw = packets(&out).pop().unwrap();
 
+    // What it hands to its host, and what it answers.
     let received = |output: TickOutput| {
         let is_packet = |e: &&NodeEvent| matches!(e, NodeEvent::PacketReceived { .. });
-        output.events.iter().filter(is_packet).count()
+        let events = output.events.iter().filter(is_packet).count();
+        (events, packets(&output).len())
     };
-    assert_eq!(received(server.handle_packet(side, &raw)), 1);
-    assert_eq!(received(server.handle_packet(side, &raw)), 0);
+    assert_eq!(received(server.handle_packet(side, &raw)), (1, 1));
+    assert_eq!(received(server.handle_packet(side, &raw)), (0, 0));
     for kind in [
+        DestinationType::Single,
         DestinationType::Link,
         DestinationType::Group,
         DestinationType::Plain,
     ] {
-        for context in [
-            PacketContext::None,
-            PacketContext::Datagram,
-            PacketContext::Bulk,
-        ] {
+        for context in (0..=255).map(PacketContext::from_byte) {
+            if (kind, context) == (DestinationType::Single, PacketContext::None) {
+                continue;
+            }
             let mut packet = Packet::unpack(&raw).unwrap();
             packet.flags.dest_type = kind;
             packet.context = context;
@@ -390,7 +393,7 @@ fn a_packet_said_again_under_another_label_is_not_delivered() {
             let len = packet.pack(&mut again).unwrap();
             for _ in 0..3 {
                 let got = received(server.handle_packet(side, &again[..len]));
-                assert_eq!(got, 0, "{kind:?} {context:?}");
+                assert_eq!(got, (0, 0), "{kind:?} {context:?}");
             }
         }
     }

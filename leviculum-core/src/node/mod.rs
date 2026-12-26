@@ -768,8 +768,9 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     /// destinations. Transport queues `ProofRequested` right behind the
     /// `PacketReceived` for every locally addressed packet, before anyone
     /// has tried to decrypt it; this is how the proof learns that the
-    /// decrypt failed and stays unsent, as the reference proves only what
-    /// `Destination.receive` accepted (`RNS/Transport.py:2159-2160`).
+    /// decrypt failed, or that no destination was meant, and stays unsent, as
+    /// the reference proves only what `Destination.receive` accepted
+    /// (`RNS/Transport.py:2159-2160`).
     /// Cleared by the next `ProofRequested`, whichever packet it names.
     ///
     /// Boxed, as `split_internal` is: unboxed, its 33 bytes grew the node
@@ -5165,6 +5166,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         ctx = packet.context.to_byte(),
                         "Dropped locally-addressed packet, unrecognised context byte"
                     );
+                    // Nothing was delivered, so nothing is proven.
+                    self.undecrypted_packet = raw_hash.map(Box::new);
                     return;
                 }
                 // Check if this is a link-related packet
@@ -5196,11 +5199,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         }
                     };
                     // +ciris (leviculum#48): the type is part of the address,
-                    // as in the reference (Transport.inbound compares both).
-                    // It is part of the packet's hash too, so a packet
-                    // recorded and labelled otherwise is new to the duplicate
-                    // filter, and as a numbered one it never meets it.
-                    let is_meant = |dest: &&Destination| dest.dest_type() == packet.flags.dest_type;
+                    // as in the reference (Transport.inbound compares both),
+                    // and a context says something on a link only. Neither is
+                    // sealed, and both are part of the packet's hash: one that
+                    // was recorded and is labelled otherwise is new to the
+                    // duplicate filter, and under some contexts never meets it.
+                    let is_meant = |dest: &&Destination| {
+                        dest.dest_type() == packet.flags.dest_type
+                            && packet.context == crate::packet::PacketContext::None
+                    };
                     let dest = self.destinations.get(&dest_hash_typed).filter(is_meant);
                     let plaintext = if let Some(dest) = dest {
                         match dest.dest_type() {
@@ -5309,6 +5316,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                             dest = %HexShort(destination_hash.as_ref()),
                             "Dropped packet, no destination registered"
                         );
+                        self.undecrypted_packet = raw_hash.map(Box::new);
                         return;
                     };
 
