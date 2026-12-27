@@ -845,6 +845,9 @@ fn drive_responder_handshake_to_death() -> bool {
     let (mut responder, dest_hash, signing_key) = make_responder();
     let mut initiator = make_initiator();
     let r_iface = add_iface(&mut responder, "R_mesh");
+    // +ciris (leviculum#48): a host that was asked hears of the end.
+    let yes = |_: &crate::link_admission::LinkRequest| crate::link_admission::LinkDecision::Accept;
+    responder.set_link_admission(Some(std::boxed::Box::new(yes)));
 
     let (_link_id, _routed, out) = initiator.connect(dest_hash, &signing_key).expect("connect");
     let request = one_packet(&out);

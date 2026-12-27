@@ -328,6 +328,13 @@ pub enum NodeEvent {
     },
 
     /// Link closed
+    ///
+    /// +ciris (leviculum#48): or a link of this node's, or one it was asked
+    /// about, did not come up. A request from somebody else that came to
+    /// nothing is not reported, unless the host has a rule for them
+    /// ([`set_link_admission`](crate::node::NodeCore::set_link_admission)) or a
+    /// [`max_links`](crate::transport::TransportConfig::max_links) of 4,096 or
+    /// less.
     LinkClosed {
         /// The link ID
         link_id: LinkId,

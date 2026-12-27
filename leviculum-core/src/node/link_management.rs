@@ -1620,7 +1620,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // addressed to this link are delivered to us.
         // Removed when the link is cleaned up (close, timeout, reject).
         self.transport.register_destination(*link_id.as_bytes());
-
+        self.note_half_open(link_id, interface_index); // +ciris (leviculum#48)
         crate::tracing::debug!(
             "Incoming link request <{}> for <{}> accepted on {}",
             HexShort(link_id.as_bytes()),
@@ -5608,7 +5608,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         is_initiator: bool,
         destination_hash: DestinationHash,
     ) {
-        let way_chosen = self.note_link_closed(reason);
+        let removed = self.note_link_closed(reason);
         // Translate a re-keyed wire id back to the caller-visible
         // original and consume the mapping — the close is the last
         // event for this link (Codeberg #66). Registries may hold
@@ -5632,7 +5632,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // request would name on every interface what one neighbour was to hear.
         if reason == LinkCloseReason::Timeout
             && is_initiator
-            && !way_chosen
+            && !removed.way_chosen
             && !self.transport.config().enable_transport
         {
             let dest_hash = destination_hash.into_bytes();
@@ -5646,12 +5646,17 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
 
-        self.events.push(NodeEvent::LinkClosed {
-            link_id,
-            reason,
-            is_initiator,
-            destination_hash,
-        });
+        // +ciris (leviculum#48): the host has not heard of a request that became
+        // no link, and anybody can send as many as they like.
+        let own = is_initiator || reason == LinkCloseReason::Normal;
+        if removed.established || own || self.tells_of_link_requests() {
+            self.events.push(NodeEvent::LinkClosed {
+                link_id,
+                reason,
+                is_initiator,
+                destination_hash,
+            });
+        }
     }
 }
 

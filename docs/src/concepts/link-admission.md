@@ -58,9 +58,16 @@ as before, without a question.
 - A request that a transport node passes on for others is not. That is what
   `set_forward_admission` is for.
 
-A request that is let in is not a link yet. If the peer never finishes, the host
-gets a `LinkClosed` for it after some minutes. If the request is malformed, it is
-dropped without one. To count links, count `LinkEstablished` and `LinkClosed`.
+A request that is let in is not a link yet. If the peer never finishes, a host with
+a rule gets a `LinkClosed` for it after a minute or so. A host without one hears
+nothing of it: anybody can send as many requests as they like, and each of them
+was an event. If the request is malformed, it is dropped without one. To count
+links, count `LinkEstablished` and `LinkClosed`.
+
+4,096 of them wait at the most. For one more the interface that asked for the most
+gives up its oldest, and the log says `LINK_DIED … detail=half_open_limit`. A node
+with a `max_links` of 4,096 or less has that limit alone, and tells its host of
+each that ran out.
 
 ## What the peer sees
 

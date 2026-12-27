@@ -8,6 +8,7 @@
 
 extern crate std;
 
+use std::collections::BTreeSet;
 use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -466,4 +467,139 @@ fn what_is_let_in_is_heard_of_again() {
         NodeEvent::LinkClosed { link_id, reason: LinkCloseReason::Timeout, .. }
             if *link_id == let_in
     )));
+}
+
+impl World {
+    /// Let the host hold no more than `limit` links that nobody came back to.
+    fn holds(&mut self, limit: usize) {
+        let admission = self
+            .host
+            .link_admission
+            .get_or_insert_with(Default::default);
+        admission.half_open.limit = limit;
+    }
+
+    /// `count` strangers ask for a link on `line` and are not heard of again.
+    fn strangers(&mut self, line: usize, count: usize) -> Vec<LinkId> {
+        (0..count)
+            .map(|_| {
+                let request = self.a_request("open");
+                assert_eq!(self.host_reads(line, &request).len(), 1, "no answer");
+                Link::calculate_link_id(&request)
+            })
+            .collect()
+    }
+
+    fn has(&self, link: &LinkId) -> bool {
+        let held = self.host.link(link).is_some();
+        let listens = self.host.transport().has_destination(link.as_bytes());
+        assert_eq!(held, listens);
+        held
+    }
+
+    fn ends(&self) -> Vec<LinkId> {
+        self.host_events
+            .iter()
+            .filter_map(|e| match e {
+                NodeEvent::LinkClosed { link_id, .. } => Some(*link_id),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// leviculum#48: a hundred bytes from anybody make a link here that waits for a
+/// minute. All are answered, and no more than so many wait.
+#[test]
+fn links_nobody_comes_back_to_wait_up_to_a_limit() {
+    let mut world = World::new();
+    world.holds(8);
+    let asked_for = world.strangers(LINE, 50);
+    assert_eq!(world.host.link_count(), 8);
+    for (n, link) in asked_for.iter().enumerate() {
+        assert_eq!(world.has(link), n >= 42, "link {n}");
+    }
+    let failed = |world: &World| {
+        let counts = world.host.link_lifecycle();
+        counts.handshake_failed(LinkCloseReason::Timeout)
+    };
+    assert_eq!(failed(&world), 42);
+    // The others wait as long as ever, and then they are gone as well.
+    world.pass(400);
+    assert_eq!((world.host.link_count(), failed(&world)), (0, 50));
+    // None of it was news to a host that had not heard of the requests.
+    assert!(world.host_events.is_empty(), "{:?}", world.host_events);
+}
+
+/// The room is made by the line that asked for the most, so a flood on one does
+/// not reach those who ask on another, whoever of them was first.
+#[test]
+fn a_flood_on_one_line_leaves_the_links_of_another() {
+    for before in [true, false] {
+        let mut world = World::new();
+        world.holds(8);
+        if !before {
+            world.strangers(BEHIND, 20);
+        }
+        let key = world.identity.ed25519_verifying().to_bytes();
+        let (_, _, out) = world.peer.connect(world.dest, &key).unwrap();
+        let answers = world.host_reads(LINE, &frames(&out).remove(0));
+        world.strangers(BEHIND, 20);
+        assert_eq!(world.host.link_count(), 8);
+        for answer in answers {
+            for frame in world.peer_reads(&answer) {
+                world.host_reads(LINE, &frame);
+            }
+        }
+        assert!(world.is_up(), "asked before the flood: {before}");
+        // It is up now and nobody's to give up.
+        world.strangers(BEHIND, 20);
+        world.strangers(LINE, 20);
+        assert_eq!(world.host.established_link_count(), 1);
+        assert!(world.host.link_count() <= 1 + 8);
+        assert!(world.ends().is_empty());
+    }
+}
+
+/// A host with a rule said yes to each and counts them, so it hears of the end
+/// of each, given up or run out.
+#[test]
+fn a_host_that_was_asked_hears_of_each_that_became_no_link() {
+    let mut world = World::new();
+    world.rule(|_| LinkDecision::Accept);
+    world.holds(8);
+    let asked_for = world.strangers(LINE, 20);
+    assert_eq!(world.ends(), asked_for[..12]);
+    world.pass(400);
+    let mut ends = world.ends();
+    ends.sort();
+    let mut all = asked_for;
+    all.sort();
+    assert_eq!(ends, all);
+}
+
+/// A node that holds a few links at all has nothing to keep for this, and as few
+/// ends to tell of.
+#[test]
+fn a_node_with_a_small_table_keeps_no_list() {
+    let mut world = World::with(false, Some(4));
+    let asked_for = world.strangers(LINE, 4);
+    let one_more = world.a_request("open");
+    assert!(world.host_reads(LINE, &one_more).is_empty());
+    assert_eq!(world.host.link_count(), 4);
+    assert!(world.host.link_admission.is_none());
+    world.pass(400);
+    let ends: BTreeSet<LinkId> = world.ends().into_iter().collect();
+    assert_eq!(ends, asked_for.into_iter().collect());
+}
+
+/// Closing one that waits is the host's own doing, and is reported.
+#[test]
+fn a_host_that_closes_one_that_waits_hears_of_it() {
+    let mut world = World::new();
+    let link = world.strangers(LINE, 1)[0];
+    let out = world.host.close_link(&link);
+    world.host_events.extend(out.events);
+    assert_eq!(world.ends(), [link]);
+    assert_eq!(world.host.link_count(), 0);
 }

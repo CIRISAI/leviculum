@@ -6,8 +6,8 @@ use alloc::boxed::Box;
 use rand_core::CryptoRngCore;
 
 use crate::hex_fmt::HexShort;
-use crate::link::LinkId;
-use crate::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest};
+use crate::link::{LinkCloseReason, LinkId, LinkPhase};
+use crate::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest, HALF_OPEN_LINKS_MAX};
 use crate::packet::Packet;
 use crate::traits::{Clock, Storage};
 
@@ -76,5 +76,45 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             HexShort(&packet.destination_hash),
         );
         false
+    }
+
+    /// Whether a request that became no link ends with an event as well: for a
+    /// host whose rule let it in, and where the table is too small for many.
+    pub(super) fn tells_of_link_requests(&self) -> bool {
+        let admission = self.link_admission.as_deref();
+        self.holds_few_links() || admission.is_some_and(|admission| admission.hook.is_some())
+    }
+
+    /// Whether the limit for all links is the lower one, as on a board.
+    fn holds_few_links(&self) -> bool {
+        let max = self.transport.config().max_links;
+        max.is_some_and(|max| max <= HALF_OPEN_LINKS_MAX)
+    }
+
+    /// Note a link that a request on `interface_index` has just made, and give
+    /// up an older one if too many wait for the other end (leviculum#48).
+    pub(super) fn note_half_open(&mut self, link_id: LinkId, interface_index: usize) {
+        if self.holds_few_links() {
+            return;
+        }
+        let links = &self.links;
+        let waits = |id: &LinkId| {
+            let link = links.get(id);
+            link.is_some_and(|link| matches!(link.phase(), LinkPhase::PendingIncoming { .. }))
+        };
+        let admission = self.link_admission.get_or_insert_with(Box::default);
+        let gives_up = admission.half_open.note(link_id, interface_index, waits);
+        let Some((link_id, destination)) =
+            gives_up.and_then(|id| Some((id, *self.links.get(&id)?.destination_hash())))
+        else {
+            return;
+        };
+        crate::tracing::debug!(
+            target: "leviculum_core::link",
+            "LINK_DIED link={} reason=other detail=half_open_limit",
+            HexShort(link_id.as_bytes()),
+        );
+        self.remove_link(&link_id);
+        self.emit_link_closed(link_id, LinkCloseReason::Timeout, false, destination);
     }
 }

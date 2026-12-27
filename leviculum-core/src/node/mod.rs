@@ -13166,6 +13166,8 @@ mod tests {
 
     #[test]
     fn test_responder_handshake_timeout_reduced() {
+        use crate::link_admission::{LinkDecision, LinkRequest};
+
         let (mut _initiator, mut responder, _init_link_id, resp_link_id, _rtt_data) =
             establish_link_pair_without_rtt();
 
@@ -13191,6 +13193,10 @@ mod tests {
             "responder timeout should be at least 50s, got {}ms",
             timeout
         );
+
+        // +ciris (leviculum#48): a host with a rule hears of the end.
+        let yes = |_: &LinkRequest| LinkDecision::Accept;
+        responder.set_link_admission(Some(Box::new(yes)));
 
         // Advance past the timeout, responder should clean up
         responder

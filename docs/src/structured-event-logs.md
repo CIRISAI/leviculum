@@ -565,6 +565,9 @@ read against the `threshold_ms` on the same line:
   `establishment_timeout_ms()` and hence `threshold_ms` is measured
   on, so those two are the pair to compare: a handshake culled on
   time shows a difference of one tick.
+- `detail=half_open_limit` (+ciris, leviculum#48) carries no age.  4,096
+  links waited for their other ends, and this one was the oldest of the
+  interface that had asked for the most.
 
 ## Validation behaviour
 

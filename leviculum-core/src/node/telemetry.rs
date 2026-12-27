@@ -159,9 +159,9 @@ pub(crate) struct LinkTelemetry {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Removing {
-    established: bool,
+    pub(super) established: bool,
     /// Dialled on a way the host chose (leviculum#91, #72).
-    way_chosen: bool,
+    pub(super) way_chosen: bool,
 }
 
 impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
@@ -242,26 +242,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Called by `emit_link_closed`, right after the matching removal. Returns
-    /// whether the host had chosen its way, and not the path table.
-    pub(super) fn note_link_closed(&mut self, reason: LinkCloseReason) -> bool {
+    /// what was noted of the link then.
+    pub(super) fn note_link_closed(&mut self, reason: LinkCloseReason) -> Removing {
         // Every close follows its removal; an unmatched one is counted as an
         // established link closing, the conservative reading, and taken for one
         // whose way was chosen, for which nobody is asked.
-        let Removing {
-            established,
-            way_chosen,
-        } = self.link_telemetry.removing.take().unwrap_or(Removing {
+        let removing = self.link_telemetry.removing.take().unwrap_or(Removing {
             established: true,
             way_chosen: true,
         });
         let lc = &mut self.link_telemetry.lifecycle;
         let slot = reason_slot(reason);
-        if established {
+        if removing.established {
             lc.closed[slot] += 1;
         } else {
             lc.handshake_failed[slot] += 1;
         }
-        way_chosen
+        removing
     }
 }
 
