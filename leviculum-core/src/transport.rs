@@ -46,12 +46,13 @@ use crate::constants::{
     ANNOUNCE_RATE_LIMIT_MS, DEFAULT_ANNOUNCE_CAP_PERCENT, DISCOVERY_RETRY_INTERVAL_MS,
     DISCOVERY_TIMEOUT_MS, EMISSION_LEARN_CEILING_SECS, EMISSION_LEARN_MAX_ADVANCE_SECS,
     EMISSION_SANITY_FLOOR_SECS, EMISSION_TIMESTAMP_MAX_SECS, ESTABLISHMENT_TIMEOUT_PER_HOP_MS,
-    JITTER_AIRTIME_FACTOR, LINK_TIMEOUT_MS, LOCAL_CLIENT_DEST_EXPIRY_MS, LOCAL_REBROADCASTS_MAX,
-    MAX_QUEUED_ANNOUNCES_PER_INTERFACE, MAX_RANDOM_BLOBS, MGMT_ANNOUNCE_INTERVAL_MS, MS_PER_SECOND,
-    MTU, PATHFINDER_EXPIRY_SECS, PATHFINDER_G_MS, PATHFINDER_MAX_HOPS, PATHFINDER_MAX_WIRE_HOPS,
-    PATHFINDER_RETRIES, PATHFINDER_RW_MS, PATH_REQUEST_GRACE_MS, PATH_REQUEST_MIN_INTERVAL_MS,
-    PENDING_LOCAL_PR_EXPIRY_MS, RATCHET_SIZE, RECEIPT_TIMEOUT_DEFAULT_MS, REVERSE_TABLE_EXPIRY_MS,
-    SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS, TRUNCATED_HASHBYTES, UNKNOWN_BITRATE_ASSUMPTION_BPS,
+    HEADER_MAXSIZE, JITTER_AIRTIME_FACTOR, LINK_TIMEOUT_MS, LOCAL_CLIENT_DEST_EXPIRY_MS,
+    LOCAL_REBROADCASTS_MAX, MAX_QUEUED_ANNOUNCES_PER_INTERFACE, MAX_RANDOM_BLOBS,
+    MGMT_ANNOUNCE_INTERVAL_MS, MS_PER_SECOND, MTU, PATHFINDER_EXPIRY_SECS, PATHFINDER_G_MS,
+    PATHFINDER_MAX_HOPS, PATHFINDER_MAX_WIRE_HOPS, PATHFINDER_RETRIES, PATHFINDER_RW_MS,
+    PATH_REQUEST_GRACE_MS, PATH_REQUEST_MIN_INTERVAL_MS, PENDING_LOCAL_PR_EXPIRY_MS, RATCHET_SIZE,
+    RECEIPT_TIMEOUT_DEFAULT_MS, REVERSE_TABLE_EXPIRY_MS, SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS,
+    TRUNCATED_HASHBYTES, UNKNOWN_BITRATE_ASSUMPTION_BPS,
 };
 
 use crate::announce::{emission_from_random_hash, max_emission_from_blobs, ReceivedAnnounce};
@@ -2852,6 +2853,10 @@ pub enum AnnounceTableClosed {
     /// A table entry for this destination was younger than
     /// `announce_rate_limit_ms`, so this copy scheduled nothing of its own.
     RateLimited,
+    /// +ciris: with this node's id in its header it would be longer than an
+    /// announce can be, and nobody would take it
+    /// ([`announce_app_data_budget`](crate::announce_app_data_budget)).
+    TooLong,
 }
 
 impl AnnounceTableClosed {
@@ -2862,6 +2867,7 @@ impl AnnounceTableClosed {
             AnnounceTableClosed::PathResponse => "path_response",
             AnnounceTableClosed::RateBlocked => "rate_blocked",
             AnnounceTableClosed::RateLimited => "rate_limited",
+            AnnounceTableClosed::TooLong => "too_long",
         }
     }
 }
@@ -8179,9 +8185,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             if self.config.enable_transport {
                 self.send_discovery_path_response(&dest_hash, packet.hops, raw);
             }
+            // +ciris: whatever we send on carries our id in its header, for
+            // which this one may have no room (`Packet::pack` refuses it).
+            let too_long = packet.hops > 0 && HEADER_MAXSIZE + packet.data.len() > MTU;
             // An open window is only an answer where the call above could run.
-            let answered_a_requester =
-                self.config.enable_transport && discovery_window == DiscoveryWindow::Open;
+            let answered_a_requester = self.config.enable_transport
+                && discovery_window == DiscoveryWindow::Open
+                && !too_long;
 
             // Per-destination announce rate limiting (Python Transport.py:1838-1861)
             // Only blocks rebroadcast (announce_table insertion), path_table is already updated.
@@ -8237,7 +8247,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 && !is_path_response
                 && !rate_blocked
                 && !rate_limited
-                && !transit_blocked;
+                && !transit_blocked
+                && !too_long;
 
             crate::tracing::debug!(
                 dest = %HexShort(&dest_hash),
@@ -8293,7 +8304,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // destination unreachable beyond this daemon (#255,
             // ble_lxmf_delivery).
             let announce_table_took_it =
-                (!rate_blocked && !rate_limited && !is_path_response) || forwards_pending_response;
+                (!rate_blocked && !rate_limited && !is_path_response && !too_long)
+                    || forwards_pending_response;
             if announce_table_took_it {
                 self.insert_received_announce(
                     dest_hash,
@@ -8412,10 +8424,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             if (self.config.enable_transport || from_local)
                 && !announce_table_took_it
                 && !answered_a_requester
-                && !self.has_local_clients()
+                && (too_long || !self.has_local_clients())
             {
                 // Total by construction: `announce_table_took_it` is the
-                // negation of exactly these three terms (plus the pending-
+                // negation of exactly these four terms (plus the pending-
                 // forward exception, which makes it true), so a false gate
                 // means at least one of them fired. Reported in the order
                 // the gate evaluates them.
@@ -8423,8 +8435,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     AnnounceTableClosed::RateBlocked
                 } else if rate_limited {
                     AnnounceTableClosed::RateLimited
-                } else {
+                } else if is_path_response {
                     AnnounceTableClosed::PathResponse
+                } else {
+                    AnnounceTableClosed::TooLong
                 };
                 crate::tracing::debug!(
                     event = "ANNOUNCE_LEARNED_NOT_RELAYED",

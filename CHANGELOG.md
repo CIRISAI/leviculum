@@ -52,6 +52,15 @@ git tag, not the version string. -->
 - `leviculum_core::bulk::Session::traffic` takes `&mut self`, for a host that runs
   the engine itself.
 
+### Fixed
+
+- **A relay sends no announce on that its header makes too long.** It adds its
+  id, 16 bytes. An announce with more than 317 bytes of app data (285 with a
+  ratchet) is longer than a packet of its kind can be after that, and whoever got
+  it refused it; the relay sent it as often as any other, and to whoever asked
+  for the path. Such announces reach direct neighbours only, as in the reference.
+  The host of the relay hears of it: `AnnounceLearnedNotRelayed` with `TooLong`.
+
 ## [0.36.0+ciris.1] — CIRIS fork
 
 ### Added

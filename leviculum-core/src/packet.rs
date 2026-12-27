@@ -384,8 +384,15 @@ impl Packet {
     /// size. Packets created locally should use `[0u8; MTU]`; forwarded
     /// packets (which may use a negotiated link MTU larger than the base
     /// MTU) should use a buffer sized to `packed_size()`.
+    ///
+    /// +ciris: an announce longer than the MTU is refused, as by
+    /// [`unpack`](Self::unpack). It becomes that when a relay adds its id
+    /// (reference/Reticulum/RNS/Packet.py:235-236).
     pub fn pack(&self, output: &mut [u8]) -> Result<usize, PacketError> {
         let size = self.packed_size();
+        if self.flags.packet_type == PacketType::Announce && size > crate::constants::MTU {
+            return Err(PacketError::TooLong);
+        }
         if output.len() < size {
             return Err(PacketError::TooShort);
         }

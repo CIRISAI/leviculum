@@ -56,6 +56,8 @@ mod mvr_announce_rebroadcast_redraw;
 #[cfg(test)]
 mod mvr_announce_rebroadcast_window;
 #[cfg(test)]
+mod mvr_announce_too_long_to_relay;
+#[cfg(test)]
 mod mvr_app_proof_ingress_iface;
 #[cfg(test)]
 mod mvr_bidir_transfer;

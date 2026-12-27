@@ -79,6 +79,11 @@ pub const fn announce_payload_fixed_len(with_ratchet: bool) -> usize {
 /// Announces always use a Type 1 header (they carry no transport ID), so
 /// [`HEADER_MINSIZE`] is the exact header cost, not a lower bound.
 ///
+/// +ciris: a relay puts its own id into the header of what it sends on, which
+/// takes 16 bytes more. An announce without room for that goes no further than
+/// to the direct neighbours, with the reference as well: whoever is to be found
+/// from further away has 16 bytes less than this.
+///
 /// Callers should gate on this at **compose** time. An announce that exceeds it
 /// is refused by [`crate::destination::Destination::announce`] with
 /// [`AnnounceError::PacketTooLarge`], which reports the byte counts.
