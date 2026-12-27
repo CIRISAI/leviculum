@@ -25,21 +25,19 @@ on the interface's side of the boundary.
 
 The listener binds and accepts; every accepted connection becomes its
 own `InterfaceHandle` with its own id, drawn from the shared counter
-(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:692`). The
+(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:683`). The
 child is built from the already-connected stream
-(`spawn_tcp_interface_from_stream`,
-`leviculum-std/src/interfaces/tcp.rs:840`), inherits IFAC, mode and
-ingress control from the listener, and is handed to the event loop,
-which registers it in the routing map like any other interface
-(`registry`, `leviculum-std/src/driver/mod.rs:7092`).
+(`leviculum-std/src/interfaces/tcp.rs#spawn_tcp_interface_from_stream`),
+inherits IFAC, mode and ingress control from the listener, and is handed
+to the event loop, which registers it in the routing map like any other
+interface (`registry`, `leviculum-std/src/driver/mod.rs:7092`).
 
 The listener itself is deliberately **not** in that map. It carries no
 packets, so it would be a send target that cannot send; it is recorded
 in the reporting inventory instead, where the child registers its
-display identity and its parent link (`add_spawned`,
-`leviculum-std/src/interfaces/tcp.rs:826`; `listener_id`,
-`leviculum-std/src/interfaces/tcp.rs:834`). The split between the
-routing map and the reporting inventory is the point of that module
+display identity and its parent link (`add_spawned` and `listener_id` in
+`leviculum-std/src/interfaces/tcp.rs#spawn_tcp_server_with_mtu`). The split
+between the routing map and the reporting inventory is the point of that module
 (`interface_names`, `leviculum-std/src/interfaces/inventory.rs:7`).
 
 Teardown runs through the ordinary disconnect path: the event loop
@@ -228,7 +226,7 @@ address one peripheral-role link. lnsd, on BlueZ, cannot.
 
 `NodeCore` holds no interface-keyed collection of its own; every
 per-interface field lives in `Transport`, and there are 24 of them
-(`interface_announce_caps`, `leviculum-core/src/transport.rs:3416`
+(`interface_announce_caps`, `leviculum-core/src/transport.rs:3425`
 through `own_tunnel_ids`,
 `leviculum-core/src/transport.rs:3791` — the `IfaceMap` and `IfaceSet`
 fields in that block). They were `BTreeMap<usize, _>` and
@@ -243,11 +241,11 @@ value types would be the wrong number by a wide margin in both
 directions: a `BTreeMap` allocates in nodes of up to 11 entries, so the
 first interface pays for a whole node in every map and the next ten pay
 nothing, and several of the values are themselves growable
-(`interface_held_announces`, `leviculum-core/src/transport.rs:3676`, is
+(`interface_held_announces`, `leviculum-core/src/transport.rs:3687`, is
 a map of maps). What the 96 KiB firmware pool actually sees is
 allocator traffic, so that is what was measured: a counting
 `GlobalAlloc` around `System` — the harness already in the tree as
-`CountingAlloc` (`leviculum-core/tests/heap_leak.rs:56`) — reporting
+`CountingAlloc` (`leviculum-core/tests/heap_leak.rs:60`) — reporting
 net live bytes (allocated minus freed), sampled around building one
 `Transport` with *N* interfaces registered through the setter sequence
 the firmware bins run, then driving 40 rounds of announce RX across all
@@ -339,8 +337,8 @@ parent to lean on. Measured against the tree, not assumed:
 |---|---|---|
 | Airtime credit bucket (`AirtimeCredit`, `leviculum-std/src/interfaces/airtime.rs:23`) | **medium** — one radio, one duty cycle | parent |
 | Pre-TX jitter / CSMA deference (`compute_jitter_max_ms`, `leviculum-std/src/interfaces/rnode.rs:369`) | **medium** — contention is on the air | parent |
-| Announce cap and egress slot (`interface_announce_caps`, `leviculum-core/src/transport.rs#Transport::interface_announce_caps`; `interface_next_slot_ms`, `leviculum-core/src/transport.rs:3714`) | **medium** — it rations a shared resource | parent (splitting it per link multiplies the budget by the link count) |
-| Max-airtime backchannel (`interface_max_airtime_ms`, `leviculum-core/src/transport.rs:3740`) | **medium** | parent |
+| Announce cap and egress slot (`interface_announce_caps`, `leviculum-core/src/transport.rs#Transport::interface_announce_caps`; `interface_next_slot_ms`, `leviculum-core/src/transport.rs:3725`) | **medium** — it rations a shared resource | parent (splitting it per link multiplies the budget by the link count) |
+| Max-airtime backchannel (`interface_max_airtime_ms`, `leviculum-core/src/transport.rs:3751`) | **medium** | parent |
 | Advertising and scanning (`reconcile_advertising`, `leviculum-std/src/interfaces/ble/mod.rs:1551`; `ScanScheduler`, `leviculum-std/src/interfaces/ble/links.rs:1758`) | **medium** — one adapter | parent |
 | IFAC | **medium** — it is a property of the configured section | parent |
 | BLE inter-packet gap (`LinkPacer`, `leviculum-std/src/interfaces/ble/links.rs:1981`) | **link**, except on the shared notify pipe where one pacer serves every subscriber (`leviculum-std/src/interfaces/ble/mod.rs:558`) | child, mostly |

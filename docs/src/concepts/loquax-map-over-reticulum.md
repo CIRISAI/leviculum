@@ -96,7 +96,7 @@ signed and are never shared.
 
 **The request API**, over a Link on `lev.maps`, with handlers
 registered per path (`register_request_handler`,
-`leviculum-core/src/node/mod.rs:1718`) and every answer a Resource
+`leviculum-core/src/node/mod.rs:1725`) and every answer a Resource
 (`send_response_resource`, `leviculum-core/src/node/mod.rs:2320`):
 
 - `/index` — no request data; the signed index as msgpack: per piece

@@ -215,7 +215,7 @@ each other forever — exactly the #155 class, one layer up.
 Where a reference value is computable offline, pin it as a known-
 answer test with the reference's own output (the name-hash and
 destination-hash KATs in the same audit tranche,
-`destination.rs:1902`).
+`destination.rs:1949`).
 
 ### The standing instrument: `lndecode`
 

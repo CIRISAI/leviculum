@@ -43,8 +43,8 @@ returns `self`.
 
 | Signature | Purpose |
 |-----------|---------|
-| `fn new() -> Self` — `builder.rs:117` | Builder with defaults |
-| `fn identity(self, identity: Identity) -> Self` — `builder.rs:249` | Pin an explicit identity (else one is generated/persisted) |
+| `fn new() -> Self` — `builder.rs:126` | Builder with defaults |
+| `fn identity(self, identity: Identity) -> Self` — `builder.rs:263` | Pin an explicit identity (else one is generated/persisted) |
 | `fn add_tcp_client(self, addr: SocketAddr) -> Self` — `leviculum-std/src/driver/builder.rs#ReticulumNodeBuilder::add_tcp_client` | Connect outward to a Reticulum node |
 | `fn add_tcp_server(self, addr: SocketAddr) -> Self` — `leviculum-std/src/driver/builder.rs#ReticulumNodeBuilder::add_tcp_server` | Listen for inbound connections |
 | `fn add_udp_interface(self, listen: SocketAddr, forward: SocketAddr) -> Self` — `builder.rs:539` | One datagram per packet |
@@ -52,7 +52,7 @@ returns `self`.
 | `fn add_serial_interface(self, port: String, speed: u32, databits: u8, parity: String, stopbits: u8) -> Self` — `builder.rs:642` | KISS over raw serial |
 | `fn add_auto_interface(self) -> Self` — `builder.rs:787` | IPv6 multicast LAN discovery |
 | `fn enable_transport(self, enabled: bool) -> Self` — `builder.rs:849` | Act as a relay/forwarder |
-| `fn config(self, config: Config) -> Self` — `builder.rs:285` | Use a pre-loaded `Config` |
+| `fn config(self, config: Config) -> Self` — `builder.rs:301` | Use a pre-loaded `Config` |
 | `fn config_file(self, path: PathBuf) -> Self` — `builder.rs:311` | Load an INI config file |
 | `fn storage_path(self, path: PathBuf) -> Self` — `leviculum-std/src/driver/builder.rs#fn:ReticulumNodeBuilder::storage_path` | Identity / known-destinations / ratchet store dir |
 | `fn connect_to_shared_instance(self, name: impl Into<String>) -> Self` — `builder.rs:914` | Attach to a running `lnsd`/`rnsd` instead of bringing up own interfaces |
@@ -62,22 +62,22 @@ returns `self`.
 
 ### `ReticulumNode`
 
-The running node. Defined at `leviculum-std/src/driver/mod.rs:1744`; re-exported
+The running node. Defined at `leviculum-std/src/driver/mod.rs:1754`; re-exported
 as `leviculum_std::ReticulumNode`. Selected methods:
 
 | Signature | Purpose |
 |-----------|---------|
-| `async fn start(&mut self) -> Result<(), Error>` — `driver/mod.rs:2226` | Spawn the event loop, bring interfaces up |
-| `async fn stop(&mut self) -> Result<(), Error>` — `driver/mod.rs:2930` | Stop and flush |
-| `fn is_running(&self) -> bool` — `driver/mod.rs:3110` | Loop state |
-| `fn register_destination(&self, destination: Destination)` — `driver/mod.rs:3263` | Make a local destination reachable (consumes it) |
+| `async fn start(&mut self) -> Result<(), Error>` — `driver/mod.rs:2239` | Spawn the event loop, bring interfaces up |
+| `async fn stop(&mut self) -> Result<(), Error>` — `driver/mod.rs:2951` | Stop and flush |
+| `fn is_running(&self) -> bool` — `driver/mod.rs:3131` | Loop state |
+| `fn register_destination(&self, destination: Destination)` — `driver/mod.rs:3280` | Make a local destination reachable (consumes it) |
 | `async fn announce_destination(&self, dest_hash: &DestinationHash, app_data: Option<&[u8]>) -> …` — `leviculum-std/src/driver/mod.rs#ReticulumNode::announce_destination` | Announce a registered destination |
-| `async fn connect(&self, dest_hash: &DestinationHash, dest_signing_key: &[u8; 32]) -> Result<LinkHandle, Error>` — `driver/mod.rs:3607` | Open a link; returns a pending handle |
-| `fn link_handle(&self, link_id: &LinkId) -> LinkHandle` — `driver/mod.rs:3708` | Writable handle for an already-established inbound link |
+| `async fn connect(&self, dest_hash: &DestinationHash, dest_signing_key: &[u8; 32]) -> Result<LinkHandle, Error>` — `driver/mod.rs:3626` | Open a link; returns a pending handle |
+| `fn link_handle(&self, link_id: &LinkId) -> LinkHandle` — `driver/mod.rs:3727` | Writable handle for an already-established inbound link |
 | `fn packet_sender(&self, dest_hash: &DestinationHash) -> PacketSender` — `leviculum-std/src/driver/mod.rs#ReticulumNode::packet_sender` | Single-packet send handle |
 | `async fn send_single_packet(&self, …) -> …` — `leviculum-std/src/driver/mod.rs#ReticulumNode::send_single_packet` | Send one unreliable datagram |
-| `fn take_event_receiver(&mut self) -> Option<EventReceiver>` — `driver/mod.rs:3721` | Take the event stream, once |
-| `fn identity_hash(&self) -> [u8; 16]` — `driver/mod.rs:3880` | The node's own identity hash |
+| `fn take_event_receiver(&mut self) -> Option<EventReceiver>` — `driver/mod.rs:3740` | Take the event stream, once |
+| `fn identity_hash(&self) -> [u8; 16]` — `driver/mod.rs:3899` | The node's own identity hash |
 | `fn has_path(&self, dest_hash: &DestinationHash) -> bool` — `leviculum-std/src/driver/mod.rs#ReticulumNode::has_path` | Whether a path is known |
 | `fn hops_to(&self, dest_hash: &DestinationHash) -> Option<u8>` — `leviculum-std/src/driver/mod.rs#ReticulumNode::hops_to` | Hop count to a destination |
 | `async fn request_path(&self, dest_hash: &DestinationHash) -> Result<(), Error>` — `leviculum-std/src/driver/mod.rs#ReticulumNode::request_path` | Send a PATH_REQUEST; result arrives as `PathFound` |
@@ -139,10 +139,10 @@ source):
 | `AnnounceReceived` | `announce: Box<ReceivedAnnounce>, interface_index: usize` | `leviculum-core/src/node/event.rs#NodeEvent::AnnounceReceived` |
 | `PathFound` | `destination_hash: DestinationHash, hops: u8, interface_index: usize` | `event.rs:32` |
 | `PacketReceived` | `destination: DestinationHash, data: Vec<u8>, interface_index: usize` | `event.rs:59` |
-| `PacketDeliveryConfirmed` | `packet_hash: [u8; TRUNCATED_HASHBYTES]` | `event.rs:69` |
+| `PacketDeliveryConfirmed` | `packet_hash: [u8; TRUNCATED_HASHBYTES]` | `event.rs:89` |
 | `LinkEstablished` | `link_id: LinkId, is_initiator: bool, destination_hash: DestinationHash` | `leviculum-core/src/node/event.rs#NodeEvent::LinkEstablished` |
-| `MessageReceived` | `link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8>` | `event.rs:95` |
-| `LinkDataReceived` | `link_id: LinkId, data: Vec<u8>` | `event.rs:111` |
+| `MessageReceived` | `link_id: LinkId, msgtype: u16, sequence: u16, data: Vec<u8>` | `event.rs:115` |
+| `LinkDataReceived` | `link_id: LinkId, data: Vec<u8>` | `event.rs:131` |
 | `LinkClosed` | (see source) | `leviculum-core/src/node/event.rs#NodeEvent::LinkClosed` |
 
 `MessageReceived` is the channel-multiplexed (sequenced) receive path;
@@ -158,7 +158,7 @@ Configuration, defined at `leviculum-std/src/config.rs:12`; re-exported as
 
 | Signature | Purpose |
 |-----------|---------|
-| `fn load<P: AsRef<Path>>(path: P) -> Result<Self>` — `config.rs:901` | Load an INI config (the `rnsd`/`lnsd` format) |
+| `fn load<P: AsRef<Path>>(path: P) -> Result<Self>` — `config.rs:913` | Load an INI config (the `rnsd`/`lnsd` format) |
 | `fn default_config_dir() -> PathBuf` — `config.rs:1656` | Default config directory |
 | `fn default_config_path() -> PathBuf` — `config.rs:1665` | Default config file path |
 
@@ -166,7 +166,7 @@ Configuration, defined at `leviculum-std/src/config.rs:12`; re-exported as
 
 The core is the no_std engine the std layer drives. You use these types directly
 only when building on `leviculum-core` — see [Embedded development](embedded.md).
-All are re-exported from `leviculum-core/src/lib.rs:172-197`.
+All are re-exported from `leviculum-core/src/lib.rs:173-198`.
 
 ### `NodeCore<R, C, S>`
 
@@ -179,15 +179,15 @@ caller must dispatch.
 | Signature | Purpose |
 |-----------|---------|
 | `fn new(identity: Identity, config: TransportConfig, proof_strategy: ProofStrategy, max_incoming_resource_size: usize, rng: R, clock: C, storage: S) -> Self` — `node/mod.rs:821` | Construct directly |
-| `fn register_destination(&mut self, dest: Destination)` — `node/mod.rs:914` | Register a local destination |
+| `fn register_destination(&mut self, dest: Destination)` — `node/mod.rs:921` | Register a local destination |
 | `fn announce_destination(&mut self, dest_hash: &DestinationHash, app_data: Option<&[u8]>) -> Result<TickOutput, AnnounceError>` — `node/mod.rs:1173` | Build and queue an announce |
 | `fn send_single_packet(&mut self, dest_hash: &DestinationHash, data: &[u8]) -> Result<([u8; TRUNCATED_HASHBYTES], TickOutput), SendError>` — `node/mod.rs:1390` | Build an unreliable data packet |
 | `fn connect(&mut self, dest_hash: DestinationHash, dest_signing_key: &[u8; 32]) -> (LinkId, bool, TickOutput)` — `node/link_management.rs:521` | Build a link request |
 | `fn send_on_link(&mut self, link_id: &LinkId, data: &[u8]) -> Result<TickOutput, SendError>` — `leviculum-core/src/node/link_management.rs#NodeCore::send_on_link` | Send on an established link |
 | `fn close_link(&mut self, link_id: &LinkId) -> TickOutput` — `leviculum-core/src/node/link_management.rs#NodeCore::close_link` | Close a link |
 | `fn handle_packet(&mut self, iface: InterfaceId, data: &[u8]) -> TickOutput` — `node/mod.rs:2955` | Feed received bytes from an interface |
-| `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:3228` | Run periodic maintenance (call at the next deadline) |
-| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:3259` | Earliest timer deadline (ms); when to call `handle_timeout` |
+| `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:3235` | Run periodic maintenance (call at the next deadline) |
+| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:3267` | Earliest timer deadline (ms); when to call `handle_timeout` |
 
 A node is more often built with `NodeCoreBuilder` (`node/builder.rs:40`), whose
 `fn build<R, Clk, S>(self, rng: R, clock: Clk, storage: S) -> NodeCore<R, Clk, S>`
@@ -245,7 +245,7 @@ IFAC wrapping handled in core, so every driver gets it for free.
 
 `DestinationHash` — a 16-byte address (newtype, `destination.rs:158`):
 `fn new(bytes: [u8; TRUNCATED_HASHBYTES]) -> Self` (`destination.rs:162`),
-`fn as_bytes(&self) -> &[u8; TRUNCATED_HASHBYTES]` (`destination.rs:167`),
+`fn as_bytes(&self) -> &[u8; TRUNCATED_HASHBYTES]` (`leviculum-core/src/destination.rs#DestinationHash::as_bytes`),
 `fn into_bytes(self) -> [u8; TRUNCATED_HASHBYTES]` (`destination.rs:172`).
 `Direction` (`destination.rs:160`) and `DestinationType` (`destination.rs:132`)
 are the small enums passed to `Destination::new`. Packets are constructed
@@ -263,7 +263,7 @@ The three abstractions you implement to run the core on a platform. Defined in
 | `Storage` | key-value persistence: `has_packet_hash`, `get_path`/`set_path`, link/announce tables, identities, ratchets (large trait) | `leviculum-core/src/traits.rs#Storage` |
 | `Interface` | `id`, `name`, `mtu`, `is_online`, `fn try_send(&mut self, data: &[u8]) -> Result<(), InterfaceError>` | `traits.rs:361` |
 
-Provided `Storage` implementations: `NoStorage` (`traits.rs:1096`, zero-sized
+Provided `Storage` implementations: `NoStorage` (`traits.rs:1153`, zero-sized
 no-op for stubs and stateless devices), `MemoryStorage`
 (`leviculum-core/src/memory_storage.rs`, bounded maps with caps), and
 `EmbeddedStorage` (`leviculum-core/src/embedded_storage.rs:91`, `heapless`-backed

@@ -199,7 +199,7 @@ implements no RNode KISS command set — there is no `CMD_DETECT`,
 > `SerialInterface` honours [the LoRa keys] too and configures the
 > attached LNode's radio over the serial port — the LNode frames HDLC,
 > so it cannot be driven by the KISS-framed `RNodeInterface`.
-> (`docs/src/guide/configuration.md:630-639`)
+> (`docs/src/guide/configuration.md:637-646`)
 
 ```ini
 [interfaces]
@@ -258,7 +258,7 @@ writes a frame it has started to its end
 that still tears frames this way: under rnsd, restart rnsd between
 deposits. `lnsd`'s reader drops the one torn frame too, but stays in
 phase, because a flag on an empty buffer starts a frame
-(`leviculum-core/src/framing/hdlc.rs:385`; the mvr
+(`leviculum-core/src/framing/hdlc.rs:403`; the mvr
 `a_frame_torn_by_a_gap_leaves_the_serial_decoder_in_phase` holds it).
 
 After editing `/etc/reticulum/config`, restart the daemon so it picks up

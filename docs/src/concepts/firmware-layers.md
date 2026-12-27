@@ -31,8 +31,8 @@ persist-ack, media-state, motion, battery-scale, gnss-init, screen, ...)
 plus `leviculum-core` and `leviculum-lxmf` hold the behaviour. Five of
 the thirty-five are consumed by the host daemons too: `leviculum-std`
 lists ble-tx, channel-access, announce-policy, queue-budget and
-heap-budget (`leviculum-std/Cargo.toml:127`, `:114`, `:118`, `:122`, and
-`:185` as a dev-dependency),
+heap-budget (`leviculum-std/Cargo.toml#dependencies`, the last one under
+`leviculum-std/Cargo.toml#dev-dependencies`),
 and lnpnd takes announce-policy, one of the five
 (`lnpnd/Cargo.toml:166`). `leviculum-core` itself depends on
 telemetry-policy (`leviculum-core/Cargo.toml:64`). So "nRF" in their
