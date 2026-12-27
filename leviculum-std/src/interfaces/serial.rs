@@ -1999,6 +1999,7 @@ where
 
             // Write path
             msg = outgoing_rx.recv() => {
+                counters.made_room();
                 match msg {
                     Some(pkt) => {
                         tracing::debug!("Serial interface {} TX {} bytes", name, pkt.data.len());

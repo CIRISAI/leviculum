@@ -168,24 +168,28 @@ async fn announce_crosses_i2p_loopback() {
     assert_eq!(server_iface.info.hw_mtu, Some(1064));
 
     // Client -> server.
-    client.outgoing.send(out(b"announce-c2s")).await.unwrap();
+    client
+        .outgoing
+        .send(out(b"announce from the client"))
+        .await
+        .unwrap();
     let pkt = tokio::time::timeout(Duration::from_secs(5), server_iface.incoming.recv())
         .await
         .expect("timeout: client->server packet")
         .expect("server incoming closed");
-    assert_eq!(pkt.data, b"announce-c2s");
+    assert_eq!(pkt.data, b"announce from the client");
 
     // Server -> client.
     server_iface
         .outgoing
-        .send(out(b"announce-s2c"))
+        .send(out(b"announce from the server"))
         .await
         .unwrap();
     let pkt = tokio::time::timeout(Duration::from_secs(5), client.incoming.recv())
         .await
         .expect("timeout: server->client packet")
         .expect("client incoming closed");
-    assert_eq!(pkt.data, b"announce-s2c");
+    assert_eq!(pkt.data, b"announce from the server");
 
     // The server persisted its private key, so its address is stable across
     // restarts, and the key yields the golden b32.
@@ -243,7 +247,7 @@ async fn hdlc_escaping_survives_i2p_stream() {
         .unwrap();
 
     // Payload full of FLAG (0x7E) and ESC (0x7D) bytes plus their escaped forms.
-    let payload = vec![0x7e, 0x7d, 0x5e, 0x5d, 0x7e, 0x7e, 0x00, 0x7d];
+    let payload = [0x7e, 0x7d, 0x5e, 0x5d, 0x7e, 0x7e, 0x00, 0x7d].repeat(3);
     client.outgoing.send(out(&payload)).await.unwrap();
     let pkt = tokio::time::timeout(Duration::from_secs(5), server_iface.incoming.recv())
         .await
@@ -902,14 +906,14 @@ async fn the_tunnel_state_follows_the_read_clock() {
 
     server_iface
         .outgoing
-        .send(out(b"after-stale"))
+        .send(out(b"after the stale mark"))
         .await
         .unwrap();
     let pkt = tokio::time::timeout(Duration::from_secs(5), client.incoming.recv())
         .await
         .expect("timeout: the stream was torn down at the stale mark")
         .expect("client incoming closed");
-    assert_eq!(pkt.data, b"after-stale");
+    assert_eq!(pkt.data, b"after the stale mark");
     assert!(
         wait_until(Duration::from_secs(5), || tunnel.get()
             == TunnelState::Active)

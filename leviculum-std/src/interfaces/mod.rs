@@ -74,6 +74,8 @@ use crate::counter64::Counter64;
 use crate::sync_ext::MutexRecover;
 use std::time::{Duration, Instant};
 
+use leviculum_core::constants::HEADER_MINSIZE;
+use leviculum_core::framing::hdlc::Deframer;
 use leviculum_core::traits::{InterfaceError, InterfaceKind, InterfaceMode};
 use leviculum_core::transport::InterfaceId;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -307,7 +309,8 @@ impl InterfaceCounters {
         }
     }
 
-    /// The owning task has taken packets off its outgoing channel.
+    /// The owning task has taken packets off its outgoing channel. Every
+    /// interface says so: who found it full waits for that.
     pub(crate) fn made_room(&self) {
         self.room.notify_waiters();
     }
@@ -926,6 +929,14 @@ pub(crate) const fn max_frame(hw_mtu: u32) -> usize {
     hw_mtu as usize + leviculum_core::constants::ED25519_SIGNATURE_SIZE
 }
 
+/// +ciris: what cuts a peer's byte stream into packets. A frame too short for
+/// one is left out, as in the reference (`TCPInterface.read_loop`): a full read
+/// of the shortest frames is twenty thousand packets that say nothing, and
+/// takes twenty times its size.
+pub(crate) fn deframer(hw_mtu: u32) -> Deframer {
+    Deframer::with_max_frame(max_frame(hw_mtu)).with_min_frame(HEADER_MINSIZE)
+}
+
 /// Event loop's handle to a spawned interface task
 pub(crate) struct InterfaceHandle {
     pub info: InterfaceInfo,
@@ -1373,6 +1384,39 @@ mod tests {
     fn interface_handle_defaults_to_no_credit() {
         let (h, _rx) = make_handle(7);
         assert!(h.credit.is_none());
+    }
+
+    /// Who found an interface full sleeps until that says that it has taken
+    /// something ([`InterfaceCounters::made_room`]). One that never does makes
+    /// them wait far longer than it has to.
+    #[test]
+    fn every_interface_says_when_it_has_room() {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/interfaces");
+        let (mut open, mut interfaces) = (vec![sources], 0);
+        while let Some(path) = open.pop() {
+            if path.is_dir() {
+                let entries = std::fs::read_dir(&path).unwrap();
+                open.extend(entries.map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let code = source.split("\nmod tests {").next().unwrap();
+            let mut lines = code.lines().map(str::trim).peekable();
+            while let Some(line) = lines.next() {
+                let takes = line.contains("outgoing_rx.recv") || line.contains("queued.recv_many");
+                if !takes || line.starts_with("//") {
+                    continue;
+                }
+                interfaces += 1;
+                let mut next = std::iter::from_fn(|| lines.next()).take(8);
+                assert!(
+                    next.any(|line| line.contains(".made_room()")),
+                    "{} takes a packet and does not say so: {line}",
+                    path.display()
+                );
+            }
+        }
+        assert!(interfaces >= 12, "found {interfaces}");
     }
 
     /// Minimal reproduction of Codeberg #195: a reported speed of exactly 0 is

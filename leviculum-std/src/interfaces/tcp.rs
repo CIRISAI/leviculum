@@ -23,7 +23,7 @@ use super::tcp_admission::{
 };
 use super::{IncomingPacket, InterfaceCounters, InterfaceInfo, OutgoingPacket, ReadySignal};
 use crate::sync_ext::MutexRecover;
-use leviculum_core::constants::{HEADER_MINSIZE, MTU};
+use leviculum_core::constants::MTU;
 use leviculum_core::framing::hdlc::{append_frame, DeframeResult, Deframer};
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
@@ -53,7 +53,7 @@ pub(crate) const TCP_BITRATE_GUESS: i64 = 10_000_000;
 /// Bounding our own read path is still a deviation from the reference, which
 /// bounds only its KISS branch (TCPInterface.py:362) — it is the same value we
 /// signal, so no frame a Python peer legitimately sends is affected
-/// ([`max_frame`] leaves room for its access code).
+/// ([`max_frame`](super::max_frame) leaves room for its access code).
 pub(crate) const TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(TCP_BITRATE_GUESS) {
     Some(mtu) => mtu,
     // Unreachable for the 10 Mbps guess; the base protocol MTU is the
@@ -67,14 +67,6 @@ pub(crate) const MAX_TCP_HW_MTU: u32 = match super::hw_mtu_for_bitrate(i64::MAX)
     Some(mtu) => mtu,
     None => TCP_HW_MTU,
 };
-
-/// +ciris: what cuts a peer's byte stream into packets. A frame too short for
-/// one is left out, as in the reference (`TCPInterface.read_loop`): a full read
-/// of the shortest frames is twenty thousand packets that say nothing, and
-/// takes twenty times its size.
-pub(super) fn deframer(hw_mtu: u32) -> Deframer {
-    Deframer::with_max_frame(super::max_frame(hw_mtu)).with_min_frame(HEADER_MINSIZE)
-}
 
 /// Default channel buffer size for TCP interfaces.
 /// Used for both incoming and outgoing channels.
@@ -1807,7 +1799,7 @@ fn read_frames(
             return Ok((0, Vec::new()));
         }
         let results = deframer
-            .get_or_insert_with(|| self::deframer(hw_mtu))
+            .get_or_insert_with(|| super::deframer(hw_mtu))
             .process(&buf[..n]);
         Ok((n, results))
     })
@@ -3219,7 +3211,7 @@ mod tests {
         let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut accepted = rx.recv().await.expect("the server takes the connection");
         let mut frames = Vec::new();
-        for len in (0..20_000).map(|n| 1 + n % (HEADER_MINSIZE - 1)) {
+        for len in (0..20_000).map(|n| 1 + n % (leviculum_core::constants::HEADER_MINSIZE - 1)) {
             append_frame(&vec![0x42; len], &mut frames);
         }
         peer.write_all(&frames).await.unwrap();

@@ -71,8 +71,6 @@ impl Port {
     }
 
     /// Resolves when the interface has next taken packets off its channel.
-    /// Not every kind says so: a caller waits a millisecond at most and looks
-    /// again.
     pub(crate) fn room(&self) -> Notified<'_> {
         self.counters.room()
     }

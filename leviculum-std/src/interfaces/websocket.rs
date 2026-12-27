@@ -54,9 +54,8 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
-use super::max_frame;
 use super::tcp::{
-    apply_liveness_options, deframer, reconnect_delay, should_log_failure, Outbox, TcpLiveness,
+    apply_liveness_options, reconnect_delay, should_log_failure, Outbox, TcpLiveness,
     TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
 };
 use super::tcp_admission::{
@@ -64,7 +63,8 @@ use super::tcp_admission::{
     AdmissionConfig, Closed, ConnTracker, Refusal, SourceKey, MIN_SERVER_FDS,
 };
 use super::{
-    IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket, ReadySignal,
+    deframer, max_frame, IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo,
+    OutgoingPacket, ReadySignal,
 };
 use crate::sync_ext::MutexRecover;
 use leviculum_core::constants::HEADER_MINSIZE;

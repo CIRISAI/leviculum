@@ -35,10 +35,8 @@ const INTAKE: usize = 256;
 const ROUTE_EVERY: Duration = Duration::from_millis(10);
 /// How often it tells the node that the link is alive.
 const REPORT_EVERY: Duration = Duration::from_secs(1);
-/// How long to wait for an interface that has no room and may not say when
-/// it has.
-const ROOM_WAIT: Duration = Duration::from_millis(1);
-/// How long to wait for an interface to come back.
+/// How long to wait for an interface to come back, or to say that it has room
+/// again: one that ends does not.
 const GONE_WAIT: Duration = Duration::from_millis(50);
 
 thread_local! {
@@ -399,8 +397,7 @@ impl Worker {
         // While nothing can leave, the session's own times do not matter.
         let mut until = match blocked {
             Blocked::No => at.map(|us| Instant::from_std(self.lane.at(us))),
-            Blocked::Full => Some(Instant::now() + ROOM_WAIT),
-            Blocked::Gone => Some(Instant::now() + GONE_WAIT),
+            Blocked::Full | Blocked::Gone => Some(Instant::now() + GONE_WAIT),
         };
         if self.is_news() {
             let report = self.reported_at + REPORT_EVERY;

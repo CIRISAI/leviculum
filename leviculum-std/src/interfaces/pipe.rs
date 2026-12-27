@@ -385,6 +385,7 @@ async fn pipe_io_task(
 
             // Write path: the next packet, once the frame before it is out
             msg = outgoing_rx.recv(), if !out.is_under_way() => {
+                counters.made_room();
                 match msg {
                     Some(pkt) => {
                         tracing::debug!("Pipe interface {} TX {} bytes", name, pkt.data.len());

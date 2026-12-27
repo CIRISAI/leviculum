@@ -94,6 +94,11 @@ git tag, not the version string. -->
   pipe, a byte channel, I2P and the interface that finds nodes in the local
   network. The code comes on top of the packet, and they took nothing longer
   than the packet.
+- **A stream that finds its interface full goes on as soon as there is room**,
+  whatever the interface. Only TCP, WebSocket and UDP said when they had some;
+  for the others the stream asked a thousand times a second.
+- I2P leaves out frames of fewer than 19 bytes, which are too short for any
+  packet, as TCP and WebSocket do.
 
 ## [0.35.0+ciris.8] — CIRIS fork
 

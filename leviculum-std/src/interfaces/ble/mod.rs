@@ -621,6 +621,7 @@ impl BleTask {
             scan_hold_tx.send_if_modified(|held| std::mem::replace(held, want_scan) != want_scan);
             tokio::select! {
                 outgoing = outgoing_rx.recv() => {
+                    self.counters.made_room();
                     let Some(packet) = outgoing else {
                         // Daemon dropped the handle: interface detached.
                         return Ok(SessionEnd::Detached);

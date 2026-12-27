@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use leviculum_core::constants::MTU;
-use leviculum_core::framing::hdlc::{DeframeResult, Deframer};
+use leviculum_core::framing::hdlc::DeframeResult;
 use leviculum_core::transport::InterfaceId;
 use rand_core::RngCore;
 use tokio::net::TcpStream;
@@ -710,7 +710,7 @@ async fn i2p_stream_task(
     tunnel.set(TunnelState::Active);
     let mut stale_since: Option<tokio::time::Instant> = None;
 
-    let mut deframer = Deframer::with_max_frame(super::max_frame(I2P_HW_MTU));
+    let mut deframer = super::deframer(I2P_HW_MTU);
     let mut read_buf = vec![0u8; MTU * READ_BUFFER_MULTIPLIER];
     let mut out = FrameOut::default();
     let mut last_read = tokio::time::Instant::now();
@@ -773,6 +773,7 @@ async fn i2p_stream_task(
             }
 
             msg = outgoing_rx.recv(), if !out.is_under_way() => {
+                counters.made_room();
                 match msg {
                     Some(pkt) => {
                         let len = out.begin(&pkt.data);
