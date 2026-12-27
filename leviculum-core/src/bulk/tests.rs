@@ -2307,6 +2307,33 @@ fn its_own_packets_and_repeated_ones_are_told_apart() {
     assert_eq!(b.failure(), None);
 }
 
+/// A reader that wanted no more of a stream is not told that this was its end,
+/// however much of it is here. The word of it still goes to the writer.
+#[test]
+fn a_stream_that_its_reader_stopped_has_no_end() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let mut b = Session::new(false, Config::default(), PACKET, 2);
+    let mut buf = [0u8; PACKET];
+    let id = a.open(0, 0).unwrap();
+    a.write(id, vec![5; 3 * PACKET]);
+    a.finish(id);
+    a.poll(0, &mut buf)
+        .expect("the first packet, which is lost");
+    for ms in 0..50 {
+        if let Some(packet) = a.poll(ms * 1_000, &mut buf) {
+            b.handle(buf[..packet.len].to_vec(), ms * 1_000);
+        }
+    }
+    assert_eq!(b.read(id), Read::Pending);
+    b.stop(id, 7);
+    assert_eq!(b.read(id), Read::Gone);
+    while let Some(packet) = b.poll(50_000, &mut buf) {
+        a.handle(buf[..packet.len].to_vec(), 50_000);
+    }
+    let mut events = core::iter::from_fn(|| a.next_event());
+    assert!(events.any(|e| e == Event::Stopped { id, code: 7 }));
+}
+
 /// A writer gives a stream up whose bytes have all arrived, only not been
 /// acknowledged: its reader still gets the whole of it.
 #[test]

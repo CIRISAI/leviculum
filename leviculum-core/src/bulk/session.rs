@@ -145,7 +145,7 @@ pub enum Read {
     End,
     /// The peer gave the stream up. The stream is gone.
     Reset(u64),
-    /// There is no such stream (any more).
+    /// There is no such stream (any more), or the host stopped it.
     Gone,
 }
 
@@ -1137,7 +1137,8 @@ impl Session {
     /// [`Self::read`] for a host that holds on to the bytes: the peer may
     /// send others in their place only after [`Self::release`].
     pub fn read_keep(&mut self, id: u64) -> Read {
-        let Some(stream) = self.recvs.get_mut(&id) else {
+        let stream = self.recvs.get_mut(&id);
+        let Some(stream) = stream.filter(|s| s.stop.is_none()) else {
             return Read::Gone;
         };
         if let Some(code) = stream.reset {

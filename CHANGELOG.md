@@ -60,6 +60,9 @@ git tag, not the version string. -->
   it refused it; the relay sent it as often as any other, and to whoever asked
   for the path. Such announces reach direct neighbours only, as in the reference.
   The host of the relay hears of it: `AnnounceLearnedNotRelayed` with `TooLong`.
+- `leviculum_core::bulk::Session::read` says `Gone` of a stream that its reader
+  stopped. It said `End`, though not all of it had been read. Only a host that
+  runs the engine itself can come across it.
 
 ## [0.36.0+ciris.1] — CIRIS fork
 
