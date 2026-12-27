@@ -4448,23 +4448,26 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         };
 
+        // Either names the resource it ends, and only that one ends
+        // (`reference/Reticulum/RNS/Link.py:1134-1150`). +ciris: an RCL is
+        // opened and held against that hash as well.
+        let mut plaintext = alloc::vec![0u8; packet.data.len()];
+        let Ok(len) = link.decrypt(packet.data.as_slice(), &mut plaintext) else {
+            crate::tracing::debug!("Resource cancel decryption failed");
+            return;
+        };
+        let Some(resource_hash) = plaintext
+            .get(..len.min(32))
+            .and_then(|h| <[u8; 32]>::try_from(h).ok())
+        else {
+            crate::tracing::debug!("Resource cancel too short");
+            return;
+        };
+
         if is_incoming_cancel {
             // ICL received = initiator (sender) cancelled = we are the
-            // receiver. It names the resource it cancels, and only that one
-            // of the link's incoming resources ends
-            // (`reference/Reticulum/RNS/Link.py:1134-1141`).
-            let mut plaintext = alloc::vec![0u8; packet.data.len()];
-            let Ok(len) = link.decrypt(packet.data.as_slice(), &mut plaintext) else {
-                crate::tracing::debug!("Resource ICL decryption failed");
-                return;
-            };
-            let Some(resource_hash) = plaintext
-                .get(..len.min(32))
-                .and_then(|h| <[u8; 32]>::try_from(h).ok())
-            else {
-                crate::tracing::debug!("Resource ICL too short");
-                return;
-            };
+            // receiver.
+            //
             // A resource queued for assembly retires its queue entry, and
             // one whose assembly is running outside the node fails now; its
             // late result then finds nothing waiting (leviculum#71).
@@ -4486,8 +4489,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // used to be the same value, so an application could not tell a
             // peer's rejection from its own cancel, and lncp printed
             // "Cancelled" for a transfer nobody local had cancelled.
-            if let Some(res) = link.outgoing_resource() {
-                let resource_hash = *res.resource_hash();
+            let sending = link.outgoing_resource();
+            if sending.is_some_and(|sending| *sending.resource_hash() == resource_hash) {
                 link.clear_outgoing_resource();
                 self.events.push(NodeEvent::ResourceFailed {
                     link_id,
@@ -4608,18 +4611,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 }
             }
             Err(e) => {
-                let resource_hash = *res.resource_hash();
+                // +ciris: the transfer goes on, as in the reference
+                // (`reference/Reticulum/RNS/Resource.py:782-825`).
+                // A proof is not sealed, so anybody on the link's path can make
+                // one, and that of a segment can come twice. One that stays out
+                // still ends the transfer.
                 crate::tracing::debug!("Resource proof validation failed: {e}");
-                // Drop any remaining segment plan on failure.
                 if let Some(link) = self.links.get_mut(&link_id) {
-                    let _ = link.take_outgoing_segments();
+                    link.set_outgoing_resource(res);
                 }
-                self.events.push(NodeEvent::ResourceFailed {
-                    link_id,
-                    resource_hash,
-                    error: e,
-                    is_sender: true,
-                });
             }
         }
     }

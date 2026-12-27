@@ -22,6 +22,7 @@ use crate::crypto::{token_len, Unsealed};
 use crate::link::LinkId;
 use crate::node::{NodeEvent, BULK_HEADER_LEN};
 use crate::packet::PacketContext;
+use crate::resource::{ResourceError, ResourceStrategy, RESOURCE_MAX_EFFICIENT_SIZE};
 use crate::transport::{InterfaceId, TickOutput};
 
 /// What `out` tells the application that came over `link`: datagrams and
@@ -186,4 +187,98 @@ fn a_packet_shown_as_another_kind_is_nobodys_word() {
             }
         }
     }
+}
+
+/// A transfer ends on the receiver's word, which opens with the link's key and
+/// names it, and on nobody else's.
+#[test]
+fn only_the_receiver_can_reject_a_transfer() {
+    for initiator in [true, false] {
+        let (mut node, iface, peer, _, link) = ends(initiator);
+        let (hash, _) = node
+            .send_resource(&link, b"a small file", None, false)
+            .unwrap();
+        let rejection = |said: &[u8]| {
+            let context = PacketContext::ResourceRcl;
+            let peer = peer.link(&link).unwrap();
+            peer.build_data_packet_with_context(said, context, &mut OsRng)
+                .unwrap()
+        };
+        let genuine = rejection(&hash);
+        let mut unsealed = genuine[..BULK_HEADER_LEN].to_vec();
+        unsealed.extend_from_slice(&hash);
+        let mut bent = genuine.clone();
+        *bent.last_mut().unwrap() ^= 1;
+        for (what, raw) in [
+            ("nothing in it", genuine[..BULK_HEADER_LEN].to_vec()),
+            ("not sealed", unsealed),
+            ("bent", bent),
+            ("cut short", rejection(&hash[..31])),
+            ("another transfer's", rejection(&[7; 32])),
+        ] {
+            let out = node.handle_packet(InterfaceId(iface), &raw);
+            assert_eq!(heard(&out), 0, "{what}: {:?}", out.events);
+        }
+        let out = node.handle_packet(InterfaceId(iface), &genuine);
+        let ended = |event: &NodeEvent| {
+            let NodeEvent::ResourceFailed {
+                resource_hash,
+                error,
+                is_sender,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            *resource_hash == hash && *is_sender && *error == ResourceError::RejectedByRemote
+        };
+        assert!(out.events.iter().any(ended), "{:?}", out.events);
+    }
+}
+
+/// A proof is not sealed, and it can come twice. Of a transfer in segments the
+/// second one is then about a segment that is over. Neither ends the transfer
+/// (`reference/Reticulum/RNS/Resource.py:782-825`).
+#[test]
+fn a_proof_that_does_not_fit_ends_no_transfer() {
+    let (mut node, iface, mut peer, peer_iface, link) = ends(true);
+    peer.set_resource_strategy(&link, ResourceStrategy::AcceptAll)
+        .unwrap();
+    // One byte more than a segment holds.
+    let data: Vec<u8> = (0..=RESOURCE_MAX_EFFICIENT_SIZE).map(|i| i as u8).collect();
+    let (_, out) = node.send_resource(&link, &data, None, false).unwrap();
+    let mut to_peer = packets(&out);
+    let mut ended = Vec::new();
+    while !to_peer.is_empty() {
+        let back = to_peer
+            .drain(..)
+            .flat_map(|raw| packets(&peer.handle_packet(InterfaceId(peer_iface), &raw)));
+        let mut to_node = Vec::new();
+        for raw in back {
+            if raw[BULK_HEADER_LEN - 1] == PacketContext::ResourcePrf.to_byte() {
+                let (header, proof) = raw.split_at(BULK_HEADER_LEN);
+                let hash = &proof[..32];
+                to_node.push(header.to_vec());
+                to_node.push([header, &[7; 64]].concat());
+                to_node.push([header, hash, &[7; 32]].concat());
+                to_node.push([header, &proof[..63]].concat());
+                to_node.push(raw.clone());
+            }
+            to_node.push(raw);
+        }
+        for raw in to_node {
+            let out = node.handle_packet(InterfaceId(iface), &raw);
+            to_peer.extend(packets(&out));
+            for event in out.events {
+                match event {
+                    NodeEvent::ResourceCompleted { total_segments, .. } => {
+                        ended.push(Ok(total_segments));
+                    }
+                    NodeEvent::ResourceFailed { error, .. } => ended.push(Err(error)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(ended, [Ok(2)]);
 }

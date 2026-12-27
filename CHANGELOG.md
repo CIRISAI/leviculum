@@ -77,6 +77,10 @@ git tag, not the version string. -->
   name is dropped. The wire format stays, so this protects between two nodes with
   this version. A packet under a type or context that means nothing on a link is
   dropped whoever the peer is.
+- **A resource ends only on its receiver's word.** The packet that calls a
+  transfer off was never opened, and a proof that did not fit ended it, so
+  anybody on its way could stop every one. Nobody had to mean harm: over 1 MB a
+  resource goes in segments, and it failed when the proof of one came twice.
 - **A connection that closes leaves nothing behind** (#131). Every connection a
   server accepts is a new interface to it, and of each it kept about 160 bytes
   for as long as it ran.
