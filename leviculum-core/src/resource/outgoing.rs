@@ -13,6 +13,7 @@ use crate::constants::RESOURCE_AUTO_COMPRESS_MAX;
 use crate::constants::{RESOURCE_HASHMAP_LEN, RESOURCE_WINDOW_MAX_FAST, TRAFFIC_TIMEOUT_FACTOR};
 use crate::crypto::{full_hash_parts, token_len, StreamHasher, TokenEncryptor, TokenSink};
 use crate::hex_fmt::HexFmt;
+use crate::link::label::{Label, What};
 use crate::link::Link;
 use crate::msgpack;
 use crate::packet::PacketContext;
@@ -48,6 +49,19 @@ pub struct ResourceCryptParams {
     pub(crate) negotiated_mtu: u32,
     pub(crate) mdu: usize,
     pub(crate) token_key: Option<[u8; 64]>,
+    /// +ciris: which end of the link builds it.
+    pub(crate) by_initiator: bool,
+}
+
+impl ResourceCryptParams {
+    /// +ciris: the IV of a resource, which says that it is one.
+    fn iv(&self, token_key: &[u8; 64], rng: &mut impl CryptoRngCore) -> [u8; 16] {
+        let label = Label {
+            by_initiator: self.by_initiator,
+            what: What::Other(PacketContext::Resource.to_byte()),
+        };
+        label.iv(token_key, rng)
+    }
 }
 
 /// Everything [`prepare_resource_send`] needs, snapshotted under the node lock
@@ -645,8 +659,7 @@ impl OutgoingResource {
         // for byte under one seeded generator.
         let mut wire_random = [0u8; RESOURCE_RANDOM_HASH_SIZE];
         rng.fill_bytes(&mut wire_random);
-        let mut iv = [0u8; 16];
-        rng.fill_bytes(&mut iv);
+        let iv = crypt.iv(&token_key, rng);
 
         // Pass two: encrypt into the parts.
         let transfer_size = token_len(RESOURCE_RANDOM_HASH_SIZE + total_len);
@@ -809,8 +822,7 @@ impl OutgoingResource {
         // would have produced (`token_stream_matches_one_shot`,
         // `leviculum-core/src/crypto/token.rs`).
         let token_key = crypt.token_key.ok_or(ResourceError::LinkNotActive)?;
-        let mut iv = [0u8; 16];
-        rng.fill_bytes(&mut iv);
+        let iv = crypt.iv(&token_key, rng);
 
         let squeezed_payload;
         let compressed = {

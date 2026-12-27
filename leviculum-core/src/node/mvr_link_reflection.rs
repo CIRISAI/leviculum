@@ -137,13 +137,10 @@ fn heard(out: &TickOutput) -> usize {
         .count()
 }
 
-/// Every kind of packet, of this end or the peer's, shown as every other
-/// kind: nobody hears of it, nothing answers it, and the link goes on.
-#[test]
-fn a_packet_shown_as_another_kind_is_nobodys_word() {
+/// What a packet can be shown as: every kind whose payload is sealed.
+const SHOWN: [PacketContext; 13] = {
     use PacketContext::*;
-    const SAID: [PacketContext; 4] = [None, Channel, Datagram, Bulk];
-    const SHOWN: [PacketContext; 12] = [
+    [
         None,
         Channel,
         Datagram,
@@ -156,7 +153,16 @@ fn a_packet_shown_as_another_kind_is_nobodys_word() {
         ResourceReq,
         ResourceHmu,
         ResourceIcl,
-    ];
+        ResourceRcl,
+    ]
+};
+
+/// Every kind of packet, of this end or the peer's, shown as every other
+/// kind: nobody hears of it, nothing answers it, and the link goes on.
+#[test]
+fn a_packet_shown_as_another_kind_is_nobodys_word() {
+    use PacketContext::{Bulk, Channel, Datagram, None};
+    const SAID: [PacketContext; 4] = [None, Channel, Datagram, Bulk];
     for initiator in [true, false] {
         for of_the_peer in [true, false] {
             for (said, shown) in SAID.iter().flat_map(|s| SHOWN.map(|t| (*s, t))) {
@@ -184,6 +190,55 @@ fn a_packet_shown_as_another_kind_is_nobodys_word() {
                     let heard = heard(&out) + node.take_bulk_packets().len();
                     assert_eq!(heard, 1, "{case}: then {said:?}: {:?}", out.events);
                 }
+            }
+        }
+    }
+}
+
+/// The one part in which the first end sends a small resource to the second.
+fn only_part(from: (&mut Node, usize), to: (&mut Node, usize), link: &LinkId) -> Vec<u8> {
+    let (sender, receiver) = (from.0, to.0);
+    receiver
+        .set_resource_strategy(link, ResourceStrategy::AcceptAll)
+        .unwrap();
+    let out = sender.send_resource(link, b"a small file", None, false);
+    let advertisement = packets(&out.unwrap().1).pop().unwrap();
+    let out = receiver.handle_packet(InterfaceId(to.1), &advertisement);
+    let request = packets(&out).pop().unwrap();
+    let mut parts = packets(&sender.handle_packet(InterfaceId(from.1), &request));
+    assert_eq!(parts.len(), 1);
+    parts.pop().unwrap()
+}
+
+/// A resource is one token cut into parts. One of a single part is therefore a
+/// packet that opens, and nobody's word as another kind either.
+#[test]
+fn the_only_part_of_a_resource_is_nothing_else() {
+    for initiator in [true, false] {
+        for of_the_peer in [true, false] {
+            for shown in SHOWN {
+                let (mut node, iface, mut peer, peer_iface, link) = ends(initiator);
+                node.set_bulk_intake(true);
+                let raw = if of_the_peer {
+                    only_part((&mut peer, peer_iface), (&mut node, iface), &link)
+                } else {
+                    only_part((&mut node, iface), (&mut peer, peer_iface), &link)
+                };
+                let mut other = raw.clone();
+                other[BULK_HEADER_LEN - 1] = shown.to_byte();
+                let case = std::format!("{shown:?}, {initiator}, {of_the_peer}");
+                let out = node.handle_packet(InterfaceId(iface), &other);
+                assert_eq!(heard(&out), 0, "{case}: {:?}", out.events);
+                assert_eq!(packets(&out).len(), 0, "{case}: answered");
+                assert!(node.take_bulk_packets().is_empty(), "{case}: put aside");
+
+                let out = if of_the_peer {
+                    node.handle_packet(InterfaceId(iface), &raw)
+                } else {
+                    peer.handle_packet(InterfaceId(peer_iface), &raw)
+                };
+                let whole = |event: &NodeEvent| matches!(event, NodeEvent::ResourceCompleted { data, .. } if data == b"a small file");
+                assert!(out.events.iter().any(whole), "{case}: {:?}", out.events);
             }
         }
     }

@@ -17,7 +17,9 @@
 //! ```
 //!
 //! The last is a Channel message's whole number (`channel/lap.rs`), or for any
-//! other packet 2^62 plus its context byte times 2^48.
+//! other packet 2^62 plus its context byte times 2^48. A resource is one token
+//! cut into parts, and says so in the first: that may be the only one, and then
+//! it opens like any packet.
 //!
 //! - It costs no byte and nothing is negotiated. To a peer that does not know
 //!   of it (Python, upstream) it is an IV like any other, and what such a
@@ -87,6 +89,19 @@ impl Label {
             },
         })
     }
+
+    /// An IV that says this, for a token under that key.
+    pub(crate) fn iv(
+        self,
+        link_key: &[u8; TOKEN_KEY_SIZE],
+        rng: &mut impl CryptoRngCore,
+    ) -> [u8; AES_BLOCK_SIZE] {
+        let mut iv = [0u8; AES_BLOCK_SIZE];
+        rng.fill_bytes(&mut iv[..RANDOM]);
+        iv[RANDOM..].copy_from_slice(&self.to_bytes());
+        cipher(link_key).encrypt_block(GenericArray::from_mut_slice(&mut iv));
+        iv
+    }
 }
 
 fn cipher(link_key: &[u8; TOKEN_KEY_SIZE]) -> aes::Aes256 {
@@ -113,10 +128,7 @@ impl Link {
             by_initiator: self.initiator,
             what: number.map_or(What::Other(context.to_byte()), What::Message),
         };
-        let mut iv = [0u8; AES_BLOCK_SIZE];
-        rng.fill_bytes(&mut iv[..RANDOM]);
-        iv[RANDOM..].copy_from_slice(&label.to_bytes());
-        cipher(&key).encrypt_block(GenericArray::from_mut_slice(&mut iv));
+        let iv = label.iv(&key, rng);
         encrypt_token(&key, &iv, payload, output).map_err(|_| LinkError::KeyExchangeFailed)
     }
 
@@ -129,7 +141,7 @@ impl Link {
             return false;
         };
         if context == PacketContext::Resource {
-            // A piece of a token, which spans many packets.
+            // A piece of a token, which the transfer it is for knows by its hash.
             return false;
         }
         let mut block = *iv;

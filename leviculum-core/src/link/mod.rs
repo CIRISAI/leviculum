@@ -2426,6 +2426,7 @@ impl Link {
             negotiated_mtu: self.negotiated_mtu(),
             mdu: self.mdu(),
             token_key: self.link_key,
+            by_initiator: self.initiator,
         }
     }
 
