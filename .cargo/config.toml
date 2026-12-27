@@ -87,6 +87,10 @@ rustflags = ["-C", "link-self-contained=yes"]
 # leviculum-alloc's `huge_pages_are_off_at_compile_time` test reads it too.
 [env]
 CFLAGS = "-DMI_DEFAULT_ALLOW_THP=0"
+# +ciris: on 64-bit ARM, GCC calls its own library for atomics
+# unless told otherwise, and what we link has none: libdbus stayed unresolved
+# (`__aarch64_ldadd4_sync`). It comes on top of CFLAGS.
+CFLAGS_aarch64_unknown_linux_musl = "-mno-outline-atomics"
 # libmimalloc-sys links `-latomic` on 32-bit arm (its build.rs reads the
 # library's name from DEP_ATOMIC). Rust's self-contained musl ships no
 # libatomic, and armv7-A needs none: it has native 64-bit atomics

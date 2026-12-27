@@ -80,6 +80,9 @@ git tag, not the version string. -->
 - `leviculum_core::bulk::Session::read` says `Gone` of a stream that its reader
   stopped. It said `End`, though not all of it had been read. Only a host that
   runs the engine itself can come across it.
+- **`leviculum-std` links on a 64-bit ARM machine** for
+  `aarch64-unknown-linux-musl`. GCC 13 let the D-Bus library that comes with it
+  call a function of GCC's own library, which is not linked here.
 
 ## [0.36.0+ciris.1] — CIRIS fork
 
