@@ -93,6 +93,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test -p leviculum-core --lib
         run: cargo test -p leviculum-core --lib
+      # Three tests of the storage check put a child into a user and mount
+      # namespace of its own. Ubuntu lets an ordinary user make one and then
+      # denies it its rights (AppArmor, EACCES). Allowed on this machine,
+      # which is thrown away after the job, so that the tests run.
+      - name: allow user namespaces
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if [ -e /proc/sys/${key//.//} ]; then sudo sysctl -w $key=0; fi
       - name: cargo test -p leviculum-std --lib
         run: cargo test -p leviculum-std --lib
       # The bounded known-destinations flush and load, and the fork's pinned

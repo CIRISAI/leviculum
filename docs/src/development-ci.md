@@ -119,10 +119,11 @@ skip each of them:
   the way an exec refused with EPERM would, and passes only if that
   error comes back as the exec's own and not as a failed set-up step.
 
-Where the kernel refuses any step of that set-up with EPERM
+Where the kernel refuses any step of that set-up with EPERM or EACCES
 (`unshare`, writing the `uid_map`, making `/` private, the bind, or the
 read-only remount; a container under the default seccomp profile
-already refuses `unshare`), such a test fails, and its failure line
+already refuses `unshare`, and Ubuntu's AppArmor the `uid_map` of an
+ordinary user), such a test fails, and its failure line
 names the refused step ("the child's set-up failed at <step>"), unless
 the variable is exactly `1`: then it passes without having tested
 anything and writes a `SKIPPED <name>` line, naming the same step, to

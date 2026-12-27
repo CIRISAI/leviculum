@@ -3370,7 +3370,8 @@ mod check_storage_usable_tests {
     const CHILD_DIR: &str = "LEV_STORAGE_CHECK_CHILD_DIR";
 
     /// The opt-out for a host whose kernel refuses user namespaces (a
-    /// container under the default seccomp profile). Without it such a host
+    /// container under the default seccomp profile, or AppArmor for an
+    /// ordinary user on Ubuntu). Without it such a host
     /// fails the tests below instead of letting them pass untested (2073).
     #[cfg(target_os = "linux")]
     const ALLOW_NO_USERNS: &str = "LEV_ALLOW_NO_USERNS";
@@ -3459,7 +3460,7 @@ mod check_storage_usable_tests {
         }
     }
 
-    /// What `run_child` does when the child's set-up is refused with EPERM.
+    /// What `run_child` does when the child's set-up is refused.
     /// Only a namespace set-up may be skipped: a host that refuses user
     /// namespaces is a real host, but every other set-up (a chdir, an rmdir)
     /// needs no privilege, and its failure is a defect the opt-out must not
@@ -3476,7 +3477,8 @@ mod check_storage_usable_tests {
     /// Run the test `name` again in a child process of this test binary,
     /// with `CHILD_DIR` set to `dir` and `pre_exec` run in the child just
     /// before the exec. When the kernel refuses what `pre_exec` asks for
-    /// with EPERM the test cannot set up its condition: that panics, naming
+    /// with EPERM, or with EACCES as Ubuntu's AppArmor does for an ordinary
+    /// user, the test cannot set up its condition: that panics, naming
     /// the step `step` recorded, unless `on_failure` allows the skip and
     /// `ALLOW_NO_USERNS` is set to 1, which skips it with `Ok(false)` and
     /// says so. Once `step` reads
@@ -3505,7 +3507,7 @@ mod check_storage_usable_tests {
             // Every set-up step succeeded: the EPERM is the exec's own, and
             // naming the last step would blame one that worked (2106).
             Err(e) if step.is_some_and(|s| s.index() == SETUP_DONE) => return Err(e),
-            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {
                 let failed = step.map_or(SETUP_STEPS[0], SetupStep::name);
                 let opted_out = std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1");
                 if matches!(on_failure, OnSetUpFailure::SkipWithOptOut) && opted_out {
@@ -3650,38 +3652,40 @@ mod check_storage_usable_tests {
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             let dir = std::path::PathBuf::from(dir);
             let opted_out = std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1");
-            let outcome = std::panic::catch_unwind(|| {
-                run_child(
-                    "storage::check_storage_usable_tests::no_test_has_this_name_2178",
-                    &dir,
-                    OnSetUpFailure::SkipWithOptOut,
-                    None,
-                    || Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-                )
-                .map_err(|e| e.to_string())
-            });
-            if opted_out {
-                match outcome {
-                    Ok(result) => assert_eq!(
-                        result,
-                        Ok(false),
-                        "an opted-out refused namespace is a skip"
-                    ),
-                    Err(_) => panic!("the opt-out did not skip a refused namespace"),
+            for refusal in [libc::EPERM, libc::EACCES] {
+                let outcome = std::panic::catch_unwind(|| {
+                    run_child(
+                        "storage::check_storage_usable_tests::no_test_has_this_name_2178",
+                        &dir,
+                        OnSetUpFailure::SkipWithOptOut,
+                        None,
+                        move || Err(std::io::Error::from_raw_os_error(refusal)),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+                if opted_out {
+                    match outcome {
+                        Ok(result) => assert_eq!(
+                            result,
+                            Ok(false),
+                            "an opted-out refused namespace is a skip"
+                        ),
+                        Err(_) => panic!("the opt-out did not skip a refused namespace"),
+                    }
+                } else {
+                    let message = match outcome {
+                        Ok(result) => panic!("a refused namespace was not a failure: {result:?}"),
+                        Err(payload) => payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .unwrap_or_default(),
+                    };
+                    assert!(
+                        message.contains("the child's set-up failed at the set-up")
+                            && message.contains("=1 to skip it"),
+                        "failed for another reason: {message}"
+                    );
                 }
-            } else {
-                let message = match outcome {
-                    Ok(result) => panic!("a refused namespace was not a failure: {result:?}"),
-                    Err(payload) => payload
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .unwrap_or_default(),
-                };
-                assert!(
-                    message.contains("the child's set-up failed at the set-up")
-                        && message.contains("=1 to skip it"),
-                    "failed for another reason: {message}"
-                );
             }
             return;
         }
