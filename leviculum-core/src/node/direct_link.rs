@@ -2608,33 +2608,63 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Heap held by the direct-link bookkeeping (leviculum#77's census).
     pub(super) fn direct_link_heap_bytes(&self) -> usize {
         use crate::heap_census as hc;
-        let d = &self.direct_links;
+        // Field by field, so that a new one cannot be forgotten here.
+        let DirectLinks {
+            config: _,
+            sessions,
+            last_proposal_ms,
+            not_yet_lifts,
+            attached,
+            unowned,
+            outbox,
+            rx_iface: _,
+            deferred,
+            mtu_before_move,
+            path_mtus,
+            pending,
+            showing,
+            committing,
+            retries,
+            escalation_trust,
+            committing_aborted,
+            default_escalating,
+            retry_off: _,
+            jobs,
+            nat,
+            #[cfg(test)]
+                legacy_complete: _,
+            #[cfg(test)]
+                legacy_path_mtu: _,
+            #[cfg(test)]
+                legacy_return: _,
+            #[cfg(test)]
+                legacy_close: _,
+            punch_counts,
+        } = &self.direct_links;
         // A signal is fixed-size: its queue's buffer is all it costs.
-        let outbox: usize = d.outbox.values().map(hc::vec_deque_bytes).sum();
-        hc::btree_map_bytes(&d.sessions)
-            + hc::btree_map_bytes(&d.last_proposal_ms)
-            + hc::btree_map_bytes(&d.not_yet_lifts)
-            + hc::btree_map_bytes(&d.attached)
-            + hc::btree_map_bytes(&d.unowned)
-            + hc::btree_map_bytes(&d.deferred)
-            + hc::btree_map_bytes(&d.mtu_before_move)
-            + hc::btree_map_bytes(&d.path_mtus)
-            + hc::btree_map_bytes(&d.committing)
-            + hc::btree_map_bytes(&d.retries)
-            + d.retries
-                .values()
-                .filter_map(|r| r.payload.as_ref())
-                .map(alloc::vec::Vec::capacity)
-                .sum::<usize>()
-            + hc::btree_map_bytes(&d.pending)
-            + hc::btree_map_bytes(&d.showing)
-            + hc::btree_map_bytes(&d.escalation_trust)
-            + hc::btree_set_bytes(&d.default_escalating)
-            + hc::btree_map_bytes(&d.committing_aborted)
-            + hc::btree_map_bytes(&d.outbox)
-            + outbox
-            + hc::vec_deque_bytes(&d.jobs)
-            + d.nat.heap_bytes()
+        let signals: usize = outbox.values().map(hc::vec_deque_bytes).sum();
+        let payloads = retries.values().filter_map(|r| r.payload.as_ref());
+        hc::btree_map_bytes(sessions)
+            + hc::btree_map_bytes(last_proposal_ms)
+            + hc::btree_map_bytes(not_yet_lifts)
+            + hc::btree_map_bytes(attached)
+            + hc::btree_map_bytes(unowned)
+            + hc::btree_map_bytes(deferred)
+            + hc::btree_map_bytes(mtu_before_move)
+            + hc::btree_map_bytes(path_mtus)
+            + hc::btree_map_bytes(committing)
+            + hc::btree_map_bytes(retries)
+            + payloads.map(alloc::vec::Vec::capacity).sum::<usize>()
+            + hc::btree_map_bytes(pending)
+            + hc::btree_map_bytes(showing)
+            + hc::btree_map_bytes(escalation_trust)
+            + hc::btree_set_bytes(default_escalating)
+            + hc::btree_map_bytes(committing_aborted)
+            + hc::btree_map_bytes(punch_counts)
+            + hc::btree_map_bytes(outbox)
+            + signals
+            + hc::vec_deque_bytes(jobs)
+            + nat.heap_bytes()
     }
 
     /// The relayed interface a link on its direct path came from. `None` for a
