@@ -36,6 +36,8 @@ holds both, in two halves:
     * the exemptions still hold where a file can say so: loquax-android's
       library installs no allocator, leviculum-alloc is `System` on
       Android, and the exempt test binaries carry their own allocator;
+    * +ciris: leviculum-std, a library, takes leviculum-alloc without its
+      default feature, so a host keeps its own allocator and links no other;
     * docs/src/architecture.md has the section this rule lives in.
 
   BYTES (`--binary PATH...`, run by build-deb.sh on every binary it
@@ -316,9 +318,20 @@ def check_exempt(root: pathlib.Path) -> list[str]:
                 errors.append(f"{rel(root, f)}: the Android library installs an allocator; bionic owns the process")
     alloc_lib = root / "leviculum-alloc/src/lib.rs"
     atext = alloc_lib.read_text() if alloc_lib.is_file() else ""
-    if not re.search(r'#\[cfg\(target_os = "android"\)\]\npub type Global = std::alloc::System;', atext):
-        errors.append("leviculum-alloc/src/lib.rs: Global is not std::alloc::System on Android")
+    system = r'#\[cfg\(any\(not\(feature = "mimalloc"\), target_os = "android"\)\)\]\npub type Global = std::alloc::System;'
+    if not re.search(system, atext):
+        errors.append("leviculum-alloc/src/lib.rs: Global is not std::alloc::System on Android and without `mimalloc`")
     return errors
+
+
+def check_library(root: pathlib.Path) -> list[str]:
+    """+ciris: who links leviculum-std as a library gets no allocator with it."""
+    manifest = root / "leviculum-std/Cargo.toml"
+    text = manifest.read_text() if manifest.is_file() else ""
+    own = text.split("[dev-dependencies]")[0]
+    if not re.search(rf"^{ALLOC_CRATE} = \{{[^}}\n]*default-features = false", own, re.M):
+        return [f"leviculum-std/Cargo.toml: takes {ALLOC_CRATE} with mimalloc; only a program may, not a library"]
+    return []
 
 
 def check_docs(root: pathlib.Path) -> list[str]:
@@ -362,6 +375,7 @@ def check_source(root: pathlib.Path) -> list[str]:
     errors += check_release_sites(root)
     errors += check_packaging(root)
     errors += check_exempt(root)
+    errors += check_library(root)
     errors += check_docs(root)
     return errors
 
@@ -621,6 +635,15 @@ def selftest() -> int:
             + "\n#[global_allocator]\nstatic A: std::alloc::System = std::alloc::System;\n"
         ),
         "the Android library installs an allocator",
+    )
+    case(
+        "the library brings the allocator",
+        lambda d: edit(
+            d / "leviculum-std/Cargo.toml",
+            'leviculum-alloc = { path = "../leviculum-alloc", default-features = false }',
+            'leviculum-alloc = { path = "../leviculum-alloc" }',
+        ),
+        "only a program may, not a library",
     )
     case(
         "the doc section gone",

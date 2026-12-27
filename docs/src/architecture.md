@@ -349,6 +349,11 @@ tools, lnflash included, are not exempt: with huge pages off mimalloc v3
 starts in 2.7 to 4.0 MB against mallocng's 3.2 MB, and one rule beats a
 list.
 
+**A host of the library keeps its own** (+ciris). `leviculum-std` takes
+`leviculum-alloc` without its feature `mimalloc`, and then the crate is
+`System` and links no other allocator. Every program names the crate itself
+and turns the feature on, for `leviculum-std` in the same build too.
+
 `scripts/check-allocator.py` enforces the rule. Its source half (in
 `just guards`) finds every binary target by cargo's rules and wants the two
 lines, refuses a mimalloc, jemalloc or snmalloc dependency anywhere but in

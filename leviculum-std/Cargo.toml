@@ -76,7 +76,9 @@ rand_core = { version = "0.6", features = ["std", "getrandom"] }
 # The programs' allocator (1805): `release()` after the known-destinations
 # load and flush hands their spikes back at once. Its allocator type is
 # installed by the binaries, not here; flush_release_memory installs it too.
-leviculum-alloc = { path = "../leviculum-alloc" }
+# +ciris: without mimalloc, which the programs bring themselves and a host of
+# this library has no use for (leviculum-alloc/Cargo.toml#features::mimalloc).
+leviculum-alloc = { path = "../leviculum-alloc", default-features = false }
 
 futures.workspace = true
 tokio.workspace = true
@@ -167,6 +169,8 @@ ignored = ["md-5", "dbus", "critical-section"]
 
 [dev-dependencies]
 proptest.workspace = true
+# With mimalloc: `flush_release_memory` measures what it hands back.
+leviculum-alloc = { path = "../leviculum-alloc" }
 # The exact channel type the LNode firmware hands radio configs to its LoRa
 # task through (`leviculum-nrf/src/usb.rs::apply_radio_config`). The mvr for
 # the 2026-09-22 corpus wedge reproduces that channel's consumerless

@@ -46,6 +46,11 @@
 //! JVM memory it cannot free. Firmware images (no libc, their own heap) do
 //! not link this crate at all.
 //!
+//! +ciris: the same without the feature `mimalloc`, which is on by default.
+//! `leviculum-std` turns it off, so that a host of that library keeps its own
+//! allocator and links no other. The programs turn it on again, for
+//! `leviculum-std` too.
+//!
 //! `scripts/check-allocator.py` holds every binary to the two lines above
 //! and every crate but this one off a mimalloc dependency.
 
@@ -55,29 +60,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The global allocator type every binary installs.
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
 pub type Global = mimalloc::MiMalloc;
 
 /// The global allocator type every binary installs: the system's on Android.
-#[cfg(target_os = "android")]
+#[cfg(any(not(feature = "mimalloc"), target_os = "android"))]
 pub type Global = std::alloc::System;
 
 /// The value of [`Global`] a `#[global_allocator]` static is initialised with.
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
 pub const GLOBAL: Global = mimalloc::MiMalloc;
 
 /// The value of [`Global`] a `#[global_allocator]` static is initialised with.
-#[cfg(target_os = "android")]
+#[cfg(any(not(feature = "mimalloc"), target_os = "android"))]
 pub const GLOBAL: Global = std::alloc::System;
 
 /// The allocator's name, as a program reports it at start (`Allocator: ...`)
 /// and in the heap census.
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
 pub const NAME: &str = "mimalloc";
 
 /// The allocator's name, as a program reports it at start (`Allocator: ...`)
 /// and in the heap census.
-#[cfg(target_os = "android")]
+#[cfg(any(not(feature = "mimalloc"), target_os = "android"))]
 pub const NAME: &str = "system";
 
 /// How often the release thread hands freed memory back to the system.
@@ -112,7 +117,7 @@ pub fn start() {
     if std::env::var_os(SAY).is_some() {
         eprintln!("leviculum-alloc: started ({NAME})");
     }
-    if !cfg!(target_os = "android") {
+    if cfg!(all(feature = "mimalloc", not(target_os = "android"))) {
         let spawned = std::thread::Builder::new()
             .name(RELEASE_THREAD.into())
             // The loop holds nothing on its stack; the smallest stack the
@@ -132,9 +137,10 @@ pub fn start() {
 ///
 /// For code that has just dropped a structure of many megabytes: without it
 /// mimalloc v3 keeps the freed spans for ten seconds or more. Costs a few
-/// microseconds when there is nothing to return. A no-op on Android.
+/// microseconds when there is nothing to return. A no-op where the crate is
+/// the system's allocator.
 pub fn release() {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(feature = "mimalloc", not(target_os = "android")))]
     // SAFETY: `mi_collect` takes no pointers and may be called from any
     // thread at any time; mimalloc initialises itself on first use.
     unsafe {
@@ -149,10 +155,10 @@ pub fn started() -> bool {
 
 /// mimalloc's `allow_thp` option as this build sees it: `Some(false)` when
 /// huge pages are off (the define reached the C build, or the environment
-/// said `MIMALLOC_ALLOW_THP=0`), `None` on Android, where mimalloc is not
+/// said `MIMALLOC_ALLOW_THP=0`), `None` where mimalloc is not
 /// linked (and, unreachably, when build.rs handed over no index).
 pub fn huge_pages_allowed() -> Option<bool> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(feature = "mimalloc", not(target_os = "android")))]
     {
         // libmimalloc-sys has no constant for it; build.rs counts it out of
         // the header this build compiles.
@@ -164,7 +170,7 @@ pub fn huge_pages_allowed() -> Option<bool> {
         let value = unsafe { libmimalloc_sys::mi_option_get(option) };
         Some(value != 0)
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(not(feature = "mimalloc"), target_os = "android"))]
     {
         None
     }
@@ -181,7 +187,7 @@ fn decline_huge_pages() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mimalloc"))]
 mod tests {
     use super::*;
 
@@ -199,7 +205,7 @@ mod tests {
         // at run time the function says so (1850, the audit's surviving
         // constant-return mutants). In this one test, so no other test of
         // the binary reads the option while it is on.
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(feature = "mimalloc", not(target_os = "android")))]
         {
             let option = env!("LEVICULUM_ALLOC_MI_OPTION_ALLOW_THP")
                 .parse::<libmimalloc_sys::mi_option_t>()

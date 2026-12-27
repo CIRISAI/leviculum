@@ -46,7 +46,8 @@ git tag, not the version string. -->
     instead of one, so many destinations no longer hold the event loop.
   - The driver takes the core's next deadline from every output, and a refused
     call still hands it over.
-  - The processes use the mimalloc allocator (`leviculum-alloc`).
+  - The processes use the mimalloc allocator (`leviculum-alloc`). A host of
+    `leviculum-std` keeps its own: the library links none.
 - The event loop keeps what this fork adds to it: access-code rotation, the
   per-peer circuit breaker, off-lock assembly, direct links and bulk streams.
 - `LINK_ADMISSION_PANICKED` and `LINK_ADMISSION_OVER_BUDGET` in the log are now

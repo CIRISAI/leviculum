@@ -16,6 +16,10 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         return;
     }
+    // +ciris: without the feature there is no header to read.
+    if env::var_os("CARGO_FEATURE_MIMALLOC").is_none() {
+        return;
+    }
     let Ok(include) = env::var("DEP_MIMALLOC_INCLUDE_DIR") else {
         panic!("libmimalloc-sys did not export DEP_MIMALLOC_INCLUDE_DIR");
     };

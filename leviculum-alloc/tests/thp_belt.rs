@@ -9,7 +9,7 @@
 //! `start()` can set it again. A process of its own, because `start()` runs
 //! once per process.
 
-#![cfg(target_os = "linux")]
+#![cfg(all(feature = "mimalloc", target_os = "linux"))]
 
 #[global_allocator]
 static ALLOC: leviculum_alloc::Global = leviculum_alloc::GLOBAL;

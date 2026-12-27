@@ -1,6 +1,8 @@
 //! `start()` in a process of its own: one release thread, huge pages off,
 //! and a second call that changes nothing (1805).
 
+#![cfg(feature = "mimalloc")]
+
 #[global_allocator]
 static ALLOC: leviculum_alloc::Global = leviculum_alloc::GLOBAL;
 
