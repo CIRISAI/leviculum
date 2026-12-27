@@ -23,7 +23,7 @@ stream for each picture and layer:
 
 Between two nodes on one machine, a picture of 160 kB, 60 times a second,
 arrives in 2 ms, through a relay in 3. With a file at full speed on the same
-link it takes 2 to 8 ms on a direct path, over TCP or over a WebSocket.
+link it takes 3 to 5 ms on a direct path, over TCP or over a WebSocket.
 
 Sound stays in datagrams: a sound chunk fits one, and nobody wants it late.
 Sealing and signatures stay as they are.
@@ -245,7 +245,7 @@ said so, and as today to the others. A tree can hold both.
 |---|---|
 | **The viewer's say.** The receiving end can't tell its senders how to share its downlink: they make room for what is more important, and share evenly what is not. | The parent decides, by the child's policy. |
 | **Who gets how much.** Ranks say who goes first, not that the camera of somebody nobody looks at should be smaller. | Edge chooses the layers, from `rate` and `queue_us`. |
-| **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 20 ms. | A rate at the sender, below what the relay passes on. |
+| **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 6 ms, the slowest 35. | A rate at the sender, below what the relay passes on. |
 | **Repair without asking.** A lost packet costs a round trip. | Nothing to do up to 50 ms; beyond that a longer `within`. |
 
 They come as additions; nothing above changes.

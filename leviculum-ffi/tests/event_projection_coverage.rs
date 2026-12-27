@@ -84,6 +84,40 @@ const INTENTIONALLY_OTHER: &[&str] = &[
     // (`lev_destination_enable_ratchets` and its persistence), not a reaction
     // after. Loquax reads it inside the engine, where it can.
     "PacketUndecryptable",
+    // +ciris, from here on: what the fork adds is for hosts in Rust, and the C
+    // interface has no call for any of it.
+    //
+    // Links on a direct path (leviculum#70, #82, #88). A node made through the
+    // C interface refuses every request for one and has no call to propose one
+    // or to let one through, so none of these is raised.
+    "DirectLinkAddressDue",
+    "DirectLinkEstablished",
+    "DirectLinkFailed",
+    "DirectLinkLost",
+    "DirectLinkProbed",
+    "DirectLinkRequested",
+    // What kind of NAT this node is behind (leviculum#100) comes from the probe
+    // for such a path, so this is not raised either.
+    "NatTypeChanged",
+    // A datagram on a link (leviculum#102). C cannot send one, so no peer that
+    // speaks with a C application has a reason to; one that comes all the same
+    // is lost, as a datagram may be.
+    "LinkDatagramReceived",
+    // A channel message that was sent with a deadline and missed it
+    // (leviculum#94). `lev_link_send` gives a message none.
+    "ChannelMessageExpired",
+    // A relay a destination can be reached through besides the one its path
+    // names (leviculum#91). Only `connect_via` takes one; a C application
+    // connects over the path, which is installed either way.
+    "RelayRouteLearned",
+    // A peer whose connection takes nothing (leviculum#66). For a host that
+    // makes much and could make less. A C application learns it from
+    // `lev_link_send`, which waits, and `lev_link_try_send`, which says so.
+    "PeerCongested",
+    // A listening port the router lets through, or no longer does
+    // (leviculum#101). The detail is in `port_mappings`, which C cannot ask;
+    // the node asks the router and renews by itself.
+    "PortMappingChanged",
 ];
 
 /// Variants whose `destination_hash` is deliberately not projected into

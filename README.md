@@ -133,7 +133,8 @@ cargo clippy --workspace -- -D warnings
 
 The binaries land in `target/x86_64-unknown-linux-musl/release/`. On another
 processor, name its target: `export CARGO_BUILD_TARGET=aarch64-unknown-linux-musl`.
-Tests against Python Reticulum need `git submodule update --init reference/Reticulum`.
+Tests against Python Reticulum need
+`git submodule update --init reference/Reticulum reference/LXMF`.
 
 ## Releases, bugs and changes
 

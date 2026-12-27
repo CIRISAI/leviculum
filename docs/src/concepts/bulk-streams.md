@@ -120,7 +120,7 @@ data that waits, and say when a packet arrived, so that a queue on the way back
 is not taken for one on the way there.
 
 A relay does not know priorities. Pictures beside a file at full speed through
-one wait in its queue, about 20 ms.
+one wait in its queue: 6 ms instead of 3, and the slowest 35.
 
 ## How fast it sends
 
