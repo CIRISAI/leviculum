@@ -68,7 +68,9 @@ let mut stream = node.open_bulk_with(&link, &header, picture).await?;
   it carried. A reader that reads nothing holds up its own stream only.
 - **Late is told to both ends.** After `within` the writer and the reader get
   `BulkError::Late`, and what had not been sent never is. If at that time all
-  of the stream is on its way it may still arrive.
+  of the stream is on its way it may still arrive. Once one was given up while
+  others wait, the next that cannot be out in time are not begun, and that is
+  told at once: the path is for those that can.
 - **A stream follows its link.** When the link moves to a direct path, or from
   one interface to another, the session measures the new path and sends there
   what the old one lost.
@@ -89,12 +91,34 @@ one. Streams of one priority take turns, those of one group as one of them.
 **Other links count.** Two links of one node nearly always share its uplink, and
 what comes in on two of them shares its downlink. The sessions of a node
 therefore tell each other, and their peers, which priorities they have under
-way. One that carries something less important keeps a shorter queue on the path
-(a third for one step less, an eighth for two), halves its rate when the other
+way, and how much of each. One that carries something less important keeps a
+shorter queue on the path (a third for one step less, an eighth for two, a
+twentieth for three), goes down to half of what the path takes when the other
 begins, and looks for more in small steps. It takes what the other leaves, and
 everything again a few seconds after it has ended. The datagrams of a call count
-as well, sound as priority 0 and pictures as 1. Priority 0 is for what is small:
-beside it the queue is kept short, but nothing is halved.
+as well, with as much as there is of them, sound as priority 0 and pictures as 1.
+Priority 0 is for what is small: beside it the queue is kept short, but nothing
+is halved.
+
+**Who is short takes only from what is less important.** A session whose stream
+waits for longer than a round trip tries for more: for as much as all that is
+less important is known to have, and no more. The rest it would take from those
+before it. So a fine picture that finds no room slows down a file, and not the
+faces of the others.
+
+What that comes to on a line that carries a coarse and a fine picture of one
+person (priorities 0 and 2), small ones of two or seven others (1) and a file
+(3), all pictures worth nothing after 250 ms: how long 19 in 20 of them took and
+the slowest, simulated over 5 to 200 Mbit/s and 20 to 60 ms round trip, the mean
+of 24 such lines.
+
+| the pictures take | coarse | small | fine | of the fine ones late | the file gets |
+|---|---|---|---|---|---|
+| 75 % | 36 and 41 ms | 31 and 36 ms | 52 and 65 ms | none | 20 % |
+| 90 % | 39 and 47 ms | 35 and 44 ms | 114 and 133 ms | none | 5 % |
+| 120 % | 40 and 51 ms | 36 and 45 ms | 275 and 282 ms | 41 % | 1 % |
+
+With 120 % at least 36 % of the fine ones have to be late.
 
 **With a rate set, order replaces courtesy.** Sending less takes a round trip or
 two to show. If the node was told what its uplink takes (`set_egress_rate`, a
@@ -137,6 +161,11 @@ packets leave without a pause, and the time from the sending of the first to the
 arrival of the last is what the path needed for them. So after the first few
 pictures the others arrive nearly as soon as the path can bring them.
 
+A stream that sends next to nothing, such as a screen on which nothing moves,
+learns nothing from that, and does not take what little it sent for all there is.
+When it has much to send at last, also in the middle of a call, the first few
+pictures take a round trip more, and the others do not.
+
 A session that starts while others fill the path takes their queue for part of
 the way, and would hold more than its share for as long as they run. It looks
 again after half a second, then each time after twice as long, up to every ten
@@ -157,7 +186,7 @@ pictures arrive in time, not at once to what `rate` says.
 | Streams at a time, on a link and in one direction | 1,024; `open_bulk` waits for one to end |
 | Metadata | 65,535 bytes |
 | Unread bytes of a stream | 1 MiB to begin with, up to 32 MiB as the node's memory allows |
-| Taken from a link's writers ahead of the path | 256 KiB to 32 MiB, four times what the path holds, and 16 KiB for each stream at least |
+| Taken from a link's writers ahead of the path | For a stream 256 KiB to 32 MiB, four times what the path holds; for all of a priority and those above it twice that; and 16 KiB for each stream at least |
 | First answer of a peer | 8 round trips, 4 to 30 s; then `Unsupported`, and not asked again for a minute |
 
 - Both ends need this version.
@@ -226,13 +255,17 @@ or 8 bytes.
 | `0x09` STOP | id, code | |
 | `0x0A` PING | | Asks for an answer. |
 | `0x0B` CLOSE | code | The other end broke a rule. |
-| `0x0C` TRAFFIC | sends, gets | A bit for each priority under way, four more for those that are short. From version 2. |
+| `0x0C` TRAFFIC | sends, gets | Low byte: a bit for each priority under way, four more for those that are short. Then a byte for each priority with how much of it there is, 0 if that is not said. From version 2. |
 | `0x0D` ARRIVED | time in µs | When the newest packet of the ACK behind it came, by a clock of the sender's own. From version 2. |
 
 A stream's id is twice its count and the role of the end that opened it. Its
 first two bytes are the length of the metadata, then come those, then the
 application's. Codes up to 2³²−1 are the application's; 2³² says that nobody
 takes the stream, 2³²+1 that it was late.
+
+How much there is of a priority is 1 + 8·*n* + *e* for (1 + *e*/8)·2ⁿ − 1 kbit/s,
+rounded down: eight steps for each doubling. An end that knows only the low byte
+does not look at the others.
 
 Loss, acknowledgement and credit follow RFC 9000 and RFC 9002. A peer takes a
 packet with a frame it does not know for no packet at all, so the frames of

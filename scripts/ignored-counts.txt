@@ -27,11 +27,12 @@
 # 4 -> 5 -> 4 (2026-10-19): the #848 departure loop in
 # node/mvr_ble_departure_loop.rs was red by design until #852 closed it;
 # the test runs in the suite again.
-# +ciris 4 -> 8: how_dear_a_packet_is (node/mvr_relay_load.rs) prints what a
-# packet costs a relay, and three in bulk/sim.rs print what the stream engine
-# does step by step. They assert nothing; what they showed is pinned by tests
-# beside them that do run.
-8    -p leviculum-core --lib
+# +ciris 4 -> 9: how_dear_a_packet_is (node/mvr_relay_load.rs) prints what a
+# packet costs a relay, three in bulk/sim.rs print what the stream engine does
+# step by step, and how_a_crowd_fares in bulk/tests.rs what the parts of a call
+# get of a line, for the table in docs/src/concepts/bulk-streams.md. They assert
+# nothing; what they showed is pinned by tests beside them that do run.
+9    -p leviculum-core --lib
 3    -p leviculum-core --doc
 
 # measure_send_lock_costs is a timing harness for the lock-budget doc page,

@@ -338,6 +338,13 @@ impl World {
         }
     }
 
+    /// Nothing passes the narrow place that way for so long, as when a radio
+    /// looks for other networks; what comes waits there.
+    pub(super) fn hold_up(&mut self, way: usize, for_us: u64) {
+        let from = self.free_at[way].max(self.now as f64);
+        self.free_at[way] = from + (for_us * 1_000) as f64;
+    }
+
     pub(super) fn run_until_us(&mut self, until_us: u64) {
         self.run(until_us, |_| false);
     }

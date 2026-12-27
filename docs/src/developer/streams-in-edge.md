@@ -155,7 +155,9 @@ async fn send_picture(
 ```
 
 - **`Late` comes to both ends**, and what had not been sent is not. No timeout is
-  needed around the calls.
+  needed around the calls. If more waits than the path takes, a picture that
+  cannot be in time is given up as soon as that shows, so `Late` can come before
+  `within` is over: the ones after it then arrive.
 - **After a lost picture** the ones that build on it are of no use. Leave them
   out down to the next one that stands alone, and tell the encoder, as
   `PictureMissing` does today. An upper layer can go without anybody noticing.
@@ -179,11 +181,12 @@ up.
 | 3 | files, history, everything that can wait |
 
 Sound goes before all of them. Rank 0 goes before rank 1 whenever both wait, down
-to nothing for rank 3. That holds between the links of a node as well: a file to one child gives way to the
-picture for another, and so does what two senders send to one viewer. Streams of
-one rank take turns, those of one group the oldest first. When somebody else
-begins to speak, `set_rank` moves what is still waiting, and the next pictures are
-opened with their new rank.
+to nothing for rank 3. That holds between the links of a node as well: a file to
+one child gives way to the picture for another, and so does what two senders send
+to one viewer. An upper layer that finds no room takes it from the files, not from
+the base layers of the others. Streams of one rank take turns, those of one group
+the oldest first. When somebody else begins to speak, `set_rank` moves what is
+still waiting, and the next pictures are opened with their new rank.
 
 A relay knows from each child's `LayerPolicy` what it wants to see; who the
 child looks at belongs in there too, and gives the rank.

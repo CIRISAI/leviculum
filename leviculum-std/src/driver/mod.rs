@@ -8151,7 +8151,9 @@ fn dispatch_output(
                         bulk.link_closed(link_id);
                     }
                 }
-                (NodeEvent::LinkDatagramReceived { .. }, Some(bulk)) => bulk.heard_call(),
+                (NodeEvent::LinkDatagramReceived { data, .. }, Some(bulk)) => {
+                    bulk.heard_call(data.len())
+                }
                 _ => {}
             }
         }

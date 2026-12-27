@@ -135,7 +135,9 @@ impl BulkOptions {
     /// is free for what comes next.
     ///
     /// The wait for the stream to open counts. If at the end of the time all
-    /// of the stream is on its way it may still arrive.
+    /// of the stream is on its way it may still arrive. Once a stream was late
+    /// and others wait, one that cannot get out in time either is given up
+    /// sooner, before anything of it was sent: the others then can.
     pub fn within(mut self, time: Duration) -> Self {
         self.within = Some(time);
         self

@@ -10,6 +10,40 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.36.0+ciris.2] — CIRIS fork
+
+### Changed
+
+- **In a call, whoever is short of the path takes from a file, not from the
+  faces of the others.** Sessions told each other which priorities they have
+  under way; now also how much of each. One whose picture finds no room tries for
+  as much as what is less important has. It tried for twice what it had, and took
+  that from those before it as well. With a line that pictures fill to 90 %
+  beside a file (simulated, 5 to 200 Mbit/s), 19 in 20 of the small ones of the
+  others are there after 35 ms instead of 81, the slowest after 44 instead of
+  164, and the file gets as much as before. What a call sends as datagrams counts
+  too, with as much as there is of it.
+- **The least important picture of a call has its share.** One that began to send
+  beside something more important halved its rate, also where it had far less than
+  half of the path, and then looked for more in steps of the little it had. On a
+  line filled to 90 % without a file, 19 in 20 are there after 53 ms instead of
+  142.
+- **A shared screen on which something happens at last is in time, also in the
+  middle of a call.** A stream that had sent next to nothing took that, or the
+  queue that the call made, for all the path can carry, and crept up from there.
+  Over lines of 5 to 500 Mbit/s and 10 to 100 ms round trip (simulated), 19 in 20
+  of the first second's large pictures came 1.05 s later than the line could have
+  brought them, now 18 ms; the latest of all 8.5 s, now 0.18.
+- **A picture that can't be in time any more is not begun**, once one before it
+  was late. When pictures were more than the path takes, each was given up half
+  sent: of a fine picture on a line that all pictures together overload by a
+  fifth 1 % arrived, now 58 %. 64 % is what there is room for.
+- **What is less important does not fill up the send buffer** of what goes before
+  it, nor do the later pictures of a camera that of the oldest. Beside a dozen
+  files on its link the first pictures of a call took up to 214 ms, now 53.
+- `leviculum_core::bulk::Session::traffic` takes `&mut self`, for a host that runs
+  the engine itself.
+
 ## [0.36.0+ciris.1] — CIRIS fork
 
 ### Added

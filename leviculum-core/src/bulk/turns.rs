@@ -10,6 +10,8 @@ pub(super) struct Turns {
     line: VecDeque<Place>,
     /// When the first one came into an empty line.
     since: u64,
+    /// Since then one of them was late.
+    late: bool,
     /// The streams behind each group's place; at least one.
     groups: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -30,10 +32,22 @@ impl Turns {
         (!self.is_empty()).then_some(self.since)
     }
 
+    /// One of them did not get out in time.
+    pub(super) fn note_late(&mut self) {
+        self.late = true;
+    }
+
+    /// Whether more waits than gets out in time: one was late since the line
+    /// was last empty, and somebody is behind the one whose turn it is.
+    pub(super) fn is_late(&self) -> bool {
+        self.late && (self.line.len() > 1 || self.groups.values().any(|streams| streams.len() > 1))
+    }
+
     /// Put stream `id`, which is not there, in line.
     pub(super) fn add(&mut self, id: u64, group: Option<u64>, now: u64) {
         if self.is_empty() {
             self.since = now;
+            self.late = false;
         }
         let Some(group) = group else {
             self.line.push_back(Place::Stream(id));
@@ -135,5 +149,25 @@ mod tests {
         assert_eq!(t.first(), None);
         t.remove_first();
         t.pass();
+    }
+
+    #[test]
+    fn it_is_late_while_somebody_waits_behind() {
+        let mut t = Turns::default();
+        t.add(2, Some(1), 5);
+        t.note_late();
+        assert!(!t.is_late());
+        t.add(4, Some(1), 6);
+        assert!(t.is_late());
+        t.remove_first();
+        assert!(!t.is_late());
+        t.add(6, None, 7);
+        assert!(t.is_late());
+        // Everybody got out, and it begins anew.
+        t.remove_first();
+        t.remove_first();
+        t.add(8, None, 8);
+        t.add(10, None, 9);
+        assert!(!t.is_late());
     }
 }

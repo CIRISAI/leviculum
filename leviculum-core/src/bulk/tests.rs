@@ -1047,6 +1047,302 @@ fn a_file_that_has_just_begun_makes_room_too() {
     }
 }
 
+/// A call of which all goes through one line, and nothing else through it:
+/// what one viewer gets from many, each on a link of its own, or what one
+/// sends to many.
+#[derive(Debug, Clone, Copy)]
+struct Crowd {
+    up: bool,
+    /// The one looked at sends a coarse picture (14 % of the line) at priority
+    /// 0 and a fine one at 2, on one link or on two.
+    joined: bool,
+    /// So many others send small ones (35 % together) at priority 1.
+    others: usize,
+    /// How much of the line all pictures take.
+    load: f64,
+    /// Beside a file at priority 3.
+    file: bool,
+}
+
+/// How pictures of one kind fared: how long 19 in 20 took and the longest,
+/// milliseconds, and how many in a hundred were given up.
+type Fared = (f64, f64, f64);
+
+/// How the coarse picture, the small ones and the fine one fare, all of which
+/// are worth nothing after 250 ms, and what the file gets of the line in a
+/// hundred.
+fn crowd(way: Way, crowd: Crowd, seed: u64) -> ([Fared; 3], f64) {
+    let pairs = crowd.others + 3;
+    let mut w = World::new(both(way), pairs, Config::default(), seed);
+    let shared = usize::from(!crowd.up);
+    w.node = (0..2 * pairs)
+        .map(|h| if h % 2 == shared { shared } else { h })
+        .collect();
+    let layer = |w: &mut World, pair: usize, share: f64, priority: u8| {
+        let from = SEC + (w.random() * 33_000.0) as u64;
+        let sent = pictures(
+            w,
+            2 * pair,
+            from,
+            from + 9 * SEC,
+            (way.rate * share / 30.0) as u64,
+        );
+        for n in &sent {
+            let job = &mut w.hosts[2 * pair].jobs[*n];
+            job.priority = priority;
+            job.group = Some(u64::from(priority));
+            job.within_us = Some(250_000);
+        }
+        (2 * pair, sent)
+    };
+    let (own, last) = (pairs - 2, pairs - 1);
+    if crowd.file {
+        w.send(2 * last, 0, FILE, 3);
+    }
+    let coarse = layer(&mut w, 0, 0.14, 0);
+    let fine = if crowd.joined { 0 } else { own };
+    let fine = layer(&mut w, fine, crowd.load - 0.49, 2);
+    let small = 0.35 / crowd.others as f64;
+    let small: Vec<_> = (1..=crowd.others)
+        .map(|pair| layer(&mut w, pair, small, 1))
+        .collect();
+    w.run_until_us(4 * SEC);
+    let read = w.hosts[2 * last + 1].read;
+    w.run_until_us(10 * SEC);
+    let file = (w.hosts[2 * last + 1].read - read) as f64 / 6.0 / way.rate;
+    w.run_until_us(11 * SEC);
+    // After two seconds, in which all find their place.
+    let fared = |all: &[(usize, Vec<usize>)]| {
+        let jobs = all
+            .iter()
+            .flat_map(|(h, sent)| sent[60..].iter().map(|n| (*h, *n)));
+        let took: Vec<Option<f64>> = jobs
+            .map(|(h, n)| {
+                let job = &w.hosts[h].jobs[n];
+                let got = w.hosts[h ^ 1].got.get(&job.id?)?;
+                Some((got.ended_us? - job.at_us) as f64 / 1e3)
+            })
+            .collect();
+        let mut came: Vec<f64> = took.iter().flatten().copied().collect();
+        came.sort_by(f64::total_cmp);
+        let at = |n: usize| came.get(n).copied().unwrap_or(f64::INFINITY);
+        let lost = (took.len() - came.len()) as f64 / took.len() as f64;
+        (
+            at(came.len() * 19 / 20),
+            at(came.len().saturating_sub(1)),
+            100.0 * lost,
+        )
+    };
+    let fares = [fared(&[coarse]), fared(&small), fared(&[fine])];
+    (fares, 100.0 * file)
+}
+
+/// The fine picture is short of its line and a file is about, that could make
+/// room. It takes from the file what that has, and leaves the small pictures
+/// of the others alone, which are more important, however much it lacks.
+#[test]
+fn who_is_short_takes_only_from_lesser_ones() {
+    let way = Way::new(20.0, 20.0, 300.0);
+    for (up, load) in [(false, 0.9), (false, 1.2), (true, 1.2)] {
+        let all = Crowd {
+            up,
+            joined: true,
+            others: 7,
+            load,
+            file: true,
+        };
+        let ([coarse, small, _], _) = crowd(way, all, 1);
+        for fared in [coarse, small] {
+            assert!(fared.1 < 90.0, "up {up}, load {load}: {fared:?}");
+            assert_eq!(fared.2, 0.0, "up {up}, load {load}: {fared:?}");
+        }
+    }
+}
+
+/// Where there is room for all pictures, the fine one has its share as well,
+/// and a file most of what is left.
+#[test]
+fn what_is_least_important_of_a_call_has_its_share() {
+    for (mbit, rtt_ms) in [(5.0, 60.0), (20.0, 40.0)] {
+        let way = Way::new(mbit, rtt_ms / 2.0, 300.0);
+        for file in [true, false] {
+            let all = Crowd {
+                up: false,
+                joined: file,
+                others: 7,
+                load: 0.75,
+                file,
+            };
+            let ([.., fine], share) = crowd(way, all, 1);
+            let name = std::format!("{mbit} Mbit/s, file {file}");
+            assert!(fine.0 < 90.0 && fine.2 == 0.0, "{name}: {fine:?}");
+            assert!(!file || share > 10.0, "{name}: {share} %");
+        }
+    }
+}
+
+/// All pictures fit on the line, if only just, and none of them waits long:
+/// not on a thin line, and not beside a file, whichever way the call goes.
+#[test]
+fn a_call_that_fits_is_in_time() {
+    let thin = Way::new(5.0, 30.0, 300.0);
+    let quick = Way::new(200.0, 10.0, 100.0);
+    for (way, up, others, load, file) in [
+        (thin, false, 7, 0.75, false),
+        (thin, false, 2, 0.75, true),
+        (quick, true, 2, 0.9, true),
+    ] {
+        let all = Crowd {
+            up,
+            joined: true,
+            others,
+            load,
+            file,
+        };
+        for seed in 1..=4 {
+            let ([.., fine], _) = crowd(way, all, seed);
+            assert!(fine.1 < 100.0 && fine.2 == 0.0, "{all:?}, {seed}: {fine:?}");
+        }
+    }
+}
+
+/// More pictures than the line takes. One that cannot get out in time is not
+/// begun, and most of the others do.
+#[test]
+fn a_picture_that_would_be_late_makes_no_other_late() {
+    for (mbit, rtt_ms, up, joined) in [
+        (5.0, 30.0, false, true),
+        (5.0, 60.0, true, true),
+        (20.0, 30.0, false, false),
+        (200.0, 30.0, false, false),
+    ] {
+        let way = Way::new(mbit, rtt_ms / 2.0, 300.0);
+        let all = Crowd {
+            up,
+            joined,
+            others: 7,
+            load: 1.2,
+            file: false,
+        };
+        let ([.., fine], _) = crowd(way, all, 1);
+        assert!(fine.2 < 50.0, "{mbit} Mbit/s, {rtt_ms} ms: {fine:?}");
+    }
+}
+
+/// A radio that is away for a third of a second makes most pictures of that
+/// time late, and no others: that the rate is low when it is back does not say
+/// that those which wait would be.
+#[test]
+fn after_an_outage_pictures_are_in_time_again() {
+    for mbit in [5.0, 20.0, 200.0] {
+        let way = Way::new(mbit, 15.0, 300.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        let bytes = (way.rate * 0.5 / 30.0) as u64;
+        let sent = pictures(&mut w, 0, SEC, 8 * SEC, bytes);
+        for n in &sent {
+            let job = &mut w.hosts[0].jobs[*n];
+            job.group = Some(1);
+            job.within_us = Some(250_000);
+        }
+        for outage in [2 * SEC, 4 * SEC, 6 * SEC] {
+            w.run_until_us(outage);
+            w.hold_up(0, 350_000);
+            w.run_until_us(outage + 2 * SEC);
+            let of = |from: u64, to: u64| {
+                let asked = |n: &usize| w.hosts[0].jobs[*n].at_us;
+                let all = sent.iter().copied();
+                all.filter(move |n| (outage + from..outage + to).contains(&asked(n)))
+            };
+            let came = |n: &usize| {
+                let id = w.hosts[0].jobs[*n].id.unwrap();
+                let got = w.hosts[1].got.get(&id);
+                got.is_some_and(|got| got.ended_us.is_some())
+            };
+            let late = of(0, 600_000).filter(|n| !came(n)).count();
+            assert!(late <= 6, "{mbit} Mbit/s: {late} late");
+            // Those that waited are through a third of a second after it.
+            let after: Vec<usize> = of(700_000, 3 * SEC / 2).collect();
+            let took = waits(&w, 0, &after);
+            assert!(took.1 < 60.0, "{mbit} Mbit/s: {took:?} ms");
+        }
+    }
+}
+
+/// How the parts of a call fare that share a line, beside a file and without.
+#[test]
+#[ignore = "a measurement"]
+fn how_a_crowd_fares() {
+    const SEEDS: u64 = 4;
+    let ways = [
+        (5.0, 60.0, 300.0),
+        (20.0, 40.0, 300.0),
+        (50.0, 30.0, 100.0),
+        (200.0, 20.0, 100.0),
+    ];
+    let mut cases = Vec::new();
+    for up in [false, true] {
+        for way in ways {
+            for load in [0.75, 0.9, 1.2] {
+                for file in [true, false] {
+                    for (joined, others) in [(true, 7), (false, 7), (true, 2)] {
+                        let all = Crowd {
+                            up,
+                            joined,
+                            others,
+                            load,
+                            file,
+                        };
+                        cases.push((way, all));
+                    }
+                }
+            }
+        }
+    }
+    let next = core::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(std::vec![None; cases.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| loop {
+                let n = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let Some(((mbit, rtt_ms, buffer), all)) = cases.get(n).copied() else {
+                    break;
+                };
+                let way = Way::new(mbit, rtt_ms / 2.0, buffer);
+                let mut sum = ([(0.0f64, 0.0f64, 0.0f64); 3], 0.0);
+                for seed in 1..=SEEDS {
+                    let (fares, file) = crowd(way, all, seed);
+                    sum.1 += file / SEEDS as f64;
+                    for (sum, one) in sum.0.iter_mut().zip(fares) {
+                        sum.0 = sum.0.max(one.0);
+                        sum.1 = sum.1.max(one.1);
+                        sum.2 += one.2 / SEEDS as f64;
+                    }
+                }
+                done.lock().unwrap()[n] = Some(sum);
+            });
+        }
+    });
+    std::println!("coarse, small, fine: 19 in 20 / the longest, ms, given up; the file's share");
+    for ((way, all), sum) in cases.iter().zip(done.into_inner().unwrap()) {
+        let (fares, file) = sum.unwrap();
+        std::print!(
+            "{} {:3} Mbit/s load {:4} {} {} others:",
+            if all.up { "up  " } else { "down" },
+            way.0,
+            all.load,
+            if all.joined { "one link " } else { "two links" },
+            all.others,
+        );
+        for (usual, longest, lost) in fares {
+            std::print!("{usual:5.0}/{longest:3.0} {lost:4.1} %");
+        }
+        match all.file {
+            true => std::println!("  file {file:4.1} %"),
+            false => std::println!(),
+        }
+    }
+}
+
 /// The first node sends sound, on some other link of its own.
 fn speak(w: &mut World) {
     let mut sends = Flows::default();
@@ -1111,19 +1407,76 @@ fn a_file_beside_a_call_tries_little_more() {
 /// queue it may keep beside sound is short.
 #[test]
 fn a_file_starts_over_after_a_call() {
-    for (speaks, least) in [(false, 0.75), (true, 0.5)] {
+    for (speaks, least) in [(false, 0.85), (true, 0.85)] {
         let way = Way::new(100.0, 50.0, 500.0);
         let mut w = World::new(both(way), 2, Config::default(), 3);
         w.node = vec![0, 1, 0, 2];
         w.send(2, 0, FILE, 3);
         pictures(&mut w, 0, SEC, 6 * SEC, (way.rate * 0.5 / 30.0) as u64);
-        for second in (0..13).filter(|_| speaks) {
+        for second in (0..12).filter(|_| speaks) {
             w.run_until_us(second * SEC);
             speak(&mut w);
         }
         // It is sure after four seconds.
         let share = left_for_a_file(&mut w, 11 * SEC + SEC / 2, 13 * SEC, 0.0);
         assert!(share > least, "{share} of the path, speaks: {speaks}");
+    }
+}
+
+/// Sound alone wants a short queue and no share. A file beside it keeps the
+/// path full all the same.
+#[test]
+fn a_file_beside_sound_fills_the_path() {
+    let way = Way::new(20.0, 20.0, 300.0);
+    let mut w = World::new(both(way), 2, Config::default(), 3);
+    w.node = vec![0, 1, 0, 2];
+    w.send(2, 0, FILE, 3);
+    let mut least = f64::INFINITY;
+    for second in 0..12 {
+        w.run_until_us(second * SEC);
+        speak(&mut w);
+        if second >= 3 {
+            let share = left_for_a_file(&mut w, second * SEC, (second + 1) * SEC, 0.0);
+            least = least.min(share);
+        }
+    }
+    assert!(least > 0.9, "{least} of the path");
+}
+
+/// A call begins beside a screen share that has only little to send, and much
+/// three seconds later. It takes neither the call's queue nor the little it
+/// sent itself for all that the path can carry: its pictures wait for one of
+/// the call's now and then, and the first large ones for a round trip more.
+#[test]
+fn a_screen_that_shows_much_at_last_is_in_time() {
+    // Line, how much of it the screen takes at first and later, and the call.
+    for (mbit, rtt_ms, buffer, little, much, call) in [
+        (5.0, 60.0, 300.0, 0.05, 0.5, 0.3),
+        (5.0, 60.0, 300.0, 0.02, 0.4, 0.4),
+        (20.0, 40.0, 300.0, 0.05, 0.5, 0.3),
+        (50.0, 30.0, 100.0, 0.02, 0.4, 0.4),
+    ] {
+        let way = Way::new(mbit, rtt_ms / 2.0, buffer);
+        let of = |share: f64| (way.rate * share / 30.0) as u64;
+        for seed in 1..=4 {
+            let mut w = World::new(both(way), 2, Config::default(), seed);
+            w.node = vec![0, 1, 0, 2];
+            let mut screen = pictures(&mut w, 2, 0, 6 * SEC, of(little));
+            screen.extend(pictures(&mut w, 2, 6 * SEC, 10 * SEC, of(much)));
+            for n in &screen {
+                let job = &mut w.hosts[2].jobs[*n];
+                (job.priority, job.group) = (2, Some(2));
+            }
+            let from = 3 * SEC + (w.random() * 33_000.0) as u64;
+            pictures(&mut w, 0, from, from + 7 * SEC, of(call));
+            w.run_until_us(14 * SEC);
+            for sent in [&screen[90..180], &screen[180..]] {
+                let took = waits(&w, 2, sent);
+                let more = (took.0 - rtt_ms / 2.0, took.1 - rtt_ms / 2.0);
+                let name = std::format!("{mbit} Mbit/s, {little} to {much}, seed {seed}");
+                assert!(more.0 < 45.0 && more.1 < 90.0, "{name}: {took:?} ms");
+            }
+        }
     }
 }
 
@@ -1465,6 +1818,49 @@ fn of_a_group_the_oldest_goes_first() {
         }
         assert!(took(beside) < 1200.0, "{group:?}: {}", took(beside));
     }
+}
+
+/// More files on the link of a call than the session takes from their writers
+/// at once. They do not keep the pictures from theirs.
+#[test]
+fn files_do_not_keep_pictures_from_their_writer() {
+    let way = Way::new(100.0, 20.0, 200.0);
+    for files in [1, 12] {
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        for _ in 0..files {
+            w.send(0, 0, FILE, 3);
+        }
+        let sent = pictures(&mut w, 0, 2 * SEC, 4 * SEC, 80_000);
+        w.run_until_us(5 * SEC);
+        let took = waits(&w, 0, &sent);
+        assert!(took.1 < 80.0, "{files} files: {took:?} ms");
+    }
+}
+
+/// More pictures wait than the session takes from their writers. Those behind
+/// do not keep the first one's bytes out.
+#[test]
+fn of_a_group_the_oldest_is_taken_from_its_writer_first() {
+    let way = Way::new(200.0, 10.0, 100.0);
+    let mut w = World::new(both(way), 1, Config::default(), 3);
+    w.send(0, 0, 40_000_000, 2);
+    w.run_until_us(SEC);
+    // Each takes the path for a fifth longer than until the next one comes.
+    let bytes = (way.rate * 0.04) as u64;
+    let sent: Vec<_> = (0..60)
+        .map(|n| w.send(0, SEC + n * 33_333, bytes, 1))
+        .collect();
+    for n in &sent {
+        w.hosts[0].jobs[*n].group = Some(7);
+    }
+    assert!(w.run(9 * SEC, |w| w.hosts[0].all_delivered()));
+    let took = |n: &usize| (w.hosts[0].jobs[*n].delivered_us.unwrap() - SEC) as f64 / 1e3;
+    let took: Vec<f64> = sent.iter().map(took).collect();
+    let apart: Vec<f64> = took.windows(2).map(|two| two[1] - two[0]).collect();
+    assert!(
+        apart.iter().all(|ms| (30.0..70.0).contains(ms)),
+        "{apart:.0?}"
+    );
 }
 
 /// A stream can be given another priority on its way: who speaks is seen

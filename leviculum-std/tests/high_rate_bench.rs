@@ -36,7 +36,7 @@
 //!   --ignored --nocapture --test-threads=1
 //! SECS=5 BULK_MIB=256 HIGH_RATE_JSON=out.json   # knobs
 //! ONLY="tcp stream"                             # rows whose name has every word
-//! MBIT=20 VIEWERS=4 LOAD=60                     # one uplink, its share for pictures
+//! MBIT=20,1000 VIEWERS=4,100 LOAD=60            # uplinks, how many watch, the pictures' share
 //! ```
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +69,15 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// The numbers that `key` lists with commas between them, or the `usual` ones.
+fn env_list(key: &str, usual: &[u64]) -> Vec<u64> {
+    std::env::var(key).map_or(usual.to_vec(), |list| {
+        list.split(',')
+            .map(|n| n.trim().parse().expect("a number"))
+            .collect()
+    })
 }
 
 /// CPU seconds this process has used, user and system.
@@ -607,7 +616,7 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
         tick.tick().await;
         if n == FPS {
             let file = sides[viewers].file.load(Ordering::Relaxed);
-            start = Some((Instant::now(), file));
+            start = Some((Instant::now(), file, cpu_seconds()));
             sides
                 .iter()
                 .for_each(|side| side.took.lock().unwrap().clear());
@@ -629,9 +638,11 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
             }));
         }
     }
-    let (at, before) = start.expect("more than a second of pictures");
+    let (at, before, cpu) = start.expect("more than a second of pictures");
     let file = sides[viewers].file.load(Ordering::Relaxed) - before;
-    let rate = file as f64 * 8.0 / at.elapsed().as_secs_f64() / 1e6;
+    let elapsed = at.elapsed().as_secs_f64();
+    let rate = file as f64 * 8.0 / elapsed / 1e6;
+    let cores = (cpu_seconds() - cpu) / elapsed;
     futures::future::join_all(sending).await;
     tasks.iter().for_each(|t| t.abort());
 
@@ -645,7 +656,7 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
     let all = each as f64 * viewers as f64 / (mbit as f64 * 125.0);
     let left = mbit as f64 * (100 - load) as f64 / 100.0;
     println!(
-        "| {mbit} | {viewers} | {} | {all:.0} | {mean:.1} | {:.1} | {:.1} | {:.1} | {} | {} |",
+        "| {mbit} | {viewers} | {} | {all:.0} | {mean:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {cores:.1} |",
         if beside { "yes" } else { "no" },
         share(0.5),
         share(0.95),
@@ -664,14 +675,12 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
 #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
 async fn a_call_over_a_slow_uplink() {
     let load = env_u64("LOAD", 60);
-    println!("| uplink Mbit/s | viewers | file | all of a moment take ms | mean | middle | 95 in 100 | longest | late | the file has of the rest |");
-    println!("|---|---|---|---|---|---|---|---|---|---|");
-    for mbit in [20, 100, 500] {
-        for viewers in [1, 4, 12] {
-            if env_u64("MBIT", mbit) == mbit && env_u64("VIEWERS", viewers) == viewers {
-                for beside in [false, true] {
-                    call(mbit, viewers as usize, load, beside).await;
-                }
+    println!("| uplink Mbit/s | viewers | file | all of a moment take ms | mean | middle | 95 in 100 | longest | late | the file has of the rest | cores, all nodes |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    for mbit in env_list("MBIT", &[20, 100, 500]) {
+        for viewers in env_list("VIEWERS", &[1, 4, 12]) {
+            for beside in [false, true] {
+                call(mbit, viewers as usize, load, beside).await;
             }
         }
     }

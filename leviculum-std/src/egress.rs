@@ -414,9 +414,8 @@ pub(crate) struct EgressScheduler {
     state: Mutex<State>,
     ports: ports::Ports,
     born: Instant,
-    /// When the last audio and the last video datagram came by, milliseconds
-    /// after `born`, plus one; 0 for none.
-    media_at: [AtomicU64; 2],
+    /// The audio and the video datagrams that came by.
+    media: [Media; 2],
     /// Changed with `state` locked, except by a pump that dies ([`Pumping`]).
     pump_running: AtomicBool,
     /// Where the pump runs; `None`: where the first packet that waits is
@@ -424,6 +423,16 @@ pub(crate) struct EgressScheduler {
     home: Mutex<Option<tokio::runtime::Handle>>,
     notify: Notify,
     me: Weak<EgressScheduler>,
+}
+
+/// The datagrams of one kind that came by.
+#[derive(Default)]
+struct Media {
+    /// When the last one did, milliseconds after the scheduler was born, plus
+    /// one; 0 for none.
+    at: AtomicU64,
+    /// Of all together.
+    bytes: AtomicU64,
 }
 
 /// What [`EgressScheduler::run`] did, for the witnesses.
@@ -458,7 +467,7 @@ impl EgressScheduler {
             }),
             ports: Default::default(),
             born: Instant::now(),
-            media_at: Default::default(),
+            media: Default::default(),
             pump_running: AtomicBool::new(false),
             home: Mutex::default(),
             notify: Notify::new(),
@@ -554,25 +563,27 @@ impl EgressScheduler {
         st.media_hint_order.push_back(fingerprint);
     }
 
-    /// A packet of `class` came by at `now`.
-    pub(crate) fn note_media(&self, class: EgressClass, now: Instant) {
-        let at = match class {
-            EgressClass::Audio => &self.media_at[0],
-            EgressClass::Video => &self.media_at[1],
+    /// A packet of `class` and `bytes` came by at `now`.
+    pub(crate) fn note_media(&self, class: EgressClass, bytes: usize, now: Instant) {
+        let kind = match class {
+            EgressClass::Audio => &self.media[0],
+            EgressClass::Video => &self.media[1],
             _ => return,
         };
         let ms = now.saturating_duration_since(self.born).as_millis() as u64;
-        at.store(ms + 1, Ordering::Relaxed);
+        kind.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        kind.at.store(ms + 1, Ordering::Relaxed);
     }
 
-    /// Whether audio and video datagrams came by in the last `span`: whether
-    /// there is a call.
-    pub(crate) fn media_within(&self, span: Duration) -> [bool; 2] {
+    /// How many bytes of audio and of video datagrams came by so far. `None`
+    /// if none of them did in the last `span`: there is no call then.
+    pub(crate) fn media_within(&self, span: Duration) -> [Option<u64>; 2] {
         let now = self.born.elapsed().as_millis() as u64 + 1;
         let since = now.saturating_sub(span.as_millis() as u64);
-        [0, 1].map(|kind| match self.media_at[kind].load(Ordering::Relaxed) {
-            0 => false,
-            at => at >= since,
+        [0, 1].map(|kind| {
+            let at = self.media[kind].at.load(Ordering::Relaxed);
+            let bytes = &self.media[kind].bytes;
+            (at > 0 && at >= since).then(|| bytes.load(Ordering::Relaxed))
         })
     }
 
@@ -624,8 +635,8 @@ impl EgressScheduler {
     ) -> Result<(), InterfaceError> {
         let mut st = self.state.lock_recover();
         let (class, droppable) = st.resolve(hint, &pkt.data);
-        self.note_media(class, now);
         let len = pkt.data.len();
+        self.note_media(class, len, now);
         st.refill(now);
         let idx = st.ifaces.iter().position(|q| q.id == id);
         let ahead = idx.is_some_and(|i| st.ifaces[i].queued_at_or_above(class.tier()));
@@ -1541,14 +1552,17 @@ mod tests {
         let long = Duration::from_secs(3600);
         send(EgressClass::Bulk, 0);
         send(EgressClass::Control, 0);
-        assert_eq!(s.media_within(long), [false; 2]);
+        assert_eq!(s.media_within(long), [None; 2]);
         send(EgressClass::Audio, 0);
-        assert_eq!(s.media_within(long), [true, false]);
+        let [audio, video] = s.media_within(long);
+        assert!(audio.is_some_and(|bytes| bytes >= 100) && video.is_none());
+        send(EgressClass::Audio, 0);
+        assert_eq!(s.media_within(long), [audio.map(|one| 2 * one), None]);
         send(EgressClass::Video, 0);
-        assert_eq!(s.media_within(long), [true; 2]);
+        assert!(s.media_within(long)[1].is_some());
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(s.media_within(Duration::from_millis(10)), [false; 2]);
-        assert_eq!(s.media_within(long), [true; 2]);
+        assert_eq!(s.media_within(Duration::from_millis(10)), [None; 2]);
+        assert!(s.media_within(long).iter().all(|kind| kind.is_some()));
     }
 
     /// Per-send and per-link hints: an audio-tagged datagram is Audio, an

@@ -41,6 +41,8 @@ const THREADS_MAX: usize = 4;
 /// last datagram there is a call.
 const CALLS: u64 = 0;
 const CALL_LASTS: Duration = Duration::from_secs(1);
+/// What moved in so long shows how much there is of a call, microseconds.
+const CALL_LATELY: f64 = 200_000.0;
 /// What a call's datagrams count as. The peer does not say which of them are
 /// audio.
 const AUDIO: usize = 0;
@@ -59,14 +61,49 @@ pub(crate) struct Hub {
     /// Where incoming streams go; `None` while the application takes none.
     acceptor: Mutex<Option<mpsc::UnboundedSender<BulkReader>>>,
     memory: Arc<Memory>,
-    /// What the sessions have to know of each other, by a clock that counts
-    /// from `born`.
-    company: Mutex<Company>,
+    /// What the sessions have to know of each other and of the node's calls, by
+    /// a clock that counts from `born`.
+    company: Mutex<(Company, Calls)>,
     born: Instant,
     /// The number of the next lane.
     next: AtomicU64,
-    /// When a call's datagram last came in; 0 for never.
+    /// When a call's datagram last came in, 0 for never, and the bytes of all
+    /// that did.
     called_at: AtomicU64,
+    called: AtomicU64,
+}
+
+/// How much the node's calls had moved when that was last looked up: audio and
+/// video sent, and what came in.
+#[derive(Default)]
+struct Calls {
+    seen: [u64; 3],
+    at: u64,
+}
+
+impl Calls {
+    /// What they have under way at `now`, when they had moved `all` so far.
+    /// `None`: nothing of that kind lately.
+    fn traffic(&mut self, all: [Option<u64>; 3], now: u64) -> Traffic {
+        // If no session asked for a while, much of it is long gone.
+        let since = now.saturating_sub(core::mem::replace(&mut self.at, now));
+        let lately = (CALL_LATELY / since.max(1) as f64).min(1.0);
+        let mut calls = Traffic::default();
+        let kinds = [(true, AUDIO), (true, VIDEO), (false, VIDEO)];
+        for ((sent, priority), (seen, all)) in kinds.into_iter().zip(self.seen.iter_mut().zip(all))
+        {
+            let Some(all) = all else { continue };
+            let more = all.saturating_sub(core::mem::replace(seen, all));
+            let flows = if sent {
+                &mut calls.sends
+            } else {
+                &mut calls.gets
+            };
+            flows.add(priority, false);
+            flows.count(priority, (more as f64 * lately) as u64);
+        }
+        calls
+    }
 }
 
 /// What there is only while the node runs.
@@ -178,6 +215,7 @@ impl Hub {
             born: Instant::now(),
             next: AtomicU64::new(CALLS + 1),
             called_at: AtomicU64::new(0),
+            called: AtomicU64::new(0),
         })
     }
 
@@ -257,20 +295,13 @@ impl Hub {
     /// node sends or gets.
     pub(super) fn meet(&self, who: u64, own: Traffic) -> Traffic {
         let now = self.now_us();
-        let mut calls = Traffic::default();
         let [audio, video] = self.egress.media_within(CALL_LASTS);
-        if audio {
-            calls.sends.add(AUDIO, false);
-        }
-        if video {
-            calls.sends.add(VIDEO, false);
-        }
         let called_at = self.called_at.load(Ordering::Relaxed);
-        if called_at > 0 && now < called_at + CALL_LASTS.as_micros() as u64 {
-            calls.gets.add(VIDEO, false);
-        }
-        let mut company = self.company.lock_recover();
-        company.meet(CALLS, calls, now);
+        let called = called_at > 0 && now < called_at + CALL_LASTS.as_micros() as u64;
+        let came = called.then(|| self.called.load(Ordering::Relaxed));
+        let mut shared = self.company.lock_recover();
+        let (company, calls) = &mut *shared;
+        company.meet(CALLS, calls.traffic([audio, video, came], now), now);
         company.meet(who, own, now)
     }
 
@@ -406,8 +437,10 @@ impl Hub {
         }
     }
 
-    /// A datagram of a call has come in, and it was the peer's.
-    pub(crate) fn heard_call(&self) {
+    /// A datagram of a call with so many bytes has come in, and it was the
+    /// peer's.
+    pub(crate) fn heard_call(&self, bytes: usize) {
+        self.called.fetch_add(bytes as u64, Ordering::Relaxed);
         self.called_at.store(self.now_us(), Ordering::Relaxed);
     }
 
@@ -536,18 +569,27 @@ mod tests {
     }
 
     /// A call's datagrams have a session's streams make room, sent or
-    /// received, though no session knows of them. What only looks like one
-    /// does not: anybody on the way can make that up.
+    /// received, though no session knows of them, and say how much there is.
+    /// What only looks like one does not: anybody on the way can make that up.
     #[test]
     fn a_call_of_datagrams_is_company() {
         let (_storage, hub) = super::super::tests::hub();
-        let alone = Traffic::default();
-        assert_eq!(hub.meet(1, alone), alone);
+        // Whether there is sound and pictures that go out, and what comes in:
+        // all that did just now, or less if this takes long.
+        let meet = |bytes: u64| {
+            let all = hub.meet(1, Traffic::default());
+            let rates = [
+                all.sends.rate(AUDIO),
+                all.sends.rate(VIDEO),
+                all.gets.rate(VIDEO),
+            ];
+            rates.map(|rate| rate.map(|rate| (1..=bytes * 5).contains(&rate)))
+        };
+        assert_eq!(meet(0), [None; 3]);
 
-        let mut sends = Traffic::default();
-        sends.sends.add(AUDIO, false);
-        hub.egress.note_media(EgressClass::Audio, Instant::now());
-        assert_eq!(hub.meet(1, alone), sends);
+        hub.egress
+            .note_media(EgressClass::Audio, 9_000, Instant::now());
+        assert_eq!(meet(9_000), [Some(true), None, None]);
 
         let packet = IncomingPacket {
             data: datagram(),
@@ -556,12 +598,32 @@ mod tests {
         };
         let mut sorter = hub.sorter();
         assert!(sorter.sort(InterfaceId(1), packet).is_some());
-        assert_eq!(hub.meet(1, alone), sends);
+        assert_eq!(meet(9_000), [Some(true), None, None]);
 
-        hub.heard_call();
-        let mut both = sends;
-        both.gets.add(VIDEO, false);
-        assert_eq!(hub.meet(1, alone), both);
+        hub.heard_call(9_000);
+        assert_eq!(meet(9_000), [Some(true), None, Some(true)]);
+        hub.egress
+            .note_media(EgressClass::Video, 9_000, Instant::now());
+        assert_eq!(meet(9_000), [Some(true); 3]);
+    }
+
+    /// What a call moved in ten seconds in which nobody looked is no more than
+    /// what it moves in any other.
+    #[test]
+    fn a_call_nobody_looked_at_is_not_taken_for_a_flood() {
+        const SECOND: u64 = 1_000_000;
+        let mut calls = Calls::default();
+        let mut company = Company::default();
+        let mut kilobytes = |video: u64, now: u64| {
+            let moved = calls.traffic([None, Some(video), None], now);
+            company.meet(CALLS, moved, now);
+            let all = company.meet(1, Traffic::default(), now);
+            all.sends.rate(VIDEO).map(|rate| (rate + 500) / 1_000)
+        };
+        assert_eq!(kilobytes(0, SECOND), Some(0));
+        assert_eq!(kilobytes(10_000_000, 11 * SECOND), Some(1_000));
+        // What goes from now on counts in full.
+        assert_eq!(kilobytes(10_050_000, 11 * SECOND + 50_000), Some(1_250));
     }
 
     #[test]

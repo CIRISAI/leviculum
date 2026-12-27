@@ -2,10 +2,11 @@
 //!
 //! Two links of one node nearly always share the narrowest place on their way:
 //! what leaves shares the node's uplink, what comes its downlink. No session
-//! sees that by itself, so each says which priorities it has under way and
-//! hears about the others. It then makes room for what is more important
-//! ([`super::control`]), and tells its peer, whose streams share the downlink
-//! here with others that the peer knows nothing of.
+//! sees that by itself, so each says which priorities it has under way, and how
+//! much of each, and hears about the others. It then makes room for what is
+//! more important ([`super::control`]), takes no more from what is less
+//! important than that has, and tells its peer, whose streams share the
+//! downlink here with others that the peer knows nothing of.
 
 use super::session::PRIORITIES;
 
@@ -15,10 +16,84 @@ pub(super) const UNDER_WAY_US: u64 = 5_000_000;
 /// How long one counts as short after it said so last.
 const SHORT_US: u64 = 250_000;
 
-/// The priorities of which streams are under way, and those of them that are
-/// short: that wait for their path, and have for longer than a round trip.
+/// Something for each priority.
+pub(super) type Each = [u64; PRIORITIES];
+
+/// The rate of a priority of which the peer did not say it.
+const UNKNOWN: u64 = u64::MAX;
+
+/// How much of each priority there was over the last 200 to 400 ms: a few
+/// pictures of a call, so that one alone does not make a rate.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Meter {
+    /// Which fifth of a second it is, what that saw so far and the one before.
+    slot: u64,
+    now: Each,
+    before: Each,
+}
+
+impl Meter {
+    const SLOT_US: u64 = 200_000;
+
+    pub(super) fn count(&mut self, bytes: Each, now_us: u64) {
+        self.turn(now_us);
+        for (all, more) in self.now.iter_mut().zip(bytes) {
+            *all += more;
+        }
+    }
+
+    /// Bytes a second.
+    pub(super) fn rates(mut self, now_us: u64) -> Each {
+        self.turn(now_us);
+        let left = Self::SLOT_US - now_us % Self::SLOT_US;
+        core::array::from_fn(|n| {
+            let lately = self.now[n] + self.before[n] * left / Self::SLOT_US;
+            lately * (1_000_000 / Self::SLOT_US)
+        })
+    }
+
+    fn turn(&mut self, now_us: u64) {
+        let slot = now_us / Self::SLOT_US;
+        if slot > self.slot {
+            let next = slot == self.slot + 1;
+            self.before = if next { self.now } else { Each::default() };
+            self.now = Each::default();
+            self.slot = slot;
+        }
+    }
+}
+
+/// A rate as a frame carries it: a byte that grows by eight for each doubling,
+/// 0 for one that is not said.
+fn coded(rate: u64) -> u8 {
+    if rate == UNKNOWN {
+        return 0;
+    }
+    let kilobits = (rate / 125 + 1).min(1 << 31);
+    let doublings = kilobits.ilog2();
+    let eighths = (kilobits << 3 >> doublings) - 8;
+    (1 + 8 * u64::from(doublings) + eighths) as u8
+}
+
+fn decoded(code: u8) -> u64 {
+    let Some(code) = code.checked_sub(1).map(u64::from) else {
+        return UNKNOWN;
+    };
+    (((8 + code % 8) << (code / 8) >> 3) - 1) * 125
+}
+
+/// The priorities of which streams are under way, how much of each, and those
+/// of them that are short: that wait for their path, and have for longer than
+/// a round trip.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Flows(u8);
+pub struct Flows {
+    /// A bit for each priority under way, four more for those that are short.
+    kinds: u8,
+    /// Bytes a second of each.
+    pub(super) rates: Each,
+    /// Bytes of each since the session said so last.
+    pub(super) moved: Each,
+}
 
 impl Flows {
     const ALL: u8 = (1 << PRIORITIES) - 1;
@@ -26,47 +101,131 @@ impl Flows {
     /// One of `priority` (0 to 3) is under way, and maybe short.
     pub fn add(&mut self, priority: usize, short: bool) {
         let bits = 1 | u8::from(short) << PRIORITIES;
-        self.0 |= bits << priority.min(PRIORITIES - 1);
+        self.kinds |= bits << priority.min(PRIORITIES - 1);
     }
 
+    /// So many bytes of `priority` moved since this was said last. A session
+    /// says so by itself; this is for what the node sends or gets besides.
+    pub fn count(&mut self, priority: usize, bytes: u64) {
+        self.moved[priority.min(PRIORITIES - 1)] += bytes;
+    }
+
+    /// Bytes a second of `priority`, if it is under way and that is known.
+    pub fn rate(self, priority: usize) -> Option<u64> {
+        let under_way = priority < PRIORITIES && self.kinds & 1 << priority != 0;
+        let rate = self.rates.get(priority).filter(|_| under_way)?;
+        Some(*rate).filter(|rate| *rate != UNKNOWN)
+    }
+
+    fn of(kinds: u8) -> Flows {
+        Flows {
+            kinds,
+            ..Flows::default()
+        }
+    }
+
+    /// These and those of another place on the way. Of each there is as much
+    /// as where there is more: only one place is the narrowest.
     pub(super) fn with(self, other: Flows) -> Flows {
-        Flows(self.0 | other.0)
+        Flows {
+            kinds: self.kinds | other.kinds,
+            rates: core::array::from_fn(|n| self.rates[n].max(other.rates[n])),
+            moved: Each::default(),
+        }
     }
 
     pub(super) fn is_empty(self) -> bool {
-        self.0 & Self::ALL == 0
+        self.kinds & Self::ALL == 0
+    }
+
+    /// Whether there are several, so that the bytes alone do not say which
+    /// they belong to.
+    pub(super) fn is_mixed(self) -> bool {
+        (self.kinds & Self::ALL).count_ones() > 1
     }
 
     /// The most important priority under way, and the least.
     pub(super) fn first(self) -> Option<usize> {
-        let first = (self.0 & Self::ALL).trailing_zeros() as usize;
+        let first = (self.kinds & Self::ALL).trailing_zeros() as usize;
         (first < PRIORITIES).then_some(first)
     }
 
     /// The most important of those that take a share of the path: all but the
     /// first, which is for what is small.
     pub(super) fn first_large(self) -> Option<usize> {
-        Flows(self.0 & !1).first()
+        Flows::of(self.kinds & !1).first()
     }
 
     pub(super) fn last(self) -> Option<usize> {
-        (self.0 & Self::ALL)
+        (self.kinds & Self::ALL)
             .checked_ilog2()
             .map(|last| last as usize)
     }
 
     /// The most important priority that is short.
     pub(super) fn first_short(self) -> Option<usize> {
-        Flows(self.0 >> PRIORITIES).first()
+        Flows::of(self.kinds >> PRIORITIES).first()
     }
 
-    /// As a frame carries them.
+    /// Bytes a second of all that is less important than `priority`: without
+    /// end if some of it is not known.
+    pub(super) fn below(self, priority: usize) -> u64 {
+        let less = self.rates.iter().skip(priority + 1);
+        less.fold(0, |all, rate| all.saturating_add(*rate))
+    }
+
+    /// Bytes a second of all of which that is known.
+    pub(super) fn known(self) -> u64 {
+        self.rates.iter().filter(|rate| **rate != UNKNOWN).sum()
+    }
+
+    /// Which of `bytes` that came belong to which priority. If the peer did
+    /// not say how much it sends of each, all are of the least important: that
+    /// is what there is most of.
+    pub(super) fn share(self, bytes: u64) -> Each {
+        let all = self.rates.iter().map(|rate| *rate as f64).sum::<f64>();
+        if self.is_mixed() && all > 0.0 && !self.rates.contains(&UNKNOWN) {
+            return self.rates.map(|r| (bytes as f64 * r as f64 / all) as u64);
+        }
+        let mut each = Each::default();
+        each[self.last().unwrap_or(PRIORITIES - 1)] = bytes;
+        each
+    }
+
+    /// The same without saying how much there is of each.
+    pub(super) fn unmeasured(self) -> Flows {
+        Flows::heard(u64::from(self.kinds))
+    }
+
+    /// Whether these are others than `told`, or, if `measured`, one of the
+    /// rates another by a quarter or more.
+    pub(super) fn is_news(self, told: Flows, measured: bool) -> bool {
+        let far = |n: usize| coded(self.rates[n]).abs_diff(coded(told.rates[n])) > 2;
+        self.kinds != told.kinds || measured && (0..PRIORITIES).any(far)
+    }
+
+    /// As a frame carries them: the kinds in the lowest byte, and in one more
+    /// for each priority how much there is of it.
     pub(super) fn said(self) -> u64 {
-        u64::from(self.0)
+        let mut said = [0; 8];
+        said[0] = self.kinds;
+        for n in 0..PRIORITIES {
+            if self.kinds & 1 << n != 0 {
+                said[1 + n] = coded(self.rates[n]);
+            }
+        }
+        u64::from_le_bytes(said)
     }
 
     pub(super) fn heard(said: u64) -> Self {
-        Flows(said as u8)
+        let said = said.to_le_bytes();
+        let mut flows = Flows::of(said[0]);
+        for n in 0..PRIORITIES {
+            if flows.kinds & 1 << n != 0 {
+                flows.rates[n] = decoded(said[1 + n]);
+            }
+        }
+        flows
     }
 }
 
@@ -104,9 +263,39 @@ impl Last {
 /// as a call's datagrams, can be entered like a session.
 #[derive(Debug, Default)]
 pub struct Company {
-    /// One for each bit of [`Flows`].
-    sends: [Last; 2 * PRIORITIES],
-    gets: [Last; 2 * PRIORITIES],
+    sends: All,
+    gets: All,
+}
+
+/// Who sends or gets what, and how much all together.
+#[derive(Debug, Default)]
+struct All {
+    /// One for each bit of [`Flows::kinds`].
+    said: [Last; 2 * PRIORITIES],
+    moved: Meter,
+}
+
+impl All {
+    fn meet(&mut self, who: u64, own: Flows, now: u64) -> Flows {
+        let mut others = Flows::default();
+        for (bit, last) in self.said.iter_mut().enumerate() {
+            if own.kinds & 1 << bit != 0 {
+                last.note(who, now);
+            }
+            let holds = if bit < PRIORITIES {
+                UNDER_WAY_US
+            } else {
+                SHORT_US
+            };
+            if last.by_somebody_else(who, now.saturating_sub(holds)) {
+                others.kinds |= 1 << bit;
+            }
+        }
+        self.moved.count(own.moved, now);
+        let rates = self.moved.rates(now);
+        others.rates = core::array::from_fn(|n| rates[n].saturating_sub(own.rates[n]));
+        others
+    }
 }
 
 impl Company {
@@ -118,26 +307,9 @@ impl Company {
     pub fn meet(&mut self, who: u64, own: Traffic, now_us: u64) -> Traffic {
         // From 1 on, so that what is said at 0 counts as well.
         let now = now_us + 1;
-        let meet = |all: &mut [Last; 2 * PRIORITIES], own: Flows| {
-            let mut others = Flows::default();
-            for (bit, last) in all.iter_mut().enumerate() {
-                if own.0 & 1 << bit != 0 {
-                    last.note(who, now);
-                }
-                let holds = if bit < PRIORITIES {
-                    UNDER_WAY_US
-                } else {
-                    SHORT_US
-                };
-                if last.by_somebody_else(who, now.saturating_sub(holds)) {
-                    others.0 |= 1 << bit;
-                }
-            }
-            others
-        };
         Traffic {
-            sends: meet(&mut self.sends, own.sends),
-            gets: meet(&mut self.gets, own.gets),
+            sends: self.sends.meet(who, own.sends, now),
+            gets: self.gets.meet(who, own.gets, now),
         }
     }
 }
@@ -166,7 +338,113 @@ mod tests {
         assert_eq!((all.first(), all.last()), (Some(1), Some(2)));
         assert_eq!(all.first_short(), Some(2));
         assert_eq!(all.with(flows(&[(1, true)])).first_short(), Some(1));
-        assert_eq!(Flows::heard(all.said()), all);
+        assert!(all.is_mixed() && !flows(&[(1, true)]).is_mixed());
+    }
+
+    #[test]
+    fn a_rate_goes_into_a_byte() {
+        let mut before = 0;
+        for shift in 0..36 {
+            for rate in [1u64 << shift, 3 << shift, 5 << shift] {
+                let heard = decoded(coded(rate));
+                assert!(
+                    heard <= rate && rate <= heard + heard / 8 + 125,
+                    "{rate}: {heard}"
+                );
+            }
+            assert!(coded(1 << shift) >= before);
+            before = coded(1 << shift);
+        }
+        assert_eq!((coded(0), decoded(1)), (1, 0));
+        assert_eq!((coded(UNKNOWN), decoded(0)), (0, UNKNOWN));
+        // Whatever a peer may say.
+        assert!((0..=255).all(|code| decoded(code) == UNKNOWN || decoded(code) < 1 << 39));
+        assert_eq!(coded(UNKNOWN - 1), coded(1 << 39));
+    }
+
+    #[test]
+    fn a_frame_carries_how_much_there_is_of_each() {
+        let mut all = flows(&[(0, false), (2, true)]);
+        all.rates = [4_000, 0, 1_000_000, 0];
+        let heard = Flows::heard(all.said());
+        assert_eq!(heard.kinds, all.kinds);
+        assert!(!heard.is_news(all, true) && !all.is_news(heard, true));
+        assert!(heard.rates[0] <= 4_000 && heard.rates[2] > 880_000);
+        assert_eq!((heard.rates[1], heard.rates[3]), (0, 0));
+        assert_eq!((heard.below(1), heard.below(2)), (heard.rates[2], 0));
+
+        // The lowest byte is all that a peer before this reads and says.
+        assert_eq!(all.said() as u8, 0b0100_0101);
+        let old = Flows::heard(0b0100_0101);
+        assert_eq!(old, all.unmeasured());
+        assert_eq!((old.below(1), old.below(2)), (UNKNOWN, 0));
+        assert_eq!(old.with(all).below(0), UNKNOWN);
+
+        // More or less of one is news, but not at once.
+        let mut more = all;
+        more.rates[2] = 1_100_000;
+        assert!(!more.is_news(all, true));
+        more.rates[2] = 1_500_000;
+        assert!(more.is_news(all, true) && !more.is_news(all, false));
+        assert!(flows(&[(0, false)]).is_news(all, false));
+    }
+
+    #[test]
+    fn what_comes_is_told_apart_by_what_the_peer_says() {
+        let mut all = flows(&[(0, false), (2, false)]);
+        all.rates = [1_000, 0, 3_000, 0];
+        assert_eq!(all.share(400), [100, 0, 300, 0]);
+        // One that says nothing of it, or sends of one kind only.
+        assert_eq!(all.unmeasured().share(400), [0, 0, 400, 0]);
+        assert_eq!(flows(&[(1, false)]).share(400), [0, 400, 0, 0]);
+        assert_eq!(Flows::default().share(400), [0, 0, 0, 400]);
+    }
+
+    #[test]
+    fn a_meter_forgets_within_half_a_second() {
+        let mut meter = Meter::default();
+        assert_eq!(meter.rates(0), [0; 4]);
+        for n in 0..100 {
+            meter.count([10, 0, 1_000, 0], n * 10_000);
+            if n >= 40 {
+                let rates = meter.rates(n * 10_000);
+                assert!((900..=1_100).contains(&rates[0]), "{rates:?}");
+                assert!((90_000..=110_000).contains(&rates[2]), "{rates:?}");
+            }
+        }
+        assert!(meter.rates(1_100_000)[2] > 40_000);
+        assert_eq!(meter.rates(1_400_000), [0; 4]);
+        assert_eq!(meter.rates(90_000_000), [0; 4]);
+    }
+
+    #[test]
+    fn a_session_hears_how_much_the_others_have() {
+        let own = |rate: u64, moved: u64| {
+            let mut sends = flows(&[(3, false)]);
+            sends.rates[3] = rate;
+            sends.moved[3] = moved;
+            let gets = Flows::default();
+            Traffic { sends, gets }
+        };
+        let mut all = Company::default();
+        for n in 0..100 {
+            // Two that send 100 kB and 300 kB a second.
+            let first = all.meet(1, own(100_000, 1_000), n * 10_000);
+            let second = all.meet(2, own(300_000, 3_000), n * 10_000);
+            if n >= 40 {
+                assert!(
+                    (270_000..=330_000).contains(&first.sends.rates[3]),
+                    "{first:?}"
+                );
+                assert!(
+                    (70_000..=130_000).contains(&second.sends.rates[3]),
+                    "{second:?}"
+                );
+            }
+        }
+        // It has nothing to hear of when it is alone.
+        let later = 100 * UNDER_WAY_US;
+        assert_eq!(all.meet(1, own(0, 0), later), Traffic::default());
     }
 
     #[test]

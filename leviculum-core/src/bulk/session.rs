@@ -4,7 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::company::{Flows, Traffic, UNDER_WAY_US};
+use super::company::{Each, Flows, Meter, Traffic, UNDER_WAY_US};
 use super::control::{answer_pause_us, news_pause_us, Acked, Control, Room, Trip};
 use super::control::{ANSWER_BYTES, ANSWER_PACKETS_MAX, ANSWER_PAUSE_MAX_US};
 use super::ranges::Ranges;
@@ -68,6 +68,9 @@ const FRAGMENT_MIN: usize = 32;
 /// a break, and for a round trip: a picture that is not out by now is in the
 /// way of the next.
 const SHORT_AFTER_US: u64 = 50_000;
+/// How long after it told its peer of its traffic it waits before it says only
+/// how much that is by now.
+const TELL_AGAIN_US: u64 = 100_000;
 
 /// What all streams together may have when each may have `window`.
 const fn in_all(window: u64) -> u64 {
@@ -583,8 +586,8 @@ pub struct Session {
     peer_stream_credit: u64,
     /// Bytes sent for the first time, on all streams.
     offered: u64,
-    /// Bytes written and not yet acknowledged, on all streams.
-    buffered: u64,
+    /// Bytes written and not yet acknowledged, of each priority.
+    buffered: Each,
     open_refused: bool,
     hello_due: bool,
 
@@ -627,6 +630,13 @@ pub struct Session {
     peer_version: u64,
     peer: Traffic,
     told: Traffic,
+    told_at: u64,
+    /// How much it sends and gets of each priority, and what of that the
+    /// company has not heard of.
+    sent: Meter,
+    got: Meter,
+    sent_since: Each,
+    came_until: u64,
 }
 
 impl Session {
@@ -691,7 +701,7 @@ impl Session {
             peer_credit: FIRST_CREDIT,
             peer_stream_credit: FIRST_CREDIT,
             offered: 0,
-            buffered: 0,
+            buffered: Each::default(),
             open_refused: false,
             hello_due: true,
             recvs: BTreeMap::new(),
@@ -718,6 +728,11 @@ impl Session {
             peer_version: 0,
             peer: Traffic::default(),
             told: Traffic::default(),
+            told_at: 0,
+            sent: Meter::default(),
+            got: Meter::default(),
+            sent_since: Each::default(),
+            came_until: 0,
             config,
         }
     }
@@ -767,18 +782,33 @@ impl Session {
 
     /// What this session has under way at `now_us`:
     /// [`Company::meet`](super::Company::meet) wants to know.
-    pub fn traffic(&self, now_us: u64) -> Traffic {
+    pub fn traffic(&mut self, now_us: u64) -> Traffic {
+        let sent = core::mem::take(&mut self.sent_since);
+        let got = self.peer.sends.share(self.came - self.came_until);
+        self.came_until = self.came;
+        self.sent.count(sent, now_us);
+        self.got.count(got, now_us);
+        let mut own = self.under_way_here(now_us);
+        own.sends.moved = sent;
+        own.gets.moved = got;
+        own
+    }
+
+    fn under_way_here(&self, now: u64) -> Traffic {
         // The peer says what it sends, and that it still does shows in what
         // comes.
-        let still = is_under_way(self.came_at, now_us);
-        Traffic {
-            sends: self.flows(now_us),
+        let still = is_under_way(self.came_at, now);
+        let mut own = Traffic {
+            sends: self.flows(now),
             gets: if still {
                 self.peer.sends
             } else {
                 Flows::default()
             },
-        }
+        };
+        own.sends.rates = self.sent.rates(now);
+        own.gets.rates = self.got.rates(now);
+        own
     }
 
     /// What the node's other sessions have under way. The host says so before
@@ -808,9 +838,12 @@ impl Session {
     }
 
     /// How many priorities are between `flows`' first and `priority`, if that
-    /// is the less important one.
+    /// is the less important one. Sound alone wants no more than a short queue:
+    /// the last one, too, leaves it no more room than the one before.
     fn steps_below(priority: usize, flows: Flows) -> usize {
-        priority.saturating_sub(flows.first().unwrap_or(priority))
+        let steps = priority.saturating_sub(flows.first().unwrap_or(priority));
+        let large = flows.first_large().is_some_and(|p| p < priority);
+        steps.min(if large { 3 } else { 2 })
     }
 
     /// Let the rate control know who else is about. The session's least
@@ -819,12 +852,16 @@ impl Session {
     fn make_room(&mut self, now: u64) {
         let (own, rivals) = (self.flows(now), self.rivals());
         let last = own.last().unwrap_or(0);
+        let short = own.first_short();
         let room = Room {
             here: Self::steps_below(last, own),
             elsewhere: Self::steps_below(last, rivals),
             large: rivals.first_large().is_some_and(|p| p < last),
             urgent: rivals.first_short().is_some_and(|p| p < last),
-            pushes: own.first_short() < rivals.last() && own.first_short().is_some(),
+            takes: short
+                .filter(|_| short < rivals.last())
+                .map(|p| rivals.below(p)),
+            others: rivals.known(),
         };
         self.control.make_room(room, self.under_way(), now);
     }
@@ -854,17 +891,27 @@ impl Session {
         if self.peer_version < wire::VERSION_TRAFFIC {
             return None;
         }
-        let here = self.traffic(now);
+        let here = self.under_way_here(now);
         // What this end sends shows by itself when it ends; what it gets is
         // the peer's business only while the peer sends.
         let mut news = self.told;
         if !here.sends.is_empty() {
-            news.sends = here.sends;
+            // How much that is of each, a peer that gets nothing else has no
+            // use for, and one that gets a single kind sees by itself.
+            let asked = here.sends.is_mixed() && !self.peer.gets.is_empty();
+            news.sends = if asked {
+                here.sends
+            } else {
+                here.sends.unmeasured()
+            };
         }
         if !here.gets.is_empty() {
             news.gets = self.others.gets;
         }
-        (news != self.told).then_some(news)
+        let measured = now >= self.told_at + TELL_AGAIN_US;
+        let is_news = news.sends.is_news(self.told.sends, measured)
+            || news.gets.is_news(self.told.gets, measured);
+        is_news.then_some(news)
     }
 
     // Streams, sending.
@@ -900,6 +947,10 @@ impl Session {
     /// Give stream `id` another priority. What is on its way stays so.
     pub fn set_priority(&mut self, id: u64, priority: u8) {
         let priority = usize::from(priority).min(PRIORITIES - 1);
+        if let Some(stream) = self.sends.get(&id) {
+            self.buffered[stream.priority] -= stream.buffered();
+            self.buffered[priority] += stream.buffered();
+        }
         self.move_in_line(id, |stream| stream.priority = priority);
     }
 
@@ -944,6 +995,7 @@ impl Session {
             stream.deadline = None;
             stream.late = true;
             if !stream.is_out() {
+                self.queues[stream.priority].note_late();
                 self.give_up(id);
             }
         }
@@ -952,6 +1004,22 @@ impl Session {
     fn give_up(&mut self, id: u64) {
         self.events.push_back(Event::Late(id));
         self.reset(id, LATE);
+    }
+
+    /// Whether stream `id`, of which nothing was sent so far, cannot get out by
+    /// its deadline. What is sent of such a one is of no use, and makes the next
+    /// one late as well.
+    fn is_in_vain(&self, id: u64, now: u64) -> bool {
+        let Some(stream) = self.sends.get(&id).filter(|s| s.next == 0) else {
+            return false;
+        };
+        let (Some(deadline), Some(rate)) = (stream.deadline, self.control.at_most()) else {
+            return false;
+        };
+        let first = self.sent.rates(now);
+        let first = first.iter().take(stream.priority).sum::<u64>();
+        let left_us = deadline.saturating_sub(now) as f64;
+        stream.written as f64 > (rate - first as f64) * left_us / 1e6
     }
 
     /// Bytes stream `id` takes from its writer now. `None` when it is gone
@@ -969,13 +1037,28 @@ impl Session {
 
     /// The most stream `id` may have of what was written and not yet
     /// acknowledged. All together have twice what one alone may, and no stream
-    /// takes more than half of what the others leave: so there is always some
-    /// for the next, which may be the more important one.
+    /// takes more than half of what the others leave, so there is always some
+    /// for the next. What goes after it does not count, or it could not go
+    /// first: what is less important, and for the oldest of a group all else in
+    /// that.
     fn send_buffer(&self, id: u64) -> u64 {
         let path = self.control.window().saturating_mul(SEND_BUFFER_PATHS);
         let one = path.max(SEND_BUFFER_MIN).min(self.config.send_buffer);
-        let own = self.sends.get(&id).map_or(0, SendStream::buffered);
-        let left = (2 * one).saturating_sub(self.buffered - own);
+        let Some(stream) = self.sends.get(&id) else {
+            return 0;
+        };
+        let before = self.buffered[..=stream.priority].iter().sum::<u64>();
+        let mut others = before - stream.buffered();
+        if stream.group.is_some() {
+            let place = |s: &SendStream| (s.priority, s.group);
+            let group = self.sends.iter();
+            let mut group = group.filter(|(_, s)| place(s) == place(stream));
+            let first = group.find(|(_, s)| !s.fin_sent && s.reset.is_none());
+            if first.is_some_and(|(first, _)| *first == id) {
+                others -= group.map(|(_, s)| s.buffered()).sum::<u64>();
+            }
+        }
+        let left = (2 * one).saturating_sub(others);
         (left / 2).max(SEND_BUFFER_LEAST).min(one)
     }
 
@@ -992,7 +1075,7 @@ impl Session {
         if !data.is_empty() {
             let at = stream.written;
             stream.written += data.len() as u64;
-            self.buffered += data.len() as u64;
+            self.buffered[stream.priority] += data.len() as u64;
             stream.data.push_back((at, data));
             self.schedule(id);
         }
@@ -1016,7 +1099,7 @@ impl Session {
         if stream.reset.is_none() {
             stream.reset = Some(code.min(wire::VARINT_MAX));
             stream.reset_due = true;
-            self.buffered -= stream.buffered();
+            self.buffered[stream.priority] -= stream.buffered();
             stream.base = stream.written;
             stream.data.clear();
             stream.lost.clear();
@@ -1469,7 +1552,7 @@ impl Session {
         self.in_flight = 0;
         self.waiting = 0;
         self.home.empty();
-        self.buffered = 0;
+        self.buffered = Each::default();
         self.held = 0;
         self.events.clear();
     }
@@ -1869,7 +1952,7 @@ impl Session {
                 stream.fin_acked |= fin;
                 let (left, waiting) = (stream.buffered(), stream.waiting);
                 let over = stream.fin_acked && left == 0;
-                self.buffered -= before - left;
+                self.buffered[stream.priority] -= before - left;
                 if over {
                     self.send_done(id);
                     self.events.push_back(Event::Delivered(id));
@@ -2177,6 +2260,9 @@ impl Session {
         }
         let quiet = len == quiet;
         self.on_written(len, !quiet, items, now_us);
+        if let Some((priority, _)) = first {
+            self.sent_since[priority] += len as u64;
+        }
         // What the peer says it sends has no part in this, or it could have
         // its own transfer go before everybody else's.
         let (priority, since_us) = first.unwrap_or_else(|| {
@@ -2242,6 +2328,7 @@ impl Session {
                 gets: news.gets.said(),
             }) {
                 self.told = news;
+                self.told_at = now;
                 items.push(Item::Traffic);
             }
         }
@@ -2289,6 +2376,9 @@ impl Session {
             let Some(id) = self.queues[queue].first() else {
                 break;
             };
+            if self.queues[queue].is_late() && self.is_in_vain(id, now) {
+                self.give_up(id);
+            }
             let credit = self.session_credit();
             let Some(stream) = self.sends.get_mut(&id) else {
                 self.queues[queue].remove_first();

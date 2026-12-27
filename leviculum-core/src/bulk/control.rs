@@ -36,7 +36,7 @@ const STARTUP_GAIN: f64 = 2.89;
 /// is sent afterwards to give back what that queued.
 const PROBE_GAIN: f64 = 1.25;
 const DRAIN_GAIN: f64 = 0.75;
-/// How much more is tried when others are to make room for it.
+/// The most that is tried when others are to make room for it.
 const PUSH_GAIN: f64 = 2.0;
 /// What may be in flight during startup, against what the path held a round
 /// trip ago.
@@ -133,8 +133,12 @@ pub(super) struct Room {
     pub(super) large: bool,
     /// And that one is short.
     pub(super) urgent: bool,
-    /// This session is short, and something less important will make room.
-    pub(super) pushes: bool,
+    /// This session is short, and what is less important than what it is short
+    /// of will make room: so many bytes a second are to be had there.
+    pub(super) takes: Option<u64>,
+    /// What all others are known to have where they meet this session, bytes a
+    /// second.
+    pub(super) others: u64,
 }
 
 /// How long a packet and its answer took.
@@ -244,15 +248,13 @@ pub(super) struct Control {
     round_end: u64,
     rounds_here: u32,
     hold_rounds: u32,
-    /// Whether the last round was measured while there was more to send.
+    /// Whether the last round was measured while there was more to send. If
+    /// not, the rate may say how much there was, and the path carry any amount
+    /// more.
     filled: bool,
     /// The best rate before the running round, and how many rounds it stood.
     best: f64,
     flat: u32,
-    /// Whether anything was measured since startup began while there was more
-    /// to send. If not, the rate says how much there was to send, and the path
-    /// may carry any amount more.
-    loaded: bool,
     startup_window: f64,
     startup_pace: f64,
     empty_window: f64,
@@ -297,7 +299,6 @@ impl Control {
             filled: false,
             best: 0.0,
             flat: 0,
-            loaded: false,
             startup_window: (FIRST_WINDOW_PACKETS * packet) as f64,
             // Nothing measured: the first window goes out as over a short
             // round trip.
@@ -323,7 +324,8 @@ impl Control {
     ///
     /// Of a full path everybody gets as much as he keeps waiting there. So
     /// whoever keeps less gives way, without knowing where the path is narrow
-    /// or who else is there.
+    /// or who else is there. And one that is short tries for no more than what
+    /// is less important has: the rest it would take from those before it.
     ///
     /// `under_way`: as in [`Acked`].
     pub(super) fn make_room(&mut self, room: Room, under_way: u64, now_us: u64) {
@@ -335,10 +337,15 @@ impl Control {
         } else if room.large && !before.large {
             // Half of the path is free a round trip from now, before the
             // other has found out how much there is. What it leaves is soon
-            // found again.
-            if let Some(rate) = self.rate() {
-                self.cut(rate * YIELD, under_way);
-                self.enter(Mode::Drain, now_us);
+            // found again. One that does not fill the path may have less than
+            // that anyway, and has if not even its trains show how much it is.
+            let shown = self.speed.rate();
+            if let Some(rate) = self.rate().filter(|_| self.filled || shown > 0.0) {
+                let half = rate.max(shown) * YIELD;
+                if half < rate {
+                    self.cut(half, under_way);
+                    self.enter(Mode::Drain, now_us);
+                }
             }
         }
     }
@@ -364,7 +371,7 @@ impl Control {
     }
 
     fn queue_for(&self, steps: usize) -> f64 {
-        (self.full_queue_us / [1.0, 3.0, 8.0][steps.min(2)]).max(1_000.0)
+        (self.full_queue_us / [1.0, 3.0, 8.0, 20.0][steps.min(3)]).max(1_000.0)
     }
 
     /// The rate the path is believed to carry, once one was measured.
@@ -373,13 +380,22 @@ impl Control {
         (rate > 0.0).then(|| rate.min(self.rate_cap))
     }
 
-    /// What trains show that the path carries at the least. Nothing to a
-    /// session that has to leave others most of it.
+    /// What trains show that the path carries for this session at the least.
+    /// Beside something more important that is half of it, and only while the
+    /// rate is looked for: once found, it is what the other leaves.
     fn shown(&self) -> f64 {
-        match self.room.large {
-            true => 0.0,
-            false => self.speed.rate(),
+        let all = self.speed.rate();
+        match self.mode {
+            _ if !self.room.large => all,
+            Mode::Startup => all * YIELD,
+            _ => 0.0,
         }
+    }
+
+    /// The most that gets through. Not known while the rate is looked for:
+    /// what was found so far is less, after an outage very little.
+    pub(super) fn at_most(&self) -> Option<f64> {
+        self.rate().filter(|_| self.mode != Mode::Startup)
     }
 
     /// What the path carries, as far as is known. `held_back`: the session has
@@ -540,7 +556,6 @@ impl Control {
         if let Some((rate, held_back)) = ack.rate.filter(|_| shows) {
             round.rate = round.rate.max(rate);
             round.held_back |= held_back;
-            self.loaded |= !held_back;
             // Held back, the measurement says what was offered, not what the
             // path takes: it only counts when it is higher anyway.
             if !held_back || rate > self.rates[0].max(self.rates[1]) {
@@ -651,7 +666,6 @@ impl Control {
                 self.startup_pace = STARTUP_GAIN * rate.max(first);
                 self.best = rate;
                 self.flat = 0;
-                self.loaded = false;
                 self.cut_from = 0.0;
                 // What stood in the queue lately was somebody else's.
                 self.queued_us = 0.0;
@@ -666,13 +680,18 @@ impl Control {
                 self.flat = 0;
                 // What a probe tries in vain stands in the queue. One that
                 // gives way tries no more than it may leave there, to begin
-                // with.
+                // with, unless it knows of more. The path carries at least
+                // what all have, so the less of that is its own the sooner
+                // the same share more of it is through.
                 self.probe_gain = PROBE_GAIN;
-                if self.room.pushes {
-                    self.probe_gain = PUSH_GAIN;
-                } else if self.makes_room() {
-                    let more = self.queue_us / self.rest_us.max(1.0);
+                if self.makes_room() {
+                    let all = 1.0 + self.room.others as f64 / self.best.max(1.0);
+                    let more = self.queue_us / self.rest_us.max(1.0) * all;
                     self.probe_gain = 1.0 + more.clamp(PROBE_LEAST, PROBE_GAIN - 1.0);
+                }
+                if let Some(takes) = self.room.takes {
+                    let more = takes as f64 / self.best.max(1.0);
+                    self.probe_gain = self.probe_gain.max(1.0 + more).min(PUSH_GAIN);
                 }
             }
             Mode::Empty => {
@@ -809,10 +828,9 @@ impl Control {
         let turn = (self.rest_us as u64).max(STEP_MIN_US);
         match self.mode {
             Mode::Startup => {
-                // As long as it sends only little, the queue is somebody
-                // else's, and does not end this unless that goes first.
-                let ours = self.loaded || self.gives_way();
-                if ours && self.queued_us > self.startup_queue_us() {
+                // As long as it sends only what there is, the queue is somebody
+                // else's, and what it found is no rate to go on with.
+                if self.filled && self.queued_us > self.startup_queue_us() {
                     // The path is full, which the last round trip as a whole
                     // does not show yet.
                     let goes = in_flight as f64 * 1e6 / (self.rest_us + self.queued_us);
@@ -830,7 +848,7 @@ impl Control {
                 }
             }
             Mode::Hold => {
-                let enough = if self.room.pushes {
+                let enough = if self.room.takes.is_some() {
                     self.rounds_here > 0
                 } else {
                     here >= u64::from(self.hold_rounds) * turn
