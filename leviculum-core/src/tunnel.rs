@@ -387,13 +387,13 @@ mod tests {
 
     fn id(n: usize) -> [u8; TUNNEL_ID_LEN] {
         let mut id = [0; TUNNEL_ID_LEN];
-        id[..8].copy_from_slice(&n.to_be_bytes());
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
         id
     }
 
     fn dest(n: usize) -> [u8; TRUNCATED_HASHBYTES] {
         let mut dest = [0; TRUNCATED_HASHBYTES];
-        dest[..8].copy_from_slice(&n.to_be_bytes());
+        dest[..8].copy_from_slice(&(n as u64).to_be_bytes());
         dest
     }
 
