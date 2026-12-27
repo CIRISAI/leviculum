@@ -27,6 +27,7 @@ live in the normal `leviculum-std` unit suite instead.
 | target      | parser                                              | reachability |
 |-------------|-----------------------------------------------------|--------------|
 | `sam_parse` | `interfaces::i2p::sam::Message::parse` + `i2p_b64decode` + `Destination::from_{public,private}_base64` | every reply line from the I2P SAM bridge socket |
+| `router_reply` (+ciris) | `port_mapping::upnp`: the answer to a search, a device's description, its answers to calls | any device on the local network, when the node looks for a router that maps ports |
 
 `Message::parse` splits a SAM reply line into a command/action verb and
 `KEY=VALUE` options; a `DESTINATION=` value is then routed through the I2P
@@ -35,6 +36,9 @@ certificate length and slice the key blob). The base64 decoder does bit-level
 shift/accumulate arithmetic on attacker-controlled length, so it is the most
 arithmetic-heavy path and is fuzzed both via a `DESTINATION=` option and
 directly on the whole input.
+
+`router_reply` also asks that the node is not sent to another address than the
+device's own, and that what `igd-next` gets to read is what was read.
 
 ## Run it
 

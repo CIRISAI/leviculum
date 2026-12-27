@@ -1,0 +1,2 @@
+<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' s:z="</b>"><!-- <b>no</b> --><s:Body><u:R>
+<A>1 &amp; 2 &lt;&#65;&#x42;</A><B/><C><![CDATA[<b>&amp;]]></C><D>&x;&</D></u:R></s:Body></s:Envelope>

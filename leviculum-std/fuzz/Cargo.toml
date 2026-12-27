@@ -43,3 +43,10 @@ path = "fuzz_targets/sam_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "router_reply"
+path = "fuzz_targets/router_reply.rs"
+test = false
+doc = false
+bench = false

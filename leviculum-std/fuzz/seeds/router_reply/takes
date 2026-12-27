@@ -1,0 +1,3 @@
+<scpd><actionList><action><name>AddPortMapping</name><argumentList>
+<argument><name>NewProtocol</name><direction>in</direction></argument><argument><name>x</name><direction>out</direction></argument>
+</argumentList></action></actionList></scpd>

@@ -306,6 +306,34 @@ jobs:
       - name: cargo test -p leviculum-core --lib --target wasm32-wasip1
         run: cargo test -p leviculum-core --lib --target wasm32-wasip1
 
+  # ─── fuzz: every target builds, and what the seeds show stays fixed ─
+  # The targets need nightly and stand outside the workspace, so nothing else
+  # notices when one no longer builds or its lock file is out of date. Only the
+  # checked-in seeds are replayed: looking for new findings takes hours, and one
+  # must not stop a release by chance. The nightly is a fixed one for the same
+  # reason.
+  fuzz:
+    name: fuzz targets (replay)
+    runs-on: ubuntu-latest
+    env:
+      LEVICULUM_FUZZ_TOOLCHAIN: nightly-2026-12-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: rustup toolchain install (nightly)
+        run: rustup toolchain install $LEVICULUM_FUZZ_TOOLCHAIN --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fuzz
+          workspaces: |
+            leviculum-core/fuzz
+            leviculum-std/fuzz
+            leviculum-micron/fuzz
+            leviculum-rrc/fuzz
+      - name: cargo install cargo-fuzz
+        run: cargo +$LEVICULUM_FUZZ_TOOLCHAIN install cargo-fuzz --version 0.13.2 --locked --target x86_64-unknown-linux-gnu
+      - name: replay the seeds
+        run: bash scripts/run-fuzz.sh --regress
+
   # ─── license-audit: cargo-deny (licenses + advisories) ──────────────
   # Leviculum is AGPL-3.0-or-later; this flags incompatible dependency licenses
   # and RUSTSEC advisories.

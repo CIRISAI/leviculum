@@ -22,9 +22,11 @@ internal-tool = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+rand_core = "0.6"
 
 [dependencies.leviculum-core]
 path = ".."
+features = ["compression"]
 
 # Detach from the repo workspace: nightly-only, not a workspace member.
 [workspace]
@@ -79,6 +81,34 @@ bench = false
 [[bin]]
 name = "kiss_deframe"
 path = "fuzz_targets/kiss_deframe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bulk_session"
+path = "fuzz_targets/bulk_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "direct_path"
+path = "fuzz_targets/direct_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_from_peer"
+path = "fuzz_targets/node_from_peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "two_nodes"
+path = "fuzz_targets/two_nodes.rs"
 test = false
 doc = false
 bench = false

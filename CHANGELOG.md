@@ -12,6 +12,15 @@ git tag, not the version string. -->
 
 ## [0.36.0+ciris.2] — CIRIS fork
 
+### Added
+
+- **Fuzz targets for what the fork adds**: a whole node with peers that keep to no
+  rule, two nodes with a bad line between them, both ends of a link's streams, the
+  agreement on a direct path, and what a router answers when a port is to be
+  opened. CI builds every target and replays the checked-in inputs.
+  `scripts/run-fuzz.sh` runs again: it refused lock files outside the workspace
+  that still named the version before the fork's.
+
 ### Changed
 
 - **In a call, whoever is short of the path takes from a file, not from the

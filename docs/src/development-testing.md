@@ -353,21 +353,26 @@ announce/link setup. Requirements and overrides:
 
 The functions that parse UNTRUSTED bytes off the wire (packet, resource
 advertisement, discovery announce app-data, announce field-slicer, IFAC,
-HDLC/KISS deframers, I2P SAM reply lines, micron page markup) have a coverage-guided fuzz harness
+HDLC/KISS deframers, I2P SAM reply lines, micron page markup, RRC envelopes) have a coverage-guided fuzz harness
 (cargo-fuzz / libFuzzer). A parser that panics, overflows, hangs, or OOMs on
 malformed input is a remote DoS, so each target asserts graceful `Err`/`None`.
 
-There are three detached fuzz crates, one per library crate that owns a parser:
+There are four detached fuzz crates, one per library crate that owns a parser:
 
 - `leviculum-core/fuzz` — `packet_unpack`, `resource_advertisement_unpack`,
   `discovery_announce`, `announce_from_packet`, `ifac_verify`, `hdlc_deframe`,
-  `kiss_deframe`.
+  `kiss_deframe`; and (+ciris) `node_from_peer` (a whole node and a peer that
+  keeps to no rule), `two_nodes` (two that do, and a bad line between them),
+  `bulk_session` (both ends of a link's streams) and `direct_path` (what a
+  direct path is agreed on with).
 - `leviculum-std/fuzz` — `sam_parse` (the I2P SAM reply-line parser and the
-  base64/destination decoders it feeds).
+  base64/destination decoders it feeds) and (+ciris) `router_reply` (what a
+  device answers that says it is the router).
 - `leviculum-micron/fuzz` — `micron_parse` (the `.mu` markup parser lnomad
   feeds a remote node's page to; beyond not panicking it asserts that no
   control character survives into the document and that every anchor and
   heading index names a block that exists).
+- `leviculum-rrc/fuzz` — `rrc_envelope` (what a hub sends into a room).
 
 `announce_from_packet` (the `ReceivedAnnounce::from_packet` field-slicer) and
 `sam_parse` were added in Codeberg #108 alongside the #23 targets. Both reach
@@ -397,6 +402,10 @@ nothing, **1** a crash (the input is kept, with its hash and a hexdump), **2**
 it could not run — missing nightly toolchain, missing cargo-fuzz, or a
 `fuzz_targets/*.rs` that the crate manifest does not register as a `[[bin]]`
 and that therefore no run reaches.
+
+The fork's CI on GitHub (+ciris) builds every target and replays the checked-in
+seeds, with a nightly of a fixed date. Looking for new findings is started by
+hand.
 
 Still NOT part of any tier: it needs nightly + cargo-fuzz and the glibc host
 target (the workspace defaults to musl, which ASan does not want), and even a

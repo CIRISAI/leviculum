@@ -32,10 +32,28 @@ finds live in the normal `leviculum-core` unit suite instead.
 | `ifac_verify`                    | `ifac::IfacConfig::verify_ifac` / `has_ifac_flag`   | every inbound packet on an IFAC-guarded interface |
 | `hdlc_deframe`                   | `framing::hdlc::Deframer::process`                  | raw serial/TCP byte stream (KISS/HDLC) |
 | `kiss_deframe`                   | `framing::kiss::KissDeframer::process`              | raw serial byte stream (RNode/KISS) |
+| `node_from_peer` (+ciris)        | `node::NodeCore::handle_packet`, a relay with a destination of its own, a link to that and one through the node | everything a node reads, on each interface, among it what a peer with a link seals: requests, resources, channel, datagrams, the agreement on a direct path |
+| `two_nodes` (+ciris)             | two whole `node::NodeCore`s and the link between them | the same from the side of what has to work: messages, files, requests, direct paths over a bad line |
+| `bulk_session` (+ciris)          | `bulk::Session`, both ends of a link's streams      | the packets of the peer on an established link |
+| `direct_path` (+ciris)           | `direct_link::wire`, `direct_link::Session`         | a peer's messages on an established link; the datagrams any stranger sends to the punched socket |
 
 The msgpack readers in `src/msgpack.rs` (including the recursive
 `skip_msgpack_value`) are exercised transitively by
 `resource_advertisement_unpack` and `discovery_announce`.
+
+The last four read their input as a script (`fuzz_targets/script/mod.rs`): each
+byte says what happens next, so that the fuzzer finds its way through the states
+of a node and not only through one parser. They ask for more than that nothing
+panics. `node_from_peer`: no packet is answered with a flood, what the node sends
+is a packet that its neighbours can read, and it does not want to be woken
+without end. `two_nodes`: the same of both; as long as neither writes packets of
+its own, a host gets what the other gave, once, and messages in their order, and
+nobody hears of a delivery that wasn't; and once the line is good again,
+everything that is open comes to an end. `bulk_session`: no flood and no end of
+waking either, no end holds more than it promised, and as long as every packet
+that arrives is what the other end wrote, neither takes the other for broken and
+everything arrives as it was written. `direct_path`: what was read says the same
+once it is written again.
 
 ## Run them
 

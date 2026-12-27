@@ -361,6 +361,28 @@ fn entity(name: &str) -> Option<char> {
     }
 }
 
+/// Everything a device's bytes go through (see [`crate::fuzz`]).
+#[cfg(fuzzing)]
+pub(crate) fn read_from_a_device(data: &[u8]) {
+    let from = IpAddr::from([192, 168, 1, 1]);
+    if let Some(url) = location(data, from, &[]) {
+        let there = place(&url, from, &[]).map(|at| at.ip());
+        assert_eq!(there, Some(from), "{url}");
+    }
+    let Some(root) = Element::read(data) else {
+        return;
+    };
+    let _ = root.all("device").find_map(port_service);
+    let _ = actions(&root);
+    // What `igd-next` gets is what was read, and says the same to it.
+    let mut written = String::new();
+    root.write(&mut written);
+    let again = Element::read(written.as_bytes()).expect("what we wrote ourselves");
+    let mut twice = String::new();
+    again.write(&mut twice);
+    assert_eq!(written, twice);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

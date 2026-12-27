@@ -3,6 +3,7 @@
 //! so nothing here reaches the normal public API. See `fuzz/README.md`.
 
 use crate::interfaces::i2p::sam;
+use crate::port_mapping::upnp;
 
 /// Drive the I2P SAM reply-line parser and the base64/destination decoders it
 /// feeds from arbitrary bytes.
@@ -25,4 +26,15 @@ pub fn sam_parse_reply(data: &[u8]) {
     }
 
     let _ = sam::i2p_b64decode(&line);
+}
+
+/// Read arbitrary bytes as what a device answers when the node looks for a
+/// router that maps ports (+ciris, leviculum#101): where it is described, the
+/// description, and the answer to a call.
+///
+/// Any device on the network can answer, unasked for proof of what it is.
+/// Nothing may panic, take the node to another address than the device's own,
+/// or read other than it was written on for `igd-next`.
+pub fn router_reply(data: &[u8]) {
+    upnp::read_from_a_device(data);
 }
