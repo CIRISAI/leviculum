@@ -25,9 +25,9 @@ anything with the same profile:
 
 | phase | lock | code |
 | --- | --- | --- |
-| `NodeCore::resource_send_params` | brief | `leviculum-core/src/node/mod.rs:1729` |
-| `resource::prepare_resource_send` | **none** | `leviculum-core/src/resource/outgoing.rs:89` |
-| `NodeCore::commit_resource_send` | brief | `leviculum-core/src/node/mod.rs:1764` |
+| `NodeCore::resource_send_params` | brief | `leviculum-core/src/node/mod.rs:1736` |
+| `resource::prepare_resource_send` | **none** | `leviculum-core/src/resource/outgoing.rs:103` |
+| `NodeCore::commit_resource_send` | brief | `leviculum-core/src/node/mod.rs:1771` |
 
 Commit re-validates what could have changed while the build ran
 unlocked: link gone, a transfer raced in, or the link re-keyed (#66) —
@@ -36,7 +36,7 @@ the caller rebuilds once. The std driver calls the three phases itself
 (`leviculum-std/src/driver/mod.rs:4970`).
 
 `NodeCore::send_resource` still exists as the composed single call
-(`leviculum-core/src/node/mod.rs:1849`) because no_std and FFI callers
+(`leviculum-core/src/node/mod.rs:1856`) because no_std and FFI callers
 have no lock to hold and no second thread to starve. It is the
 composed form that is dangerous behind the driver, not the code it
 composes.
@@ -105,7 +105,7 @@ pass and was not re-measured here.
 `RESOURCE_MAX_EFFICIENT_SIZE` is 1 048 575 bytes
 (`leviculum-core/src/resource/mod.rs:84`) and the split is decided on
 the *packed, uncompressed* length
-(`leviculum-core/src/resource/outgoing.rs:106`), so a 1 MiB body is
+(`leviculum-core/src/resource/outgoing.rs:120`), so a 1 MiB body is
 above it in every payload class — the compression ratio does not move
 the boundary. The 1 MiB row therefore measures **segment 1 of a
 two-segment transfer**, not a whole one. Segments 2..N are built on the
@@ -296,7 +296,7 @@ offering one.
 ### The one call the seam hands out that this page forbids
 
 `NodeCore::send_resource` is `pub`
-(`leviculum-core/src/node/mod.rs:2063`) and therefore reachable on the
+(`leviculum-core/src/node/mod.rs:2070`) and therefore reachable on the
 `&mut StdNodeCore` a processor hook holds. It is the 141 ms composed
 call this page opens with — one line, in consumer code, behind the
 driver and under the lock. `PROCESSOR_TICK_BUDGET` reports it 141 ms
@@ -369,7 +369,7 @@ The emission can. Until #418 the event-log layer wrote each line with
 a blocking `write(2)`, flushed, under a process-global mutex, on the
 thread that emitted it — and the event loop emits while it holds the
 core mutex (`apply_inbound`,
-`leviculum-std/src/driver/mod.rs:6160`). A `write(2)` to a USB disk
+`leviculum-std/src/driver/mod.rs:6183`). A `write(2)` to a USB disk
 under writeback throttling blocks for seconds, so the loop stopped,
 and everything that wanted the core queued behind it. That is why the
 symptom was total silence rather than a missing log line.
@@ -396,7 +396,7 @@ informatively:
 
 | event | where | says |
 | --- | --- | --- |
-| `ANN_SLOW` | `handle_announce` (`leviculum-core/src/transport.rs:7375`) | announce handling itself took ≥ 100 ms |
+| `ANN_SLOW` | `handle_announce` (`leviculum-core/src/transport.rs:7388`) | announce handling itself took ≥ 100 ms |
 | `CORE_STALL` | `spawn_core_stall_watchdog` (`leviculum-std/src/driver/mod.rs:5718`) | an outside thread waited ≥ 250 ms for the core lock |
 | `EVENT_LOG_WRITE_SLOW` | `leviculum-std/src/event_log.rs#writer_loop` | one batch write to the log file took ≥ 50 ms |
 

@@ -345,7 +345,7 @@ supported-type filter (`interface_type` (`ini_config.rs:335-361`)):
 `BackboneInterface` and `BackboneClientInterface` are accepted too:
 they are wire-identical to TCP and are mapped onto the TCP interface at
 parse time, as Python does (`normalize_backbone_interface`
-(`ini_config.rs:1126-1156`)). An interface of any other type is skipped
+(`ini_config.rs:1130-1160`)). An interface of any other type is skipped
 with a log line (`tracing::warn` (`ini_config.rs:351-356`)), not an
 error.
 

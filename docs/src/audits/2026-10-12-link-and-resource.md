@@ -26,7 +26,7 @@ and a Python phone must agree.
 Where we match, verified: the link request payload is the two
 ephemeral public keys, 64 bytes, or 67 with the 3-byte MTU/mode
 signalling (`create_link_request_with_mtu`,
-`leviculum-core/src/link/mod.rs:1491`, against `request_data`
+`leviculum-core/src/link/mod.rs:1492`, against `request_data`
 composition at `reference/Reticulum/RNS/Link.py:316` and the two
 accepted sizes in `validate_request`,
 `reference/Reticulum/RNS/Link.py:186`); the signalling encoding is the
@@ -35,12 +35,12 @@ accepted sizes in `validate_request`,
 `reference/Reticulum/RNS/Link.py:150`); the link id is the truncated
 hash over the masked flags byte plus the packet body with the
 signalling stripped (`calculate_link_id`,
-`leviculum-core/src/link/mod.rs:2195`, against
+`leviculum-core/src/link/mod.rs:2196`, against
 `link_id_from_lr_packet`, `reference/Reticulum/RNS/Link.py:341`), and
 one id regardless of header type; the proof is
 `signature + x25519_pub + signalling` signed over
 `link_id + pub + sig_pub + signalling` with the destination identity
-key (`build_proof_packet`, `leviculum-core/src/link/mod.rs:852`,
+key (`build_proof_packet`, `leviculum-core/src/link/mod.rs:853`,
 against `prove`, `reference/Reticulum/RNS/Link.py:371`); the 96-byte
 legacy proof without signalling is accepted and verified over the
 80-byte prefix (`LINK_PROOF_LEGACY_SIZE`,
@@ -54,33 +54,33 @@ Python's to the byte (`compute_link_mdu`,
 `reference/Reticulum/RNS/Link.py:530`, 431 at the default MTU); an
 inbound request's signalled MTU is clamped to the receiving
 interface's HW MTU exactly as Transport does it (`new_incoming`,
-`leviculum-core/src/link/mod.rs:714`); the initiator adopts the
+`leviculum-core/src/link/mod.rs:715`); the initiator adopts the
 responder's confirmed MTU verbatim with the base-MTU fallback for a
-missing value (`process_proof`, `leviculum-core/src/link/mod.rs:2265`,
+missing value (`process_proof`, `leviculum-core/src/link/mod.rs:2266`,
 against the `confirmed_mtu or RNS.Reticulum.MTU` adoption,
 `reference/Reticulum/RNS/Link.py:427`); the RTT packet is the
 link-encrypted msgpack float64 (`build_rtt_packet`,
-`leviculum-core/src/link/mod.rs:2890`, against the `rtt_data` packb at
+`leviculum-core/src/link/mod.rs:2876`, against the `rtt_data` packb at
 `reference/Reticulum/RNS/Link.py:440`); the keepalive derivation is
 Python's formula (`keepalive_windows_from_rtt`,
-`leviculum-core/src/link/mod.rs:1657`, against
+`leviculum-core/src/link/mod.rs:1658`, against
 `reference/Reticulum/RNS/Link.py:845`, constants `KEEPALIVE_MAX_RTT`
 at `reference/Reticulum/RNS/Link.py:83`); and the identify step is
 byte-identical both ways — initiator-only, 128-byte
 `pubkey + signature` over `link_id + pubkey` (`identify_link`,
-`leviculum-core/src/node/mod.rs:1661`, and `handle_link_identify`,
-`leviculum-core/src/node/link_management.rs:2870`, against `identify`,
+`leviculum-core/src/node/mod.rs:1668`, and `handle_link_identify`,
+`leviculum-core/src/node/link_management.rs:2889`, against `identify`,
 `reference/Reticulum/RNS/Link.py:459`, and the LINKIDENTIFY arm,
 `reference/Reticulum/RNS/Link.py:1010-1031`), blackhole teardown
 included (`reference/Reticulum/RNS/Link.py:1021-1023`).
 
 The hop count the link carries (643): the responder freezes
 `packet.hops` into the link
-(`leviculum-core/src/node/link_management.rs:1603`), the initiator
+(`leviculum-core/src/node/link_management.rs:1614`), the initiator
 freezes the path table's count at `connect` time
-(`set_hops`, `leviculum-core/src/node/link_management.rs:657`) and re-adopts the
+(`set_hops`, `leviculum-core/src/node/link_management.rs:660`) and re-adopts the
 validated proof's count once, path entry included
-(`leviculum-core/src/node/link_management.rs:1812-1838`). That
+(`leviculum-core/src/node/link_management.rs:1829-1855`). That
 rebalance is a deliberate 1.5.0 pin (`ALLOW_LINK_PATH_REBALANCE`);
 1.3.5 keeps the frozen count. Both ends then expose the count to the
 establishment timeout exactly as the reference does.
@@ -92,7 +92,7 @@ reference's is 360 s.** Python arms an incoming link with
 `KEEPALIVE_MAX` = 360 at `reference/Reticulum/RNS/Link.py:92`). Ours
 substitutes a 54 s bonus (`ESTABLISHMENT_RESPONDER_BONUS_MS`,
 `leviculum-core/src/constants.rs:309`, applied in
-`establishment_timeout_ms`, `leviculum-core/src/link/mod.rs:1251`),
+`establishment_timeout_ms`, `leviculum-core/src/link/mod.rs:1252`),
 sized to cover our own initiator's RTT-retry budget (D3, the retry
 since removed) with margin.
 What a peer sees: a Python initiator whose LRRTT packet takes longer
@@ -110,7 +110,7 @@ timeout.** Python never retries a link request internally; the
 application does. Ours retries up to `max(LINK_REQUEST_MAX_RETRIES,
 hops)` times, regenerating the ephemeral keys so the retry survives
 duplicate-hash dedup, re-keying the link table and aliasing old ids
-(`check_timeouts`, `leviculum-core/src/node/link_management.rs:4710`,
+(`check_timeouts`, `leviculum-core/src/node/link_management.rs:4729`,
 re-key at `:3396`), and every attempt draws a fresh +0..25 % timeout
 jitter (`MAX_ESTABLISHMENT_JITTER_PERMILLE`,
 `leviculum-core/src/constants.rs:321`). On the wire each retry is
@@ -160,7 +160,7 @@ reference takes the max with its own measurement.** *Fixed in de601f92.* Python:
 `self.rtt = max(measured_rtt, rtt)` (`rtt_packet`,
 `reference/Reticulum/RNS/Link.py:540`). Ours decrypts, rejects
 non-finite and non-positive values, clamps at 3600 s, and stored the
-wire value (`process_rtt`, `leviculum-core/src/link/mod.rs:948`). An
+wire value (`process_rtt`, `leviculum-core/src/link/mod.rs:949`). An
 initiator that understates its RTT (buggy clock) gives our responder a
 too-short keepalive/stale window where Python's own measurement would
 floor it; the clamps bound the damage. Class: **timing**. Test: unit —
@@ -184,9 +184,9 @@ instruction's example RTT of 500 ms: the reference derives keepalive
 `keepalive_s=102 stale_s=204 inactivity_timeout_ms=211000`: the
 keepalive clamped to whole seconds (the trailing `as u64` of
 `calculate_keepalive_from_rtt`, since replaced by
-`keepalive_windows_from_rtt`, `leviculum-core/src/link/mod.rs:1657`),
+`keepalive_windows_from_rtt`, `leviculum-core/src/link/mod.rs:1658`),
 stale was `2×102`, and the close threshold (`stale_close_timeout_secs`,
-now `stale_close_timeout_ms`, `leviculum-core/src/link/mod.rs:1641`)
+now `stale_close_timeout_ms`, `leviculum-core/src/link/mod.rs:1642`)
 landed 1.7 s earlier than the reference's. Both ends keep their own clocks, nothing crosses the
 wire. Class: **timing, inert**.
 
@@ -203,23 +203,23 @@ Active at 205 714 ms of silence, Stale at 205 715 ms, still Stale at
 
 Where we match, verified: only the initiator sends keepalives, 0xFF,
 unencrypted (`build_keepalive_packet`,
-`leviculum-core/src/link/mod.rs:2938`, against the KEEPALIVE plaintext
+`leviculum-core/src/link/mod.rs:2924`, against the KEEPALIVE plaintext
 arm of Packet.pack, `reference/Reticulum/RNS/Packet.py:206-208`);
 the responder echoes 0xFE and only 0xFE
-(`process_keepalive`, `leviculum-core/src/link/mod.rs:3064`, against
+(`process_keepalive`, `leviculum-core/src/link/mod.rs:3051`, against
 the echo arm, `reference/Reticulum/RNS/Link.py:1152-1156`); keepalives
 refresh the inbound clock but not the data clock
-(`record_keepalive_inbound`, `leviculum-core/src/link/mod.rs:1763`,
+(`record_keepalive_inbound`, `leviculum-core/src/link/mod.rs:1764`,
 against `last_data` gating, `reference/Reticulum/RNS/Link.py:979`);
 stale is `2 × keepalive` of inbound silence and recovery is any valid
 inbound packet (`try_recover_stale`,
-`leviculum-core/src/node/link_management.rs:3522`, against
+`leviculum-core/src/node/link_management.rs:3541`, against
 `reference/Reticulum/RNS/Link.py:983-984`), validated data proofs and
 resource proofs included (#124, matching the
 `max(last_inbound, last_proof, ...)` at
 `reference/Reticulum/RNS/Link.py:789`); the close packet is the
 link-encrypted link id, accepted from Active and Stale
-(`process_close`, `leviculum-core/src/link/mod.rs:3030`, against
+(`process_close`, `leviculum-core/src/link/mod.rs:3017`, against
 `teardown_packet`, `reference/Reticulum/RNS/Link.py:710`); and a
 teardown fails both in-flight resources toward the application
 (`remove_link`, `leviculum-core/src/node/link_management.rs:901`,
@@ -231,7 +231,7 @@ richer local enum (`LinkCloseReason`,
 the wire carries a reason. Pending requests on a closed link are
 dropped without individual timeout events
 (`remove_pending_requests_for_link`,
-`leviculum-core/src/node/link_management.rs:5574`); Python lets each
+`leviculum-core/src/node/link_management.rs:5604`); Python lets each
 `RequestReceipt` time out on its own clock
 (`reference/Reticulum/RNS/Link.py:1415-1422`). Inert, local API.
 
@@ -240,10 +240,10 @@ Python sends a keepalive only when the link has been inbound-idle a
 whole keepalive interval AND one interval has passed since the last
 keepalive (`reference/Reticulum/RNS/Link.py:792-794`). Ours gates on
 `last_keepalive` alone (`should_send_keepalive`,
-`leviculum-core/src/link/mod.rs:1706`), so an initiator emits one
+`leviculum-core/src/link/mod.rs:1707`), so an initiator emits one
 keepalive per interval no matter what traffic flows. This is a
 deliberate superset — the test at
-`leviculum-core/src/link/mod.rs:4055`
+`leviculum-core/src/link/mod.rs:4040`
 (`silent_initiator_keeps_sending_keepalives_while_inbound_is_fresh`)
 pins why: a one-way-receiving initiator under the reference's gate
 would let the *peer's* inbound clock starve. What a peer sees: one
@@ -258,11 +258,11 @@ arrives on a different interface than the link is attached to, loudly
 (`reference/Reticulum/RNS/Link.py:975-977`: "Someone might be trying
 to manipulate your communication!"). Our dispatch has no interface
 check at all — `handle_link_data`
-(`leviculum-core/src/node/link_management.rs:2144`) never receives the
+(`leviculum-core/src/node/link_management.rs:2162`) never receives the
 arrival interface. HMAC covers every encrypted context, but keepalives,
 resource parts (bulk-encrypted slices with no per-packet tag,
 `handle_resource_data`,
-`leviculum-core/src/node/link_management.rs:4005`) and resource proofs
+`leviculum-core/src/node/link_management.rs:4024`) and resource proofs
 are not per-packet authenticated: a node bridging two of our
 interfaces can replay them cross-interface and we accept, where Python
 drops. It also means a link whose path genuinely moved keeps working
@@ -275,7 +275,7 @@ the reference refuses.
 interface and the resource-proof arm of `handle_link_proof` checks it
 too; a mismatch is dropped before stale recovery and counted as
 `link-iface-mismatch`, `refuse_off_link_interface`,
-`leviculum-core/src/node/link_management.rs:2092`. The mvr is
+`leviculum-core/src/node/link_management.rs:2110`. The mvr is
 `leviculum-core/src/node/mvr_link_iface_pinning.rs`.) What the gap gave
 us by accident is left undone on purpose: re-pinning a *stale* link to
 the interface its packets moved to would keep a link alive whose path
@@ -288,7 +288,7 @@ link keep the replay hardening?), not a side effect of this fix.
 **D8 — keepalive accounting is looser than the reference's by two
 small steps.** *Fixed in de601f92.* (a) We refreshed the inbound clock before validating the
 keepalive byte (`handle_keepalive_packet`,
-`leviculum-core/src/node/link_management.rs:2374`), so a malformed or
+`leviculum-core/src/node/link_management.rs:2405`), so a malformed or
 wrong-direction keepalive still feeds the stale watchdog; Python
 validates direction first and, for an initiator, excludes an inbound
 0xFF *entirely* — it never even counts as inbound
@@ -311,13 +311,13 @@ count; no peer sends one.)
 
 Where we match, verified: the request is the link-encrypted msgpack
 `[timestamp, path_hash, data]` fixarray (`send_request`,
-`leviculum-core/src/node/mod.rs:1755`, against the request composition
+`leviculum-core/src/node/mod.rs:1762`, against the request composition
 into `unpacked_request`, `reference/Reticulum/RNS/Link.py:490`); the
 packet-request id is the truncated packet hash
-(`leviculum-core/src/node/mod.rs:1820`, against `getTruncatedHash`,
+(`leviculum-core/src/node/mod.rs:1827`, against `getTruncatedHash`,
 `reference/Reticulum/RNS/Link.py:1035`) and the resource-request id
 the truncated hash of the packed request
-(`send_request_resource`, `leviculum-core/src/node/mod.rs:1850`,
+(`send_request_resource`, `leviculum-core/src/node/mod.rs:1857`,
 against `reference/Reticulum/RNS/Link.py:515`); the default timeout is
 `6 × rtt + 11.25 s` on both sides (ours
 `request_timeout_ms`, `leviculum-core/src/node/request.rs:19-24`; Python
@@ -325,19 +325,19 @@ against `reference/Reticulum/RNS/Link.py:515`); the default timeout is
 `reference/Reticulum/RNS/Link.py:494`); the handler auth ladder is
 none/all/allow-list with the allow-list keyed on the identified remote
 (`handle_request_payload`,
-`leviculum-core/src/node/link_management.rs:3072`, against
+`leviculum-core/src/node/link_management.rs:3091`, against
 `reference/Reticulum/RNS/Link.py:867-873`); the response is
 `[request_id, response]` as a packet up to the link MDU and a response
 resource beyond it, correlated only on the link that owns the pending
 request (`handle_response_payload`,
-`leviculum-core/src/node/link_management.rs:3232`; response-resource
+`leviculum-core/src/node/link_management.rs:3251`; response-resource
 acceptance gated on the pending request,
-`leviculum-core/src/node/link_management.rs:3689-3712`, against the
+`leviculum-core/src/node/link_management.rs:3708-3731`, against the
 pending-request scan at `reference/Reticulum/RNS/Link.py:1075-1088`);
 and a completed response resource is delivered as the response — the
 metadata/file shape included — not as a generic transfer
 (`response_delivery`,
-`leviculum-core/src/node/link_management.rs:4289-4307`, against
+`leviculum-core/src/node/link_management.rs:4308-4326`, against
 `response_resource_concluded`,
 `reference/Reticulum/RNS/Link.py:939-954`).
 
@@ -346,9 +346,9 @@ automatic.** Python's `handle_request` packs the response and falls
 back to a response resource by size itself
 (`reference/Reticulum/RNS/Link.py:898-901`). Ours surfaces
 `RequestReceived` and the application calls `send_response`
-(`leviculum-core/src/node/mod.rs:1975`, which refuses over-MDU with
+(`leviculum-core/src/node/mod.rs:1982`, which refuses over-MDU with
 `PayloadTooLarge` before allocating) or `send_response_resource`
-(`leviculum-core/src/node/mod.rs:2320`). Same threshold (the link
+(`leviculum-core/src/node/mod.rs:2327`). Same threshold (the link
 MDU), same wire bytes once chosen. Class: **inert (local API)** — but
 every responder we ship must implement the fallback, and a consumer
 that forgets it answers large requests with nothing. Test: the
@@ -363,9 +363,9 @@ deadline whenever the link shows inbound progress — resource ADVs and
 parts included — and hands liveness to the resource watchdog while a
 response resource is in flight
 (`reset_pending_requests_on_link`,
-`leviculum-core/src/node/link_management.rs:3370`;
+`leviculum-core/src/node/link_management.rs:3389`;
 `reconcile_request_resource_outcomes`,
-`leviculum-core/src/node/link_management.rs:3408`). Rationale is bug
+`leviculum-core/src/node/link_management.rs:3427`). Rationale is bug
 #26: on LoRa the Response packet queues behind resource data and the
 absolute timer fired mid-transfer. What a peer sees: nothing — purely
 our clock. What an operator sees: our `fetch` survives where `rncp`'s
@@ -383,12 +383,12 @@ ignored, re-advertised through its budget, and the request died as a
 timeout on our side with nothing naming the cause. Class: **semantic
 (bounded)**. (Fixed in 743a5a27, #666: a split request or response is sent with
 the request id and flag on every segment (`send_internal_split`,
-`leviculum-core/src/node/mod.rs:2641-2713`, against
+`leviculum-core/src/node/mod.rs:2648-2720`, against
 `reference/Reticulum/RNS/Resource.py:770-778`), and received one
 segment at a time into a reassembly keyed by link and original hash
-(`leviculum-core/src/node/link_management.rs:3646-3681`) that hands the
+(`leviculum-core/src/node/link_management.rs:3665-3700`) that hands the
 joined body to the request or response path after the last segment
-(`leviculum-core/src/node/link_management.rs:4204`, against
+(`leviculum-core/src/node/link_management.rs:4223`, against
 `reference/Reticulum/RNS/Resource.py:708-738`). Our receiver holds the
 body in memory up to `RESOURCE_MAX_REASSEMBLED_SIZE` (16 segments)
 where Python spills it to disk unbounded. Test: mvr
@@ -406,7 +406,7 @@ with Python's keys, order, flag bits and nil-able `q`
 pinned in `test_advertisement_python_interop_vector`,
 `leviculum-core/src/resource/mod.rs:1102`); parts are the bulk-encrypted
 stream cut at the resource SDU, sent raw in RESOURCE context
-(`build_raw_data_packet`, `leviculum-core/src/link/mod.rs:2740`,
+(`build_raw_data_packet`, `leviculum-core/src/link/mod.rs:2726`,
 against the RESOURCE arm of Packet.pack,
 `reference/Reticulum/RNS/Packet.py:202-204`); the REQ wire format is
 `[flag][last_map_hash?][resource_hash][N×4 map hashes]`
@@ -431,30 +431,30 @@ from the peer's `n` (`from_advertisement`,
 (`build_proof`, `leviculum-core/src/resource/incoming.rs:962`, against
 `prove`, `reference/Reticulum/RNS/Resource.py:752`), cached and
 re-served on an unencrypted CACHE_REQUEST (`handle_cache_request`,
-`leviculum-core/src/node/link_management.rs:3323`, against the
+`leviculum-core/src/node/link_management.rs:3342`, against the
 cache-request plaintext arm,
 `reference/Reticulum/RNS/Packet.py:210-211`); cancellation is ICL from
 the sender — ours also sends it when the sender's own watchdog gives
 up — and RCL from the receiver, rejection included (`reject_resource`,
-`leviculum-core/src/node/mod.rs:2800`, against `reject`,
+`leviculum-core/src/node/mod.rs:2807`, against `reject`,
 `reference/Reticulum/RNS/Resource.py:155`, and `cancel`,
 `reference/Reticulum/RNS/Resource.py:1075`); segmentation at
 `MAX_EFFICIENT_SIZE` with the shared `o`/`d`/`l` fields and
 next-segment-on-proof (`OutgoingSegmentPlan`,
-`leviculum-core/src/resource/outgoing.rs:1503`, against
+`leviculum-core/src/resource/outgoing.rs:1515`, against
 `validate_proof` advertising `next_segment`,
 `reference/Reticulum/RNS/Resource.py:804-821`); metadata as the 3-byte
 length prefix, stripped on segment 1 only
 (`leviculum-core/src/resource/incoming.rs:913`, against
 `reference/Reticulum/RNS/Resource.py:696-704`); and the salted
 `original_hash` (never a content hash — Codeberg #165;
-`leviculum-core/src/resource/outgoing.rs:885`, against
+`leviculum-core/src/resource/outgoing.rs:897`, against
 `reference/Reticulum/RNS/Resource.py:445-446`).
 
 The sender's three watchdogs now mirror the reference's shapes: the
 part-request budget is the global
 `6×rtt×16 + 10 s + Σ extra` (`sender_part_budget_ms`,
-`leviculum-core/src/resource/outgoing.rs:306`, against
+`leviculum-core/src/resource/outgoing.rs:320`, against
 `reference/Reticulum/RNS/Resource.py:631-632`), the proof wait is
 `3×rtt + 10 s` per round for 3 cache requests
 (`RESOURCE_MAX_PROOF_RETRIES`,
@@ -462,7 +462,7 @@ part-request budget is the global
 `reference/Reticulum/RNS/Resource.py:1068`, and the round at
 `reference/Reticulum/RNS/Resource.py:644`), and AwaitingProof requires
 every *distinct* part sent once (`distinct_parts_sent`,
-`leviculum-core/src/resource/outgoing.rs:1154`, against the
+`leviculum-core/src/resource/outgoing.rs:1166`, against the
 first-send-only count, `reference/Reticulum/RNS/Resource.py:1013-1015`).
 
 The receiver's acceptance point: the reference decides *before*
@@ -471,7 +471,7 @@ unpacked advertisement and only then calls `Resource.accept`
 (`reference/Reticulum/RNS/Link.py:1091-1099`); ours parks the ADV on
 the link and emits `ResourceAdvertised`, the application answers
 asynchronously with `accept_resource`/`reject_resource`, the parked
-ADV at `leviculum-core/src/node/link_management.rs:3793-3801`. Same point in
+ADV at `leviculum-core/src/node/link_management.rs:3812-3820`. Same point in
 the protocol — nothing stored, reject is an RCL on both — different
 concurrency shape: our decision window can span sender
 re-advertisements, which the parked-ADV gate absorbs. 643's cell
@@ -488,10 +488,10 @@ dedups only same-hash re-advertisements (`has_incoming_resource`,
 `Option<IncomingResource>` per link and ignored any ADV for a
 *different* hash while one was in flight — the #404 re-REQ answered
 only a repeat of the *same* resource. (Fixed in 1d727b68, #657: a link now keeps
-a list, `leviculum-core/src/link/mod.rs:586`, a repeat still draws the
-re-REQ, `leviculum-core/src/node/link_management.rs:3610`, and a new
+a list, `leviculum-core/src/link/mod.rs:587`, a repeat still draws the
+re-REQ, `leviculum-core/src/node/link_management.rs:3629`, and a new
 hash beyond the per-link bound is refused with an RCL by
-`refuse_incoming_resource` (`leviculum-core/src/node/link_management.rs:3737`).) What a peer saw: a Python sender that advertises a second resource on the same
+`refuse_incoming_resource` (`leviculum-core/src/node/link_management.rs:3756`).) What a peer saw: a Python sender that advertises a second resource on the same
 link mid-transfer (two queued LXMF messages delivered back to back;
 Python's own sender serialises via `ready_for_new_resource`,
 `reference/Reticulum/RNS/Link.py:1331`, but *two Python senders'
@@ -571,9 +571,9 @@ reference's is a fixed count.** Python re-advertises up to
 gives up (`reference/Reticulum/RNS/Resource.py:573-591`). Ours spends
 at least those 4 windows and extends to cover the receiver's second
 REQ retry (`advertisement_windows`,
-`leviculum-core/src/resource/outgoing.rs:1343`;
+`leviculum-core/src/resource/outgoing.rs:1355`;
 `sender_advertisement_budget_ms`,
-`leviculum-core/src/resource/outgoing.rs:340`), and our *receiver*
+`leviculum-core/src/resource/outgoing.rs:354`), and our *receiver*
 answers a repeated ADV of the in-flight resource with a fresh REQ
 instead of ignoring it (`request_again_for_readvertisement`,
 `leviculum-core/src/resource/incoming.rs:443`; Python ignores the
@@ -586,7 +586,7 @@ Python cancels the whole transfer when the receiver's last-known map
 hash does not land on a segment boundary ("Resource sequencing
 error", `reference/Reticulum/RNS/Resource.py:1040-1043`). Ours
 computes the containing segment and serves it (`handle_request`, HMU
-branch, `leviculum-core/src/resource/outgoing.rs:1120-1122`). Against
+branch, `leviculum-core/src/resource/outgoing.rs:1132-1134`). Against
 a stock receiver the boundary always aligns (hashmaps travel in whole
 segments), so the arm is dead-on-arrival in practice; against a
 degenerate one we recover where Python aborts. Class: **inert**.
@@ -656,7 +656,7 @@ duplicates of delivered packets), never for buffered gaps, so
 head-of-line blocking kept the sender retransmitting packets that had
 already arrived. (Fixed in 8b0dd569, #666: every packet the channel keeps,
 delivered or buffered (and a duplicate of either), is proven on
-arrival (`leviculum-core/src/node/link_management.rs:2492-2597`); what
+arrival (`leviculum-core/src/node/link_management.rs:2516-2621`); what
 the channel refuses (ring full, host sink full, malformed) is still
 not proven, because the sender's retransmit is then its only copy. A
 buffered message the host had no room for is handed over by the next
@@ -685,14 +685,14 @@ X25519 ratchet key; a sender encrypts opportunistic (non-link) packets
 to the latest ratchet it learned from an announce, and a receiver
 whose destination enforces ratchets refuses packets encrypted to the
 bare identity key. Ours applies it exactly there: the announce carries
-`current_ratchet_public` (`leviculum-core/src/node/mod.rs:1282`), the
+`current_ratchet_public` (`leviculum-core/src/node/mod.rs:1289`), the
 send path looks up the peer's remembered ratchet
-(`remember_known_ratchet`, `leviculum-core/src/node/mod.rs:1316`), and
+(`remember_known_ratchet`, `leviculum-core/src/node/mod.rs:1323`), and
 the receive path records whether a ratchet decrypted the packet and
 applies the live enforce policy (`ratchet_used`,
-`leviculum-core/src/node/mod.rs:381`). A link needs none of this: its
+`leviculum-core/src/node/mod.rs:384`). A link needs none of this: its
 keys are ephemeral X25519 freshly drawn per link
-(`new_outgoing`, `leviculum-core/src/link/mod.rs:632`, against
+(`new_outgoing`, `leviculum-core/src/link/mod.rs:633`, against
 `reference/Reticulum/RNS/Link.py:278-286`), so every link packet,
 resource part and channel envelope is forward-secret without ratchets,
 and the reference's only ratchet touch in `Link.receive` is labelling
@@ -750,7 +750,7 @@ does: every place the link or resource layer behaves differently over
 LoRa, it does so through two numbers the *interface* declares —
 `frame_turnaround_ms` and `acquisition_max_ms` — stored on the link as
 plain figures (`note_frame_turnaround_ms`,
-`leviculum-core/src/link/mod.rs:1375`) and consumed as timeout floors
+`leviculum-core/src/link/mod.rs:1376`) and consumed as timeout floors
 (`part_timeout_ms`, `leviculum-core/src/resource/incoming.rs:1034`).
 What the medium changes is which divergences carry weight. On TCP, D5,
 D6 and D19 are noise. On a half-duplex carrier, timing *is* the

@@ -64,7 +64,7 @@ transport off, a shared instance named `default`, log level 4,
 - Every interface section carries an origin, `configured` or `default`
   (`InterfaceOrigin`, `leviculum-std/src/config.rs:704`). lnsd logs one
   `IFACE_CONFIG name= type= enabled= origin=` line per section before it
-  builds any (`leviculum-std/src/driver/mod.rs:2740`), and once
+  builds any (`leviculum-std/src/driver/mod.rs:2761`), and once
   `CONFIG source=file|default path=` (`leviculum-cli/src/lnsd.rs:223`).
 - `interface_stats` serves the origin as the `origin` key
   (`leviculum-std/src/rpc/handlers.rs:694`), and `lnstatus` prints it,
@@ -352,7 +352,7 @@ only when both hold:
 Then, and only then, one `CMD_DETECT` with `DETECT_REQ`; a device that
 answers `DETECT_RESP` is an RNode. lnsd already speaks this handshake
 (`detect_on_port`, `leviculum-std/src/interfaces/rnode.rs:1933`; the same
-frame is its serial heartbeat, `leviculum-std/src/interfaces/rnode.rs:3087-3089`).
+frame is its serial heartbeat, `leviculum-std/src/interfaces/rnode.rs:3088-3090`).
 A refused device is remembered and not asked again; hotplug is a rescan
 of the by-id directory every 5 s (built so, see step 5 below). The directory is
 `LEVICULUM_AUTO_SERIAL_DIR`, default `/dev/serial/by-id`, so a cell can

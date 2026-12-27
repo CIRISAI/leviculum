@@ -17,8 +17,8 @@
 //! It is a LIVELOCK, not a deadlock: both nodes exchange packets continuously
 //! but neither transfer ever concludes, because BOTH resource watchdogs reset
 //! on ANY inbound event rather than on genuine progress:
-//!   - sender: `outgoing.rs:1050-1051` resets `retries`/`last_activity_ms` on
-//!     every REQ it receives;
+//!   - sender: `leviculum-core/src/resource/outgoing.rs#OutgoingResource::handle_request`
+//!     resets `retries`/`last_activity_ms` on every REQ it receives;
 //!   - receiver: `incoming.rs` resets its activity on every received part.
 //!
 //! So as long as any traffic flows, nothing ever times out and reaps.
