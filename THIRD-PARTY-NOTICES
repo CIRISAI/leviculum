@@ -33,16 +33,16 @@ Linked into lnsd, lnstest, lncp, lnstatus, lnprobe, lnpath,
 lnmgmt, lnomad, lblogd, lnpnd, loquax and lnflash. Built for
 x86_64-unknown-linux-musl and aarch64-unknown-linux-musl.
 
-586 third-party crates, by licence:
+616 third-party crates, by licence:
 
-  Apache-2.0                   374
+  Apache-2.0                   400
   BSD-2-Clause                 5
   BSD-3-Clause                 12
   CC0-1.0                      1
   CDLA-Permissive-2.0          2
   ISC                          7
   LGPL-2.1-only                1
-  MIT                          162
+  MIT                          170
   MPL-2.0                      2
   Unicode-3.0                  19
   Zlib                         3
@@ -85,7 +85,7 @@ Applies to:
   jni 0.22.4
   jni-macros 0.22.4
   jni-sys-macros 0.4.1
-  libc 0.2.191
+  libc 0.2.192
   linebender_resource_handle 0.1.1
   litrs 1.0.0
   lyon_geom 1.0.20
@@ -104,7 +104,7 @@ Applies to:
   proc-macro2 1.0.105
   quantette 0.5.1
   quote 1.0.43
-  rand 0.10.4
+  rand 0.10.5
   rand 0.8.6
   rand 0.9.4
   rand_xoshiro 0.7.0
@@ -120,7 +120,7 @@ Applies to:
   serde 1.0.228
   serde_core 1.0.228
   serde_derive 1.0.228
-  serde_json 1.0.149
+  serde_json 1.0.157
   serde_path_to_error 0.1.20
   serde_repr 0.1.21
   serde_urlencoded 0.7.1
@@ -277,7 +277,7 @@ Applies to:
   fixedbitset 0.5.7
   flate2 1.1.9
   fnv 1.0.7
-  form_urlencoded 1.2.2
+  form_urlencoded 1.2.3
   fs-err 3.3.1
   futures-lite 2.6.1
   gethostname 1.1.0
@@ -287,7 +287,7 @@ Applies to:
   hashbrown 0.16.1
   hashbrown 0.17.1
   heapless 0.8.0
-  heapless 0.9.3
+  heapless 0.9.4
   heck 0.4.1
   heck 0.5.0
   httparse 1.10.1
@@ -354,7 +354,7 @@ Applies to:
   simd_cesu8 1.2.0
   smallvec 1.15.1
   smol_str 0.2.2
-  socket2 0.6.5
+  socket2 0.6.7
   stable_deref_trait 1.2.1
   static_cell 2.1.1
   swash 0.2.10
@@ -367,7 +367,7 @@ Applies to:
   unicode-segmentation 1.13.3
   unicode-truncate 2.0.1
   unicode-width 0.2.2
-  url 2.5.8
+  url 2.5.9
   uuid 1.23.4
   version_check 0.9.5
   x509-parser 0.16.0
@@ -792,24 +792,29 @@ Apache-2.0 — Apache License 2.0
 
 Applies to:
   aes 0.8.4
+  aes 0.9.4
   block-buffer 0.10.4
-  block-buffer 0.12.1
-  cbc 0.1.2
+  block-buffer 0.12.3
   chacha20 0.10.2
   cipher 0.4.4
+  cipher 0.5.3
   const-oid 0.10.3
+  cpubits 0.1.1
   cpufeatures 0.2.17
-  cpufeatures 0.3.1
+  cpufeatures 0.3.2
   crypto-common 0.1.7
   crypto-common 0.2.2
   digest 0.10.7
   digest 0.11.3
   hmac 0.12.1
+  hmac 0.13.0
   hybrid-array 0.4.10
   inout 0.1.4
+  inout 0.2.6
   md-5 0.10.6
   sha1 0.11.0
   sha2 0.10.9
+  sha2 0.11.3
   signature 2.2.0
 
                               Apache License
@@ -1253,6 +1258,8 @@ Apache-2.0 — Apache License 2.0
 
 Applies to:
   as-raw-xcb-connection 1.0.1
+  cmov 0.5.4
+  ctutils 0.4.9
   fragile 2.1.0
   kurbo 0.10.4
   micromath 2.1.0
@@ -14251,7 +14258,7 @@ MIT — MIT License
 Applies to:
   base64-simd 0.8.0
   codec2 0.3.1
-  crab_nat 0.8.1
+  crab_nat 0.8.2
   dpi 0.1.2
   iced_core 0.14.0
   iced_futures 0.14.0
@@ -14353,7 +14360,7 @@ MIT — MIT License
 ------------------------------------------------------------------------
 
 Applies to:
-  bytes 1.12.1
+  bytes 1.12.2
 
 Copyright (c) 2018 Carl Lerche
 
@@ -15662,7 +15669,7 @@ MIT — MIT License
 ------------------------------------------------------------------------
 
 Applies to:
-  mio 1.2.5
+  mio 1.2.6
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -16552,7 +16559,7 @@ MIT — MIT License
 ------------------------------------------------------------------------
 
 Applies to:
-  tokio 1.54.1
+  tokio 1.55.0
   tokio-stream 0.1.19
   tokio-util 0.7.18
 
