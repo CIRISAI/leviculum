@@ -1482,6 +1482,18 @@ fn at_home(room: usize, bytes: usize) -> Session {
     a
 }
 
+/// Nothing of a session that has ended is under way, whatever waited then: the
+/// node's others would leave it room.
+#[test]
+fn a_session_that_ended_has_nothing_under_way() {
+    let mut a = at_home(0, 100_000);
+    assert_eq!(a.traffic(SEC).sends.first(), Some(1));
+    let end = packet(1, 0, |w| assert!(w.control(&Frame::Close { code: 1 })));
+    assert_eq!(a.handle(end, SEC), Taken::Fresh);
+    assert_eq!(a.failure(), Some(Failure::Closed(1)));
+    assert_eq!(a.traffic(SEC).sends.first(), None);
+}
+
 /// All that goes in the 100 ms from `now` on, which is less than it waits for
 /// an answer: the numbers of the packets and their bytes.
 fn poll_all(a: &mut Session, now: u64) -> (Vec<u64>, usize) {

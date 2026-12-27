@@ -8,6 +8,8 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Debug, Default)]
 pub(super) struct Turns {
     line: VecDeque<Place>,
+    /// When the first one came into an empty line.
+    since: u64,
     /// The streams behind each group's place; at least one.
     groups: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -23,8 +25,16 @@ impl Turns {
         self.line.is_empty()
     }
 
+    /// Since when there has always been somebody in line.
+    pub(super) fn since(&self) -> Option<u64> {
+        (!self.is_empty()).then_some(self.since)
+    }
+
     /// Put stream `id`, which is not there, in line.
-    pub(super) fn add(&mut self, id: u64, group: Option<u64>) {
+    pub(super) fn add(&mut self, id: u64, group: Option<u64>, now: u64) {
+        if self.is_empty() {
+            self.since = now;
+        }
         let Some(group) = group else {
             self.line.push_back(Place::Stream(id));
             return;
@@ -104,10 +114,10 @@ mod tests {
     #[test]
     fn a_group_shares_a_place_and_its_oldest_goes_first() {
         let mut t = Turns::default();
-        t.add(8, Some(1));
-        t.add(2, None);
-        t.add(4, Some(1));
-        t.add(6, Some(2));
+        t.add(8, Some(1), 5);
+        t.add(2, None, 6);
+        t.add(4, Some(1), 7);
+        t.add(6, Some(2), 8);
         assert_eq!(turns(&mut t, 6), [4, 2, 6, 4, 2, 6]);
         t.remove_first();
         assert_eq!(turns(&mut t, 6), [8, 2, 6, 8, 2, 6]);
@@ -118,8 +128,10 @@ mod tests {
         t.remove(10, Some(9));
         assert_eq!(turns(&mut t, 4), [8, 6, 8, 6]);
         t.remove(8, Some(1));
+        assert_eq!(t.since(), Some(5));
         t.remove_first();
         assert!(t.is_empty() && t.groups.is_empty());
+        assert_eq!(t.since(), None);
         assert_eq!(t.first(), None);
         t.remove_first();
         t.pass();

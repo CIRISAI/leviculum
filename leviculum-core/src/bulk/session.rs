@@ -610,10 +610,8 @@ pub struct Session {
     stops_due: Vec<u64>,
 
     // Who else is about.
-    /// When stream data of each priority was last sent, and since when there
-    /// has always been more of it to send.
+    /// When stream data of each priority was last sent.
     sent_at: [Option<u64>; PRIORITIES],
-    busy_since: [Option<u64>; PRIORITIES],
     /// When stream data last came.
     came_at: Option<u64>,
     /// What the host says of the node's other sessions.
@@ -707,7 +705,6 @@ impl Session {
             stream_credit_due: Vec::new(),
             stops_due: Vec::new(),
             sent_at: [None; PRIORITIES],
-            busy_since: [None; PRIORITIES],
             came_at: None,
             others: Traffic::default(),
             peer_version: 0,
@@ -784,11 +781,12 @@ impl Session {
 
     fn flows(&self, now: u64) -> Flows {
         let mut flows = Flows::default();
-        for (priority, busy_since) in self.busy_since.iter().enumerate() {
-            if busy_since.is_some() || is_under_way(self.sent_at[priority], now) {
+        for (priority, queue) in self.queues.iter().enumerate() {
+            let since = queue.since();
+            if since.is_some() || is_under_way(self.sent_at[priority], now) {
                 let rtt = self.srtt_us.unwrap_or(self.config.first_rtt_us as f64);
                 let most = SHORT_AFTER_US.max(rtt as u64);
-                let short = busy_since.is_some_and(|since| now >= since + most);
+                let short = since.is_some_and(|since| now >= since + most);
                 flows.add(priority, short);
             }
         }
@@ -908,10 +906,10 @@ impl Session {
         let Some(stream) = self.sends.get_mut(&id) else {
             return;
         };
-        let place = (stream.priority, stream.group);
+        let (priority, group) = (stream.priority, stream.group);
         change(stream);
         if core::mem::take(&mut stream.queued) {
-            self.dequeue(id, place);
+            self.queues[priority].remove(id, group);
             self.schedule(id);
         }
     }
@@ -1026,7 +1024,7 @@ impl Session {
             return;
         };
         if stream.queued {
-            self.dequeue(id, (stream.priority, stream.group));
+            self.queues[stream.priority].remove(id, stream.group);
         }
         if let Some(at) = stream.deadline {
             self.deadlines.remove(&(at, id));
@@ -2026,17 +2024,8 @@ impl Session {
         if let Some(stream) = self.sends.get_mut(&id) {
             if !stream.queued && stream.has_work(credit) {
                 stream.queued = true;
-                self.queues[stream.priority].add(id, stream.group);
-                self.busy_since[stream.priority].get_or_insert(self.now);
+                self.queues[stream.priority].add(id, stream.group, self.now);
             }
-        }
-    }
-
-    /// Take a stream out of the queue it is in.
-    fn dequeue(&mut self, id: u64, (priority, group): (usize, Option<u64>)) {
-        self.queues[priority].remove(id, group);
-        if self.queues[priority].is_empty() {
-            self.busy_since[priority] = None;
         }
     }
 
@@ -2339,11 +2328,6 @@ impl Session {
                 end,
                 fin,
             });
-        }
-        for (queue, busy_since) in self.queues.iter().zip(&mut self.busy_since) {
-            if queue.is_empty() {
-                *busy_since = None;
-            }
         }
         // The next packet is the turn of the next stream of this priority.
         if let Some(queue) = self.queues.iter_mut().find(|q| !q.is_empty()) {
