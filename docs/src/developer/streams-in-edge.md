@@ -1,8 +1,8 @@
 # Edge: pictures and files on streams
 
-For whoever works on CIRISEdge: what `0.35.0+ciris.8` offers a call, where it
-goes in Edge's code, and what is still missing for a call with many people.
-Edge's files are named as they are in Edge 47.9.0.
+For whoever works on CIRISEdge: what leviculum offers a call since
+`0.35.0+ciris.8`, where it goes in Edge's code, and what is still missing for a
+call with many people. Edge's files are named as they are in Edge 47.9.0.
 
 ## What gets better
 
@@ -30,17 +30,20 @@ Sealing and signatures stay as they are.
 
 ## 1. Move the pin
 
-Take the newest commit of the branch `rc/0.35.0+ciris.8`, for both
-`leviculum-core` and `leviculum-std`, and run
+For both `leviculum-core` and `leviculum-std`, write
+`tag = "v0.36.0+ciris.1", version = "0.36"` and run
 `cargo update leviculum-core leviculum-std`. Edge builds with it as it is: no
-source line has to change.
+source line has to change. The other end may still have `0.35.0+ciris.8`. The
+two exchange streams as they are, and pictures come sooner wherever the sender
+has the newer one.
 
 To try it without touching `Cargo.toml`, a `[patch]` on the command line works
 only after the same `cargo update` with the same patch. Until then `Cargo.lock`
 still names the old commit, and Cargo leaves the patch unused with no more than
 a warning.
 
-What else comes with it is in the changelog under `0.35.0+ciris.8`.
+What else comes with it is in the changelog under `0.36.0+ciris.1` and
+`0.35.0+ciris.8`.
 
 ## 2. Give the link layer streams
 
