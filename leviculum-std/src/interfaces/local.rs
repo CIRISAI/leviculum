@@ -928,7 +928,10 @@ mod tests {
             .expect_err("no daemon listens on this name, the probe must say so");
         let message = err.to_string();
         assert!(
-            message.contains(&format!("rns/{instance_name}")) && message.contains("lnsd"),
+            // +ciris: macOS names the socket's file, as in the test above.
+            (message.contains(&format!("rns/{instance_name}"))
+                || message.contains(&format!("rns-{instance_name}")))
+                && message.contains("lnsd"),
             "the probe's failure must read like the connect's: {message}"
         );
         #[cfg(target_os = "linux")]

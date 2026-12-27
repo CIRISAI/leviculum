@@ -814,9 +814,15 @@ mod tests {
     #[test]
     fn an_rpc_find_names_the_rpc_channel_it_asked() {
         let got = candidates(None, "default");
+        // +ciris: without Unix sockets it is TCP alone.
+        let unix = if cfg!(unix) {
+            "unix @rns/default/rpc, "
+        } else {
+            ""
+        };
         assert_eq!(
             describe(&got, "default", Probe::Rpc),
-            "unix @rns/default/rpc, tcp 127.0.0.1:37429"
+            format!("{unix}tcp 127.0.0.1:37429")
         );
     }
 
@@ -984,6 +990,9 @@ mod tests {
         let got = candidates(None, "default");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, Via::Tcp);
-        assert_eq!(describe(&got, "default"), "tcp 127.0.0.1:37428");
+        assert_eq!(
+            describe(&got, "default", Probe::Data),
+            "tcp 127.0.0.1:37428"
+        );
     }
 }

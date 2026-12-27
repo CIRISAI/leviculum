@@ -14697,6 +14697,8 @@ mod tests {
 
     /// The `lev-held-wake` carrier threads alive in this process, by the
     /// name [`ActionTx::hold`] gives them, read from `/proc/self/task`.
+    /// +ciris: only Linux has that, so the tests that count them run there.
+    #[cfg(target_os = "linux")]
     fn held_wake_carriers() -> usize {
         std::fs::read_dir("/proc/self/task")
             .expect("procfs")
@@ -14710,6 +14712,7 @@ mod tests {
     }
 
     /// Wait up to `within` for `idle` to hold; returns whether it did.
+    #[cfg(target_os = "linux")]
     fn held_wake_settles(within: Duration, mut idle: impl FnMut() -> bool) -> bool {
         let give_up = std::time::Instant::now() + within;
         while !idle() {
@@ -14725,6 +14728,7 @@ mod tests {
     /// once it has delivered and the slot stays empty. With the re-carry
     /// check in `carry_held_wake` turned from `||` into `&&`, the carrier
     /// would go round forever and this test sees its thread left running.
+    #[cfg(target_os = "linux")]
     #[test]
     fn held_wake_carrier_ends_after_delivery() {
         let _serial = HELD_WAKE_CARRIERS.blocking_lock();
@@ -14768,6 +14772,7 @@ mod tests {
     /// LV-1440 (audit 2472 condition 2): a closed channel ends the carrier
     /// that waits for room (the `reserve` error exit of `carry_held_wake`),
     /// clears `carrying`, and a wake on the closed channel starts none.
+    #[cfg(target_os = "linux")]
     #[test]
     fn held_wake_carrier_ends_on_a_closed_channel() {
         let _serial = HELD_WAKE_CARRIERS.blocking_lock();
@@ -14816,6 +14821,7 @@ mod tests {
     /// wake that fills the slot after the carrier's take but sees it still
     /// running is left to the carrier's re-carry; without it, that deadline
     /// stays in the slot with no carrier.
+    #[cfg(target_os = "linux")]
     #[test]
     fn held_wake_concurrent_wakes_lose_no_deadline() {
         const WAKERS: u64 = 4;

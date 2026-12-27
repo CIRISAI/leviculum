@@ -138,6 +138,10 @@ pub fn state_dir_from(
         return PathBuf::from(dir).join("leviculum-test-ports");
     }
     let Some(uid) = uid else {
+        // +ciris: Windows has neither. Its directory for such files is the user's own.
+        if cfg!(windows) {
+            return std::env::temp_dir().join("leviculum-test-ports");
+        }
         return PathBuf::from("/tmp/leviculum-test-ports");
     };
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
@@ -149,9 +153,16 @@ pub fn state_dir_from(
 
 /// The uid this process runs as, read from the owner of `/proc/self`, which
 /// needs no `libc` in the crates that include this file.
+#[cfg(unix)]
 fn current_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// +ciris: Windows has no uid.
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
 }
 
 /// Path of the shared counter file.

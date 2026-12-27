@@ -3233,6 +3233,7 @@ mod tests {
 mod check_storage_usable_tests {
     use super::check_storage_usable;
     use crate::error::Error;
+    #[cfg(unix)]
     use leviculum_core::Identity;
 
     fn assert_storage_fault(result: crate::error::Result<()>, expected: &str) {
