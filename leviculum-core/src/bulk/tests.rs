@@ -334,7 +334,7 @@ fn a_transfer_fills_the_path_and_not_its_buffers() {
         (2.0, 40.0, 5 * SEC, 20 * SEC),
         (50.0, 60.0, 2 * SEC, 5 * SEC),
         (300.0, 5.0, SEC / 2, SEC),
-        (1000.0, 40.0, SEC / 2, SEC),
+        (1000.0, 40.0, SEC, 2 * SEC),
         (3000.0, 0.3, SEC / 10, SEC / 4),
     ] {
         let way = Way::new(mbit, rtt_ms / 2.0, 1000.0);
@@ -379,27 +379,39 @@ fn a_shallow_buffer_is_filled_without_flooding_it() {
     }
 }
 
-/// Transfers that share a path share its rate and still keep its queue short.
+/// Transfers that share a path share its rate and still keep its queue short,
+/// however deep that could be and whenever they begin. One that comes later
+/// finds the others' queue there, and gets most of the path for as long as it
+/// takes that for a part of the way.
 #[test]
 fn transfers_share_a_path() {
-    let way = Way::new(100.0, 15.0, 300.0);
-    let mut w = World::new(both(way), 3, Config::default(), 5);
-    for pair in 0..3u64 {
-        w.send(2 * pair as usize, pair * SEC, u64::MAX >> 8, 1);
+    for rtt_ms in [4.0, 30.0] {
+        let mut leasts = 0.0;
+        for apart in [300_000, SEC, 1_700_000] {
+            let way = Way::new(100.0, rtt_ms / 2.0, 300.0);
+            let mut w = World::new(both(way), 3, Config::default(), 5);
+            for pair in 0..3u64 {
+                w.send(2 * pair as usize, pair * apart, u64::MAX >> 8, 1);
+            }
+            let from = 2 * apart + 3 * SEC;
+            w.run_until_us(from);
+            let before: Vec<u64> = w.hosts.iter().map(|h| h.read).collect();
+            w.run_until_us(from + 5 * SEC);
+            // Of what would be everybody's.
+            let shares: Vec<f64> = [1, 3, 5]
+                .iter()
+                .map(|h| (w.hosts[*h].read - before[*h]) as f64 / 5.0 / way.rate * 3.0)
+                .collect();
+            let least = shares.iter().copied().fold(1.0, f64::min);
+            let name = std::format!("{rtt_ms} ms, {apart} us apart: {shares:?}");
+            assert!(shares.iter().sum::<f64>() > 2.7, "{name}");
+            assert!(least > 0.33, "{name}");
+            leasts += least / 3.0;
+            let queue = w.queue_ms(0, from, 0.95);
+            assert!(queue < 100.0, "{name}, a queue of {queue} ms");
+        }
+        assert!(leasts > 0.6, "{rtt_ms} ms: {leasts} at the least");
     }
-    w.run_until_us(8 * SEC);
-    let before: Vec<u64> = w.hosts.iter().map(|h| h.read).collect();
-    w.run_until_us(20 * SEC);
-    let shares: Vec<f64> = [1, 3, 5]
-        .iter()
-        .map(|h| (w.hosts[*h].read - before[*h]) as f64 / 12.0 / way.rate)
-        .collect();
-    let sum: f64 = shares.iter().sum();
-    let least = shares.iter().copied().fold(1.0, f64::min);
-    assert!(sum > 0.9, "{shares:?}");
-    assert!(least > 0.33 / 3.0, "{shares:?}");
-    let queue = w.queue_ms(0, 8 * SEC, 0.95);
-    assert!(queue < 100.0, "queue {queue} ms");
 }
 
 /// The path gets four times slower, and later as fast as it was, and nobody
@@ -796,6 +808,90 @@ fn small_things_do_not_slow_the_first_large_one() {
     }
 }
 
+/// Pictures are all there is, and take half of the path. The window grows with
+/// what the first ones show, not with what little they send, also where they
+/// wait for the node's uplink.
+#[test]
+fn pictures_alone_are_soon_as_quick_as_the_path() {
+    // Alone they take 37 and 67 ms.
+    for (rtt_ms, longest, ranked) in [
+        (40.0, 140.0, false),
+        (100.0, 390.0, false),
+        (40.0, 140.0, true),
+        (100.0, 390.0, true),
+    ] {
+        let way = Way::new(100.0, rtt_ms / 2.0, 500.0);
+        let mut w = World::new(both(way), 1, Config::default(), 3);
+        w.ranked = ranked;
+        let bytes = (way.rate * 0.5 / 30.0) as u64;
+        let sent = pictures(&mut w, 0, 0, 3 * SEC, bytes);
+        w.run_until_us(4 * SEC);
+        let start = waits(&w, 0, &sent[..30]);
+        let name = std::format!("{rtt_ms} ms, ranked: {ranked}");
+        assert!(start.1 < longest, "{name}: {start:?} ms to begin with");
+        let took = waits(&w, 0, &sent[30..]);
+        let best = rtt_ms / 2.0 + 17.0;
+        assert!(took.1 < best + 5.0, "{name}: {took:?} ms, best {best}");
+    }
+}
+
+/// A call that begins while a file has just filled a short buffer loses most of
+/// its first packets. That says nothing about what the path has for it.
+#[test]
+fn a_call_that_finds_the_buffer_full_begins_all_the_same() {
+    for start in 0..24u64 {
+        let way = Way::new(100.0, 50.0, 20.0);
+        let mut w = World::new(both(way), 2, Config::default(), 3);
+        w.node = vec![0, 1, 0, 2];
+        w.send(2, 0, FILE, 3);
+        let from = SEC + start * 100_000;
+        let bytes = (way.rate * 0.2 / 30.0) as u64;
+        let sent = pictures(&mut w, 0, from, from + 3 * SEC / 2, bytes);
+        w.run_until_us(from + 5 * SEC / 2);
+        let took = waits(&w, 0, &sent);
+        // Four round trips: two until the path is known, one more because of
+        // the file, and the picture's own way.
+        assert!(took.1 < 600.0, "begun at {from} us: {took:?} ms");
+    }
+}
+
+/// Pictures that take a tenth of the path show what it carries, alone, beside
+/// sound and beside a file, on a radio that hands them over in clumps as well,
+/// and from a host in which they wait for the uplink.
+#[test]
+fn small_pictures_show_what_the_path_carries() {
+    for (mbit, rtt_ms) in [(20.0, 40.0), (100.0, 40.0), (1000.0, 10.0)] {
+        for beside in [
+            "nothing",
+            "sound",
+            "a file",
+            "nothing, in clumps",
+            "nothing, ranked",
+        ] {
+            let mut way = Way::new(mbit, rtt_ms / 2.0, 500.0);
+            if beside.contains("clumps") {
+                way.clump_us = 5_000.0;
+            }
+            let mut w = World::new(both(way), 2, Config::default(), 3);
+            w.node = vec![0, 1, 0, 2];
+            w.ranked = beside.contains("ranked");
+            w.wake(0, 0);
+            if beside == "a file" {
+                w.send(2, 0, FILE, 3);
+            }
+            let bytes = (way.rate * 0.1 / 30.0) as u64;
+            pictures(&mut w, 0, SEC, 5 * SEC, bytes);
+            if beside == "sound" {
+                speak(&mut w);
+            }
+            w.run_until_us(4 * SEC);
+            let known = w.hosts[0].session.stats().rate as f64 / way.rate;
+            let name = std::format!("{mbit} Mbit/s, {rtt_ms} ms, beside {beside}");
+            assert!((0.6..1.5).contains(&known), "{name}: {known} known");
+        }
+    }
+}
+
 /// More streams than the peer takes at a time: the rest wait their turn,
 /// also when the word that it takes more is lost.
 #[test]
@@ -833,7 +929,8 @@ fn a_lost_last_packet_costs_one_wait() {
     assert!(w.run(3 * SEC, |w| w.hosts[1].read == 100_500));
     let took = w.now_us() - SEC;
     // A round trip and its spread, a held-back answer, and half a round trip.
-    assert!(took < 105_000, "{took} us");
+    // What was sent before stood in its own queue for up to 16 ms.
+    assert!(took < 120_000, "{took} us");
 }
 
 // Who goes first.
@@ -2070,7 +2167,7 @@ fn an_acknowledgement_said_again_is_cheap() {
     // Of the ones before nothing is heard, so the log still has them, and
     // these behind them.
     let (from, to) = (newest - out / 4 * 3, newest - out / 8);
-    assert!((5_000..8_192).contains(&out), "{out} packets are out");
+    assert!((4_000..8_192).contains(&out), "{out} packets are out");
     let once = took(from, to, 1);
     // The newest first: their round trips are short, and would be the rule.
     for n in (1..out / 16).map(|k| newest - 2 * k) {

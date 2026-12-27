@@ -22,6 +22,20 @@ git tag, not the version string. -->
 
 ### Changed
 
+- **The pictures of a call arrive nearly as soon as the path can bring them.** A
+  stream now sees from how a picture's packets arrive what the path takes, and no
+  longer goes by how little the call sends. Over paths of 20 Mbit/s to 1 Gbit/s
+  and 10 to 100 ms round trip (simulated), the first picture comes 37 ms later
+  than it possibly could instead of 64, the slowest of the first second 44
+  instead of 78, and after that none more than 3 ms instead of 7. Only the
+  sender needs this version.
+- **`BulkStats::rate` is what the path takes, also while a call sends less.** It
+  was about what the call sent.
+- **Transfers side by side share a path evenly**, whichever began last. Behind a
+  deep buffer the last one kept most of the path: of three, one had 2.9 times its
+  share and one a twentieth.
+- **A call that begins while a file fills a short buffer no longer crawls** for a
+  second because its first packets were lost.
 - **Caught up with upstream** to `ae42f2bb3` (24 December 2026), 1,157 commits
   past the last merge; their entries are under *Unreleased* below. For a host
   the ones that show:

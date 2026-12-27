@@ -38,6 +38,7 @@ mod session;
 mod sim;
 #[cfg(test)]
 mod tests;
+mod trains;
 mod turns;
 pub mod wire;
 

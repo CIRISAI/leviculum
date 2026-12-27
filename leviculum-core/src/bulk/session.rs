@@ -8,6 +8,7 @@ use super::company::{Flows, Traffic, UNDER_WAY_US};
 use super::control::{answer_pause_us, news_pause_us, Acked, Control, Room, Trip};
 use super::control::{ANSWER_BYTES, ANSWER_PACKETS_MAX, ANSWER_PAUSE_MAX_US};
 use super::ranges::Ranges;
+use super::trains::Trains;
 use super::turns::Turns;
 use super::wire::{self, Frame, Reader, Writer};
 use super::{FIRST_CREDIT, FIRST_STREAMS, LATE};
@@ -252,7 +253,8 @@ pub struct SessionStats {
     /// Stream bytes received and read.
     pub received_bytes: u64,
     /// The rate the path is believed to carry, bytes a second; 0 before one
-    /// was measured.
+    /// was measured. Pictures show it too, though they never fill the path. On
+    /// a medium shared by turns it is the rate within a turn.
     pub rate: u64,
     /// The smoothed round trip and the shortest, microseconds.
     pub rtt_us: u64,
@@ -340,6 +342,10 @@ struct Home {
     bytes: u64,
     /// How long the one waited that left last.
     wait_us: u64,
+    /// Streams wait for room there, and since when there last was some after
+    /// that.
+    full: bool,
+    free_at: u64,
 }
 
 impl Home {
@@ -540,6 +546,7 @@ pub struct Session {
     latest_rtt_us: f64,
     lost_at: Option<u64>,
     last_sent_at: u64,
+    trains: Trains,
     home: Home,
     probes: u32,
     unanswered: u32,
@@ -660,6 +667,7 @@ impl Session {
             latest_rtt_us: 0.0,
             lost_at: None,
             last_sent_at: 0,
+            trains: Trains::default(),
             home: Home::default(),
             probes: 0,
             unanswered: 0,
@@ -733,7 +741,7 @@ impl Session {
     /// What the session has done and what it makes of the path.
     pub fn stats(&self) -> SessionStats {
         SessionStats {
-            rate: self.control.rate().unwrap_or(0.0) as u64,
+            rate: self.control.carries(self.is_held_back()) as u64,
             rtt_us: self.srtt_us.unwrap_or(0.0) as u64,
             min_rtt_us: self.control.min_rtt_us().unwrap_or(0),
             in_flight: self.in_flight,
@@ -831,6 +839,7 @@ impl Session {
     fn leave_path(&mut self) {
         self.path = self.path.wrapping_add(1);
         self.gone += core::mem::take(&mut self.in_flight) + self.home.bytes;
+        self.trains.forget();
         // Nor will what was written for it.
         let there = self.log.iter_mut().rev();
         let there = there.filter(|sent| sent.fate == Fate::AtHome);
@@ -1753,6 +1762,7 @@ impl Session {
                     rtt_us: self.latest_rtt_us as u64,
                     there_us: arrived.map(|at| at as i64 - sent_at as i64),
                     full: size + size / 16 >= self.packet_size(),
+                    came: self.trains.came(number, sent_at.saturating_sub(yielded)),
                 });
             }
             self.delivered += ack.bytes;
@@ -1825,6 +1835,7 @@ impl Session {
             return None;
         }
         let bytes = if sent.path == self.path { sent.size } else { 0 };
+        self.trains.on_arrived(sent.number, sent.size);
         self.stats.delivered_bytes += sent.size;
         for item in core::mem::take(&mut sent.items).into_iter() {
             self.item_acked(item);
@@ -2115,6 +2126,11 @@ impl Session {
                 number: self.number - 1,
             });
         }
+        if self.home.room == Some(0) {
+            self.home.full |= self.has_streams();
+        } else if core::mem::take(&mut self.home.full) {
+            self.home.free_at = now_us;
+        }
         let data = self.has_streams() && self.may_send(now_us);
         let control = self.may_control(now_us);
         let asks = data || control || self.probes > 0;
@@ -2345,7 +2361,9 @@ impl Session {
         if !asks {
             return;
         }
-        self.control.on_sent(size, now);
+        let could = self.control.release_us().max(self.home.free_at);
+        self.trains.on_written(number, could, now);
+        self.control.on_sent(size, self.is_held_back(), now);
         if self.in_flight == 0 && self.home.packets == 0 {
             // It had nothing to send, which says nothing about the path.
             self.first_sent_at = now;
@@ -2386,18 +2404,27 @@ impl Session {
             // much there was, not how much would go.
             self.held_back_until = Some(self.under_way());
         }
+        let held_back = self.is_held_back();
         let sent = &mut self.log[at];
         sent.at = now;
         sent.fate = Fate::InFlight;
         sent.yielded = self.yielded;
+        self.trains
+            .on_left(sent.number, now.saturating_sub(self.yielded));
         sent.mark = Mark {
             delivered: self.delivered,
             delivered_at: self.delivered_at,
             first_sent_at: self.first_sent_at,
             first_yielded: self.first_yielded,
             gone: self.gone,
-            held_back: self.held_back_until >= Some(self.gone),
+            held_back,
         };
+    }
+
+    /// Whether what is measured now says how much there was to send, not how
+    /// much the path takes.
+    fn is_held_back(&self) -> bool {
+        self.held_back_until >= Some(self.gone)
     }
 
     // Time.

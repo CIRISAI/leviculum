@@ -34,6 +34,9 @@ pub(super) struct Way {
     pub(super) twice: f64,
     pub(super) late: f64,
     pub(super) late_us: f64,
+    /// What came in so many microseconds is handed over in one moment, as
+    /// radios do. 0: each packet when it is there.
+    pub(super) clump_us: f64,
 }
 
 impl Way {
@@ -47,6 +50,7 @@ impl Way {
             twice: 0.0,
             late: 0.0,
             late_us: 0.0,
+            clump_us: 0.0,
         }
     }
 }
@@ -480,6 +484,10 @@ impl World {
             let mut at = self.free_at[way] + w.delay_us * 1e3;
             if w.late > 0.0 && self.random() < w.late {
                 at += self.random() * w.late_us * 1e3;
+            }
+            if w.clump_us > 0.0 {
+                let clump = w.clump_us * 1e3;
+                at = (at / clump).ceil() * clump;
             }
             self.at(
                 at as u64,

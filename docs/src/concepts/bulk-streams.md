@@ -129,11 +129,26 @@ delivered of late, and the shortest time a packet took. What is in flight beyond
 their product stands in a queue, and a queue delays a call that shares the path.
 So a session keeps in flight what the path holds and 25 ms more, whatever kind of
 path it is. Loss alone does not slow it: only a round that lost clearly more than
-the path always does.
+the path always does, and no loss among the first few packets.
 
-`BulkStats::rate` is what the path takes while it is full, and less than that
-while the application sends less. To choose the quality of a call, raise it in
-steps while pictures arrive in time.
+The pictures of a call never fill a path, so the rate at which they are delivered
+says how much there was to send. What the path takes shows in each picture: its
+packets leave without a pause, and the time from the sending of the first to the
+arrival of the last is what the path needed for them. So after the first few
+pictures the others arrive nearly as soon as the path can bring them.
+
+A session that starts while others fill the path takes their queue for part of
+the way, and would hold more than its share for as long as they run. It looks
+again after half a second, then each time after twice as long, up to every ten
+seconds: for two round trips it has half as much in flight, and sees what the way
+is without its own packets in the queue. Transfers side by side then share the
+path about evenly.
+
+`BulkStats::rate` is what the path takes, also while the application sends less,
+once pictures of several packets have gone over it. Where a radio gives each
+station its turn it is the rate within the turn, which can be some times what the
+station gets in the long run. So raise the quality of a call in steps while
+pictures arrive in time, not at once to what `rate` says.
 
 ## Limits
 
@@ -228,7 +243,8 @@ may send 64 KiB and 16 streams.
 
 - `leviculum-core/src/bulk/`: the engine, without I/O and without a clock.
   `session.rs` has the streams, acknowledgements and credit, `control.rs` the
-  rate, `company.rs` what sessions tell each other, `wire.rs` the frames.
+  rate, `trains.rs` what a picture's packets show of it, `company.rs` what
+  sessions tell each other, `wire.rs` the frames.
 - `leviculum-core/src/node/bulk.rs`: what the node gives a host to run it.
 - `leviculum-std/src/bulk/`: a task for each link. It opens and seals outside
   every lock, a batch at a time, and hands the packets to the link's interface

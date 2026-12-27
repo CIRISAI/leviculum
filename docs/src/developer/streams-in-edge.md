@@ -216,11 +216,12 @@ more:
 
 ## 6. Choose the quality
 
-`bulk_stats(&link)` tells the encoder what the path does. `rate` is the highest
-rate at which bytes were delivered of late: what the path takes while it is
-full, and less than that while the call leaves room. So raise the encoder in
-steps while pictures arrive in time, and lower it to under `rate` when one was
-late or `finish` takes longer from picture to picture. For a node with many
+`bulk_stats(&link)` tells the encoder what the path does. `rate` is what the path
+takes, also while the call leaves room (before `0.36.0+ciris.1` it was then only
+what the call sent). Over a radio it can be the rate of a short turn, which is
+more than the call gets in the long run. So raise the encoder in steps while
+pictures arrive in time, and lower it to under `rate` when one was late or
+`finish` takes longer from picture to picture. For a node with many
 viewers the sum of the rates it sends at has to stay under what the uplink takes:
 what is above that costs the pictures of the last rank first.
 
