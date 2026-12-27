@@ -32,19 +32,19 @@ still work with other implementations.
 ## Speed
 
 One link between two nodes on one machine, over loopback, four cores, release
-build (two runs, 2026-12-26):
+build. QUIC is quinn 0.11 with CUBIC, on the same machine in the same runs
+(2026-12-26 and 27; the machine was a fifth slower on the second day):
 
-| Path | Bulk stream | A picture of 160 kB, 60 a second | The same beside a file at full speed |
-|---|---|---|---|
-| WebSocket | 4.9 to 5.1 Gbit/s | 2 ms, slowest 18 ms | 5 ms, slowest 48 ms |
-| TCP | 3.4 to 5.0 Gbit/s | 2 ms, slowest 16 ms | 8 ms, slowest 156 ms |
-| Direct UDP | 3.1 to 3.2 Gbit/s | 2 ms, slowest 17 ms | 2 ms, slowest 24 ms |
-| Through a relay | 2.8 to 2.9 Gbit/s | 3 ms, slowest 27 ms | 20 ms, slowest 1.5 s |
+| Path | One stream | One each way | A picture of 160 kB, 60 a second | The same beside a file at full speed |
+|---|---|---|---|---|
+| WebSocket | 4.1 to 5.7 Gbit/s | 5.4 to 7.2 Gbit/s | 2 ms, slowest 18 ms | 5 ms, slowest 26 ms |
+| TCP | 3.9 to 5.6 Gbit/s | 4.3 to 6.3 Gbit/s | 2 ms, slowest 18 ms | 5 ms, slowest 29 ms |
+| Direct UDP | 2.4 to 3.4 Gbit/s | 3.3 to 4.3 Gbit/s | 2 ms, slowest 22 ms | 3 ms, slowest 26 ms |
+| Through a relay | 2.4 to 3.2 Gbit/s | 2.7 to 3.5 Gbit/s | 3 ms, slowest 32 ms | 6 ms, slowest 35 ms |
+| QUIC, to compare | 4.9 to 6.1 Gbit/s | 6.0 to 7.6 Gbit/s | 1 ms, slowest 37 ms | 2 ms, slowest 62 ms |
 
-The first figure of a pair is the typical time to deliver one picture. Through a
-busy relay up to 3 pictures in 300 came too late and were given up: a relay
-does not know the streams' priorities. Real networks add their own delay and
-loss, which loopback has not.
+The first figure of a pair is the typical time to deliver one picture. None came
+too late. Real networks add their own delay and loss, which loopback has not.
 
 A Reticulum resource, the protocol's own file transfer, carries 0.3 to 0.4
 Gbit/s on the same machine. To measure yours:
