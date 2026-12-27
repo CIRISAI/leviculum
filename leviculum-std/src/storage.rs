@@ -1203,6 +1203,12 @@ impl leviculum_core::traits::Storage for Storage {
     )> {
         self.inner.path_entries()
     }
+    fn for_each_path(
+        &self,
+        f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &leviculum_core::storage_types::PathEntry),
+    ) {
+        self.inner.for_each_path(f)
+    }
     fn announce_rate_entries(
         &self,
     ) -> Vec<(

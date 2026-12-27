@@ -59,7 +59,9 @@ git tag, not the version string. -->
   driver asks after every packet when the next search is to be repeated, and
   that looked at all of them: 5,000 for each packet at 5,000 searches. Many are
   now looked through a few times a second, so a repeat comes up to a second
-  later than it would.
+  later than it would. The same for announces that wait to be repeated, once one
+  of them is due. The end of a direct path no longer copies the whole path table,
+  which it did twice.
 - **A tunnel is only taken from a connection to one peer**: TCP, WebSocket and
   I2P, as the reference does since 1.6.1. It gives a peer that comes back over a
   new connection its paths again. On a medium that many send on, such as LoRa or

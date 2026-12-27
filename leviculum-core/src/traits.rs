@@ -670,6 +670,14 @@ pub trait Storage {
     /// Return owned copies of all path table entries (for RPC export).
     fn path_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], PathEntry)>;
 
+    /// Visit every path table entry by reference, in the storage's order
+    /// (+ciris leviculum#48). The default builds the list.
+    fn for_each_path(&self, f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &PathEntry)) {
+        for (dest_hash, entry) in self.path_entries() {
+            f(&dest_hash, &entry);
+        }
+    }
+
     /// Return owned copies of all announce rate entries (for RPC export).
     fn announce_rate_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], AnnounceRateEntry)>;
 

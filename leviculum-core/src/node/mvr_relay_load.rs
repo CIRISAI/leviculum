@@ -21,7 +21,7 @@ use crate::memory_storage::MemoryStorage;
 use crate::node::{NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::packet::{HeaderType, Packet, PacketContext, PacketData, PacketFlags};
 use crate::packet::{PacketType, TransportType};
-use crate::storage_types::{LinkEntry, PathEntry, PathState};
+use crate::storage_types::{AnnounceEntry, LinkEntry, PathEntry, PathState};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::traits::{Clock, Storage};
 use crate::transport::{Action, InterfaceId, TickOutput};
@@ -285,6 +285,73 @@ fn a_relay_that_searches_much_is_as_fast_as_one_that_searches_little() {
     }
     let looked_at = looked_at(&relay) / SEARCHES;
     assert!(looked_at < 4 * 30, "looked through {looked_at} times");
+}
+
+/// Nor while announces wait to be said again. What is due is looked for in
+/// rounds, and once the last one has gone out none comes for their sake.
+#[test]
+fn a_relay_that_repeats_much_is_as_fast_as_one_that_repeats_little() {
+    const ANNOUNCES: usize = 5_000;
+    let (mut relay, ids, sides) = relay_with(ANNOUNCES, 100, TEST_TIME_MS);
+    let storage = relay.transport.storage_mut();
+    for (n, (dest, _)) in storage.path_entries().into_iter().enumerate() {
+        let mut announce = Packet::unpack(&link_packet(dest, 1, 200)).unwrap();
+        announce.flags.dest_type = DestinationType::Single;
+        announce.flags.packet_type = PacketType::Announce;
+        let mut raw = [0; crate::constants::MTU];
+        let len = announce.pack(&mut raw).unwrap();
+        let entry = AnnounceEntry {
+            timestamp_ms: TEST_TIME_MS,
+            hops: 1,
+            retries: 0,
+            retransmit_at_ms: Some(TEST_TIME_MS + 1 + n as u64 / 10),
+            raw_packet: raw[..len].to_vec(),
+            receiving_interface_index: sides[0].0,
+            target_interface: None,
+            local_rebroadcasts: 0,
+            block_rebroadcasts: false,
+        };
+        storage.set_announce(dest, entry);
+    }
+    let _ = relay.handle_timeout();
+    let looked_at = |relay: &Node| relay.transport().storage().looked_at.take();
+    looked_at(&relay);
+    let mut said = std::collections::BTreeMap::<Hash, usize>::new();
+    let mut say = |output: &TickOutput| {
+        for raw in packets(output) {
+            let packet = Packet::unpack(&raw).unwrap();
+            if packet.flags.packet_type == PacketType::Announce {
+                *said.entry(packet.destination_hash).or_default() += 1;
+            }
+        }
+    };
+    for n in 0..1_000 {
+        relay.transport().clock().advance(1);
+        let raw = link_packet(ids[n % 100], 0, 50);
+        let output = relay.handle_packet(sides[0], &raw);
+        assert_eq!(packets(&output).len(), 1);
+        if output.next_deadline_ms <= Some(relay.transport().clock().now_ms()) {
+            say(&relay.handle_timeout());
+        }
+    }
+    let looks = looked_at(&relay) / ANNOUNCES;
+    assert!(looks < 10, "looked through {looks} times");
+
+    let end = TEST_TIME_MS + 60_000;
+    let mut rounds = 0;
+    loop {
+        let now = relay.transport().clock().now_ms();
+        let next = relay.next_deadline().unwrap().max(now + 1);
+        if next >= end {
+            break;
+        }
+        relay.transport().clock().set(next);
+        say(&relay.handle_timeout());
+        rounds += 1;
+    }
+    assert_eq!(said.len(), ANNOUNCES);
+    assert!(said.values().all(|times| *times == 2));
+    assert!(rounds < 30, "woken up {rounds} times");
 }
 
 /// Two relays between the same two shared channels hear each other's repeats

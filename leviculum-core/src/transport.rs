@@ -5734,8 +5734,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // some unrelated timer happened to wake the driver first.
         // The storage remembers it: this is asked after every packet, and on
         // a relay holding thousands of announces looking at them all took
-        // longer than the packet (+ciris leviculum#48).
-        if let Some(retransmit_at) = self.storage.earliest_announce_deadline(now) {
+        // longer than the packet (+ciris leviculum#48). One that is due waits
+        // for the next round of `poll`, and until then what the storage
+        // remembers does, however long ago that is.
+        let is_round_due = now >= self.next_housekeeping_ms;
+        let look_from = if is_round_due { now } else { 0 };
+        if let Some(retransmit_at) = self.storage.earliest_announce_deadline(look_from) {
             update(retransmit_at.max(self.next_housekeeping_ms));
         }
 
@@ -14046,14 +14050,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             }
         }
 
-        // Several due at once go out in the order `announce_keys` lists them,
-        // not in the order the walk above met them: the first one out is the
-        // one a capped interface still has room for.
-        if to_rebroadcast.len() > 1 {
-            let mut due: BTreeMap<_, _> = to_rebroadcast.drain(..).map(|a| (a.0, a)).collect();
-            let keys = self.storage.announce_keys();
-            to_rebroadcast.extend(keys.iter().filter_map(|key| due.remove(key)));
-        }
+        // Several due at once go out by destination, not in the order the walk
+        // above met them: the first one out is the one a capped interface
+        // still has room for.
+        to_rebroadcast.sort_unstable_by_key(|due| due.0);
 
         let transport_id = *self.identity.hash();
 
@@ -14297,6 +14297,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 );
             }
         }
+
+        // What the storage remembers may be the time of one that has gone,
+        // and nobody else has it look again (`next_deadline`).
+        let _ = self.storage.earliest_announce_deadline(now);
     }
 
     /// Broadcast an announce on all interfaces except one, respecting per-interface
@@ -40999,11 +41003,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         Option<crate::relay_routes::RelayRoute>,
     )> {
         self.relay_routes.interface_down(id);
-        let mut routes = self.storage.path_entries();
-        routes.retain(|(_, path)| path.interface_index == id);
-        let routes = routes.into_iter();
-        routes
-            .map(|(dest, _)| (dest, self.leave_route(&dest, id)))
+        let mut left = Vec::new();
+        self.storage.for_each_path(&mut |dest, path| {
+            if path.interface_index == id {
+                left.push(*dest);
+            }
+        });
+        left.sort_unstable();
+        let left = left.into_iter();
+        left.map(|dest| (dest, self.leave_route(&dest, id)))
             .collect()
     }
 

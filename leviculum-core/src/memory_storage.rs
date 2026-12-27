@@ -1229,6 +1229,13 @@ impl Storage for MemoryStorage {
         by_key(self.path_table.iter().map(|(k, v)| (*k, v.clone())))
     }
 
+    fn for_each_path(&self, f: &mut dyn FnMut(&[u8; TRUNCATED_HASHBYTES], &PathEntry)) {
+        self.look_at(self.path_table.len());
+        self.path_table
+            .iter()
+            .for_each(|(dest, path)| f(dest, path));
+    }
+
     fn announce_rate_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], AnnounceRateEntry)> {
         by_key(self.announce_rate_table.iter().map(|(k, v)| (*k, v.entry)))
     }
