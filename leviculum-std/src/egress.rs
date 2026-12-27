@@ -65,7 +65,7 @@ pub enum EgressClass {
     Audio,
     /// A link datagram tagged video, or not tagged at all.
     Video,
-    /// Announces and path requests.
+    /// Announces and path requests, and what passes through for strangers.
     Announce,
     /// Resource transfer.
     Bulk,
@@ -194,8 +194,9 @@ pub struct EgressClassCounters {
     pub sent_packets: u64,
     /// Bytes handed to an interface.
     pub sent_bytes: u64,
-    /// Packets dropped by age at the head of the queue (media only), or
-    /// because their interface went away while they were queued.
+    /// Packets dropped by age at the head of the queue (media only), because
+    /// their interface went away while they were queued, or for want of room
+    /// if they pass through for strangers.
     pub dropped_packets: u64,
     /// Bytes of [`Self::dropped_packets`].
     pub dropped_bytes: u64,
@@ -285,6 +286,12 @@ const fn class_bound_bytes(class: EgressClass) -> usize {
         EgressClass::Bulk => 256 * 1024,
     }
 }
+
+/// What strangers may send through this node beside everything else there is, in
+/// bytes a second and as many at once (leviculum#48): 300 link requests or so.
+/// A call can begin while a file fills the line. More goes only where nothing
+/// waits.
+const PASSING_BYTES: f64 = 32.0 * 1024.0;
 
 /// Whether frames for an interface of `kind` bypass the scheduler.
 pub(crate) const fn exempt(kind: InterfaceKind) -> bool {
@@ -391,6 +398,9 @@ struct State {
     floor: EgressFloor,
     /// Bytes the low classes may send ahead of higher ones.
     low_credit: f64,
+    /// What is left of [`PASSING_BYTES`], and since when.
+    passing: f64,
+    passing_at: Option<Instant>,
     media_bound: [Duration; 2],
     ifaces: Vec<IfaceQueue>,
     tiers: Tiers,
@@ -453,6 +463,8 @@ impl EgressScheduler {
                 last_refill: None,
                 floor: EgressFloor::default(),
                 low_credit: 0.0,
+                passing: 0.0,
+                passing_at: None,
                 media_bound: [DEFAULT_MEDIA_AGE_BOUND; 2],
                 ifaces: Vec::new(),
                 tiers: [0; TIERS],
@@ -615,6 +627,13 @@ impl EgressScheduler {
     /// Straight to the channel when nothing of its class or above is queued
     /// for that interface and the rate allows; queued otherwise. With no
     /// rate set and nothing queued, a full channel refuses it as before.
+    ///
+    /// What passes through for strangers ([`FrameHint::passing`]) leaves a
+    /// quarter of the channel to the others, and three quarters, a stream's half
+    /// among them, if it is more than [`PASSING_BYTES`]. It is dropped where
+    /// anything else is refused. A refusal would have the driver try again,
+    /// before what comes after, and count it against the peer, whose circuit
+    /// then opens for its links as well.
     pub(crate) fn submit(
         &self,
         id: InterfaceId,
@@ -635,6 +654,7 @@ impl EgressScheduler {
     ) -> Result<(), InterfaceError> {
         let mut st = self.state.lock_recover();
         let (class, droppable) = st.resolve(hint, &pkt.data);
+        let passing = hint.is_some_and(|hint| hint.passing);
         let len = pkt.data.len();
         self.note_media(class, len, now);
         st.refill(now);
@@ -643,6 +663,15 @@ impl EgressScheduler {
         let paced = st.rate_bps.is_some();
         let rate_ok =
             !paced || (!st.queued_at_or_above(class.tier()) && st.tokens >= 0.0 && !st.floor_due());
+        if passing {
+            let much = !st.lets_pass(len, now);
+            let waits = st.queued_at_or_above(TIERS - 1) || st.tokens < 0.0;
+            let keep = tx.max_capacity() / 4 * if much { 3 } else { 1 };
+            if much && waits || tx.capacity() <= keep {
+                st.shed(class, len);
+                return Ok(());
+            }
+        }
         let mut pkt = pkt;
         let mut was_full = false;
         if !ahead && rate_ok {
@@ -668,10 +697,14 @@ impl EgressScheduler {
         let i = idx.unwrap_or_else(|| st.queue_for(id, tx));
         let c = class.index();
         if st.ifaces[i].bytes[c] + len > class_bound_bytes(class) {
-            st.stats.classes[c].refused_packets += 1;
             if st.ifaces[i].is_empty() {
                 st.ifaces.swap_remove(i);
             }
+            if passing {
+                st.shed(class, len);
+                return Ok(());
+            }
+            st.stats.classes[c].refused_packets += 1;
             return Err(InterfaceError::BufferFull);
         }
         let seq = st.next_seq;
@@ -882,6 +915,27 @@ impl State {
                 (class, true)
             }
         }
+    }
+
+    /// Whether `len` bytes of strangers are within [`PASSING_BYTES`].
+    fn lets_pass(&mut self, len: usize, now: Instant) -> bool {
+        let since = self.passing_at.map(|at| now.saturating_duration_since(at));
+        let earned = since.map_or(PASSING_BYTES, |t| t.as_secs_f64() * PASSING_BYTES);
+        self.passing_at = self.passing_at.max(Some(now));
+        self.passing = (self.passing + earned).min(PASSING_BYTES);
+        let within = self.passing >= len as f64;
+        if within {
+            self.passing -= len as f64;
+        }
+        within
+    }
+
+    /// A packet that passes through for strangers goes no further
+    /// (leviculum#48).
+    fn shed(&mut self, class: EgressClass, len: usize) {
+        let c = &mut self.stats.classes[class.index()];
+        c.dropped_packets += 1;
+        c.dropped_bytes += len as u64;
     }
 
     fn on_sent(&mut self, class: EgressClass, tier: usize, len: usize) {
@@ -1285,6 +1339,122 @@ mod tests {
         assert_eq!(r.s.stats().queued_packets, 0);
         assert_eq!(r.s.stats().class(EgressClass::Video).refused_packets, 18);
         assert_eq!(r.s.run(r.at(0)).next, None, "nothing queued, no pump");
+    }
+
+    /// A link request that comes from elsewhere, as a relay passes it on.
+    fn of_a_stranger() -> Vec<u8> {
+        let mut frame = frame_of(EgressClass::LinkSetup, 100, 0xEE);
+        frame[1] = 1;
+        frame
+    }
+
+    /// How many of them go beside everything else, at once and in a second.
+    const PASS: usize = PASSING_BYTES as usize / 100;
+
+    /// However many strangers send, a stream has its half of a channel and a call
+    /// another quarter. What finds no room is gone, without a word: the driver
+    /// would try again, and shed the links of a peer that lets it wait.
+    #[test]
+    fn strangers_leave_a_channel_to_the_others() {
+        let mut r = rig(256);
+        let flood = |r: &Rig, ms| {
+            for _ in 0..1_000 {
+                assert_eq!(r.submit(ms, of_a_stranger()), Ok(()));
+            }
+        };
+        flood(&r, 0);
+        assert_eq!(r.drain().len(), 192);
+        flood(&r, 0);
+        assert_eq!(r.tx.capacity(), 192);
+
+        // A call takes the rest, and then the channel is full, as it always was.
+        for n in 0..192 {
+            let picture = frame_of(EgressClass::Video, 300, n);
+            assert_eq!(r.submit(0, picture), Ok(()));
+        }
+        let one_more = r.submit(0, frame_of(EgressClass::Video, 300, 0));
+        assert_eq!(one_more, Err(InterfaceError::BufferFull));
+        flood(&r, 1_000);
+
+        let class = r.s.stats().class(EgressClass::Announce);
+        assert_eq!((class.sent_packets, class.refused_packets), (256, 0));
+        assert_eq!(class.dropped_packets, 3_000 - 256);
+        assert_eq!(class.dropped_bytes, 100 * class.dropped_packets);
+
+        // What the node asks for itself is no stranger's.
+        r.drain();
+        for _ in 0..256 {
+            let own = frame_of(EgressClass::LinkSetup, 100, 1);
+            assert_eq!(r.submit(1_000, own), Ok(()));
+        }
+    }
+
+    /// A file fills the channel up to its half for as long as it lasts, and a
+    /// call through this node can still begin.
+    #[test]
+    fn a_call_begins_beside_a_file() {
+        let mut r = rig(256);
+        let mut asks = |ms| {
+            while r.tx.capacity() > 128 {
+                r.submit(ms, frame_of(EgressClass::Bulk, 500, 0)).unwrap();
+            }
+            r.submit(ms, of_a_stranger()).unwrap();
+            r.drain().last().unwrap()[..] == of_a_stranger()[..]
+        };
+        assert!((0..100).all(&mut asks));
+        // Not more of them at once because it was quiet for a minute.
+        let went = (0..1_000).filter(|_| asks(60_000)).count();
+        assert_eq!(went, PASS);
+    }
+
+    /// With a rate set they wait behind a call, and only so many of them: a file
+    /// that waits has the rest of the line, not they.
+    #[test]
+    fn strangers_wait_behind_a_call() {
+        let mut r = rig(1_024);
+        r.s.set_rate(Some(8_000_000));
+        r.exhaust_tokens(0);
+        for _ in 0..1_000 {
+            assert_eq!(r.submit(0, of_a_stranger()), Ok(()));
+        }
+        let file = r.submit_c(0, EgressClass::Bulk, 500, 8);
+        let picture = r.submit_c(0, EgressClass::Video, 300, 7);
+        let waits = r.s.depth_at(r.at(0)).class(EgressClass::Announce);
+        assert_eq!(waits.queued_packets, PASS as u64);
+        let class = r.s.stats().class(EgressClass::Announce);
+        assert_eq!(
+            (class.dropped_packets, class.refused_packets),
+            (1_000 - PASS as u64, 0)
+        );
+
+        // The filler's 20 ms are over, and the line is free for a moment.
+        r.s.run(r.at(25));
+        assert_eq!(r.drain()[0][..], picture[..]);
+        let mut sent = Vec::new();
+        for ms in 26..80 {
+            for _ in 0..100 {
+                r.submit(ms, of_a_stranger()).unwrap();
+            }
+            r.s.run(r.at(ms));
+            sent.append(&mut r.drain());
+        }
+        let at = sent.iter().position(|frame| frame[..] == file[..]);
+        assert!(at.is_some_and(|at| at <= PASS + PASS / 10), "{at:?}");
+    }
+
+    /// The driver tries a refused frame again before everything else, so one
+    /// that finds the queue full of announces is not refused.
+    #[test]
+    fn a_stranger_that_finds_no_room_is_gone() {
+        let mut r = rig(1_024);
+        r.s.set_rate(Some(8_000_000));
+        r.exhaust_tokens(0);
+        while r.submit(0, frame_of(EgressClass::Announce, 60, 0)).is_ok() {}
+        let before = r.s.stats().class(EgressClass::Announce);
+        assert_eq!(r.submit(0, of_a_stranger()), Ok(()));
+        let after = r.s.stats().class(EgressClass::Announce);
+        assert_eq!(after.dropped_packets, before.dropped_packets + 1);
+        assert_eq!(after.refused_packets, before.refused_packets);
     }
 
     /// Strict priority: frames queued behind the rate leave Control/Proof

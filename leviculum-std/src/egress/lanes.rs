@@ -305,6 +305,7 @@ mod tests {
                 class: FrameClass::Control,
                 dst: [0; 16],
                 fingerprint: 0,
+                passing: false,
             };
             let tx = &self.ports[0].channel();
             self.egress

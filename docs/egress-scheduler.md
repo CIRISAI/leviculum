@@ -50,6 +50,7 @@ is decrypted and nothing is added to the wire.
 | DATA, Channel / Request / Response / plain / anything else | Control | Control, or the link's hint |
 | PROOF (delivery, LRPROOF, resource proof) | Proof | Proof |
 | LINKREQUEST; DATA LRRTT / LinkIdentify / LinkClose / Keepalive | LinkSetup | LinkSetup |
+| LINKREQUEST or plain DATA for a Single destination that has made a hop | Announce | Announce |
 | DATA Datagram (leviculum#102) | Media | Audio or Video |
 | ANNOUNCE (path responses too); a path request | Announce | Announce |
 | DATA Resource, ResourceAdv/Req/Hmu/Prf/Icl/Rcl | Bulk | Bulk |
@@ -76,6 +77,24 @@ nor audio from video, so the owner says so, without any wire change:
   by their context.
 
 An untagged datagram on an unmarked link is Video.
+
+## What a relay passes on for strangers
+
+A packet that has made a hop is not this node's own. If it is a link request, or
+sealed for a destination, it belongs to no link: whoever sent it needed nobody's
+consent (`FrameHint::passing`, leviculum#48). A relay puts those with the
+announces, behind every call that goes through it, and lets them in as follows:
+
+- 32 KiB of them a second, and as many at once, go where at least a quarter of an
+  interface's channel is free. That is about 300 link requests, so a call can
+  begin while a file fills the channel up to its half.
+- What is more than that goes where three quarters are free and, if a rate is set,
+  nothing waits.
+
+What finds no room is dropped and counted (`dropped_packets` of Announce). It is
+not refused: the driver tries again what was refused, before anything that comes
+later, and takes an interface that refuses for one whose peer has stopped
+(leviculum#66), whose calls it then drops as well.
 
 ## Streams
 
@@ -110,7 +129,9 @@ pictures.
 This works where the queue is. **Set the rate a little under what the uplink
 carries.** With a higher one, or with none, packets wait in the kernel or in
 the router, which know nothing of priorities; then a file makes room only by
-sending less.
+sending less. On Linux and Android the kernel holds 256 KiB at the most of what a
+TCP or WebSocket connection was given and has not sent (`UNSENT_MAX` in
+`leviculum-std/src/interfaces/tcp.rs`), instead of megabytes.
 
 On an interface with an access code the node masks the packets. They take
 their turn as Bulk, whatever the stream's priority is.

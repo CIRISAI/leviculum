@@ -255,7 +255,18 @@ fn rxt_conndroptime(sock: &socket2::SockRef<'_>) -> io::Result<Duration> {
     }
 }
 
-/// Apply `liveness` to a TCP socket (std or tokio).
+/// How much the kernel may hold of what a connection was given and has not
+/// sent, in bytes (+ciris, leviculum#48).
+///
+/// Left alone it takes megabytes, and all of it leaves in the order it came. On
+/// a line of 20 Mbit/s a picture of a call was behind 0.4 s of what a relay
+/// passed on for somebody else. With this it waits here, where there are ranks.
+/// What is on its way does not count, so a long path is filled as before, and
+/// the connection is given more once half of it has gone.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNSENT_MAX: u32 = 256 * 1024;
+
+/// Apply `liveness` to a TCP socket (std or tokio), and [`UNSENT_MAX`].
 /// Best-effort by contract at the call sites: a socket that cannot take
 /// the options still works, it just falls back to kernel default
 /// dead-peer detection.
@@ -292,7 +303,10 @@ fn apply_liveness_sockref(sock: socket2::SockRef<'_>, liveness: &TcpLiveness) ->
             .with_retries(liveness.probes);
         sock.set_tcp_keepalive(&keepalive)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        sock.set_tcp_user_timeout(liveness.user_timeout)?;
+        {
+            sock.set_tcp_notsent_lowat(UNSENT_MAX)?;
+            sock.set_tcp_user_timeout(liveness.user_timeout)?;
+        }
         #[cfg(target_vendor = "apple")]
         if let Some(after) = liveness.user_timeout {
             set_rxt_conndroptime(&sock, after)?;
@@ -2035,6 +2049,29 @@ mod tests {
             sock.tcp_user_timeout().unwrap(),
             Some(Duration::from_secs(90))
         );
+    }
+
+    /// What nobody reads yet waits with whoever sends it, and not in the kernel,
+    /// whose buffers would take megabytes.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_kernel_holds_little_that_is_not_sent() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The connection takes over the size of what may be on its way.
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(16 * 1024)
+            .unwrap();
+        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _unread = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        apply_liveness_options(&stream, &TcpLiveness::default()).unwrap();
+        let mut taken = 0;
+        while let Ok(n) = stream.write(&[0; 16 * 1024]) {
+            taken += n;
+        }
+        // And what was on its way, and one segment of what it makes of it.
+        assert!(taken < UNSENT_MAX as usize + 256 * 1024, "{taken}");
     }
 
     /// A reconnecting client puts its configured liveness on the socket it

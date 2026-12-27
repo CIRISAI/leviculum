@@ -36,7 +36,8 @@ pub enum FrameClass {
     /// An unordered link datagram (`PacketContext::Datagram`, leviculum#102):
     /// live media, worth its moment only.
     Media,
-    /// Announces (path responses included) and path requests.
+    /// Announces (path responses included) and path requests. And whatever
+    /// else anybody can send through this node ([`FrameHint::passing`]).
     Announce,
     /// Resource transfer: advertisement, parts, requests, hashmap updates
     /// and cancels (every `Resource*` context of a DATA packet). And bulk
@@ -58,6 +59,11 @@ pub struct FrameHint {
     /// up by. Computed for every frame; only a [`FrameClass::Media`] frame's
     /// is ever looked up.
     pub fingerprint: u64,
+    /// Whether this node passes it on for others and it belongs to no link: a
+    /// link request, or a packet sealed for a destination (leviculum#48).
+    /// Whoever sent it needed nobody's consent, so it goes behind what belongs
+    /// to a link.
+    pub passing: bool,
 }
 
 /// The truncated hash of the `rnstransport.path.request` PLAIN destination,
@@ -90,8 +96,14 @@ pub fn classify_frame(data: &[u8]) -> FrameHint {
     let context = data
         .get(at + TRUNCATED_HASHBYTES)
         .map(|b| PacketContext::from_byte(*b));
+    // What starts here has made no hop yet.
+    let on_its_way = data.get(1).is_some_and(|hops| *hops > 0);
+    let link_request = flags & 0x03 == 0x02;
+    let sealed_for_a_destination = flags & 0x0F == 0;
+    let passing = on_its_way && (link_request || sealed_for_a_destination);
     let class = match flags & 0x03 {
         0x01 => FrameClass::Announce,
+        0x00 | 0x02 if passing => FrameClass::Announce,
         0x02 => FrameClass::LinkSetup,
         0x03 => FrameClass::Proof,
         _ => match context {
@@ -120,6 +132,7 @@ pub fn classify_frame(data: &[u8]) -> FrameHint {
         class,
         dst,
         fingerprint: frame_fingerprint(data),
+        passing,
     }
 }
 
@@ -223,6 +236,43 @@ mod tests {
                 assert_eq!(hint.dst, [0x11; 16]);
             }
         }
+    }
+
+    /// What this node passes on for others and belongs to no link, by the two
+    /// kinds of it there are. A packet of a link that passes through keeps its
+    /// class, and so does whatever begins here.
+    #[test]
+    fn what_anybody_can_send_through_is_told_apart() {
+        use DestinationType as To;
+        use PacketType as Type;
+        for (kind, to, hops, header_2) in
+            [Type::Data, Type::Announce, Type::LinkRequest, Type::Proof]
+                .into_iter()
+                .flat_map(|kind| [To::Single, To::Group, To::Plain, To::Link].map(|to| (kind, to)))
+                .flat_map(|(kind, to)| [0, 1, 128].map(|hops| (kind, to, hops)))
+                .flat_map(|(kind, to, hops)| [false, true].map(|two| (kind, to, hops, two)))
+        {
+            let mut packet = Packet::unpack(&frame(kind, PacketContext::None, header_2, [3; 16]))
+                .expect("a packet");
+            packet.flags.dest_type = to;
+            packet.hops = hops;
+            let mut raw = [0; crate::constants::MTU];
+            let len = packet.pack(&mut raw).expect("pack");
+            let hint = classify_frame(&raw[..len]);
+
+            let of_no_link = kind == Type::LinkRequest || kind == Type::Data && to == To::Single;
+            assert_eq!(hint.passing, hops > 0 && of_no_link, "{packet:?}");
+            let class = match kind {
+                _ if hint.passing => FrameClass::Announce,
+                Type::Data => FrameClass::Control,
+                Type::Announce => FrameClass::Announce,
+                Type::LinkRequest => FrameClass::LinkSetup,
+                Type::Proof => FrameClass::Proof,
+            };
+            assert_eq!(hint.class, class, "{packet:?}");
+        }
+        assert!(!classify_frame(&[]).passing);
+        assert!(!classify_frame(&[0x02]).passing);
     }
 
     /// A path request is DATA with no context to the well-known

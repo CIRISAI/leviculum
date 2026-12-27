@@ -210,6 +210,7 @@ impl EgressScheduler {
             class: FrameClass::Proof,
             dst: [0; 16],
             fingerprint: 0,
+            passing: false,
         };
         for packet in answers {
             let packet = outgoing(packet.data);
