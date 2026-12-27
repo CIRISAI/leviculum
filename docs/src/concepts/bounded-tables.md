@@ -109,12 +109,15 @@ Each key is held once where the table does not say otherwise.
 | `RelayRoutes` | LRU with pins | 1,024 destinations, 4 relays each | a look at all | announce through a relay | each route has its own time, and which of four goes depends on their interfaces |
 | `ReceiptTracker` | expiry | 8 attempts a message | logarithmic, each hash is held four times | packet on a channel | each receipt has its own time |
 | `NatState::notes`, `DirectLinkOutcomes::recent` | FIFO | 32 | a look at all | direct link session | boards have the first, the second is read as a list |
+| `HalfOpen` | FIFO for each interface | 4,096 | a look at the interfaces, and at all after every quarter of the limit | link request for this node | whoever asks for the most gives up theirs, the oldest first; those that came up or are gone stay in it until that look |
+| `PathRequests` in `transport/path_requests.rs` | by the time an answer is due | one for each interface that asks for a path, 0.4 s | nothing | question for a path while an answer about it is under way | each answer has its own time |
 | `ForwardMeters`, all state of a link | none | goes with the link | nothing | link | |
 
 | In `leviculum-std` | Shape | Limit | Making room costs | Used for each | Why it is what it is |
 | --- | --- | --- | --- | --- | --- |
 | outcomes in `CompletionRegistry` | FIFO, the last of each key | 256 | a `BoundedMap` since leviculum#124 | link closed, transfer, request | |
 | established links in `CompletionRegistry` | none | none, with an alarm near 1,024 | nothing | link | a live link must not be forgotten |
+| `KeyWork` | FIFO for each interface, which take turns | 1 MiB, or 2,048 packets | one entry, of an interface with more than its share, the last one it brought | announce, link request, packet sealed for a destination | [What a relay does for others](relaying.md#how-it-shares-its-time) |
 | `ReplyLimit` | LRU | 4,096 sources | an `LruMap` since leviculum#124 | reply of a facilitator | |
 | `KnockBudget` | sliding windows, token buckets | the last ten minutes | a walk for each datagram | escalated knock | a fixed window lets twice its limit through around its edge |
 | `Reprobe::probed` | a set | 256 | forgets all | address of a peer | starting over costs a probe or two |

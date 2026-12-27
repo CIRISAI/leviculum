@@ -270,7 +270,7 @@ impl Pair {
 }
 
 /// A link from `b` to a new destination of `a`'s, and that destination.
-async fn join(a: &TestNode, b: &mut TestNode) -> (LinkHandle, DestinationHash) {
+pub async fn join(a: &TestNode, b: &mut TestNode) -> (LinkHandle, DestinationHash) {
     let identity = Identity::generate(&mut rand_core::OsRng);
     let key: [u8; 32] = identity.public_key_bytes()[32..64].try_into().unwrap();
     let mut dest = Destination::new(
