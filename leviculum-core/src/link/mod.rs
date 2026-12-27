@@ -1308,14 +1308,6 @@ impl Link {
         }
     }
 
-    /// Set the first-hop term from a whole `first_hop_timeout`, the figure a
-    /// shared instance answers over its `first_hop_timeout` RPC
-    /// (Reticulum.py:1607-1625, Transport.py:2700-2703).
-    ///
-    /// That figure already contains Python's `DEFAULT_PER_HOP_TIMEOUT`, which
-    /// [`Self::establishment_timeout_ms`] folds into its hop term, so the
-    /// stored extra is the answer minus one per-hop timeout: an answer of
-    /// exactly the per-hop default (the daemon knows no bitrate) adds nothing.
     /// +ciris (leviculum#91): the relay this link was opened through.
     pub fn via(&self) -> Option<&crate::relay_routes::LinkVia> {
         self.route.as_ref().and_then(|route| route.relay())
@@ -1351,6 +1343,14 @@ impl Link {
         self.datagrams.stats
     }
 
+    /// Set the first-hop term from a whole `first_hop_timeout`, the figure a
+    /// shared instance answers over its `first_hop_timeout` RPC
+    /// (Reticulum.py:1607-1625, Transport.py:2700-2703).
+    ///
+    /// That figure already contains Python's `DEFAULT_PER_HOP_TIMEOUT`, which
+    /// [`Self::establishment_timeout_ms`] folds into its hop term, so the
+    /// stored extra is the answer minus one per-hop timeout: an answer of
+    /// exactly the per-hop default (the daemon knows no bitrate) adds nothing.
     pub(crate) fn set_first_hop_timeout_ms(&mut self, first_hop_timeout_ms: u64) {
         // Clamped to a finite ceiling, the one rule for this answer.
         self.first_hop_timeout_extra_ms = clamp_first_hop_timeout_ms(first_hop_timeout_ms)

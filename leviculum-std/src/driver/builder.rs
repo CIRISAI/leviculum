@@ -326,9 +326,6 @@ impl ReticulumNodeBuilder {
         self
     }
 
-    /// Add a TCP client interface
-    ///
-    /// This connects to a remote Reticulum node as a client.
     /// Add an interface from a fully-specified [`InterfaceConfig`] — the
     /// general escape hatch when no dedicated `add_*` variant carries the
     /// combination needed (IFAC + ingress control + mode + transit + ...).
@@ -338,6 +335,9 @@ impl ReticulumNodeBuilder {
         self
     }
 
+    /// Add a TCP client interface
+    ///
+    /// This connects to a remote Reticulum node as a client.
     pub fn add_tcp_client(mut self, addr: SocketAddr) -> Self {
         self.interfaces.push(InterfaceConfig {
             interface_type: "TCPClientInterface".to_string(),
@@ -974,11 +974,6 @@ impl ReticulumNodeBuilder {
         self
     }
 
-    /// Set the interval between periodic storage flushes in seconds.
-    ///
-    /// Crash protection only, normal shutdown flushes via the signal
-    /// handler. If not called, the value from the loaded config is used
-    /// (default: 3600 seconds).
     /// Per-transfer ceiling for multi-segment resource assembly
     /// (leviculum#62). Default
     /// [`DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE`](crate::driver::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE)
@@ -1042,6 +1037,11 @@ impl ReticulumNodeBuilder {
         self
     }
 
+    /// Set the interval between periodic storage flushes in seconds.
+    ///
+    /// Crash protection only, normal shutdown flushes via the signal
+    /// handler. If not called, the value from the loaded config is used
+    /// (default: 3600 seconds).
     pub fn flush_interval_secs(mut self, secs: u64) -> Self {
         self.flush_interval_secs_explicit = Some(secs);
         self

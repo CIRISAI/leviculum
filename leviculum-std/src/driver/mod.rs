@@ -174,17 +174,17 @@ impl RetryFrame {
 /// One interface's `BufferFull` retry queue, oldest first.
 pub(crate) type RetryQueue = VecDeque<RetryFrame>;
 
+/// How long a stopping event loop waits for in-flight off-lock resource
+/// assemblies before failing them (leviculum#71). An assembly of a ~1 MB
+/// transfer takes tens of milliseconds; this bounds a pathological one.
+const SHUTDOWN_ASSEMBLY_BOUND: Duration = Duration::from_secs(2);
+
 /// Total wall-clock budget for the event loop's graceful drain on shutdown
 /// (Codeberg #77). After draining `action_dispatch_rx` and dispatching the
 /// queued outputs (e.g. a responder `close_link`), the loop waits up to this
 /// long for the interface tasks to flush their outgoing queues to the socket
 /// before the runtime aborts them. Caps teardown so a wedged or back-pressured
 /// interface cannot hang shutdown; the common case exits in a couple of polls.
-/// How long a stopping event loop waits for in-flight off-lock resource
-/// assemblies before failing them (leviculum#71). An assembly of a ~1 MB
-/// transfer takes tens of milliseconds; this bounds a pathological one.
-const SHUTDOWN_ASSEMBLY_BOUND: Duration = Duration::from_secs(2);
-
 const SHUTDOWN_FLUSH_BOUND: Duration = Duration::from_millis(250);
 
 /// Poll interval while waiting for the interface outgoing queues to drain
@@ -3869,7 +3869,6 @@ impl ReticulumNode {
             .is_some_and(leviculum_core::link::Link::is_active)
     }
 
-    /// Get the node's identity hash (16 bytes)
     /// +ciris (gap 1): punch port mapping's counters (see
     /// [`crate::port_mapping::PunchPortMapStats`]). `enabled` says whether
     /// the running run maps; the rest count since the node was built.
@@ -3896,6 +3895,7 @@ impl ReticulumNode {
         Ok(())
     }
 
+    /// Get the node's identity hash (16 bytes)
     pub fn identity_hash(&self) -> [u8; 16] {
         *self.inner.lock_recover().identity().hash()
     }
@@ -4023,7 +4023,6 @@ impl ReticulumNode {
         Arc::clone(&self.inner)
     }
 
-    /// Check if a path to a destination is known
     /// # Sealing needs a dwell after activating
     ///
     /// `install` and `activate` are make-before-break: both keys are accepted
@@ -4093,6 +4092,7 @@ impl ReticulumNode {
         n
     }
 
+    /// Check if a path to a destination is known
     pub fn has_path(&self, dest_hash: &leviculum_core::DestinationHash) -> bool {
         self.inner.lock_recover().has_path(dest_hash)
     }
@@ -9043,8 +9043,6 @@ impl ActionTx {
         }
     }
 
-    /// A sender with a gate of its own: the placeholder before `start()`,
-    /// and tests that drive the channel without an event loop.
     /// Hold the gate for a commit and its enqueue, as
     /// [`dispatch_committed`] does, for a caller that reserved a slot itself
     /// (`LinkHandle::try_send_unordered`, which must not wait).
@@ -9052,6 +9050,8 @@ impl ActionTx {
         self.gate.lock_recover()
     }
 
+    /// A sender with a gate of its own: the placeholder before `start()`,
+    /// and tests that drive the channel without an event loop.
     pub(crate) fn detached(tx: mpsc::Sender<TickOutput>) -> Self {
         Self::new(tx, Arc::new(Mutex::new(())))
     }

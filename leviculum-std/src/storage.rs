@@ -114,12 +114,6 @@ impl Storage {
         Self::new_with_caps(base_path, TableCaps::desktop())
     }
 
-    /// Like [`Self::new`], with explicit per-table ceilings (Codeberg #421).
-    ///
-    /// This is the constructor the daemon uses: the operator's `[reticulum]`
-    /// table-cap keys reach the runtime collections through here, so a node
-    /// on a Raspberry Pi Zero 2W can be given a memory ceiling it fits under
-    /// without a rebuild.
     /// How many identities the known-destinations cap has evicted since this
     /// storage was built (leviculum#49). Cumulative; a node running at its
     /// cap shows a rising count rather than silently forgetting.
@@ -127,6 +121,12 @@ impl Storage {
         self.inner.identity_evictions()
     }
 
+    /// Like [`Self::new`], with explicit per-table ceilings (Codeberg #421).
+    ///
+    /// This is the constructor the daemon uses: the operator's `[reticulum]`
+    /// table-cap keys reach the runtime collections through here, so a node
+    /// on a Raspberry Pi Zero 2W can be given a memory ceiling it fits under
+    /// without a rebuild.
     pub fn new_with_caps<P: AsRef<Path>>(base_path: P, caps: TableCaps) -> Result<Self> {
         Self::new_with_limits(base_path, caps, FILE_STORAGE_PACKET_HASH_CAP)
     }

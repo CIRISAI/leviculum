@@ -10184,21 +10184,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         Some(PacketData::Owned(new_data))
     }
 
-    /// Forward a packet to `target_iface`, checking the hop limit.
-    ///
-    /// `receiving_iface` is observability-only — it becomes `iface_in` on the
-    /// journey events. The forward is deliberately NOT suppressed when it
-    /// equals `target_iface`: same-interface relay is how multi-hop works on
-    /// a shared medium (A-B-C on one LoRa channel — B's only route to A is
-    /// back out of the interface C's packet arrived on), and Python transmits
-    /// on the receiving-side path interface with no guard
-    /// (`outbound_interface`, Transport.py:1583, `Transport.transmit`,
-    /// Transport.py:1635; the link-table case "simply repeat[s] the packet",
-    /// Transport.py:1651). Loop-freedom comes from transport_id addressing,
-    /// the hop-count limit and packet-hash dedup, not from interface
-    /// suppression. TX timing on the shared air — the relayed echo colliding
-    /// with a responder's reply — is the interface's concern (pre-TX jitter,
-    /// firmware CSMA), never this media-agnostic core's.
     /// Drop a packet that has made too many hops to be passed on.
     fn refuse_hops(
         &mut self,
@@ -10228,6 +10213,21 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         Ok(())
     }
 
+    /// Forward a packet to `target_iface`, checking the hop limit.
+    ///
+    /// `receiving_iface` is observability-only — it becomes `iface_in` on the
+    /// journey events. The forward is deliberately NOT suppressed when it
+    /// equals `target_iface`: same-interface relay is how multi-hop works on
+    /// a shared medium (A-B-C on one LoRa channel — B's only route to A is
+    /// back out of the interface C's packet arrived on), and Python transmits
+    /// on the receiving-side path interface with no guard
+    /// (`outbound_interface`, Transport.py:1583, `Transport.transmit`,
+    /// Transport.py:1635; the link-table case "simply repeat[s] the packet",
+    /// Transport.py:1651). Loop-freedom comes from transport_id addressing,
+    /// the hop-count limit and packet-hash dedup, not from interface
+    /// suppression. TX timing on the shared air — the relayed echo colliding
+    /// with a responder's reply — is the interface's concern (pre-TX jitter,
+    /// firmware CSMA), never this media-agnostic core's.
     fn forward_on_interface_from(
         &mut self,
         target_iface: usize,
