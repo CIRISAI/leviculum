@@ -3611,6 +3611,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         };
 
+        // +ciris: a repeat that the rest of its transfer overtook: the
+        // sender's timer fired while our request was on its way. Taken for a
+        // new resource, as in the reference, it brought the host the same file
+        // again, had a request carried out twice, or began what was refused.
+        // A sender that missed that hears it again.
+        match link.resource_concluded(&adv.resource_hash) {
+            Some(true) => {
+                crate::tracing::debug!("Resource ADV repeats a transfer that arrived, ignoring");
+                return;
+            }
+            Some(false) => {
+                self.refuse_incoming_resource(&link_id, &adv.resource_hash, now_ms, "unwanted");
+                return;
+            }
+            None => {}
+        }
+
         // A repeated advertisement of a resource this link already
         // carries, before any part of it arrived, means the sender never
         // heard our request: it leaves `Advertised` on the first REQ and
@@ -3881,7 +3898,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// (`reference/Reticulum/RNS/Resource.py:157-161`), so the sender fails
     /// it at once. `reason` is the event's `reason` key: `incoming_full`
     /// when the link already carries `max_incoming_resources_per_link`
-    /// incoming ones, `compressed` when this build cannot decompress it.
+    /// incoming ones, `compressed` when this build cannot decompress it,
+    /// `unwanted` when one of the two hosts has ended it before (+ciris).
     /// Ignoring it left the sender re-advertising into silence until its
     /// whole advertisement budget ran out (Codeberg #657, audit D12).
     ///
@@ -4198,7 +4216,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     Ok(pd) => self.links.get_mut(&link_id).and_then(|link| {
                         let pkt = link.build_resource_proof_packet(&pd).ok()?;
                         let ph = crate::packet::packet_hash(&pkt);
-                        link.cache_resource_proof(ph, pkt.clone());
+                        link.conclude_resource(resource_hash, Some((ph, pkt.clone())));
                         link.record_outbound(now_ms);
                         Some(pkt)
                     }),
@@ -4471,6 +4489,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // A resource queued for assembly retires its queue entry, and
             // one whose assembly is running outside the node fails now; its
             // late result then finds nothing waiting (leviculum#71).
+            // +ciris: it does not begin again with a repeat of its
+            // advertisement, nor with the first one if this overtook it.
+            if link.resource_concluded(&resource_hash).is_none() {
+                link.conclude_resource(resource_hash, None);
+            }
             let key = (link_id, resource_hash);
             self.pending_assembly.remove(&key);
             if link.take_incoming_resource(&resource_hash).is_some()

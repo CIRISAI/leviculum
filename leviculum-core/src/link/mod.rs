@@ -602,20 +602,34 @@ pub struct Link {
     /// Cleared when the link transitions to Active (in `process_rtt()`).
     /// ~118 bytes per pending responder link. Dropped when the link is removed.
     cached_proof: Option<Vec<u8>>,
-    /// Cached resource proof packets for re-send on CacheRequest.
-    /// Key: packet_hash of the proof packet. Value: raw proof wire bytes.
-    /// Same lifecycle class as `cached_proof` (link-scoped, bounded: at most
-    /// one active resource per link direction). Lives on Link directly rather
-    /// than behind Storage because it is tiny, temporary, and dies with the link.
-    /// Cleanup: entries are replaced on each new resource proof (insert overwrites).
-    /// All entries are dropped when the link is closed or dropped.
-    cached_resource_proofs: alloc::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    /// +ciris: the incoming resources this link is through with, the latest
+    /// last, at most [`CONCLUDED_RESOURCES_MAX`]. Among them the proofs for
+    /// re-send on CacheRequest, of which there was one more with every
+    /// resource. A plain list because a board counts the bytes of a `Link`
+    /// (`leviculum_heap_budget::LINK_BYTES`): it takes as many as the map it
+    /// replaces, and a `BoundedMap` more.
+    concluded_resources: Vec<ConcludedResource>,
     /// Per-link random establishment-timeout jitter, in permille of the base
     /// timeout (Codeberg #129). Drawn at construction and re-rolled on every
     /// establishment retransmit so concurrent initiators de-sync instead of
     /// retrying in lockstep. `0..=MAX_ESTABLISHMENT_JITTER_PERMILLE`; purely
     /// local timing, never on the wire.
     establishment_jitter_permille: u16,
+}
+
+/// +ciris: how many incoming resources a link remembers that it is through
+/// with. What repeats an advertisement that late is a packet that others
+/// overtook, so the last few are enough.
+const CONCLUDED_RESOURCES_MAX: usize = 16;
+
+/// +ciris: an incoming resource that came to its end: it arrived, or one of the
+/// two hosts did not want it. One that timed out is none, its sender may still
+/// be trying.
+struct ConcludedResource {
+    resource_hash: [u8; 32],
+    /// Our proof that it arrived, for a sender that missed it and asks for it
+    /// (`CacheRequest`) by the hash of that packet: the hash and the packet.
+    proof: Option<([u8; 32], Vec<u8>)>,
 }
 
 /// Draw a fresh establishment-timeout jitter value (Codeberg #129):
@@ -693,7 +707,7 @@ impl Link {
             resource_strategy: crate::resource::ResourceStrategy::AcceptNone,
             remote_identity: None,
             cached_proof: None,
-            cached_resource_proofs: alloc::collections::BTreeMap::new(),
+            concluded_resources: Vec::new(),
             establishment_jitter_permille,
         }
     }
@@ -832,7 +846,7 @@ impl Link {
             resource_strategy: crate::resource::ResourceStrategy::AcceptNone,
             remote_identity: None,
             cached_proof: None,
-            cached_resource_proofs: alloc::collections::BTreeMap::new(),
+            concluded_resources: Vec::new(),
             establishment_jitter_permille,
         })
     }
@@ -1062,8 +1076,8 @@ impl Link {
         if let Some(proof) = &self.cached_proof {
             bytes += proof.capacity();
         }
-        bytes += crate::heap_census::btree_map_bytes(&self.cached_resource_proofs);
-        for proof in self.cached_resource_proofs.values() {
+        bytes += crate::heap_census::vec_bytes(&self.concluded_resources);
+        for (_, proof) in self.concluded_resources.iter().flat_map(|c| &c.proof) {
             bytes += proof.capacity();
         }
         if let Some(adv) = &self.pending_resource_adv {
@@ -1190,14 +1204,38 @@ impl Link {
         self.cached_proof = Some(proof);
     }
 
-    /// Cache a resource proof packet for re-send on CacheRequest.
-    pub(crate) fn cache_resource_proof(&mut self, packet_hash: [u8; 32], raw: Vec<u8>) {
-        self.cached_resource_proofs.insert(packet_hash, raw);
+    /// +ciris: an incoming resource came to its end. `proof` if it arrived: the
+    /// hash of our proof packet and the packet, for re-send on CacheRequest.
+    pub(crate) fn conclude_resource(
+        &mut self,
+        resource_hash: [u8; 32],
+        proof: Option<([u8; 32], Vec<u8>)>,
+    ) {
+        let concluded = &mut self.concluded_resources;
+        concluded.retain(|c| c.resource_hash != resource_hash);
+        if concluded.len() >= CONCLUDED_RESOURCES_MAX {
+            concluded.remove(0);
+        }
+        concluded.push(ConcludedResource {
+            resource_hash,
+            proof,
+        });
+    }
+
+    /// +ciris: `Some` if the incoming resource came to its end, and whether it
+    /// arrived.
+    pub(crate) fn resource_concluded(&self, resource_hash: &[u8; 32]) -> Option<bool> {
+        let mut concluded = self.concluded_resources.iter();
+        let found = concluded.find(|c| c.resource_hash == *resource_hash)?;
+        Some(found.proof.is_some())
     }
 
     /// Look up a cached resource proof by packet_hash.
     pub(crate) fn get_cached_resource_proof(&self, packet_hash: &[u8; 32]) -> Option<&Vec<u8>> {
-        self.cached_resource_proofs.get(packet_hash)
+        let mut proofs = self.concluded_resources.iter().flat_map(|c| &c.proof);
+        proofs
+            .find(|(hash, _)| hash == packet_hash)
+            .map(|(_, raw)| raw)
     }
 
     /// Check if compression is enabled for this link
@@ -5364,7 +5402,9 @@ mod tests {
             .unwrap();
         let ph = crate::packet::packet_hash(&proof_pkt);
 
-        responder.cache_resource_proof(ph, proof_pkt.clone());
+        let resource = [1; 32];
+        responder.conclude_resource(resource, Some((ph, proof_pkt.clone())));
+        assert_eq!(responder.resource_concluded(&resource), Some(true));
 
         // Matching hash returns cached proof
         let cached = responder.get_cached_resource_proof(&ph);
@@ -5374,6 +5414,30 @@ mod tests {
         // Non-matching hash returns None
         let unknown = [0xFF; 32];
         assert!(responder.get_cached_resource_proof(&unknown).is_none());
+    }
+
+    /// +ciris: a link that carries files for days keeps no more of them than
+    /// the last few.
+    #[test]
+    fn a_link_remembers_only_the_last_resources_it_is_through_with() {
+        let (_, mut link) = setup_active_link_pair();
+        let hash = |n: u8| [n; 32];
+        for n in 0..200 {
+            let proof = (n % 2 == 0).then(|| (hash(255 - n), vec![n; 100]));
+            link.conclude_resource(hash(n), proof);
+        }
+        let last = 200 - CONCLUDED_RESOURCES_MAX as u8;
+        for n in 0..200 {
+            let known = (n >= last).then_some(n % 2 == 0);
+            assert_eq!(link.resource_concluded(&hash(n)), known, "{n}");
+        }
+        assert!(link.get_cached_resource_proof(&hash(255 - 198)).is_some());
+        assert!(link.get_cached_resource_proof(&hash(255 - 2)).is_none());
+        // One that is there already takes no second place.
+        link.conclude_resource(hash(last), None);
+        assert_eq!(link.concluded_resources.len(), CONCLUDED_RESOURCES_MAX);
+        assert_eq!(link.resource_concluded(&hash(last)), Some(false));
+        assert!(link.content_heap_bytes() < 16 * 200);
     }
 
     #[test]

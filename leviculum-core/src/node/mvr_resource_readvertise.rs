@@ -21,6 +21,13 @@
 //! answers the first advertisement and every REQ the receiver's own timeout
 //! produces, and passes everything else. The link is built with the field's
 //! RTT so both timers keep the field's ratio.
+//!
+//! +ciris: a repeat can also come too late, when its resource has come to its
+//! end: the sender's timer fires while our request is on its way, and the rest
+//! of the transfer overtakes the repeat, over a direct path for example. Taken
+//! for a new resource, as in the reference (`Resource.py:223-236`), it brought
+//! the host the same file again, a request that it had already carried out, or
+//! what it had refused. Found by the fuzz target `two_nodes`.
 
 extern crate std;
 
@@ -32,9 +39,10 @@ use rand_core::OsRng;
 use crate::destination::{Destination, DestinationType, Direction, ProofStrategy};
 use crate::identity::Identity;
 use crate::link::LinkId;
+use crate::node::request::RequestPolicy;
 use crate::node::{NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::packet::PacketContext;
-use crate::resource::ResourceStrategy;
+use crate::resource::{ResourceError, ResourceStrategy};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::traits::{Clock, NoStorage};
 use crate::transport::{Action, InterfaceId, TickOutput};
@@ -116,6 +124,7 @@ fn establish() -> Pair {
     dest.set_resource_strategy(ResourceStrategy::AcceptAll);
     let dest_hash = *dest.hash();
     receiver.register_destination(dest);
+    receiver.register_request_handler(dest_hash, "/long", RequestPolicy::AllowAll);
     let r_iface = add_iface(&mut receiver, "R_mesh");
 
     let mut sender = NodeCoreBuilder::new().build(OsRng, MockClock::new(TEST_TIME_MS), NoStorage);
@@ -379,4 +388,177 @@ fn advertisement_after_a_part_arrived_stays_ignored() {
         "a replayed advertisement after the first part must not draw a REQ: {} packets",
         answer.len()
     );
+}
+
+/// The advertisement `out` arrives; the request that answers it is on its way
+/// when the sender's timer fires. The request and the repeat.
+fn cross(pair: &mut Pair, out: &TickOutput) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let adv = action_data(out).remove(0);
+    let answer = pair.receiver.handle_packet(InterfaceId(pair.r_iface), &adv);
+    for _ in 0..HORIZON_MS / STEP_MS {
+        pair.advance(STEP_MS);
+        for packet in action_data(&pair.sender.handle_timeout()) {
+            if is_context(&packet, PacketContext::ResourceAdv) {
+                return (action_data(&answer), packet);
+            }
+        }
+    }
+    panic!("the sender repeats its advertisement");
+}
+
+/// What the receiver's host and the sender's hear once `packets` arrive at the
+/// receiver, with all that follows from them. Our proofs are lost on the way.
+fn arrive(pair: &mut Pair, mut packets: Vec<Vec<u8>>) -> (Vec<NodeEvent>, Vec<NodeEvent>) {
+    let (mut receiver, mut sender) = (Vec::new(), Vec::new());
+    while !packets.is_empty() {
+        let packet = packets.remove(0);
+        let out = pair
+            .receiver
+            .handle_packet(InterfaceId(pair.r_iface), &packet);
+        for answer in action_data(&out) {
+            if !is_context(&answer, PacketContext::ResourcePrf) {
+                let out = pair
+                    .sender
+                    .handle_packet(InterfaceId(pair.s_iface), &answer);
+                packets.extend(action_data(&out));
+                sender.extend(out.events);
+            }
+        }
+        receiver.extend(out.events);
+    }
+    (receiver, sender)
+}
+
+/// `request` reaches the sender. The parts it asks for, and the `repeat` that
+/// they overtook.
+fn overtaken(pair: &mut Pair, request: &[Vec<u8>], repeat: Vec<u8>) -> Vec<Vec<u8>> {
+    let iface = InterfaceId(pair.s_iface);
+    let mut packets = action_data(&pair.sender.handle_packet(iface, &request[0]));
+    assert_eq!(count_context(&packets, PacketContext::Resource), 1);
+    packets.push(repeat);
+    packets
+}
+
+fn count(events: &[NodeEvent], which: fn(&NodeEvent) -> bool) -> usize {
+    events.iter().filter(|e| which(e)).count()
+}
+
+fn started(event: &NodeEvent) -> bool {
+    matches!(event, NodeEvent::ResourceTransferStarted { .. })
+}
+
+/// The sender was told that its file is not wanted.
+fn rejected(events: &[NodeEvent]) -> bool {
+    let rejected = ResourceError::RejectedByRemote;
+    count(events, |e| matches!(e, NodeEvent::ResourceFailed { .. })) == 1
+        && events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::ResourceFailed { error, .. } if *error == rejected))
+}
+
+/// Send a file of one part.
+fn a_short_file(pair: &mut Pair) -> TickOutput {
+    let sent = pair
+        .sender
+        .send_resource(&pair.sender_link, b"a short file", None, false);
+    sent.expect("sender advertises the resource").1
+}
+
+#[test]
+fn a_late_repeat_does_not_bring_a_file_again() {
+    let mut pair = establish();
+    let out = a_short_file(&mut pair);
+    let (request, repeat) = cross(&mut pair, &out);
+    let packets = overtaken(&mut pair, &request, repeat);
+    let (heard, _) = arrive(&mut pair, packets);
+    let arrived = count(&heard, |e| matches!(e, NodeEvent::ResourceCompleted { .. }));
+    assert_eq!(
+        (arrived, count(&heard, started)),
+        (1, 0),
+        "arrived, begun again"
+    );
+}
+
+#[test]
+fn a_late_repeat_does_not_bring_a_request_again() {
+    let mut pair = establish();
+    // One msgpack value, longer than a packet: it travels as a resource.
+    let mut value = std::vec![0xc5, 0x02, 0x00];
+    value.extend((0..512usize).map(|i| (i * 7 % 251) as u8));
+    let link = pair.sender_link;
+    let asked = pair
+        .sender
+        .send_request_resource(&link, "/long", Some(&value), None);
+    let (request, repeat) = cross(&mut pair, &asked.expect("the request is sent").2);
+    let iface = InterfaceId(pair.s_iface);
+    let mut packets = action_data(&pair.sender.handle_packet(iface, &request[0]));
+    packets.push(repeat);
+    let (heard, _) = arrive(&mut pair, packets);
+    let asked = count(&heard, |e| matches!(e, NodeEvent::RequestReceived { .. }));
+    assert_eq!(
+        (asked, count(&heard, started)),
+        (1, 0),
+        "asked, begun again"
+    );
+}
+
+/// The host does not want what has begun to come, and that is lost on its way
+/// to the sender. It hears it again and stops.
+#[test]
+fn a_late_repeat_does_not_bring_what_the_host_cancelled() {
+    let mut pair = establish();
+    let (hash, out) = pair
+        .sender
+        .send_resource(&pair.sender_link, b"a short file", None, false)
+        .expect("sender advertises the resource");
+    let (_, repeat) = cross(&mut pair, &out);
+    let link = *pair.receiver.links.keys().next().unwrap();
+    let cancelled = pair.receiver.cancel_incoming_resource(&link, &hash);
+    let _lost = cancelled.expect("the transfer is under way");
+    let (heard, sender) = arrive(&mut pair, std::vec![repeat]);
+    assert_eq!(count(&heard, started), 0, "begun again: {heard:?}");
+    assert!(rejected(&sender), "{sender:?}");
+}
+
+/// The same with a host that is asked first: it is not asked again.
+#[test]
+fn a_late_repeat_does_not_ask_the_host_again() {
+    let mut pair = establish();
+    let link = *pair.receiver.links.keys().next().unwrap();
+    let strategy = ResourceStrategy::AcceptApp;
+    pair.receiver
+        .set_resource_strategy(&link, strategy)
+        .unwrap();
+    let out = a_short_file(&mut pair);
+    let (_, repeat) = cross(&mut pair, &out);
+    let refused = pair.receiver.reject_resource(&link);
+    let _lost = refused.expect("the host was asked");
+    let (heard, sender) = arrive(&mut pair, std::vec![repeat]);
+    let asked = count(&heard, |e| {
+        matches!(e, NodeEvent::ResourceAdvertised { .. })
+    });
+    assert_eq!(asked, 0, "asked again: {heard:?}");
+    assert!(rejected(&sender), "{sender:?}");
+}
+
+/// The sender's host cancels, and that overtakes the repeat, or both.
+#[test]
+fn a_late_repeat_does_not_begin_what_the_sender_cancelled() {
+    for first_too in [false, true] {
+        let mut pair = establish();
+        let out = a_short_file(&mut pair);
+        let mut late = Vec::new();
+        if first_too {
+            late.extend(action_data(&out));
+        } else {
+            late.push(cross(&mut pair, &out).1);
+        }
+        let cancelled = pair.sender.cancel_outgoing_resource(&pair.sender_link);
+        let cancel = action_data(&cancelled.expect("the transfer is under way"));
+        let (heard, _) = arrive(&mut pair, cancel);
+        let ended = count(&heard, |e| matches!(e, NodeEvent::ResourceFailed { .. }));
+        assert_eq!(ended, usize::from(!first_too), "{heard:?}");
+        let (heard, _) = arrive(&mut pair, late);
+        assert_eq!(count(&heard, started), 0, "begun again: {heard:?}");
+    }
 }

@@ -60,6 +60,14 @@ git tag, not the version string. -->
   it refused it; the relay sent it as often as any other, and to whoever asked
   for the path. Such announces reach direct neighbours only, as in the reference.
   The host of the relay hears of it: `AnnounceLearnedNotRelayed` with `TooLong`.
+- **A resource that came to its end does not begin again.** Its sender repeats
+  the advertisement until it hears the first request. A repeat that the rest of
+  the transfer overtook, as can be over UDP or when a link moves to a direct
+  path, was taken for a new resource: the host got the same file twice, a long
+  request was carried out twice, and what the host had refused or cancelled began
+  to come after all. So in the reference. A link now remembers the last 16
+  resources it is through with. It also kept our proof of every one it had ever
+  received, and keeps no more than those of these 16.
 - `leviculum_core::bulk::Session::read` says `Gone` of a stream that its reader
   stopped. It said `End`, though not all of it had been read. Only a host that
   runs the engine itself can come across it.

@@ -2826,6 +2826,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let adv = link
             .take_pending_resource_adv()
             .ok_or(ResourceError::NoPendingResource)?;
+        // +ciris: a repeat of it is refused without asking again.
+        link.conclude_resource(adv.resource_hash, None);
 
         // Send RCL (receiver cancel, we are rejecting the sender's ADV)
         let cancel_data = adv.resource_hash.to_vec();
@@ -2867,6 +2869,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .ok_or(ResourceError::InvalidRequest)?;
         link.take_incoming_resource(resource_hash)
             .ok_or(ResourceError::NoPendingResource)?;
+        // +ciris: a repeat of its advertisement does not begin it again.
+        link.conclude_resource(*resource_hash, None);
         if let Ok(pkt) = link.build_data_packet_with_context(
             resource_hash,
             PacketContext::ResourceRcl,
