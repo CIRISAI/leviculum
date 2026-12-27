@@ -3300,7 +3300,8 @@ pub enum TransportError {
     NoPath,
     /// Target interface is pacing, retry no earlier than `ready_at_ms`.
     /// Mirrors `ChannelError::PacingDelay` / `SendError::PacingDelay` so
-    /// async callers (see `driver/stream.rs:125`) can `sleep_until` to
+    /// async callers (see `leviculum-std/src/driver/stream.rs#LinkHandle::send`)
+    /// can `sleep_until` to
     /// the exact ready time instead of polling.
     PacingDelay { ready_at_ms: u64 },
     /// Packet parsing error

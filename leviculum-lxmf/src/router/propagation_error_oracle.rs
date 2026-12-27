@@ -2033,7 +2033,7 @@ fn lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core() {
 /// the core's `next_deadline_ms`, not only the router's. The client holds
 /// an active initiator link to the node, so its core holds the link
 /// keepalive as a core-side timer: due at `established_at + keepalive_ms`
-/// (`link_next_deadline`, `leviculum-core/src/node/link_management.rs:5458-5467`),
+/// (`leviculum-core/src/node/link_management.rs#NodeCore::link_next_deadline`),
 /// with `keepalive_ms` pinned to its 5_000 ms floor by the public
 /// `set_keepalive_override` (`leviculum-core/src/link/mod.rs:1684`), so the
 /// keepalive is due at 6_000. The router never saw the establishment (the

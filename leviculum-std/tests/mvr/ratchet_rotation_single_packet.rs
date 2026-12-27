@@ -8,8 +8,8 @@
 //! two in-process `ReticulumNode`s on TCP loopback, both with ratchet-enabled
 //! destinations. Drive: announce + discover, exchange 5 single packets each
 //! way (expect 10), let the ratchet interval expire, re-announce (this is what
-//! rotates — `Destination::announce` -> `rotate_ratchet_if_needed`,
-//! destination.rs:1221), verify both sides rotated, exchange 5 each way again
+//! rotates — `leviculum-core/src/destination.rs#Destination::announce` ->
+//! `rotate_ratchet_if_needed`), verify both sides rotated, exchange 5 each way again
 //! (expect 10).
 //!
 //! The suspected mechanism is a crypto-window: a post-rotation message

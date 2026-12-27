@@ -225,11 +225,13 @@ address one peripheral-role link. lnsd, on BlueZ, cannot.
 ### Per-interface state in `Transport` and `NodeCore`
 
 `NodeCore` holds no interface-keyed collection of its own; every
-per-interface field lives in `Transport`, and there are 24 of them
-(`interface_announce_caps`, `leviculum-core/src/transport.rs:3425`
-through `own_tunnel_ids`,
-`leviculum-core/src/transport.rs:3791` — the `IfaceMap` and `IfaceSet`
-fields in that block). They were `BTreeMap<usize, _>` and
+per-interface field lives in `Transport`, and there are 24 of them, the
+`IfaceMap` and `IfaceSet` fields from
+`leviculum-core/src/transport.rs#Transport::interface_announce_caps`
+through
+`leviculum-core/src/transport.rs#field:Transport::own_tunnel_ids` (+ciris: and
+two in `leviculum-core/src/tunnel.rs#Tunnels`, which that struct holds).
+They were `BTreeMap<usize, _>` and
 `BTreeSet<usize>` when the table below was measured; order 1634 made
 them sorted vectors (`leviculum-core/src/iface_map.rs`) to take their
 B-tree code out of the board images, about 28 KB of flash. A vector

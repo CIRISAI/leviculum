@@ -4136,8 +4136,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Bug #26: any resource-part arrival on this link means the
         // peer is answering. Reset the pending-request deadline so
-        // the rtt-derived timer (mod.rs:694) does not fire mid-
-        // transfer.
+        // the rtt-derived timer (`check_request_timeouts`) does not
+        // fire mid-transfer.
         self.reset_pending_requests_on_link(&link_id, now_ms);
 
         // Link-level request/response Resources complete through the same
