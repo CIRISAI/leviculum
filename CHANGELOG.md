@@ -10,6 +10,67 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.36.0+ciris.3] — CIRIS fork
+
+### Added
+
+- **A page on what a relay does for others**, `docs/src/concepts/relaying.md`
+  (#48): what it sends for one packet, how it shares its time, what it counts, who
+  may use it, and what a stranger can do to a call that goes through it.
+  `leviculum-std/tests/relay_flood.rs` measures the last.
+- `PlaneStats::key_work_shed_total`: announces, link requests and sealed packets
+  that came faster than the node can use its keys. Also in the metrics, as
+  `leviculum.shed.key_work`.
+- `TransportStats::path_request_stranger_withholds()`: how often a relay did not
+  ask for a path because of a stranger's packet, see below. Also in the metrics,
+  as `leviculum.transport.suppressed`.
+
+### Changed
+
+- **A host hears nothing of a stranger's link request that came to nothing**
+  (#48). Anybody can send any number of them, and each was a `LinkClosed` after a
+  minute. A host with a rule for them (`set_link_admission`) still gets one for
+  each, and so does one with a `max_links` of 4,096 or less.
+- **What strangers send through a relay goes behind every call.** A link request
+  that passes by, and a packet sealed for a destination, need nobody's consent. In
+  the queue of an interface they had the rank of what a link needs to live. Now
+  they have that of announces, and what finds no room is dropped, not tried again.
+- **The kernel holds 256 KiB at the most of what a TCP or WebSocket connection was
+  given and has not sent**, on Linux and Android. It took megabytes, and all of
+  that leaves in the order it came. What is on its way does not count: a stream is
+  2 % slower over a line of 800 Mbit/s and 30 ms, and as fast as before at
+  4.5 Gbit/s within one machine.
+
+### Fixed
+
+- **A call goes on while strangers flood a relay, or a node that can be called**
+  (#48). What is new to a node costs it a key, 40 to 150 µs for an announce, a
+  link request or a sealed packet, and it did that in the order things came in.
+  So 50,000 link requests a second to one end of a call were enough to lose 85 % of
+  the call. They wait behind everything else now, and the interfaces take turns.
+  With ten times as many through the same relay no packet of the call is lost, and
+  19 in 20 are there after 1.2 ms instead of 0.46 s.
+- **Links that nobody comes back to have a limit.** A node answers a link request
+  and keeps the link for a minute until the other end speaks up. It kept any
+  number of them, 46 MB of them after two seconds. Now it is 4,096, and the
+  interface that asks for the most gives up its oldest.
+- **Strangers do not crowd out what a host has to hear.** Announces, paths and
+  questions for paths have the control plane that the host asked for, and what
+  happens to its links has half as much again. What a relay passes on or drops has
+  half of the data plane.
+- **Everybody who asks for a path gets an answer.** It comes 0.4 s after the
+  question, so that a node nearer to the destination can be first. When several
+  asked within that time, the last two got one, and whoever kept asking kept it
+  from all the others. So the viewers who joined a call at the same moment
+  through a relay waited until their hosts asked again. The others get in line
+  now. A relay with the reference loses answers in the same way.
+- **A relay does not ask all its neighbours for every packet of a stranger** (#48).
+  It asks for the path when a packet names it as the next hop to a destination
+  that it does not know, and when nobody answers a link request that it passed
+  on. A thousand such packets were a thousand questions on each of its lines. Now
+  there are 16 in 16 seconds, half of them at the most for what came on one line,
+  and it counts those that it did not ask.
+
 ## [0.36.0+ciris.2] — CIRIS fork
 
 ### Added
@@ -20,9 +81,6 @@ git tag, not the version string. -->
   opened. CI builds every target and replays the checked-in inputs.
   `scripts/run-fuzz.sh` runs again: it refused lock files outside the workspace
   that still named the version before the fork's.
-- `TransportStats::path_request_stranger_withholds()`: how often a relay did not
-  ask for a path because of a stranger's packet, see below. Also in the metrics,
-  as `leviculum.transport.suppressed`.
 
 ### Changed
 
@@ -67,18 +125,6 @@ git tag, not the version string. -->
 
 ### Fixed
 
-- **Everybody who asks for a path gets an answer.** It comes 0.4 s after the
-  question, so that a node nearer to the destination can be first. When several
-  asked within that time, the last two got one, and whoever kept asking kept it
-  from all the others. So the viewers who joined a call at the same moment
-  through a relay waited until their hosts asked again. The others get in line
-  now. A relay with the reference loses answers in the same way.
-- **A relay does not ask all its neighbours for every packet of a stranger** (#48).
-  It asks for the path when a packet names it as the next hop to a destination
-  that it does not know, and when nobody answers a link request that it passed
-  on. A thousand such packets were a thousand questions on each of its lines. Now
-  there are 16 in 16 seconds, half of them at the most for what came on one line,
-  and it counts those that it did not ask.
 - **A relay sends no announce on that its header makes too long.** It adds its
   id, 16 bytes. An announce with more than 317 bytes of app data (285 with a
   ratchet) is longer than a packet of its kind can be after that, and whoever got
@@ -5424,6 +5470,7 @@ Initial release with cryptography, identity, packets, announce, link state machi
 <!-- 0.6.1 and 0.6.3 were released without a tag, so their ranges name the
      release commits instead. Every other end here is a tag. -->
 [Unreleased]: https://codeberg.org/Lew_Palm/leviculum/compare/v0.9.0...master
+[0.36.0+ciris.3]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.2...v0.36.0+ciris.3
 [0.36.0+ciris.2]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.1...v0.36.0+ciris.2
 [0.36.0+ciris.1]: https://github.com/CIRISAI/leviculum/compare/v0.35.0+ciris.8...v0.36.0+ciris.1
 [0.35.0+ciris.8]: https://github.com/CIRISAI/leviculum/compare/v0.35.0+ciris.7...v0.35.0+ciris.8
