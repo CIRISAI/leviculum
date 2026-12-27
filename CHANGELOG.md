@@ -5405,6 +5405,7 @@ Initial release with cryptography, identity, packets, announce, link state machi
 <!-- 0.6.1 and 0.6.3 were released without a tag, so their ranges name the
      release commits instead. Every other end here is a tag. -->
 [Unreleased]: https://codeberg.org/Lew_Palm/leviculum/compare/v0.9.0...master
+[0.36.0+ciris.2]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.1...v0.36.0+ciris.2
 [0.36.0+ciris.1]: https://github.com/CIRISAI/leviculum/compare/v0.35.0+ciris.8...v0.36.0+ciris.1
 [0.35.0+ciris.8]: https://github.com/CIRISAI/leviculum/compare/v0.35.0+ciris.7...v0.35.0+ciris.8
 [0.35.0+ciris.7]: https://github.com/CIRISAI/leviculum/compare/v0.35.0+ciris.6...v0.35.0+ciris.7
