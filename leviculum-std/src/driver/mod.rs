@@ -15134,10 +15134,6 @@ mod tests {
         std::future::Future::poll(std::pin::Pin::new(fut), &mut cx)
     }
 
-    /// C2 pin: the completion hook OBSERVES at the dispatch layer — the
-    /// registered waiter resolves AND the primary `EventReceiver` still gets
-    /// the same event. An observer that consumed would starve the stream the
-    /// application already reads.
     /// leviculum#66 — an open circuit sheds directed data BEFORE the packet
     /// reaches `dispatch_actions`, which is where IFAC masking happens. This
     /// is the CPU claim in the issue: a pinned queue was paying an Ed25519
@@ -15473,6 +15469,10 @@ mod tests {
         );
     }
 
+    /// C2 pin: the completion hook OBSERVES at the dispatch layer — the
+    /// registered waiter resolves AND the primary `EventReceiver` still gets
+    /// the same event. An observer that consumed would starve the stream the
+    /// application already reads.
     #[tokio::test(flavor = "current_thread")]
     async fn dispatch_output_resolves_registered_link_waiter_and_still_forwards_event() {
         let (core, _td) = shared_test_core();
