@@ -85,8 +85,14 @@ impl RunSender {
     ) -> Option<io::Error> {
         let mut refused = None;
         let mut rest = frames;
+        // How many of the rest go one at a time: a refused run.
+        let mut singly = 0;
         while !rest.is_empty() {
-            let run = if self.runs { run_len(rest) } else { 1 };
+            let run = if self.runs && singly == 0 {
+                run_len(rest)
+            } else {
+                1
+            };
             if run > 1 {
                 match sys::send_run(socket, to, &rest[..run]).await {
                     Ok(()) => {
@@ -94,12 +100,15 @@ impl RunSender {
                         rest = &rest[run..];
                     }
                     Err(e) => {
-                        // The kernel, the route or the device takes no runs
-                        // (an MTU below the datagram's, no checksum offload,
-                        // an old kernel). Nothing of the run was sent: go on
-                        // one at a time, and stop asking.
-                        tracing::debug!("datagram runs refused, sending singly: {e}");
-                        self.runs = false;
+                        // Nothing of the run was sent: these go one at a time.
+                        // So does all that follows where it is runs that the
+                        // kernel, the route or the device does not take (an
+                        // MTU below the datagram's, no checksum offload, an
+                        // old kernel). A route that is gone for a moment says
+                        // nothing about them.
+                        tracing::debug!("a run of datagrams was refused: {e}");
+                        singly = run;
+                        self.runs = !sys::takes_no_runs(&e);
                     }
                 }
                 continue;
@@ -109,6 +118,7 @@ impl RunSender {
                 Err(e) => refused = Some(e),
             }
             rest = &rest[1..];
+            singly = singly.saturating_sub(1);
         }
         refused
     }
@@ -242,6 +252,13 @@ mod sys {
         }
     }
 
+    /// Whether it is the run that was refused, and not the address or the
+    /// moment: the errors of `udp_send_skb` and of a kernel without them.
+    pub(super) fn takes_no_runs(e: &io::Error) -> bool {
+        let runs = [libc::EINVAL, libc::EIO, libc::EMSGSIZE, libc::EOPNOTSUPP];
+        e.raw_os_error().is_some_and(|code| runs.contains(&code))
+    }
+
     fn sendmsg<F: AsRef<[u8]>>(socket: &UdpSocket, to: SocketAddr, frames: &[F]) -> io::Result<()> {
         let to = SockAddr::from(to);
         let mut iov: [libc::iovec; super::RUN_MAX] = [libc::iovec {
@@ -308,6 +325,10 @@ mod sys {
         _: &[F],
     ) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn takes_no_runs(_: &io::Error) -> bool {
+        true
     }
 }
 
@@ -418,26 +439,46 @@ mod tests {
     }
 
     /// Where runs are refused the same datagrams still arrive, singly, and
-    /// the sender remembers. An IPv4 socket cannot reach an IPv6 address, so
-    /// the refusal here is a real one from the kernel.
+    /// the sender remembers. Linux takes none from a socket that sends without
+    /// checksums, so the refusal here is a real one from the kernel.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_refused_run_falls_back_and_stays_there() {
-        let (a, _b, _) = pair(true).await;
+        use std::os::fd::AsRawFd;
+        let (a, b, to) = pair(false).await;
+        let on: libc::c_int = 1;
+        // SAFETY: `on` is valid for reads of the length given.
+        let set = unsafe {
+            let len = std::mem::size_of_val(&on) as libc::socklen_t;
+            let on = (&raw const on).cast();
+            libc::setsockopt(a.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NO_CHECK, on, len)
+        };
+        assert_eq!(set, 0);
         let mut sender = RunSender::default();
         let sent = frames(&[500; 4]);
+        assert!(sender.send_all(&a, to, &sent, |_| {}).await.is_none());
+        assert!(!sender.runs, "no run is tried on this socket again");
+        assert_eq!(collect(&b, 4).await.0, sent);
+    }
+
+    /// A network that is away for a moment refuses a run as it refuses one
+    /// datagram. When it is back, runs are too. An IPv4 socket cannot reach an
+    /// IPv6 address, so the refusal here is a real one from the kernel.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_route_that_is_gone_for_a_moment_does_not_end_the_runs() {
+        let (a, b, to) = pair(true).await;
+        let mut sender = RunSender::default();
+        let sent = frames(&[1000; 64]);
         let nowhere: SocketAddr = "[::1]:9".parse().unwrap();
         let mut taken = 0;
-        assert!(sender
-            .send_all(&a, nowhere, &sent, |_| taken += 1)
-            .await
-            .is_some());
+        let refused = sender.send_all(&a, nowhere, &sent, |_| taken += 1).await;
+        assert!(refused.is_some());
         assert_eq!(taken, 0);
-        assert!(!sender.runs, "no run is tried on this socket again");
-        // And the socket still works for those that can go.
-        let (_, b, to) = pair(false).await;
         assert!(sender.send_all(&a, to, &sent, |_| {}).await.is_none());
-        assert_eq!(collect(&b, 4).await.0, sent);
+        let (got, calls) = collect(&b, 64).await;
+        assert_eq!(got, sent);
+        assert!(calls <= 8, "{calls} receive calls for 64 datagrams");
     }
 
     /// The run a call may carry, at its edges.

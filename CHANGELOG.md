@@ -95,6 +95,9 @@ git tag, not the version string. -->
   `set_link_admission` alone.
 - **A cap on a forwarded link lets through what it allows** (#93). Packets that
   came faster than one each few milliseconds got up to half of it.
+- **A direct path stays fast after its network was away for a moment.** A send
+  that the system refused ended the sending in batches on that path for good,
+  whatever the reason.
 - **The end of a direct path is told at once** (#136), to the peer and to the
   host. The event could name a link by an id the host had never been told, if
   the link had been dialled more than once.
