@@ -2381,7 +2381,7 @@ mod tests {
         let mut s = MemoryStorage::with_defaults();
         let tag = |n: usize| {
             let mut tag = [0; 32];
-            tag[..8].copy_from_slice(&n.to_le_bytes());
+            tag[..8].copy_from_slice(&(n as u64).to_le_bytes());
             tag
         };
         for n in 0..MAX_PATH_REQUEST_TAGS {

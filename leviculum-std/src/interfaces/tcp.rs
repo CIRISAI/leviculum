@@ -3411,13 +3411,13 @@ mod tests {
     }
 
     /// A connection that dies with packets waiting costs the frame it was in
-    /// the middle of and what the kernel held. The packets behind those go
-    /// out on the next connection, in order, though the first one had
-    /// already taken them from the queue.
+    /// the middle of. The packets behind it go out on the next connection, in
+    /// order, though the first one had already taken them from the queue.
     #[tokio::test]
     async fn packets_a_lost_connection_had_not_begun_go_out_on_the_next() {
-        const PACKETS: usize = 24;
-        const LEN: usize = 16_000;
+        // Taken all at once, and more than two kernels hold.
+        const PACKETS: usize = WRITE_BATCH;
+        const LEN: usize = 24_000;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (queue, queued) = mpsc::channel(PACKETS);
@@ -3432,16 +3432,17 @@ mod tests {
             queue.send(packet).await.unwrap();
         }
         let (incoming, _packets) = mpsc::channel(4);
-        let mut seen: Vec<Vec<usize>> = Vec::new();
+        // What came over each connection: the whole frames, and the bytes.
+        let mut seen: Vec<(Vec<usize>, usize)> = Vec::new();
         for round in 0..2 {
             let (dialled, accepted) =
                 tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
             let (dialled, mut peer) = (dialled.unwrap(), accepted.unwrap().0);
             if round == 0 {
                 let sock = socket2::SockRef::from(&dialled);
-                sock.set_send_buffer_size(2048).unwrap();
+                sock.set_send_buffer_size(64 * 1024).unwrap();
                 let sock = socket2::SockRef::from(&peer);
-                sock.set_recv_buffer_size(2048).unwrap();
+                sock.set_recv_buffer_size(64 * 1024).unwrap();
             }
             let serve = tcp_interface_task(
                 "retry".to_string(),
@@ -3454,28 +3455,38 @@ mod tests {
                 None,
                 TCP_HW_MTU,
             );
-            let read = async move {
-                use tokio::io::AsyncReadExt;
+            let both = async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut deframer = Deframer::new();
-                let mut whole = Vec::new();
+                let (mut whole, mut bytes) = (Vec::new(), 0);
                 let mut buf = [0u8; 4096];
-                // The first peer leaves after three frames, the second has
-                // them all.
-                while whole.last() != Some(&(PACKETS - 1)) && (round > 0 || whole.len() < 3) {
-                    let n = peer.read(&mut buf).await.unwrap();
-                    for result in deframer.process(&buf[..n]) {
-                        if let DeframeResult::Frame(frame) = result {
-                            assert_eq!(frame.len(), LEN);
-                            whole.push(usize::from(frame[0]));
+                // The first peer says goodbye after three frames, the second
+                // once it has the last.
+                let enough = if round == 0 { 2 } else { PACKETS - 1 };
+                let mut read = async |until: Option<usize>| {
+                    while until.is_none_or(|last| whole.last() != Some(&last)) {
+                        let n = peer.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        bytes += n;
+                        for result in deframer.process(&buf[..n]) {
+                            if let DeframeResult::Frame(frame) = result {
+                                assert_eq!(frame.len(), LEN);
+                                whole.push(usize::from(frame[0]));
+                            }
                         }
                     }
-                }
-                whole
-            };
-            let both = async {
-                let (end, whole) = tokio::join!(serve, read);
+                    if until.is_some() {
+                        peer.shutdown().await.unwrap();
+                    }
+                };
+                let (end, ()) = tokio::join!(serve, read(Some(enough)));
                 assert!(matches!(end, ServeEnd::Lost(_)));
-                whole
+                // How much of it the two kernels hold differs from system to
+                // system. All of it is still on its way.
+                read(None).await;
+                (whole, bytes)
             };
             seen.push(
                 tokio::time::timeout(Duration::from_secs(20), both)
@@ -3483,14 +3494,10 @@ mod tests {
                     .expect("the connection ends"),
             );
         }
-        assert_eq!(seen[0], [0, 1, 2]);
-        // The kernel takes up to 64 KB of a write whatever the buffer size,
-        // and the far end's as much again: eight frames, and the cut one.
-        let first = seen[1][0];
-        assert!(
-            (3..=12).contains(&first),
-            "the second connection starts at {first}"
-        );
-        assert_eq!(seen[1], (first..PACKETS).collect::<Vec<_>>());
+        // A frame is its packet between two flags.
+        let begun = seen[0].1.div_ceil(LEN + 2);
+        assert_eq!(seen[0].0, (0..seen[0].1 / (LEN + 2)).collect::<Vec<_>>());
+        assert!((3..PACKETS).contains(&begun), "{begun} went at once");
+        assert_eq!(seen[1].0, (begun..PACKETS).collect::<Vec<_>>());
     }
 }
