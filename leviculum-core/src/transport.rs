@@ -2118,6 +2118,9 @@ pub struct TransportStats {
     // cannot answer — the 2026-09-28 live capture's two dead helpers, 0.4
     // fresh-tag frames a second onto LoRa and serial, for hours.
     pub(crate) path_request_retry_withheld: u32,
+    // +ciris (leviculum#48): questions this node did not ask for a stranger,
+    // because it had asked often enough. Outside `packets_dropped` as well.
+    pub(crate) path_request_stranger_withheld: u32,
 }
 
 /// Classified reason for a dropped packet (OBS-2b).
@@ -2732,6 +2735,14 @@ impl TransportStats {
     /// mesh cannot answer.
     pub fn path_request_retry_withholds(&self) -> u64 {
         u64::from(self.path_request_retry_withheld)
+    }
+
+    /// +ciris (leviculum#48): how often a relay did not ask its neighbours for
+    /// a path because of a stranger's packet, as it does that only so many
+    /// times in a while. A rising count is somebody who sends it packets for
+    /// destinations that are not there. Not part of [`Self::packets_dropped`].
+    pub fn path_request_stranger_withholds(&self) -> u64 {
+        u64::from(self.path_request_stranger_withheld)
     }
 
     /// Sum of every per-reason drop counter. Equals [`Self::packets_dropped`]
@@ -3717,6 +3728,10 @@ pub struct Transport<C: Clock, S: Storage> {
     /// retry exhaustion, TTL) consumes the held slot.
     held_announce_entries: BTreeMap<[u8; TRUNCATED_HASHBYTES], AnnounceEntry>,
 
+    /// +ciris (leviculum#48): who else waits for an answer to a path request,
+    /// and how often this node asked for strangers.
+    path_requests: path_requests::PathRequests,
+
     /// Network interfaces awaiting a local client's fresh PATH_RESPONSE for
     /// a destination hosted on that client (Codeberg #171; Python
     /// `Transport.pending_local_path_requests`, Transport.py:2926-2936).
@@ -3900,6 +3915,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             fresh_announce_pacers: None,
             interface_held_announces: IfaceMap::new(),
             held_announce_entries: BTreeMap::new(),
+            path_requests: Default::default(),
             pending_local_path_requests: BTreeMap::new(),
             interface_announce_rate_configs: IfaceMap::new(),
             interface_next_slot_ms: IfaceMap::new(),
@@ -5638,7 +5654,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 .packets_dropped
                 .wrapping_add(u64::from(self.stats.lr_local_client_redirect))
                 .wrapping_add(self.stats.path_request_pending_suppressed)
-                .wrapping_add(u64::from(self.stats.path_request_retry_withheld));
+                .wrapping_add(u64::from(self.stats.path_request_retry_withheld))
+                .wrapping_add(u64::from(self.stats.path_request_stranger_withheld));
             let drop_signature = drop_signature as u32;
             if self.last_drop_summary_signature != drop_signature {
                 self.last_drop_summary_signature = drop_signature;
@@ -5688,6 +5705,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     // Full-mode discovery window is airtime saved, not a packet
                     // lost, and it rides this line for the same operator.
                     path_request_retry_withheld = self.stats.path_request_retry_withheld,
+                    // +ciris: likewise a question not asked for a stranger.
+                    path_request_stranger_withheld = self.stats.path_request_stranger_withheld,
                 );
             }
         }
@@ -5760,6 +5779,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let look_from = if is_round_due { now } else { 0 };
         if let Some(retransmit_at) = self.storage.earliest_announce_deadline(look_from) {
             update(retransmit_at.max(self.next_housekeeping_ms));
+        }
+        if let Some(due) = self.path_requests.next_due() {
+            update(due.max(self.next_housekeeping_ms));
         }
 
         // Link table expiry deadlines
@@ -5989,6 +6011,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         for entry in self.held_announce_entries.values() {
             bytes += entry.raw_packet.capacity();
         }
+        bytes += self.path_requests.heap_bytes();
         bytes += hc::btree_set_bytes(&self.local_destinations)
             + self.interface_names.heap_bytes()
             + self.torn_down_interfaces.as_ref().map_or(0, |torn| {
@@ -10671,6 +10694,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         if !self.config.enable_transport || self.is_local_client(source_interface_index) {
             return;
         }
+        // +ciris (leviculum#48): so many and no more, whatever they send.
+        if !self.path_request_due(dest_hash) || !self.may_ask_for_strangers(source_interface_index)
+        {
+            return;
+        }
         // Deterministic tag from clock + dest, same scheme as the
         // link-timeout path request below (`handle_link_timeouts`).
         let now = self.clock.now_ms();
@@ -13363,7 +13391,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // announce-forward path (`:6381`) puts `entry.hops`, itself the
                 // receipt-incremented `packet.hops` (`:3166`/`:3310`), and the
                 // local-client forward (`:3371`) likewise uses `packet.hops`.
-                if let Ok(cached_packet) = Packet::unpack(&cached_raw) {
+                // +ciris (leviculum#48): who asks while others wait for the same
+                // answer waits with them, and takes nobody's place.
+                let waits = self.joins_answer(&requested_hash, interface_index, now + grace);
+                if let (false, Ok(cached_packet)) = (waits, Packet::unpack(&cached_raw)) {
                     let stored_hops = self
                         .storage
                         .get_path(&requested_hash)
@@ -13853,6 +13884,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         {
             return Ok(());
         }
+        if !self.may_ask_for_strangers(from_interface) {
+            return Ok(()); // +ciris (leviculum#48)
+        }
         self.storage.set_path_request_time(*requested_hash, now);
 
         // A held entry over an offline interface is why we are here at
@@ -13910,6 +13944,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// interface is no longer in `Transport.interfaces` are popped). Called
     /// from `handle_interface_down`.
     pub fn remove_pending_local_path_requests_for_interface(&mut self, interface_index: usize) {
+        self.path_requests.forget_asker(interface_index); // +ciris
         self.pending_local_path_requests
             .retain(|_, &mut (iface, _)| iface != interface_index);
     }
@@ -14089,9 +14124,17 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // still has room for.
         to_rebroadcast.sort_unstable_by_key(|due| due.0);
 
+        // +ciris (leviculum#48): and after them who waits in line for an answer.
+        let of_table = to_rebroadcast.len();
+        to_rebroadcast.extend(self.answers_due(now).into_iter().map(|a| {
+            let target = Some(a.asker);
+            (a.destination, a.announce, a.asker, a.hops, true, target)
+        }));
+
         let transport_id = *self.identity.hash();
 
-        for (dest_hash, raw, except_iface, original_hops, block, target) in to_rebroadcast {
+        for (n, due) in to_rebroadcast.into_iter().enumerate() {
+            let (dest_hash, raw, except_iface, original_hops, block, target) = due;
             let retry_num = self
                 .storage
                 .get_announce(&dest_hash)
@@ -14284,6 +14327,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     }
                     continue;
                 }
+            }
+
+            if n >= of_table {
+                continue;
             }
 
             // The entry has fired. If it displaced a held entry, the held
@@ -15119,7 +15166,15 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 }
             }
 
-            if should_request_path {
+            // +ciris (leviculum#48): for a stranger only so often. A relay knows
+            // many destinations that are silent, and a link request to each of
+            // them made it ask everybody for each.
+            let of_our_client = entry.hops == 0;
+            if should_request_path
+                && (of_our_client
+                    || (self.path_request_due(&dest_hash)
+                        && self.may_ask_for_strangers(entry.received_interface_index)))
+            {
                 // For non-transport nodes, force-expire the current path so
                 // higher-hop-count announces can be accepted.
                 // Python Transport.py:760-764.
@@ -40919,6 +40974,8 @@ mod table_export_tests {
 mod received_announce;
 
 mod numbered; // +ciris
+
+mod path_requests; // +ciris
 
 mod fresh_announce_pacing;
 #[cfg(test)]

@@ -220,6 +220,8 @@ mod mvr_raw_single_packet;
 #[cfg(test)]
 mod mvr_reboot_relay_nopath_solicit;
 #[cfg(test)]
+mod mvr_relay_copies;
+#[cfg(test)]
 mod mvr_relay_endpoint_announce_loss;
 #[cfg(test)]
 mod mvr_relay_load;
@@ -5553,6 +5555,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         });
                         return;
                     }
+                    // +ciris (leviculum#48): others wait for the same answer. The
+                    // announce made for them does for this one too.
+                    let due_ms = now_ms + crate::constants::PATH_REQUEST_GRACE_MS;
+                    if self
+                        .transport
+                        .joins_answer(&destination_hash, requesting_interface, due_ms)
+                    {
+                        self.events.push(NodeEvent::PathRequestReceived {
+                            destination_hash: DestinationHash::new(destination_hash),
+                        });
+                        return;
+                    }
                     match dest.announce(None, &mut self.rng, now_ms, emission_secs) {
                         Ok(packet) => {
                             let mut buf = [0u8; crate::constants::MTU];
@@ -5577,7 +5591,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                                     crate::storage_types::AnnounceEntry {
                                         timestamp_ms: now_ms,
                                         hops: 0, // Local destination
-                                        retries: 0,
+                                        // +ciris: sent once, as an answer from the cache.
+                                        retries: crate::constants::PATHFINDER_RETRIES,
                                         retransmit_at_ms: Some(
                                             now_ms + crate::constants::PATH_REQUEST_GRACE_MS,
                                         ),

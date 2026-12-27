@@ -106,6 +106,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.storage.remove_announce(&hash);
         self.storage.remove_announce_cache(&hash);
         self.held_announce_entries.remove(&hash);
+        self.path_requests.forget_destination(&hash);
         self.forget_discovery_requesters(&hash);
         for held in self.interface_held_announces.values_mut() {
             held.remove(&hash);
@@ -169,7 +170,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Every place that can hold something about a destination, and whether it
     /// holds something about `hash`.
     #[cfg(test)]
-    pub(crate) fn what_is_kept_about(&self, hash: &Hash) -> [(&'static str, bool); 9] {
+    pub(crate) fn what_is_kept_about(&self, hash: &Hash) -> [(&'static str, bool); 10] {
         let queued = |mut hashes: alloc::boxed::Box<dyn Iterator<Item = Hash> + '_>| {
             hashes.any(|waiting| waiting == *hash)
         };
@@ -183,6 +184,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             (
                 "put aside behind a path answer",
                 self.held_announce_entries.contains_key(hash),
+            ),
+            (
+                "in line for an answer",
+                self.path_requests.somebody_waits_for(hash),
             ),
             (
                 "search",

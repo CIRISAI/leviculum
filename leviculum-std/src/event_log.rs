@@ -689,6 +689,9 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
             // a pending discovery withheld because the window's requesting
             // interface is not in a DISCOVER_PATHS_FOR mode.
             "path_request_retry_withheld",
+            // +ciris (leviculum#48), outside `total` as well: questions not
+            // asked for a stranger.
+            "path_request_stranger_withheld",
         ],
     },
     // RNode CMD_READY flow control under the firmware duty lock.

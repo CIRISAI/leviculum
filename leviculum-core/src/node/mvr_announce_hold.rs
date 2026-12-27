@@ -254,12 +254,12 @@ fn path_response_precedes_and_preserves_pending_rebroadcast() {
 /// `held_announces[dest]` with the FIRST response entry when the second
 /// request arrives (Transport.py:2997-2999), so the network-wide rebroadcast
 /// is lost and only the two targeted responses go out. We keep the genuine
-/// rebroadcast in the held slot instead and drop the displaced first
-/// response: the restored broadcast goes on ALL interfaces, so the first
-/// requester's interface receives it too — every peer Python serves is
-/// still served AND the rest of the mesh learns the path. Wire format
-/// untouched; measurably better propagation (deviation rule,
-/// docs/src/concepts/python-rns-compatibility.md).
+/// rebroadcast in the held slot instead: every peer Python serves is still
+/// served AND the rest of the mesh learns the path. Wire format untouched;
+/// measurably better propagation (deviation rule,
+/// docs/src/concepts/python-rns-compatibility.md). +ciris: both requesters get
+/// their targeted response, the second one gets in line behind the first
+/// (`transport/path_requests.rs`).
 #[test]
 fn second_request_in_grace_keeps_held_rebroadcast() {
     let (dest_d, announce_raw) = make_destination();
@@ -279,20 +279,21 @@ fn second_request_in_grace_keeps_held_rebroadcast() {
     let _ = relay.handle_packet(InterfaceId(iface_b), &req1);
     let _ = relay.handle_packet(InterfaceId(iface_c), &req2);
 
-    // The latest response fires at grace expiry, targeted at C.
+    // Both responses fire at grace expiry, targeted at B and at C.
     relay
         .transport()
         .clock()
         .set(t0 + crate::constants::PATH_REQUEST_GRACE_MS + 1);
     let out = relay.handle_timeout();
-    assert_eq!(
-        targeted_responses(&out, iface_c, &dest),
-        1,
-        "the second request's targeted response must fire"
-    );
+    for (iface, who) in [(iface_b, "first"), (iface_c, "second")] {
+        assert_eq!(
+            targeted_responses(&out, iface, &dest),
+            1,
+            "the {who} request's targeted response must fire"
+        );
+    }
 
-    // And the held rebroadcast still goes out afterwards — covering B, which
-    // lost its targeted response to the second request.
+    // And the held rebroadcast still goes out afterwards.
     relay.transport().clock().set(t0 + 100_000);
     let out = relay.handle_timeout();
     let broadcasts = broadcast_rebroadcasts(&out, &dest);
@@ -304,8 +305,7 @@ fn second_request_in_grace_keeps_held_rebroadcast() {
     );
     assert_eq!(
         broadcasts[0].1, None,
-        "the restored rebroadcast goes on all interfaces, so the first \
-         requester's interface receives it"
+        "the restored rebroadcast goes on all interfaces"
     );
 }
 
@@ -341,31 +341,21 @@ fn local_destination_two_requests_both_answered() {
     let _ = node.handle_packet(InterfaceId(iface_b), &req1);
     let _ = node.handle_packet(InterfaceId(iface_c), &req2);
 
-    // The second (latest) response fires at its grace expiry, targeted at C;
-    // the displaced first response is reinserted at that moment.
+    // +ciris: both are due at the same moment and both go out, the second one
+    // having got in line behind the first (`transport/path_requests.rs`).
     node.transport()
         .clock()
         .set(t0 + crate::constants::PATH_REQUEST_GRACE_MS + 1);
     let out = node.handle_timeout();
-    assert_eq!(
-        targeted_responses(&out, iface_c, &dest_hash),
-        1,
-        "the second requester must get its targeted response"
-    );
-
-    // The reinserted first response (its grace long past) fires on the next
-    // scheduler pass, targeted at B.
-    node.transport()
-        .clock()
-        .set(t0 + crate::constants::PATH_REQUEST_GRACE_MS + 2);
-    let out = node.handle_timeout();
-    assert_eq!(
-        targeted_responses(&out, iface_b, &dest_hash),
-        1,
-        "the FIRST requester must still be answered: a second request for a \
-         local destination must not clobber the pending response \
-         (Codeberg #170, Block A variant)"
-    );
+    for (iface, who) in [(iface_b, "FIRST"), (iface_c, "second")] {
+        assert_eq!(
+            targeted_responses(&out, iface, &dest_hash),
+            1,
+            "the {who} requester must be answered: a second request for a \
+             local destination must not clobber the pending response \
+             (Codeberg #170, Block A variant)"
+        );
+    }
 }
 
 /// The request arrives on the SAME interface the pending announce arrived on.

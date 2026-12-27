@@ -312,6 +312,12 @@ displaced by a later path-response entry, where Python
 overwrites the held slot on every request and can lose the
 rebroadcast to back-to-back requests.
 
++ciris: there is a second one. The table has one entry for a
+destination and one held behind it, so of three that asked within the
+grace one got no answer. Here whoever asks while an answer is under way
+gets in line for it, and each answer goes out at its own time, once
+(`leviculum-core/src/transport/path_requests.rs#Transport::joins_answer`).
+
 ## 6. Link-request
 
 ### Trigger

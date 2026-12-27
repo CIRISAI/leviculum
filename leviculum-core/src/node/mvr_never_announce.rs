@@ -1061,7 +1061,7 @@ fn no_sequence_of_events_leaks_it() {
     }
     assert_eq!(
         had_kept.len(),
-        9,
+        10,
         "the ordinary life must leave something in every place: {had_kept:?}"
     );
     assert!(

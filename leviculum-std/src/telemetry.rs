@@ -181,7 +181,8 @@ pub const METRIC_CATALOG: &[MetricSpec] = &[
         Unit::Count,
         &["kind"],
         "Work withheld on purpose, not loss: link requests redirected to a local client, \
-         path requests batched onto a pending discovery, discovery retries withheld.",
+         path requests batched onto a pending discovery, discovery retries withheld, and \
+         questions a relay did not ask for a stranger because it had asked often enough.",
     ),
     counter_spec(
         "leviculum.known_destination.evictions",
@@ -436,6 +437,13 @@ pub(crate) fn record(s: &Snapshot, b: &mut CounterBaseline) {
             "leviculum.transport.suppressed",
             "path_request_retry",
             t.path_request_retry_withholds(),
+        ),
+    );
+    counter!("leviculum.transport.suppressed", "kind" => "path_request_stranger").absolute(
+        b.accumulate(
+            "leviculum.transport.suppressed",
+            "path_request_stranger",
+            t.path_request_stranger_withholds(),
         ),
     );
     counter!("leviculum.known_destination.evictions").absolute(b.accumulate(

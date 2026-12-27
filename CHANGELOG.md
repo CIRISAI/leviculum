@@ -20,6 +20,9 @@ git tag, not the version string. -->
   opened. CI builds every target and replays the checked-in inputs.
   `scripts/run-fuzz.sh` runs again: it refused lock files outside the workspace
   that still named the version before the fork's.
+- `TransportStats::path_request_stranger_withholds()`: how often a relay did not
+  ask for a path because of a stranger's packet, see below. Also in the metrics,
+  as `leviculum.transport.suppressed`.
 
 ### Changed
 
@@ -55,14 +58,27 @@ git tag, not the version string. -->
   versions of the crates we had use them only if whoever builds the program sets a
   cfg for the one and has a C compiler for the other, and compute in software
   without. The next versions look for them when the program runs, so there is
-  nothing to set. Only 64-bit ARM gets those; everything else, boards included,
-  keeps what it had. CI runs the tests of the core and the driver on such a
-  machine now.
+  nothing to set. On one of GitHub's ARM machines AES takes 41 Gbit/s instead of
+  1.3, SHA-256 15 instead of 3.3, and a processor seals packets at 9.6 Gbit/s.
+  Only 64-bit ARM gets those; everything else, boards included, keeps what it had.
+  CI runs the tests of the core and the driver on such a machine now.
 - `leviculum_core::bulk::Session::traffic` takes `&mut self`, for a host that runs
   the engine itself.
 
 ### Fixed
 
+- **Everybody who asks for a path gets an answer.** It comes 0.4 s after the
+  question, so that a node nearer to the destination can be first. When several
+  asked within that time, the last two got one, and whoever kept asking kept it
+  from all the others. So the viewers who joined a call at the same moment
+  through a relay waited until their hosts asked again. The others get in line
+  now. A relay with the reference loses answers in the same way.
+- **A relay does not ask all its neighbours for every packet of a stranger** (#48).
+  It asks for the path when a packet names it as the next hop to a destination
+  that it does not know, and when nobody answers a link request that it passed
+  on. A thousand such packets were a thousand questions on each of its lines. Now
+  there are 16 in 16 seconds, half of them at the most for what came on one line,
+  and it counts those that it did not ask.
 - **A relay sends no announce on that its header makes too long.** It adds its
   id, 16 bytes. An announce with more than 317 bytes of app data (285 with a
   ratchet) is longer than a packet of its kind can be after that, and whoever got
