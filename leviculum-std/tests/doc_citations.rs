@@ -58,9 +58,9 @@
 //! corpus already writes:
 //!
 //! ```text
-//! `resolve_lt_alock` (`leviculum-std/src/driver/mod.rs:708`)   -- paren
-//! (`resolve_lt_alock`, `leviculum-std/src/driver/mod.rs:708`)  -- comma
-//! | `fn resolve_lt_alock(&self) -> bool` — `driver/mod.rs:708` -- table
+//! `resolve_lt_alock` (`leviculum-std/src/driver/mod.rs:734`)   -- paren
+//! (`resolve_lt_alock`, `leviculum-std/src/driver/mod.rs:734`)  -- comma
+//! | `fn resolve_lt_alock(&self) -> bool` — `driver/mod.rs:734` -- table
 //! ```
 //!
 //! In the paren and comma spellings nothing but whitespace may sit between

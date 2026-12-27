@@ -107,7 +107,7 @@ unix-seconds value for wire fields that peers compare across our
 process lifetimes: announce emission timestamps, built by
 `generate_random_hash` (`leviculum-core/src/announce.rs:161`), and
 request timestamps
-(`leviculum-core/src/node/mod.rs:1798`, `:1154`, Codeberg #164). Any
+(`leviculum-core/src/node/mod.rs:1800`, `:1154`, Codeberg #164). Any
 new wire field with cross-lifetime semantics draws from it too —
 never from the monotonic `Clock::now_ms`, which is a timer, not a
 calendar.
@@ -299,7 +299,7 @@ moment arm 5 is plumbed. Two predicates in the tree then misfire if
 they stay keyed on the value:
 
 - **Unbounded first adoption.** `learn_emission_timebase`
-  (`leviculum-core/src/transport.rs:6357`) selected the unbounded
+  (`leviculum-core/src/transport.rs:6380`) selected the unbounded
   branch by `current < EMISSION_PLAUSIBLE_MIN_SECS` until #247. A
   birth-anchored cold node clears that test, so its first credible
   announce would have fallen into the *bounded* branch and the node
@@ -343,7 +343,7 @@ costs, when it is unavailable, what it guarantees.
 > **Rustdoc debt, paid in #247.** Two doc comments in the tree stated
 > a different order and were corrected by the issue that implemented
 > this ranking: the rustdoc of `set_wall_time_unix_secs`
-> (`leviculum-core/src/node/mod.rs:1242`, and on the transport at
+> (`leviculum-core/src/node/mod.rs:1244`, and on the transport at
 > `leviculum-core/src/transport.rs#Transport::set_wall_time_unix_secs`) said a platform wall clock always takes
 > precedence over an injection — the reverse of arms 2 and 3 — and its
 > `NodeCore::emission_secs` (`leviculum-core/src/node/mod.rs#NodeCore::emission_secs`) rustdoc
@@ -376,7 +376,7 @@ carries UTC date and time in every fix.
 
 ### Arm 2: Host injection
 
-`NodeCore::set_wall_time_unix_secs` (`leviculum-core/src/node/mod.rs:1247`
+`NodeCore::set_wall_time_unix_secs` (`leviculum-core/src/node/mod.rs:1249`
 → `leviculum-core/src/transport.rs#Transport::set_wall_time_unix_secs`), for deployments where a clockless node has a
 host that does know wall time — e.g. a control frame on the LNode
 serial channel (the radio-config envelope of
@@ -686,7 +686,7 @@ dragging the anchor down.
 
 While the calendar is still on its birth anchor — rank 5 — adoption
 is deliberately unbounded (`learn_emission_timebase`,
-`leviculum-core/src/transport.rs:6357`): a node starting at the
+`leviculum-core/src/transport.rs:6380`): a node starting at the
 build floor must climb to real unix time in one step.
 First-plausible-wins is correct *here*, and only here: a birth
 anchor has nothing worth defending, and instant recovery beats

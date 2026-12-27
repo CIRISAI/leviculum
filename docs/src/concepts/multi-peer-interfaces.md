@@ -25,12 +25,12 @@ on the interface's side of the boundary.
 
 The listener binds and accepts; every accepted connection becomes its
 own `InterfaceHandle` with its own id, drawn from the shared counter
-(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:683`). The
+(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:697`). The
 child is built from the already-connected stream
 (`leviculum-std/src/interfaces/tcp.rs#spawn_tcp_interface_from_stream`),
 inherits IFAC, mode and ingress control from the listener, and is handed
 to the event loop, which registers it in the routing map like any other
-interface (`registry`, `leviculum-std/src/driver/mod.rs:7118`).
+interface (`registry`, `leviculum-std/src/driver/mod.rs:7195`).
 
 The listener itself is deliberately **not** in that map. It carries no
 packets, so it would be a send target that cannot send; it is recorded
@@ -42,10 +42,10 @@ between the routing map and the reporting inventory is the point of that module
 
 Teardown runs through the ordinary disconnect path: the event loop
 notices the channel closed, calls `handle_interface_down`
-(`leviculum-std/src/driver/mod.rs:6562-6563`) to cull the routing entries,
+(`leviculum-std/src/driver/mod.rs:6639-6640`) to cull the routing entries,
 and the child's byte counters are folded into its parent's departed
 totals so the listener's reported traffic does not shrink when a client
-leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5515`).
+leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5584`).
 
 ### AutoInterface, I2P, shared instance: the same shape
 
@@ -99,7 +99,7 @@ Since leviculum#854 the same exclusion carries a split horizon. An
 announce that the board sends for a destination (a path response or a
 transit rebroadcast) skips the link of the peer its own route to that
 destination runs through (`split_horizon`,
-`leviculum-core/src/transport.rs:5141`). That neighbour could only learn a
+`leviculum-core/src/transport.rs:5157`). That neighbour could only learn a
 route through itself from it, and after a phone left, one did, and two
 boards handed the phone's packets to each other (#848). The driver
 states which interfaces can serve all of their links but one
@@ -127,7 +127,7 @@ disappears (`handle_packet_from_peer`,
 T114 and the RAK4631 run that loop), the core stamps the peer onto
 the path entry it installs, and a peer loss culls exactly the paths
 through it (`drop_paths_via_peer`,
-`leviculum-core/src/transport.rs:6575`). So the identity-shaped
+`leviculum-core/src/transport.rs:6598`). So the identity-shaped
 addressing already exists end to end; the only open question is whether
 the *send* side spends an interface object on it.
 
