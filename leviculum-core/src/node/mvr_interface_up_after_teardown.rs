@@ -205,3 +205,24 @@ fn control_a_reregistered_index_reannounces() {
         out.actions
     );
 }
+
+/// +ciris (leviculum#131): a server tears an interface down for every
+/// connection that closes, so not every tombstone can stay. The latest do,
+/// whatever index they are of: a retired auto-connect client has an older one
+/// than the connections accepted since.
+#[test]
+fn an_old_interface_is_remembered_after_many_later_ones_closed() {
+    let (mut host, _) = host();
+    let mut accept_and_close = |connections: core::ops::Range<usize>| {
+        for connection in connections {
+            host.set_interface_name(connection, String::from("tcp_server/client"));
+            let _ = host.handle_interface_down(InterfaceId(connection));
+        }
+    };
+    accept_and_close(1_000..3_000);
+    accept_and_close(GONE..GONE + 1);
+    accept_and_close(3_000..3_500);
+    assert!(host.interface_torn_down(GONE));
+    assert!(host.interface_torn_down(3_499));
+    assert!(!host.interface_torn_down(1_000), "nor is every one kept");
+}

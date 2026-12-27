@@ -16139,6 +16139,38 @@ mod tests {
         server.stop().await.expect("stop");
     }
 
+    /// +ciris (leviculum#131): the driver holds a closed connection a little
+    /// longer than the core does, and says once more how it stands. That is not
+    /// kept: a server that ran for long would have it of every connection.
+    #[tokio::test]
+    async fn closed_connections_leave_nothing_in_the_core() {
+        const CONNECTIONS: usize = 128;
+        let storage = tempfile::tempdir().expect("tempdir");
+        let server = ReticulumNodeBuilder::new().storage_path(storage.path().join("server"));
+        let server = server.add_tcp_server("127.0.0.1:0".parse().expect("address"));
+        let mut server = server.build().await.expect("build");
+        server.start().await.expect("start");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let before = server.heap_census().transport;
+        for connection in 0..CONNECTIONS {
+            let at = server.tcp_listen_addrs()[0];
+            let mut stream = Some(tokio::net::TcpStream::connect(at).await.expect("connect"));
+            for listed in [1, 0] {
+                while server.interface_stats().len() != listed {
+                    let now = tokio::time::Instant::now();
+                    assert!(now < deadline, "connection {connection}: not {listed}");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                stream = None;
+            }
+            drop(stream);
+        }
+        // Of each its index stays, in a queue that doubles.
+        let kept = server.heap_census().transport.saturating_sub(before);
+        assert!(kept <= 16 * CONNECTIONS + 256, "{kept} bytes are left");
+        server.stop().await.expect("stop");
+    }
+
     /// The core takes a tunnel only on a connection to one peer, and only the
     /// driver can tell it that an accepted connection is one.
     #[tokio::test]

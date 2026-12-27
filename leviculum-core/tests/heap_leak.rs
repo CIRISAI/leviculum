@@ -618,6 +618,9 @@ fn interfaces_that_come_and_go_live_bytes() {
             clock.advance(100);
             let _ = node.handle_timeout();
             let _ = node.handle_interface_teardown(InterfaceId(i), Teardown::Final);
+            // The driver holds the handle a little longer, and says once more
+            // what it says of every handle after each packet.
+            push_state(&mut node, i);
         }
     };
     let (warmup, iters) = (2_000, 8_000);
@@ -640,10 +643,6 @@ fn declare_all(node: &mut EndpointNode, i: usize) {
     node.set_interface_name(i, format!("tcp_server/{i}"));
     node.set_interface_hw_mtu(i, 1064);
     node.set_interface_local_client(i, true);
-    node.set_interface_next_slot_ms(i, 5);
-    node.set_interface_frame_turnaround_ms(i, 5);
-    node.set_interface_acquisition_ms(i, 5);
-    node.set_interface_max_airtime_ms(i, 5);
     node.set_ifac_config(i, IfacConfig::new(Some("net"), None, 16).unwrap());
     node.set_interface_mode(i, InterfaceMode::AccessPoint);
     node.set_interface_transit(i, false);
@@ -662,7 +661,6 @@ fn declare_all(node: &mut EndpointNode, i: usize) {
     node.register_tunnel_interface(i, [7; 32]);
     let _ = node.send_tunnel_synthesize(i);
     node.set_interface_online(i, false);
-    node.set_interface_duty_hold(i, true);
     node.set_interface_peer_count(i, 3);
     let profile = LinkProfile {
         bitrate_bps: 5_000,
@@ -671,4 +669,15 @@ fn declare_all(node: &mut EndpointNode, i: usize) {
         acquisition: None,
     };
     node.register_interface_link_profile(i, profile);
+    push_state(node, i);
+}
+
+/// What `push_interface_state` of the driver says.
+fn push_state(node: &mut EndpointNode, i: usize) {
+    node.set_interface_next_slot_ms(i, 5);
+    node.set_interface_frame_turnaround_ms(i, 5);
+    node.set_interface_acquisition_ms(i, 5);
+    node.set_interface_max_airtime_ms(i, 5);
+    node.set_interface_duty_hold(i, true);
+    node.set_interface_connected(i, false);
 }

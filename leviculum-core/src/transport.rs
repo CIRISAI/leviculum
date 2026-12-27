@@ -160,6 +160,18 @@ const MAX_HELD_ANNOUNCES: usize = 256;
 /// remembered, see `Transport::torn_down_interfaces`.
 const TORN_DOWN_INTERFACES_MAX: usize = 1024;
 
+/// +ciris (leviculum#131): what a driver says of an interface's timing. It says
+/// it after each packet, of every handle it holds, and it lets go of one only
+/// after the teardown. Of an interface that is gone nothing is taken: nobody
+/// would clear it again.
+fn set_timing(known: &mut IfaceMap<u64>, gone: Option<&VecDeque<usize>>, id: usize, ms: u64) {
+    if let Some(said) = known.get_mut(&id) {
+        *said = ms;
+    } else if !gone.is_some_and(|gone| gone.contains(&id)) {
+        known.insert(id, ms);
+    }
+}
+
 /// Cap on remembered loop refusals ([`LoopRefusal`]). One entry exists per
 /// destination whose route a returning relay proved circular, until the
 /// destination emits a new announce; the oldest goes first when full.
@@ -3439,11 +3451,11 @@ pub struct Transport<C: Clock, S: Storage> {
     /// interface before it reports it up. Boxed and allocated with the
     /// first teardown, dropped when the last tombstone clears, for the
     /// reason [`Self::rare_tables`] is: the boards never tear an
-    /// interface down, and a set inline would cost every node box 24 B
+    /// interface down, and a queue inline would cost every node box 32 B
     /// for a table that is empty there always. The box is exactly that
-    /// 24-B-to-8-B trade, not an extra indirection worth removing.
+    /// 32-B-to-8-B trade, not an extra indirection worth removing.
     #[allow(clippy::box_collection)]
-    torn_down_interfaces: Option<Box<IfaceSet>>,
+    torn_down_interfaces: Option<Box<VecDeque<usize>>>,
 
     /// Interfaces whose driver currently reports `is_online() == false`
     /// (Codeberg #365). A missing entry means online — the default, so a
@@ -5974,7 +5986,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         bytes += hc::btree_set_bytes(&self.local_destinations)
             + self.interface_names.heap_bytes()
             + self.torn_down_interfaces.as_ref().map_or(0, |torn| {
-                core::mem::size_of::<IfaceSet>() + torn.heap_bytes()
+                core::mem::size_of::<VecDeque<usize>>() + hc::vec_deque_bytes(torn)
             })
             + self
                 .interface_names
@@ -10761,7 +10773,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     pub fn set_interface_name(&mut self, id: usize, name: String) {
         self.interface_names.insert(id, name);
         if let Some(torn) = self.torn_down_interfaces.as_mut() {
-            torn.remove(&id);
+            torn.retain(|gone| *gone != id);
             if torn.is_empty() {
                 self.torn_down_interfaces = None;
             }
@@ -10784,16 +10796,17 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Tombstone an index the teardown just removed (981); see
     /// [`Self::interface_torn_down`]. Called by
     /// `NodeCore::handle_interface_teardown` beside the name removal.
+    ///
+    /// +ciris (leviculum#131): the last `TORN_DOWN_INTERFACES_MAX` are kept, in
+    /// the order they went. A server has a new index for every connection it
+    /// accepts, and a client it retires has a lower one than most of them.
     pub fn mark_interface_torn_down(&mut self, id: usize) {
         let torn_down = self.torn_down_interfaces.get_or_insert_with(Box::default);
-        torn_down.insert(id);
-        // +ciris (leviculum#131): a server has a new index for every connection
-        // it accepts. The notifications for the oldest have long come through.
-        if torn_down.len() > TORN_DOWN_INTERFACES_MAX {
-            if let Some(oldest) = torn_down.iter().next().copied() {
-                torn_down.remove(&oldest);
-            }
+        torn_down.retain(|gone| *gone != id);
+        if torn_down.len() == TORN_DOWN_INTERFACES_MAX {
+            torn_down.pop_front();
         }
+        torn_down.push_back(id);
     }
 
     /// Whether `id` was torn down and not registered again (981). An
@@ -10838,7 +10851,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// when it holds and when the hold lifts; this is a report, never a
     /// computation (interface isolation, CLAUDE.md).
     pub fn set_interface_duty_hold(&mut self, id: usize, held: bool) {
-        if held {
+        if held && !self.interface_torn_down(id) {
             self.duty_hold_ifaces.insert(id);
         } else {
             self.duty_hold_ifaces.remove(&id);
@@ -11871,7 +11884,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// sans-I/O. If per-size accuracy ever becomes measurably important,
     /// extend the cache shape rather than adding a query path.
     pub fn set_interface_next_slot_ms(&mut self, iface_idx: usize, slot_ms: u64) {
-        self.interface_next_slot_ms.insert(iface_idx, slot_ms);
+        let known = &mut self.interface_next_slot_ms;
+        let gone = self.torn_down_interfaces.as_deref();
+        set_timing(known, gone, iface_idx, slot_ms);
     }
 
     /// Read the earliest wall-clock ms at which the given interface will
@@ -11895,8 +11910,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// it, mirrored from `Interface::frame_turnaround_ms()` by a driver that
     /// owns the handles.
     pub fn set_interface_frame_turnaround_ms(&mut self, iface_idx: usize, turnaround_ms: u64) {
-        self.interface_turnaround_ms
-            .insert(iface_idx, turnaround_ms);
+        let known = &mut self.interface_turnaround_ms;
+        let gone = self.torn_down_interfaces.as_deref();
+        set_timing(known, gone, iface_idx, turnaround_ms);
     }
 
     /// What one frame on the given interface costs the frame behind it, in
@@ -11913,8 +11929,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// interface, mirrored from `Interface::acquisition_max_ms()` by a driver
     /// that owns the handles.
     pub fn set_interface_acquisition_ms(&mut self, iface_idx: usize, acquisition_ms: u64) {
-        self.interface_acquisition_ms
-            .insert(iface_idx, acquisition_ms);
+        let known = &mut self.interface_acquisition_ms;
+        let gone = self.torn_down_interfaces.as_deref();
+        set_timing(known, gone, iface_idx, acquisition_ms);
     }
 
     /// What taking the carrier costs one full-size frame on the given
@@ -11965,7 +11982,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// recipient. If a finer-grained per-interface jitter ever becomes
     /// measurably useful, extend the cache shape.
     pub fn set_interface_max_airtime_ms(&mut self, iface_idx: usize, ms: u64) {
-        self.interface_max_airtime_ms.insert(iface_idx, ms);
+        let known = &mut self.interface_max_airtime_ms;
+        let gone = self.torn_down_interfaces.as_deref();
+        set_timing(known, gone, iface_idx, ms);
     }
 
     /// +ciris (leviculum#131): forget what the driver mirrored of an interface's
