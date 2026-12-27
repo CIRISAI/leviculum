@@ -105,9 +105,9 @@ anchor-keeping delegated to the OS and its NTP discipline.
 is the single point that turns the calendar estimate into the
 unix-seconds value for wire fields that peers compare across our
 process lifetimes: announce emission timestamps, built by
-`generate_random_hash` (`leviculum-core/src/announce.rs:156`), and
+`generate_random_hash` (`leviculum-core/src/announce.rs:161`), and
 request timestamps
-(`leviculum-core/src/node/mod.rs:1796`, `:1154`, Codeberg #164). Any
+(`leviculum-core/src/node/mod.rs:1798`, `:1154`, Codeberg #164). Any
 new wire field with cross-lifetime semantics draws from it too —
 never from the monotonic `Clock::now_ms`, which is a timer, not a
 calendar.
@@ -299,7 +299,7 @@ moment arm 5 is plumbed. Two predicates in the tree then misfire if
 they stay keyed on the value:
 
 - **Unbounded first adoption.** `learn_emission_timebase`
-  (`leviculum-core/src/transport.rs:6351`) selected the unbounded
+  (`leviculum-core/src/transport.rs:6357`) selected the unbounded
   branch by `current < EMISSION_PLAUSIBLE_MIN_SECS` until #247. A
   birth-anchored cold node clears that test, so its first credible
   announce would have fallen into the *bounded* branch and the node
@@ -343,7 +343,7 @@ costs, when it is unavailable, what it guarantees.
 > **Rustdoc debt, paid in #247.** Two doc comments in the tree stated
 > a different order and were corrected by the issue that implemented
 > this ranking: the rustdoc of `set_wall_time_unix_secs`
-> (`leviculum-core/src/node/mod.rs:1240`, and on the transport at
+> (`leviculum-core/src/node/mod.rs:1242`, and on the transport at
 > `leviculum-core/src/transport.rs#Transport::set_wall_time_unix_secs`) said a platform wall clock always takes
 > precedence over an injection — the reverse of arms 2 and 3 — and its
 > `NodeCore::emission_secs` (`leviculum-core/src/node/mod.rs#NodeCore::emission_secs`) rustdoc
@@ -376,7 +376,7 @@ carries UTC date and time in every fix.
 
 ### Arm 2: Host injection
 
-`NodeCore::set_wall_time_unix_secs` (`leviculum-core/src/node/mod.rs:1245`
+`NodeCore::set_wall_time_unix_secs` (`leviculum-core/src/node/mod.rs:1247`
 → `leviculum-core/src/transport.rs#Transport::set_wall_time_unix_secs`), for deployments where a clockless node has a
 host that does know wall time — e.g. a control frame on the LNode
 serial channel (the radio-config envelope of
@@ -655,7 +655,7 @@ path entry — the node instantly loses path replacement everywhere.
 `EMISSION_TIMESTAMP_MAX_SECS`
 (`leviculum-core/src/constants.rs#EMISSION_TIMESTAMP_MAX_SECS`) caps it, enforced at the
 point of resolution (`leviculum-core/src/transport.rs#Transport::emission_secs`) and again at the wire
-producer (`announce.rs:167`), so truncation is unrepresentable
+producer (`announce.rs:172`), so truncation is unrepresentable
 regardless of which source produced the value. Incident: Codeberg
 #160. Pinned at `test_emission_secs_saturates_at_wire_field_max`
 (`leviculum-core/src/transport.rs#tests::transport_tests::test_emission_secs_saturates_at_wire_field_max`).
@@ -686,7 +686,7 @@ dragging the anchor down.
 
 While the calendar is still on its birth anchor — rank 5 — adoption
 is deliberately unbounded (`learn_emission_timebase`,
-`leviculum-core/src/transport.rs:6351`): a node starting at the
+`leviculum-core/src/transport.rs:6357`): a node starting at the
 build floor must climb to real unix time in one step.
 First-plausible-wins is correct *here*, and only here: a birth
 anchor has nothing worth defending, and instant recovery beats
@@ -747,7 +747,7 @@ into the path table:
   Under the anchor model an "implausible own clock" collapses to "no
   anchor better than the build floor" — and that state emits too,
   per the stamping rule. The once-per-process operator warning in
-  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:6181`) remains
+  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:6187`) remains
   the only reaction to an implausible value — never an altered
   emission. Pinned at
   `test_own_wall_clock_is_not_plausibility_bounded_on_emission`
@@ -906,7 +906,7 @@ the platform clock, which answers for itself — and
 the number the predicates use. The rest — which neighbour, when, and
 the cohort behind a median re-anchor — is still only the
 once-per-process implausible-own-clock warning
-(`announce_emission_secs`, `leviculum-core/src/transport.rs:6181`);
+(`announce_emission_secs`, `leviculum-core/src/transport.rs:6187`);
 exposing the origin (status RPC, control-channel query) is part of
 implementing this concept on each platform.
 

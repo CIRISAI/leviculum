@@ -377,7 +377,7 @@ The delivery announce carries a display name as arbitrary bytes
 `display_name()` strips NUL and trims but does nothing else
 (`leviculum-lxmf/src/announce.rs:164-168`). The announce *is* signed: the
 Reticulum announce signature covers the app data
-(`leviculum-core/src/announce.rs:104`, `:213`: "the signature covers
+(`leviculum-core/src/announce.rs:109`, `:213`: "the signature covers
 `destination_hash + public_key + name_hash + random_hash + [ratchet] +
 app_data`"). So a verified announce proves that the holder of that key
 chose that name. It proves nothing about uniqueness, and there is no naming

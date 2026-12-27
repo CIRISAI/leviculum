@@ -2035,7 +2035,7 @@ fn lv1412_oracle_merge_deadline_takes_the_earlier_of_router_and_core() {
 /// keepalive as a core-side timer: due at `established_at + keepalive_ms`
 /// (`leviculum-core/src/node/link_management.rs#NodeCore::link_next_deadline`),
 /// with `keepalive_ms` pinned to its 5_000 ms floor by the public
-/// `set_keepalive_override` (`leviculum-core/src/link/mod.rs:1685`), so the
+/// `set_keepalive_override` (`leviculum-core/src/link/mod.rs:1723`), so the
 /// keepalive is due at 6_000. The router never saw the establishment (the
 /// held events are not fed) and waits out its own deadlines. The window
 /// starts at 1_300, off the keepalive's grid: its first four ticks follow

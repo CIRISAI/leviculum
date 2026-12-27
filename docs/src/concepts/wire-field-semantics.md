@@ -208,7 +208,7 @@ and verifies with raw Ed25519 against the key half at payload bytes
 destination hash from the front makes verification fail. The
 signature tests that existed before it could not have caught a drift:
 they called `verify_signature`, which shares `build_signed_data`
-(`leviculum-core/src/announce.rs:108`) with the writer, so a writer
+(`leviculum-core/src/announce.rs:113`) with the writer, so a writer
 and reader that both composed the wrong bytes would have verified
 each other forever — exactly the #155 class, one layer up.
 
