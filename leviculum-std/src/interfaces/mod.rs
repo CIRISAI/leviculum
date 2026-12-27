@@ -1148,6 +1148,8 @@ pub(crate) struct InterfaceRegistry {
     egress: Option<Arc<crate::egress::EgressScheduler>>,
     /// The node's bulk sessions (+ciris).
     bulk: Option<Arc<crate::bulk::Hub>>,
+    /// What came in and waits behind the rest (+ciris).
+    key_work: key_work::KeyWork,
 }
 
 impl InterfaceRegistry {
@@ -1158,6 +1160,7 @@ impl InterfaceRegistry {
             poll_start: 0,
             egress: None,
             bulk: None,
+            key_work: Default::default(),
         }
     }
 
@@ -1208,6 +1211,7 @@ impl InterfaceRegistry {
 
     /// Remove an interface by ID, returns true if found
     pub(crate) fn remove(&mut self, id: InterfaceId) -> bool {
+        self.key_work.forget(id); // +ciris
         let before = self.handles.len();
         self.handles.retain(|h| h.info.id != id);
         let removed = self.handles.len() < before;
@@ -1243,9 +1247,16 @@ impl InterfaceRegistry {
         &self.handles
     }
 
-    /// Mutable access to handles and poll_start for recv_any
-    pub(crate) fn handles_mut(&mut self) -> (&mut Vec<InterfaceHandle>, &mut usize) {
-        (&mut self.handles, &mut self.poll_start)
+    /// Mutable access to handles and poll_start for recv_any, and to what it
+    /// has put aside
+    pub(crate) fn handles_mut(
+        &mut self,
+    ) -> (
+        &mut Vec<InterfaceHandle>,
+        &mut usize,
+        &mut key_work::KeyWork,
+    ) {
+        (&mut self.handles, &mut self.poll_start, &mut self.key_work)
     }
 
     /// Mutable slice of all handles for dispatch_actions()
@@ -1830,4 +1841,5 @@ mod tests {
 pub(crate) mod websocket;
 #[cfg(feature = "websocket")]
 pub use websocket::{WsFraming, SUBPROTOCOL_HDLC, SUBPROTOCOL_RAW};
+pub(crate) mod key_work; // +ciris leviculum#48, last so no cited line moves
 pub(crate) mod remote_addr; // +ciris leviculum#79, last so no cited line moves

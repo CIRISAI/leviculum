@@ -236,6 +236,7 @@ const DROP_FLUSH_BOUND: Duration = Duration::from_millis(700);
 /// | data plane | `data_capacity` | **drop newest, silently** — backpressure is the point; lower layers own reliability |
 /// | live-link mirror | `live_link_envelope` | **nothing is dropped**; the envelope is an alarm threshold only (leviculum#56) |
 /// | recent-outcomes ring | `recent_outcomes_capacity` | **wrap**, oldest first: a late `await_*` for an aged-out outcome parks instead of resolving immediately, bounded by the caller's timeout |
+/// | announces, link requests and sealed packets that came in | 1 MiB | **drop newest** of the interface with more than its share, and count it |
 ///
 /// Queue depths are sampled, not latched: they are the instantaneous
 /// occupancy at the moment of the call.
@@ -244,7 +245,9 @@ const DROP_FLUSH_BOUND: Duration = Duration::from_millis(700);
 pub struct PlaneStats {
     /// Configured control-plane capacity.
     pub control_capacity: usize,
-    /// Control events currently queued for the consumer.
+    /// Control events currently queued for the consumer. +ciris: this can be
+    /// half as much again as the capacity, with those that no stranger's packet
+    /// raises (leviculum#48).
     pub control_queued: usize,
     /// Control events dropped since the node started.
     pub control_dropped_total: u64,
@@ -276,6 +279,12 @@ pub struct PlaneStats {
     /// `retry_dropped_total` is the breaker working: the same traffic is
     /// being discarded, but without paying to mask it first.
     pub shed_packets_total: u64,
+    /// Announces, link requests and packets sealed for a destination that came
+    /// in faster than the node can use its keys, dropped since it started
+    /// (leviculum#48). They wait behind everything else that comes in, so a
+    /// rising number is somebody who sends far too many, and not a node that
+    /// neglects its links.
+    pub key_work_shed_total: u64,
 }
 
 impl PlaneStats {
@@ -285,7 +294,8 @@ impl PlaneStats {
         if self.control_capacity == 0 {
             return 0.0;
         }
-        self.control_queued as f64 / self.control_capacity as f64
+        // +ciris: what is kept beyond the capacity does not count as more.
+        (self.control_queued as f64 / self.control_capacity as f64).min(1.0)
     }
 }
 
@@ -305,6 +315,8 @@ pub(crate) struct PlaneCounters {
     /// `retry_dropped`, these never paid for an IFAC signature and never
     /// entered a retry queue — that saving is the point of the breaker.
     shed_packets: AtomicU64,
+    /// What there was no room for in the registry's `KeyWork` (leviculum#48).
+    key_work_shed: Arc<AtomicU64>,
     mirror_alarms: AtomicU64, // leviculum#77: crate::telemetry::MirrorWatch alarms
 }
 
@@ -393,7 +405,14 @@ impl EventSink {
     /// field run dropped 466 announces that way and never surfaced a single
     /// marker (Codeberg #419).
     fn emit_control(&mut self, event: NodeEvent) {
-        match self.control_tx.try_send(event) {
+        // +ciris (leviculum#48): the room beyond is not for everything.
+        let beyond = (self.control_tx.max_capacity()).saturating_sub(self.control_capacity);
+        let sent = if planes::gives_way(&event) && self.control_tx.capacity() <= beyond {
+            Err(TrySendError::Full(event))
+        } else {
+            self.control_tx.try_send(event)
+        };
+        match sent {
             Ok(()) => {
                 self.check_control_watermark();
             }
@@ -451,11 +470,11 @@ impl EventSink {
     /// an operator gets is the first *drop* — by which point the loss has
     /// already happened.
     fn check_control_watermark(&mut self) {
-        let cap = self.control_tx.max_capacity();
+        let cap = self.control_capacity;
         if cap == 0 {
             return;
         }
-        let queued = cap.saturating_sub(self.control_tx.capacity());
+        let queued = (self.control_tx.max_capacity()).saturating_sub(self.control_tx.capacity());
         let high = cap * 8 / 10;
         if !self.control_watermarked && queued >= high {
             self.control_watermarked = true;
@@ -500,7 +519,14 @@ impl EventSink {
             }
             return;
         }
-        match self.data_tx.try_send(event) {
+        // +ciris (leviculum#48): half of it is not for everything either.
+        let half = self.data_tx.max_capacity() / 2;
+        let sent = if planes::gives_way(&event) && self.data_tx.capacity() <= half {
+            Err(TrySendError::Full(event))
+        } else {
+            self.data_tx.try_send(event)
+        };
+        match sent {
             Ok(()) => {}
             Err(TrySendError::Full(ev)) => {
                 self.counters
@@ -1977,7 +2003,8 @@ impl ReticulumNode {
         // application by `EventReceiver`.
         let control_dropped = Arc::new(Counter64::new(0));
         let (control_tx, data_tx, event_rx) = if events_enabled {
-            let (control_tx, control_rx) = mpsc::channel(control_channel_capacity);
+            let (control_tx, control_rx) =
+                mpsc::channel(planes::control_room(control_channel_capacity));
             let (data_tx, data_rx) = mpsc::channel(data_channel_capacity);
             (
                 Some(control_tx),
@@ -3231,8 +3258,11 @@ impl ReticulumNode {
     pub fn plane_stats(&self) -> PlaneStats {
         let (control_capacity, control_queued) = match &self.control_tx {
             Some(tx) => {
-                let cap = tx.max_capacity();
-                (cap, cap.saturating_sub(tx.capacity()))
+                let all = tx.max_capacity();
+                (
+                    self.control_channel_capacity,
+                    all.saturating_sub(tx.capacity()),
+                )
             }
             None => (0, 0),
         };
@@ -3272,6 +3302,10 @@ impl ReticulumNode {
             shed_packets_total: self
                 .plane_counters
                 .shed_packets
+                .load(std::sync::atomic::Ordering::Relaxed),
+            key_work_shed_total: self
+                .plane_counters
+                .key_work_shed
                 .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -5415,7 +5449,9 @@ impl ReticulumNode {
 /// detach and channel-close share one teardown path; it is polled even with an
 /// empty registry so removal never wedges behind the pend-forever.
 ///
-/// +ciris: packets of bulk sessions go to those on the way, up to
+/// +ciris: packets of bulk sessions go to those on the way, and what costs a
+/// key operation waits behind the rest
+/// ([`KeyWork`](crate::interfaces::key_work::KeyWork)), up to
 /// [`SORTED_PER_POLL`] of them before the loop's other branches get their
 /// turn.
 async fn recv_any(
@@ -5428,10 +5464,14 @@ async fn recv_any(
             return Poll::Ready(RecvEvent::Disconnected(id, TeardownCause::OperatorRemoved));
         }
 
+        let empty = registry.is_empty();
+        let (handles, poll_start, key_work) = registry.handles_mut();
+        if let Some((id, pkt)) = key_work.first() {
+            return Poll::Ready(RecvEvent::Packet(id, pkt));
+        }
         let mut sorter = bulk.as_deref().map(crate::bulk::Hub::sorter);
         let mut sorted = 0;
-        if !registry.is_empty() {
-            let (handles, poll_start) = registry.handles_mut();
+        if !empty {
             let len = handles.len();
             let mut offset = 0;
 
@@ -5442,11 +5482,19 @@ async fn recv_any(
 
                 match handle.incoming.poll_recv(cx) {
                     Poll::Ready(Some(pkt)) => {
-                        let sorter = sorter.as_mut().filter(|_| !handle.egress.masked);
-                        if let Some(pkt) = match sorter {
-                            Some(sorter) => sorter.sort(id, pkt),
-                            None => Some(pkt),
-                        } {
+                        // What the node has to unmask first says nothing here,
+                        // and a program on this host is no stranger: what it
+                        // sends in a burst waits for the node.
+                        let pkt = if handle.egress.masked || handle.info.is_local_client {
+                            Some(pkt)
+                        } else {
+                            let pkt = match sorter.as_mut() {
+                                Some(sorter) => sorter.sort(id, pkt),
+                                None => Some(pkt),
+                            };
+                            pkt.and_then(|pkt| key_work.put_aside(id, pkt))
+                        };
+                        if let Some(pkt) = pkt {
                             *poll_start = (idx + 1) % len;
                             return Poll::Ready(RecvEvent::Packet(id, pkt));
                         }
@@ -5458,6 +5506,10 @@ async fn recv_any(
                         }
                     }
                     Poll::Ready(None) => {
+                        // What came in on it before it closed goes first.
+                        if let Some(pkt) = key_work.next_of(id) {
+                            return Poll::Ready(RecvEvent::Packet(id, pkt));
+                        }
                         *poll_start = (idx + 1) % len;
                         return Poll::Ready(RecvEvent::Disconnected(
                             id,
@@ -5468,10 +5520,27 @@ async fn recv_any(
                 }
             }
         }
-        Poll::Pending
+        // Nothing else is there, or this task has had all it may take in one go:
+        // then the channels say nothing, and it is called again.
+        if !tokio::task::coop::has_budget_remaining() {
+            return Poll::Pending;
+        }
+        match key_work.next() {
+            Some((id, pkt)) => Poll::Ready(RecvEvent::Packet(id, pkt)),
+            None => Poll::Pending,
+        }
     })
     .await
 }
+
+/// +ciris (leviculum#48): how long the event loop keeps its thread to itself.
+///
+/// Whatever it wakes waits for that thread: the task that writes to an
+/// interface, a host that wants its event, the one that reads what came in and
+/// had to stop. Tokio takes the thread from a task after 128 packets, which is
+/// 13 ms when each costs a key operation, and never from one that has its
+/// packets already.
+const LOOP_TURN: Duration = Duration::from_micros(200);
 
 /// Bulk packets [`recv_any`] sorts in one poll: half of what tokio lets a
 /// task take before it has to yield, so the loop's other branches are not
@@ -6279,7 +6348,15 @@ async fn run_event_loop(
         }};
     }
 
+    let (_, _, key_work) = registry.handles_mut(); // +ciris
+    key_work.count_shed_in(&plane_counters.key_work_shed);
+    // +ciris: when this task last gave its thread away.
+    let mut turn = std::time::Instant::now();
     loop {
+        if turn.elapsed() >= LOOP_TURN {
+            tokio::task::yield_now().await;
+            turn = std::time::Instant::now();
+        }
         refresh_ifac!();
 
         // leviculum#70: whatever the last pass asked of the sockets (a probe,
@@ -16633,3 +16710,7 @@ mod nat_report;
 // +ciris (leviculum#101): router port mapping, the node side; its own file so
 // no cited line moves.
 mod port_mapping;
+
+#[cfg(test)]
+mod intake_tests; // +ciris leviculum#48
+mod planes; // +ciris leviculum#48, own file so no cited line moves

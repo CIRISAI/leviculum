@@ -241,6 +241,12 @@ pub const METRIC_CATALOG: &[MetricSpec] = &[
         &[],
         "Packets shed by an open per-peer circuit breaker.",
     ),
+    counter_spec(
+        "leviculum.shed.key_work",
+        Unit::Count,
+        &[],
+        "Announces, link requests and sealed packets that came in faster than the node can use its keys.",
+    ),
     gauge_spec(
         "leviculum.completion.recent",
         Unit::Count,
@@ -497,6 +503,11 @@ pub(crate) fn record(s: &Snapshot, b: &mut CounterBaseline) {
         "leviculum.shed.packets",
         "",
         p.shed_packets_total,
+    ));
+    counter!("leviculum.shed.key_work").absolute(b.accumulate(
+        "leviculum.shed.key_work",
+        "",
+        p.key_work_shed_total,
     ));
     gauge!("leviculum.completion.recent").set(p.recent_outcomes as f64);
 
