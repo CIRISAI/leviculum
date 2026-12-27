@@ -61,6 +61,12 @@ ignore = [
     # nightly compiler, and rust-toolchain.toml pins a stable one. No 4.x
     # release carries a fix. Drop it when the dalek crates here move to 5.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs a nightly compiler on 4.x; we build on stable" },
+    # crypto-bigint 0.5.5: some operations may take a time that depends on the
+    # secret. The fix is in 0.7, and p256 0.13 needs 0.5. It is only behind the
+    # feature `security` (pairing) of upstream's Bluetooth host for the ESP32
+    # (vendor/trouble-host), which no build turns on; cargo-deny looks at all
+    # features. Before anybody turns it on, move that host to p256 0.14.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 only behind trouble-host's feature `security`, which nothing turns on" },
 ]
 
 [bans]
