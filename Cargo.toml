@@ -180,9 +180,13 @@ curve25519-dalek = { version = "4", default-features = false, features = ["alloc
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 aes = { version = "0.8", default-features = false }
-cbc = { version = "0.1", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
+# +ciris: the versions after those, for 64-bit ARM
+# (`leviculum-core/src/crypto/processor.rs`).
+aes-new = { package = "aes", version = "0.9", default-features = false }
+sha2-new = { package = "sha2", version = "0.11", default-features = false }
+hmac-new = { package = "hmac", version = "0.13", default-features = false }
 md-5 = { version = "0.10" }
 hkdf = { version = "0.12", default-features = false }
 rand_core = { version = "0.6", default-features = false }

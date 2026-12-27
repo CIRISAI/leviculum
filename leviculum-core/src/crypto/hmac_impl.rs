@@ -1,13 +1,10 @@
 //! HMAC-SHA256 implementation
 
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-
-pub(super) type HmacSha256 = Hmac<Sha256>;
+use super::processor::{hmac_sha256_with, Mac};
 
 /// Compute HMAC-SHA256
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
+    let mut mac = hmac_sha256_with(key);
     mac.update(data);
     mac.finalize().into_bytes().into()
 }

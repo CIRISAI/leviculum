@@ -30,14 +30,12 @@
 //!   appendix C.
 //! - The token's HMAC covers the IV: nobody without the key can change it.
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use rand_core::CryptoRngCore;
 
 use super::channel::HALF_A_LAP;
 use super::{Link, LinkError};
-use crate::constants::{AES_BLOCK_SIZE, TOKEN_HMAC_KEY_SIZE, TOKEN_KEY_SIZE};
-use crate::crypto::encrypt_token;
+use crate::constants::{AES256_KEY_SIZE, AES_BLOCK_SIZE, TOKEN_KEY_SIZE};
+use crate::crypto::{encrypt_token, Aes256Dec, Aes256Enc};
 use crate::packet::PacketContext;
 
 /// The random half of the block an IV is made of.
@@ -99,13 +97,13 @@ impl Label {
         let mut iv = [0u8; AES_BLOCK_SIZE];
         rng.fill_bytes(&mut iv[..RANDOM]);
         iv[RANDOM..].copy_from_slice(&self.to_bytes());
-        cipher(link_key).encrypt_block(GenericArray::from_mut_slice(&mut iv));
+        Aes256Enc::new(aes_key(link_key)).block(&mut iv);
         iv
     }
 }
 
-fn cipher(link_key: &[u8; TOKEN_KEY_SIZE]) -> aes::Aes256 {
-    aes::Aes256::new(GenericArray::from_slice(&link_key[TOKEN_HMAC_KEY_SIZE..]))
+fn aes_key(link_key: &[u8; TOKEN_KEY_SIZE]) -> &[u8; AES256_KEY_SIZE] {
+    link_key.last_chunk().expect("half of the key")
 }
 
 impl Link {
@@ -145,7 +143,7 @@ impl Link {
             return false;
         }
         let mut block = *iv;
-        cipher(&key).decrypt_block(GenericArray::from_mut_slice(&mut block));
+        Aes256Dec::new(aes_key(&key)).block(&mut block);
         let Some(label) = Label::of(&block) else {
             return false;
         };
@@ -189,7 +187,7 @@ mod tests {
     fn iv(said: u64) -> [u8; AES_BLOCK_SIZE] {
         let mut iv = [0x5A; AES_BLOCK_SIZE];
         iv[RANDOM..].copy_from_slice(&said.to_be_bytes());
-        cipher(&KEY).encrypt_block(GenericArray::from_mut_slice(&mut iv));
+        Aes256Enc::new(aes_key(&KEY)).block(&mut iv);
         iv
     }
 
@@ -285,7 +283,7 @@ mod tests {
                 let len = decrypt_token(&KEY, &token[..len.unwrap()], &mut read).unwrap();
                 assert_eq!(read[..len], sent);
                 let mut block: [u8; AES_BLOCK_SIZE] = *token.first_chunk().unwrap();
-                cipher(&KEY).decrypt_block(GenericArray::from_mut_slice(&mut block));
+                Aes256Dec::new(aes_key(&KEY)).block(&mut block);
                 let number = 3 * LAP + 5 + (u64::from(initiator) << 63);
                 assert_eq!(block[RANDOM..], number.to_be_bytes());
             }

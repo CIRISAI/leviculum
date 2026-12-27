@@ -41,6 +41,14 @@ git tag, not the version string. -->
 - **What is less important does not fill up the send buffer** of what goes before
   it, nor do the later pictures of a camera that of the oldest. Beside a dozen
   files on its link the first pictures of a call took up to 214 ms, now 53.
+- **64-bit ARM encrypts and hashes with the processor's own instructions.**
+  Phones, Apple silicon and most ARM servers have some for AES and SHA-256. The
+  versions of the crates we had use them only if whoever builds the program sets a
+  cfg for the one and has a C compiler for the other, and compute in software
+  without. The next versions look for them when the program runs, so there is
+  nothing to set. Only 64-bit ARM gets those; everything else, boards included,
+  keeps what it had. CI runs the tests of the core and the driver on such a
+  machine now.
 - `leviculum_core::bulk::Session::traffic` takes `&mut self`, for a host that runs
   the engine itself.
 

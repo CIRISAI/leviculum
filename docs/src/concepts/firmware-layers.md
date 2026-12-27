@@ -35,7 +35,7 @@ heap-budget (`leviculum-std/Cargo.toml#dependencies`, the last one under
 `leviculum-std/Cargo.toml#dev-dependencies`),
 and lnpnd takes announce-policy, one of the five
 (`lnpnd/Cargo.toml:166`). `leviculum-core` itself depends on
-telemetry-policy (`leviculum-core/Cargo.toml:64`). So "nRF" in their
+telemetry-policy (`leviculum-core/Cargo.toml:74`). So "nRF" in their
 path is a misstatement of ownership, not a description.
 
 Above them, `leviculum-nrf/src` (32,740 lines with the binaries at 961) glues

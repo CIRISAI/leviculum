@@ -17,15 +17,11 @@
 //! The tokens are the ones [`encrypt_token`](super::encrypt_token) makes with
 //! that IV, byte for byte (`a_batch_seals_what_encrypt_token_seals`).
 
-use aes::cipher::consts::U16;
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::typenum::Unsigned;
-use aes::cipher::{BlockBackend, BlockClosure, BlockEncrypt, BlockSizeUser, KeyInit, ParBlocks};
-use aes::{Aes256Dec, Aes256Enc};
-use hmac::Mac;
-
 use super::aes_cbc::{cbc_decrypt_in_place, pkcs7_unpad};
-use super::hmac_impl::{constant_time_eq, HmacSha256};
+use super::hmac_impl::constant_time_eq;
+use super::processor::{
+    hmac_sha256_with, xor, Aes256Dec, Aes256Enc, Block, Engine, HmacSha256, Mac, Work, MIN_LANES,
+};
 use super::token::{token_len, TokenError, MIN_TOKEN_SIZE};
 use crate::constants::{AES_BLOCK_SIZE, HMAC_SIZE, TOKEN_HMAC_KEY_SIZE, TOKEN_KEY_SIZE};
 
@@ -47,7 +43,7 @@ impl core::fmt::Debug for TokenCipher {
 /// A token about to be sealed where it lies: the block its IV is made of, the
 /// padded plaintext, and room for the HMAC.
 pub struct Unsealed<'a> {
-    blocks: &'a mut [[u8; AES_BLOCK_SIZE]],
+    blocks: &'a mut [Block],
     tag: &'a mut [u8; HMAC_SIZE],
 }
 
@@ -68,7 +64,7 @@ impl<'a> Unsealed<'a> {
 
     /// The block the IV is made of. No two tokens under one key may have the
     /// same.
-    pub(crate) fn first_block(&mut self) -> &mut [u8; AES_BLOCK_SIZE] {
+    pub(crate) fn first_block(&mut self) -> &mut Block {
         &mut self.blocks[0]
     }
 }
@@ -77,11 +73,11 @@ impl TokenCipher {
     /// Expand `key` (32 bytes HMAC key, 32 bytes AES key).
     pub(crate) fn new(key: &[u8; TOKEN_KEY_SIZE]) -> Self {
         let (hmac_key, aes_key) = key.split_at(TOKEN_HMAC_KEY_SIZE);
+        let aes_key = aes_key.try_into().expect("half of the key");
         Self {
-            seal: Aes256Enc::new(GenericArray::from_slice(aes_key)),
-            open: Aes256Dec::new(GenericArray::from_slice(aes_key)),
-            mac: <HmacSha256 as Mac>::new_from_slice(hmac_key)
-                .expect("HMAC can take key of any size"),
+            seal: Aes256Enc::new(aes_key),
+            open: Aes256Dec::new(aes_key),
+            mac: hmac_sha256_with(hmac_key),
         }
     }
 
@@ -89,7 +85,7 @@ impl TokenCipher {
     /// another order: tokens of one length are encrypted side by side.
     pub(crate) fn seal(&self, tokens: &mut [Unsealed<'_>]) {
         tokens.sort_unstable_by_key(|t| core::cmp::Reverse(t.blocks.len()));
-        self.seal.encrypt_with_backend(CbcLanes {
+        self.seal.run(CbcLanes {
             tokens: &mut *tokens,
         });
         for token in tokens {
@@ -105,7 +101,7 @@ impl TokenCipher {
     pub(crate) fn open<'a>(
         &self,
         token: &'a mut [u8],
-    ) -> Result<(&'a [u8; AES_BLOCK_SIZE], &'a mut [u8]), TokenError> {
+    ) -> Result<(&'a Block, &'a mut [u8]), TokenError> {
         if token.len() < MIN_TOKEN_SIZE {
             return Err(TokenError::TokenTooShort);
         }
@@ -129,27 +125,19 @@ impl TokenCipher {
     }
 }
 
-/// From this many tokens on, the parallel cipher call is cheaper than one
-/// call per token, even with lanes left empty.
-const MIN_LANES: usize = 3;
-
 /// CBC over several tokens at once, longest first: one lane of the parallel
 /// cipher call per token.
 struct CbcLanes<'t, 'a> {
     tokens: &'t mut [Unsealed<'a>],
 }
 
-impl BlockSizeUser for CbcLanes<'_, '_> {
-    type BlockSize = U16;
-}
-
-impl BlockClosure for CbcLanes<'_, '_> {
+impl Work for CbcLanes<'_, '_> {
     #[inline(always)]
-    fn call<B: BlockBackend<BlockSize = U16>>(self, backend: &mut B) {
-        for lanes in self.tokens.chunks_mut(B::ParBlocksSize::USIZE) {
+    fn run<E: Engine>(self, engine: &mut E) {
+        for lanes in self.tokens.chunks_mut(E::LANES) {
             // Each lane's last ciphertext block. The first block is encrypted
             // as it is.
-            let mut chain = ParBlocks::<B>::default();
+            let mut chain = E::Lanes::default();
             // Blocks ..at are done in every lane; `running` lanes have more.
             let mut at = 0;
             let mut running = lanes.len();
@@ -163,21 +151,21 @@ impl BlockClosure for CbcLanes<'_, '_> {
                 let end = lanes[running - 1].blocks.len();
                 let lanes = &mut lanes[..running];
                 if running < MIN_LANES {
-                    for (chain, lane) in chain.iter_mut().zip(lanes) {
+                    for (chain, lane) in E::lanes(&mut chain).zip(lanes) {
                         for block in &mut lane.blocks[at..end] {
                             xor(chain, block);
-                            backend.proc_block((&mut *chain).into());
-                            block.copy_from_slice(chain);
+                            engine.one(chain);
+                            *block = *chain;
                         }
                     }
                 } else {
                     for at in at..end {
-                        for (chain, lane) in chain.iter_mut().zip(lanes.iter()) {
+                        for (chain, lane) in E::lanes(&mut chain).zip(lanes.iter()) {
                             xor(chain, &lane.blocks[at]);
                         }
-                        backend.proc_par_blocks((&mut chain).into());
-                        for (chain, lane) in chain.iter().zip(lanes.iter_mut()) {
-                            lane.blocks[at].copy_from_slice(chain);
+                        engine.all(&mut chain);
+                        for (chain, lane) in E::lanes(&mut chain).zip(lanes.iter_mut()) {
+                            lane.blocks[at] = *chain;
                         }
                     }
                 }
@@ -187,16 +175,10 @@ impl BlockClosure for CbcLanes<'_, '_> {
     }
 }
 
-/// A block as one number, so that chaining is one instruction and not
-/// sixteen.
-#[inline(always)]
-fn xor(into: &mut GenericArray<u8, U16>, block: &[u8; AES_BLOCK_SIZE]) {
-    let into: &mut [u8; AES_BLOCK_SIZE] = into.as_mut();
-    *into = (u128::from_ne_bytes(*into) ^ u128::from_ne_bytes(*block)).to_ne_bytes();
-}
-
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::super::token::{decrypt_token, encrypt_token};
     use super::*;
     use alloc::vec;
@@ -212,10 +194,9 @@ mod tests {
     }
 
     /// The IV made of `first`.
-    fn iv_of(key: &[u8], first: &[u8; 16]) -> [u8; 16] {
+    fn iv_of(key: &[u8; 32], first: &Block) -> Block {
         let mut iv = *first;
-        Aes256Enc::new(GenericArray::from_slice(key))
-            .encrypt_block(GenericArray::from_mut_slice(&mut iv));
+        Aes256Enc::new(key).block(&mut iv);
         iv
     }
 
@@ -326,6 +307,61 @@ mod tests {
             assert!(Unsealed::new(&mut buf, 20).is_none(), "{len} bytes");
             assert!(buf.iter().all(|b| *b == 0));
         }
+    }
+
+    /// A measurement, for one core of the machine it runs on:
+    /// `cargo test --release -p leviculum-core --lib how_fast -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn how_fast() {
+        const PACKETS: usize = 64;
+        const BYTES: usize = 1392;
+        let report = |what: &str, mut work: std::boxed::Box<dyn FnMut() + '_>| {
+            let quickest = (0..20)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    (0..100).for_each(|_| work());
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            let bits = (8 * 100 * PACKETS * BYTES) as f64;
+            let rate = bits / quickest.as_secs_f64() / 1e9;
+            std::println!("{what:32} {rate:6.2} Gbit/s");
+        };
+
+        let cipher = TokenCipher::new(&[7; TOKEN_KEY_SIZE]);
+        let mut tokens: Vec<Vec<u8>> = (0..PACKETS)
+            .map(|at| laid_out(&[at as u8; 16], &[0xA5; BYTES]))
+            .collect();
+        report(
+            "seal, 64 packets at a time",
+            std::boxed::Box::new(|| {
+                let mut batch: Vec<Unsealed<'_>> = tokens
+                    .iter_mut()
+                    .map(|token| Unsealed::new(token, BYTES).unwrap())
+                    .collect();
+                cipher.seal(&mut batch);
+            }),
+        );
+        let sealed = tokens.clone();
+        report(
+            "open, a packet at a time",
+            std::boxed::Box::new(|| {
+                for (token, sealed) in tokens.iter_mut().zip(&sealed) {
+                    token.copy_from_slice(sealed);
+                    cipher.open(token).unwrap();
+                }
+            }),
+        );
+        report(
+            "SHA-256 of a packet",
+            std::boxed::Box::new(|| {
+                for token in &sealed {
+                    core::hint::black_box(crate::crypto::sha256(&token[..BYTES]));
+                }
+            }),
+        );
     }
 
     /// Nothing of the key in what a log line would print.

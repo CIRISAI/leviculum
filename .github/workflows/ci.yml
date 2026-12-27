@@ -117,6 +117,37 @@ jobs:
       - name: cargo test -p leviculum-std --test direct_link_upgrade
         run: cargo test -p leviculum-std --test direct_link_upgrade
 
+  # ─── arm: the same tests on 64-bit ARM ──────────────────────────────
+  # The core encrypts and hashes there with other crates than on x86-64, and
+  # with the processor's own instructions (crypto/processor.rs). The last step
+  # only prints what they are worth on this machine.
+  test-arm:
+    name: test linux-aarch64 (musl)
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_BUILD_TARGET: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      # The pinned toolchain needs the target too (see the embedded lane).
+      - name: rustup target add aarch64-unknown-linux-musl (on the pinned toolchain)
+        run: rustup target add aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test -p leviculum-core --lib
+        run: cargo test -p leviculum-core --lib
+      - name: allow user namespaces
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if [ -e /proc/sys/${key//.//} ]; then sudo sysctl -w $key=0; fi
+      - name: cargo test -p leviculum-std --lib
+        run: cargo test -p leviculum-std --lib
+      - name: how fast it encrypts
+        run: cargo test --release -p leviculum-core --lib -- --ignored --nocapture how_fast
+
   # ─── interop: real Python-RNS CLI tools vs the Rust daemon ──────────
   # Uses the vendored reference Reticulum (reallew fork, tracks upstream RNS) as
   # the Python-RNS peer — the source the harness self-initializes and the peer

@@ -9,11 +9,9 @@
 
 use crate::constants::{AES_BLOCK_SIZE, HMAC_SIZE, TOKEN_HMAC_KEY_SIZE, TOKEN_KEY_SIZE};
 
-use aes::cipher::{BlockEncryptMut, KeyIvInit};
-
-use super::aes_cbc::{aes256_cbc_decrypt, aes256_cbc_encrypt, Aes256CbcEnc, AesError};
-use super::hmac_impl::{hmac_sha256, verify_hmac, HmacSha256};
-use hmac::Mac;
+use super::aes_cbc::{aes256_cbc_decrypt, aes256_cbc_encrypt, cbc_encrypt_in_place, AesError};
+use super::hmac_impl::{hmac_sha256, verify_hmac};
+use super::processor::{hmac_sha256_with, Aes256Enc, Block, HmacSha256, Mac};
 
 /// Token encryption/decryption error
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +143,9 @@ pub const fn token_len(plaintext_len: usize) -> usize {
 /// contract: `token_stream_matches_one_shot` drives both with the same
 /// key, IV and bytes at every chunking and compares them.
 pub struct TokenEncryptor {
-    cipher: Aes256CbcEnc,
+    cipher: Aes256Enc,
+    /// The encrypted block before the one in `block`, or the IV.
+    chain: Block,
     mac: HmacSha256,
     /// Plaintext bytes not yet part of a whole block.
     block: [u8; AES_BLOCK_SIZE],
@@ -157,24 +157,18 @@ impl TokenEncryptor {
     /// emitting the IV — the token's first field, and the first bytes
     /// the HMAC covers — into `sink` immediately.
     pub fn new(key: &[u8], iv: &[u8], sink: &mut impl TokenSink) -> Result<Self, TokenError> {
-        if key.len() != TOKEN_KEY_SIZE {
-            return Err(TokenError::InvalidKeyLength);
-        }
-        if iv.len() != AES_BLOCK_SIZE {
-            // Same reason as `encrypt_token`: an invalid IV is reported
-            // as a decryption failure rather than as its own shape.
-            return Err(TokenError::DecryptionFailed);
-        }
-        let hmac_key = &key[..TOKEN_HMAC_KEY_SIZE];
-        let aes_key = &key[TOKEN_HMAC_KEY_SIZE..];
-        let cipher =
-            Aes256CbcEnc::new_from_slices(aes_key, iv).map_err(|_| TokenError::InvalidKeyLength)?;
-        let mut mac =
-            HmacSha256::new_from_slice(hmac_key).map_err(|_| TokenError::InvalidKeyLength)?;
+        let key: &[u8; TOKEN_KEY_SIZE] =
+            key.try_into().map_err(|_| TokenError::InvalidKeyLength)?;
+        // Same reason as `encrypt_token`: an invalid IV is reported
+        // as a decryption failure rather than as its own shape.
+        let chain: Block = iv.try_into().map_err(|_| TokenError::DecryptionFailed)?;
+        let (hmac_key, aes_key) = key.split_at(TOKEN_HMAC_KEY_SIZE);
+        let mut mac = hmac_sha256_with(hmac_key);
         mac.update(iv);
         sink.put(iv);
         Ok(Self {
-            cipher,
+            cipher: Aes256Enc::new(aes_key.try_into().expect("half of the key")),
+            chain,
             mac,
             block: [0u8; AES_BLOCK_SIZE],
             filled: 0,
@@ -210,7 +204,7 @@ impl TokenEncryptor {
     }
 
     fn emit_block(&mut self, sink: &mut impl TokenSink) {
-        self.cipher.encrypt_block_mut((&mut self.block[..]).into());
+        cbc_encrypt_in_place(&self.cipher, &mut self.chain, &mut self.block);
         self.mac.update(&self.block);
         sink.put(&self.block);
         self.filled = 0;

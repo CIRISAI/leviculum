@@ -1,10 +1,9 @@
 //! HKDF (HMAC-based Key Derivation Function) implementation
 
 use hkdf::Hkdf;
-use hmac::Mac;
 use sha2::Sha256;
 
-use super::hmac_impl::HmacSha256;
+use super::processor::{hmac_sha256_with, Mac};
 
 const HASH_LEN: usize = 32;
 
@@ -26,7 +25,7 @@ pub fn derive_key(ikm: &[u8], salt: Option<&[u8]>, info: Option<&[u8]>, output: 
     let (prk, _) = Hkdf::<Sha256>::extract(salt, ikm);
     let info = info.unwrap_or(&[]);
 
-    let keyed = HmacSha256::new_from_slice(&prk).expect("HMAC can take key of any size");
+    let keyed = hmac_sha256_with(&prk);
     let mut block = [0u8; HASH_LEN];
     let mut counter: u8 = 1;
     let mut written = 0;

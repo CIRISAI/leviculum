@@ -25,7 +25,6 @@ tracing = ["dep:tracing"]
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
 aes.workspace = true
-cbc.workspace = true
 sha2.workspace = true
 hmac.workspace = true
 hkdf.workspace = true
@@ -43,7 +42,18 @@ libbz2-rs-sys = { workspace = true, optional = true }
 [target.'cfg(target_os = "uefi")'.dependencies]
 sha2 = { workspace = true, features = ["force-soft"] }
 
+# +ciris: these use 64-bit ARM's instructions for AES and SHA-256 without a cfg
+# and without a C compiler (`src/crypto/processor.rs`).
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+aes-new.workspace = true
+sha2-new.workspace = true
+hmac-new.workspace = true
+
 [dev-dependencies]
+# +ciris: both versions of the ciphers, to compare them on any machine.
+aes-new.workspace = true
+sha2-new.workspace = true
+hmac-new.workspace = true
 # proptest: per target, at the end of this file (+ciris leviculum#108).
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

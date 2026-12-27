@@ -1,13 +1,6 @@
 //! AES-256-CBC encryption/decryption with PKCS7 padding
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::inout::InOutBuf;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, InnerIvInit, KeyIvInit};
-use cbc::{Decryptor, Encryptor};
-
-pub(super) type Aes256CbcEnc = Encryptor<aes::Aes256>;
-type Aes256CbcDec = Decryptor<aes::Aes256>;
-
+use super::processor::{xor, Aes256Dec, Aes256Enc, Block, Engine, Work, MIN_LANES};
 use crate::constants::{AES256_KEY_SIZE, AES_BLOCK_SIZE};
 
 /// AES-256-CBC encryption error
@@ -60,17 +53,79 @@ pub(super) fn pkcs7_unpad(data: &[u8]) -> Result<usize, AesError> {
     Ok(data.len() - padding_len)
 }
 
+/// Encrypt whole blocks in place, each after the one before it. `chain` is
+/// the IV, and becomes the last of the blocks: what the next call goes on
+/// from. Anything past the last whole block is left alone.
+pub(super) fn cbc_encrypt_in_place(cipher: &Aes256Enc, chain: &mut Block, blocks: &mut [u8]) {
+    let (blocks, _) = blocks.as_chunks_mut();
+    cipher.run(Encrypt { chain, blocks });
+}
+
 /// Decrypt whole blocks in place, as many at a time as the cipher takes:
 /// CBC decryption, unlike encryption, does not wait for the block before.
 /// `blocks` is a multiple of the block size; anything past the last whole
 /// block is left alone.
-pub(super) fn cbc_decrypt_in_place(
-    cipher: &aes::Aes256Dec,
-    iv: &[u8; AES_BLOCK_SIZE],
-    blocks: &mut [u8],
-) {
-    let (blocks, _) = InOutBuf::from(blocks).into_chunks();
-    Decryptor::inner_iv_init(cipher, GenericArray::from_slice(iv)).decrypt_blocks_inout_mut(blocks);
+pub(super) fn cbc_decrypt_in_place(cipher: &Aes256Dec, iv: &Block, blocks: &mut [u8]) {
+    let (blocks, _) = blocks.as_chunks_mut();
+    cipher.run(Decrypt { iv, blocks });
+}
+
+pub(super) struct Encrypt<'a> {
+    pub(super) chain: &'a mut Block,
+    pub(super) blocks: &'a mut [Block],
+}
+
+impl Work for Encrypt<'_> {
+    #[inline(always)]
+    fn run<E: Engine>(self, engine: &mut E) {
+        for block in self.blocks {
+            xor(self.chain, block);
+            engine.one(self.chain);
+            *block = *self.chain;
+        }
+    }
+}
+
+pub(super) struct Decrypt<'a> {
+    pub(super) iv: &'a Block,
+    pub(super) blocks: &'a mut [Block],
+}
+
+impl Work for Decrypt<'_> {
+    #[inline(always)]
+    fn run<E: Engine>(self, engine: &mut E) {
+        let mut before = *self.iv;
+        let mut groups = self.blocks.chunks_exact_mut(E::LANES);
+        for group in &mut groups {
+            decrypt_group(engine, &mut before, group);
+        }
+        let rest = groups.into_remainder();
+        if rest.len() >= MIN_LANES {
+            decrypt_group(engine, &mut before, rest);
+        } else {
+            for block in rest {
+                let was = *block;
+                engine.one(block);
+                xor(block, &before);
+                before = was;
+            }
+        }
+    }
+}
+
+/// Up to as many blocks as go side by side. `before` is the encrypted block
+/// before them, and becomes the last one of them.
+#[inline(always)]
+fn decrypt_group<E: Engine>(engine: &mut E, before: &mut Block, group: &mut [Block]) {
+    let mut lanes = E::Lanes::default();
+    for (lane, block) in E::lanes(&mut lanes).zip(group.iter()) {
+        *lane = *block;
+    }
+    engine.all(&mut lanes);
+    for (lane, block) in E::lanes(&mut lanes).zip(group) {
+        xor(lane, before);
+        *before = core::mem::replace(block, *lane);
+    }
 }
 
 /// Encrypt data using AES-256-CBC with PKCS7 padding
@@ -100,11 +155,9 @@ pub fn aes256_cbc_encrypt(
     let total_len = pkcs7_pad(plaintext, output);
 
     // Create cipher and encrypt in place
-    let mut cipher =
-        Aes256CbcEnc::new_from_slices(key, iv).expect("key/iv lengths validated above");
-
-    let (blocks, _) = InOutBuf::from(&mut output[..total_len]).into_chunks();
-    cipher.encrypt_blocks_inout_mut(blocks);
+    let cipher = Aes256Enc::new(key.try_into().expect("length validated above"));
+    let mut chain = iv.try_into().expect("length validated above");
+    cbc_encrypt_in_place(&cipher, &mut chain, &mut output[..total_len]);
 
     Ok(total_len)
 }
@@ -131,17 +184,16 @@ pub fn aes256_cbc_decrypt(
         return Err(AesError::BufferTooSmall);
     }
 
-    // Create cipher and decrypt into the output buffer, all blocks in one
-    // call so the cipher can take several at a time
-    let mut cipher =
-        Aes256CbcDec::new_from_slices(key, iv).expect("key/iv lengths validated above");
-    let (blocks, _) = InOutBuf::new(ciphertext, &mut output[..ciphertext.len()])
-        .expect("both are ciphertext.len() long")
-        .into_chunks();
-    cipher.decrypt_blocks_inout_mut(blocks);
+    // Create cipher and decrypt in the output buffer, all blocks in one call
+    // so the cipher can take several at a time
+    let cipher = Aes256Dec::new(key.try_into().expect("length validated above"));
+    let iv = iv.try_into().expect("length validated above");
+    let output = &mut output[..ciphertext.len()];
+    output.copy_from_slice(ciphertext);
+    cbc_decrypt_in_place(&cipher, iv, output);
 
     // Remove PKCS7 padding
-    pkcs7_unpad(&output[..ciphertext.len()])
+    pkcs7_unpad(output)
 }
 
 #[cfg(test)]
@@ -385,11 +437,7 @@ mod tests {
         // only in the last byte. For 135 bytes the padding length is 9.
         padded[143] = 9;
 
-        let mut cipher =
-            Aes256CbcEnc::new_from_slices(&key, &iv).expect("fixed key and IV are valid");
-        for chunk in padded.chunks_exact_mut(AES_BLOCK_SIZE) {
-            cipher.encrypt_block_mut(chunk.into());
-        }
+        cbc_encrypt_in_place(&Aes256Enc::new(&key), &mut iv.clone(), &mut padded);
 
         let mut decrypted = [0u8; 144];
         let length = aes256_cbc_decrypt(&key, &iv, &padded, &mut decrypted).unwrap();

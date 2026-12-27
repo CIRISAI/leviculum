@@ -14,6 +14,7 @@ mod aes_cbc;
 mod hashes;
 mod hkdf_impl;
 mod hmac_impl;
+mod processor;
 mod token;
 mod token_cipher;
 
@@ -21,6 +22,7 @@ pub use aes_cbc::{aes256_cbc_decrypt, aes256_cbc_encrypt};
 pub use hashes::{full_hash, full_hash_parts, sha256, sha512, truncated_hash, StreamHasher};
 pub use hkdf_impl::derive_key;
 pub use hmac_impl::{hmac_sha256, verify_hmac};
+pub(crate) use processor::{Aes256Dec, Aes256Enc};
 pub use token::{decrypt_token, encrypt_token, token_len, TokenEncryptor, TokenError, TokenSink};
 pub(crate) use token_cipher::TokenCipher;
 pub use token_cipher::Unsealed;

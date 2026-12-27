@@ -1,7 +1,8 @@
 //! Hash functions
 
-use sha2::{Digest, Sha256, Sha512};
+use sha2::Sha512;
 
+use super::processor::{Digest, Sha256};
 use crate::constants::TRUNCATED_HASHBYTES;
 
 /// Compute SHA-256 hash
@@ -13,9 +14,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Compute SHA-512 hash
 pub fn sha512(data: &[u8]) -> [u8; 64] {
-    let mut hasher = Sha512::new();
-    hasher.update(data);
-    hasher.finalize().into()
+    <Sha512 as sha2::Digest>::digest(data).into()
 }
 
 /// Compute full SHA-256 hash
