@@ -1728,7 +1728,7 @@ class TestDaemon:
                 # Build and send the packet
                 data_bytes = bytes.fromhex(data_hex)
                 packet = RNS.Packet(out_dest, data_bytes)
-                receipt = packet.send()
+                receipt = self._send_registered(packet)
 
                 if params.get("track"):
                     # Keep the PacketReceipt so the Rust side can watch
@@ -1896,7 +1896,7 @@ class TestDaemon:
                 return {"error": f"Link {link_hash} not found"}
             try:
                 packet = RNS.Packet(link, bytes.fromhex(data))
-                receipt = packet.send()
+                receipt = self._send_registered(packet)
                 if receipt is None:
                     return {"error": "packet.send() returned no receipt"}
                 # A link receipt's own deadline is max(rtt * 6, 5 ms)
@@ -2334,6 +2334,26 @@ class TestDaemon:
 
         else:
             return {"error": f"Unknown method: {method}"}
+
+    @staticmethod
+    def _send_registered(packet):
+        """packet.send(), and nothing that comes in meanwhile is looked at
+        before the packet's receipt is registered. The reference registers it
+        only after the packet has left (RNS/Transport.py:1322 sends, :1325
+        registers) and drops a proof that finds none. Ours is there after half
+        a millisecond, and the sending thread may still wait for the GIL."""
+        transport = RNS.Transport
+        inbound = transport.inbound
+        registered = threading.Event()
+        def later_inbound(raw, interface=None):
+            registered.wait()
+            return inbound(raw, interface)
+        transport.inbound = later_inbound
+        try:
+            return packet.send()
+        finally:
+            transport.inbound = inbound
+            registered.set()
 
     def _install_response_recorder(self):
         """Record, per link, every request id whose response the link has
