@@ -665,7 +665,7 @@ impl EgressScheduler {
             !paced || (!st.queued_at_or_above(class.tier()) && st.tokens >= 0.0 && !st.floor_due());
         if passing {
             let much = !st.lets_pass(len, now);
-            let waits = st.queued_at_or_above(TIERS - 1) || st.tokens < 0.0;
+            let waits = st.queued_at_or_above(TIERS - 1) || paced && st.tokens < 0.0;
             let keep = tx.max_capacity() / 4 * if much { 3 } else { 1 };
             if much && waits || tx.capacity() <= keep {
                 st.shed(class, len);
@@ -1440,6 +1440,23 @@ mod tests {
         }
         let at = sent.iter().position(|frame| frame[..] == file[..]);
         assert!(at.is_some_and(|at| at <= PASS + PASS / 10), "{at:?}");
+    }
+
+    /// Without a rate nothing is owed. Strangers would have to wait until it is
+    /// paid back, and it never is.
+    #[test]
+    fn strangers_do_not_wait_for_a_rate_that_is_gone() {
+        let mut r = rig(1_024);
+        r.s.set_rate(Some(8_000_000));
+        r.exhaust_tokens(0);
+        r.s.set_rate(None);
+        for much in [PASS, 100] {
+            r.drain();
+            for _ in 0..much {
+                assert_eq!(r.submit(0, of_a_stranger()), Ok(()));
+            }
+        }
+        assert_eq!(r.drain().len(), 100);
     }
 
     /// The driver tries a refused frame again before everything else, so one
