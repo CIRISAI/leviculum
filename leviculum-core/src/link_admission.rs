@@ -147,7 +147,7 @@ mod tests {
 
     fn link(n: usize) -> LinkId {
         let mut id = [0; 16];
-        id[..8].copy_from_slice(&n.to_be_bytes());
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
         LinkId::new(id)
     }
 

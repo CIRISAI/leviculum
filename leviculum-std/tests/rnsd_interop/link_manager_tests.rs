@@ -38,6 +38,7 @@ use tokio::time::timeout;
 use leviculum_core::constants::TRUNCATED_HASHBYTES;
 use leviculum_core::identity::Identity;
 use leviculum_core::link::{LinkCloseReason, LinkId, LinkState};
+use leviculum_core::link_admission::LinkDecision;
 use leviculum_core::node::{NodeCoreBuilder, NodeEvent};
 use leviculum_core::packet::{Packet, PacketType};
 use leviculum_core::traits::Clock;
@@ -1504,14 +1505,25 @@ async fn test_manager_operations_on_unknown_link() {
 }
 
 /// Test responder timeout when RTT is not received.
+///
+/// +ciris (leviculum#48): the host hears of the end if it was asked about the
+/// request. Otherwise it had not heard of the link either.
 #[tokio::test]
 async fn test_manager_responder_timeout() {
+    responder_timeout(false);
+    responder_timeout(true);
+}
+
+fn responder_timeout(is_asked: bool) {
     let clock = SharedMockClock::new(1_000_000);
     let clock_handle = clock.handle();
 
     let identity = Identity::generate(&mut OsRng);
 
     let mut node = NodeCoreBuilder::new().build(OsRng, clock, MemoryStorage::with_defaults());
+    if is_asked {
+        node.set_link_admission(Some(Box::new(|_| LinkDecision::Accept)));
+    }
     let _dest_hash_bytes = [0x42; 16];
 
     // Create a destination and register it
@@ -1563,13 +1575,16 @@ async fn test_manager_responder_timeout() {
     // Link should be timed out
     assert!(node.link(&link_id).is_none());
 
-    assert!(output.events.iter().any(|e| matches!(
-        e,
-        NodeEvent::LinkClosed {
-            reason: LinkCloseReason::Timeout,
-            ..
-        }
-    )));
+    let told = output.events.iter().any(|e| {
+        matches!(
+            e,
+            NodeEvent::LinkClosed {
+                reason: LinkCloseReason::Timeout,
+                ..
+            }
+        )
+    });
+    assert_eq!(told, is_asked);
 
     println!("SUCCESS: NodeCore responder timeout");
 }
