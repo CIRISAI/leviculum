@@ -202,7 +202,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     age_secs: established.map(|at| now_ms.saturating_sub(at) / MS_PER_SECOND),
                     idle_secs: established
                         .map(|_| now_ms.saturating_sub(link.last_inbound_ms()) / MS_PER_SECOND),
-                    rtt_ms: link.rtt_us().map(|us| us / 1000),
+                    rtt_ms: link.measured_rtt_ms(),
                     interface_index: link.attached_interface(),
                     via_relay: self.link_via_relay(wire_id),
                 }

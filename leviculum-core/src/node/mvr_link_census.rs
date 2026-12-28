@@ -114,6 +114,13 @@ fn the_census_counts_live_links_by_role_and_destination() {
     assert!(live
         .iter()
         .all(|l| l.role == LinkRole::Initiator && l.state == LinkState::Active));
+    // +ciris: their handshakes took less than a millisecond, which is a round
+    // trip as well. The third has none yet.
+    for link in &list {
+        let measured = link.age_secs.map(|_| 0);
+        assert_eq!(link.rtt_ms, measured);
+        assert_eq!(a.link_stats(&link.link_id).unwrap().rtt_ms, measured);
+    }
     assert!(b.link_list().iter().all(|l| l.role == LinkRole::Responder));
     a.transport.clock().advance(7_000);
     assert!(a

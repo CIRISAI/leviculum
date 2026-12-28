@@ -1448,7 +1448,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             learned_srtt_ms: ch.map(|c| c.learned_srtt_ms()).filter(|s| *s > 0.0),
             retransmits: ch.map(|c| c.retransmits()).unwrap_or(0),
             retransmitted_bytes: ch.map(|c| c.retransmitted_bytes()).unwrap_or(0),
-            rtt_ms: link.rtt_us().map(|us| us / 1000),
+            rtt_ms: link.measured_rtt_ms(),
             busy_rejections: ch.map(|c| c.busy_rejections()).unwrap_or(0),
             pacing_rejections: ch.map(|c| c.pacing_rejections()).unwrap_or(0),
             iface_pacing_rejections: link.iface_pacing_rejections(),

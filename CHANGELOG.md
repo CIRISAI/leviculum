@@ -70,6 +70,9 @@ git tag, not the version string. -->
   on. A thousand such packets were a thousand questions on each of its lines. Now
   there are 16 in 16 seconds, half of them at the most for what came on one line,
   and it counts those that it did not ask.
+- **A link that came up in less than a millisecond has a round trip.**
+  `LinkInfo::rtt_ms` and `LinkStats::rtt_ms()` are 0 for the end that opened it.
+  They were `None`, as for a link that is not up yet.
 
 ## [0.36.0+ciris.2] — CIRIS fork
 

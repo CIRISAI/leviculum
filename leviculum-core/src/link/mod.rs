@@ -1446,6 +1446,17 @@ impl Link {
         self.rtt_us
     }
 
+    /// +ciris: the round trip of the handshake in whole milliseconds, for who
+    /// reads it: `None` until the link is up.
+    ///
+    /// The end that opened the link keeps none of less than a millisecond,
+    /// because [`rtt_ms`](Self::rtt_ms) and the timers built on it take the
+    /// default then. That it was so quick has been measured all the same.
+    pub(crate) fn measured_rtt_ms(&self) -> Option<u64> {
+        let kept = self.rtt_us.map(|us| us / US_PER_MS);
+        kept.or(self.established_at_ms.map(|_| 0))
+    }
+
     /// Get the RTT estimate in seconds
     pub fn rtt_secs(&self) -> Option<f64> {
         self.rtt_us.map(|us| us as f64 / 1_000_000.0)
