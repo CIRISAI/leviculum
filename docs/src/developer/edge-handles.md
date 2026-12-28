@@ -4,7 +4,7 @@ For whoever reworks CIRISEdge on leviculum. Edge decides whom it trusts, what it
 user has agreed to and what is needed first. leviculum moves the packets, and this
 is where it asks Edge or takes its word. Edge's files are named as in Edge 47.10.0.
 
-**Pin** `tag = "v0.36.0+ciris.3", version = "0.36"` for `leviculum-core` and
+**Pin** `tag = "v0.36.0+ciris.4", version = "0.36"` for `leviculum-core` and
 `leviculum-std`; everything on this page is in it. No line of Edge has to change for
 the pin itself. What comes later comes as additions.
 

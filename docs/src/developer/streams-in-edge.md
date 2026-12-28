@@ -32,7 +32,7 @@ Signatures stay as they are. The seal does not: see 2.
 ## 1. Move the pin
 
 For both `leviculum-core` and `leviculum-std`, write
-`tag = "v0.36.0+ciris.3", version = "0.36"` and run
+`tag = "v0.36.0+ciris.4", version = "0.36"` and run
 `cargo update leviculum-core leviculum-std`. Edge builds with it as it is: no
 source line has to change. The other end may still have an older one, from
 `0.35.0+ciris.8` on. The two exchange streams as they are, and pictures come
@@ -43,8 +43,8 @@ only after the same `cargo update` with the same patch. Until then `Cargo.lock`
 still names the old commit, and Cargo leaves the patch unused with no more than
 a warning.
 
-What else comes with it is in the changelog under `0.36.0+ciris.3`,
-`0.36.0+ciris.2`, `0.36.0+ciris.1` and `0.35.0+ciris.8`.
+What else comes with it is in the changelog under `0.36.0+ciris.4`,
+`0.36.0+ciris.3`, `0.36.0+ciris.2`, `0.36.0+ciris.1` and `0.35.0+ciris.8`.
 
 ## 2. The seal comes first
 

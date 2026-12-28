@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-core"
-version = "0.36.0+ciris.3"
+version = "0.36.0+ciris.4"
 dependencies = [
  "aes 0.8.4",
  "aes 0.9.4",
