@@ -225,13 +225,16 @@ async fn a_flood_leaves_the_thread_to_others_and_is_counted() {
     dest.set_accepts_links(true);
     let to = *dest.hash();
     node.register_destination(dest);
+    // Each has a key of its own to agree on. The one to sign with has to be one:
+    // every second 32 bytes are none, and their request makes no link.
+    let mut keys = Identity::generate(&mut OsRng).public_key_bytes();
     let mut requests = Vec::new();
     for _ in 0..6_000 {
+        OsRng.fill_bytes(&mut keys[..32]);
         let mut request = vec![PacketType::LinkRequest as u8, 0];
         request.extend_from_slice(to.as_bytes());
         request.push(0);
-        request.resize(19 + 64, 0);
-        OsRng.fill_bytes(&mut request[19..]);
+        request.extend_from_slice(&keys);
         append_frame(&request, &mut requests);
     }
     let at = node.tcp_listen_addrs()[0];
@@ -251,10 +254,13 @@ async fn a_flood_leaves_the_thread_to_others_and_is_counted() {
         }
         turns
     });
-    let turns = others.await.unwrap();
-    assert!(turns > 100, "{turns} turns for 1,000 links");
-
+    let turns = tokio::time::timeout(Duration::from_secs(60), others).await;
     let stats = node.plane_stats();
+    let Ok(turns) = turns.map(Result::unwrap) else {
+        let links = node.inner.lock_recover().link_count();
+        panic!("{links} links, and no more to come: {stats:?}");
+    };
+    assert!(turns > 100, "{turns} turns for 1,000 links");
     assert!(stats.key_work_shed_total > 0);
     assert_eq!(stats.control_capacity, 256, "as it was asked for");
     node.stop().await.unwrap();
