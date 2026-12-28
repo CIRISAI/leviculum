@@ -581,6 +581,35 @@ fn asking_again_puts_nothing_off() {
     }
 }
 
+/// Who asks again after the answer, because that got lost, has another. A board
+/// asks every five seconds, and about as long what was sent may stay in the table
+/// if the host comes back late.
+#[test]
+fn who_asks_again_after_the_answer_has_another() {
+    for case in 0..8 {
+        let [own, late, other] = [1, 2, 4].map(|bit| case & bit != 0);
+        let first = [WEST, NORTH][usize::from(other)];
+        for after in (100..7_000).step_by(100) {
+            let (mut asked, about) = Asked::new(own, ALL);
+            asked.ask(first, about);
+            asked.wait(PATH_REQUEST_GRACE_MS, about);
+            if late {
+                asked.now += after;
+                asked.node.transport().clock().advance(after);
+            } else {
+                asked.wait(after, about);
+            }
+            let again = asked.now;
+            asked.ask(WEST, about);
+            asked.wait(60_000, about);
+            let due = [(first, 0), (WEST, again)];
+            let due = due.map(|(to, at)| (to, at + PATH_REQUEST_GRACE_MS));
+            let case = std::format!("its own: {own}, a late host: {late}, from {first}");
+            assert_eq!(asked.answers, due, "{after} ms later, {case}");
+        }
+    }
+}
+
 /// On a roaming interface an answer takes longer. Who asks on another one
 /// meanwhile is answered first, and neither instead of the other.
 #[test]

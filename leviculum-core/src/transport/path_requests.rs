@@ -98,7 +98,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let (Some(first), Some(at_ms)) = (entry.target_interface, entry.retransmit_at_ms) else {
             return false;
         };
-        let sent = entry.retries > PATHFINDER_RETRIES;
+        if entry.retries > PATHFINDER_RETRIES {
+            // It has gone, and only the entry is still there.
+            return false;
+        }
         if at_ms <= due_ms {
             if first != asker {
                 self.path_requests.wait(destination, asker, due_ms);
@@ -106,7 +109,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             return true;
         }
         // This one is due before it: they change places.
-        if first != asker && !sent {
+        if first != asker {
             self.path_requests.wait(destination, first, at_ms);
             self.storage.remove_announce(destination);
         }
