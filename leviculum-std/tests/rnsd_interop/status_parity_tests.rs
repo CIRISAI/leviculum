@@ -977,7 +977,7 @@ fn is_quiet(stats: &Value) -> bool {
 
 /// One tick of the 1 Hz traffic counter, on BOTH stacks: ours samples the byte
 /// counters once a second and caches `(delta * 8) / elapsed`
-/// (`spawn_traffic_counter`, leviculum-std/src/interfaces/mod.rs:463-494),
+/// (`spawn_traffic_counter`, leviculum-std/src/interfaces/mod.rs:498-529),
 /// Python's `Transport.count_traffic_loop` does the same.
 const SPEED_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
@@ -2700,7 +2700,7 @@ fn assert_daemon_stats_parity(on_lnsd: &Value, on_rnsd: &Value) {
     // `tx_unaccounted` is additive on exactly the same terms: it counts the
     // frames an RNode modem was handed and never accounted for on its own
     // airtime ledger, a packet-loss condition no reference key names. It is
-    // emitted unconditionally next to `tx_queue_drops` (handlers.rs:459-508) and
+    // emitted unconditionally next to `tx_queue_drops` (`row_fields`) and
     // so appears on this TCP interface too, reading 0 — the honest value for
     // a medium that keeps no such ledger. Reference tolerance re-measured on
     // the pinned vendor tree for this key: rnstatus reads interface fields
@@ -2766,6 +2766,8 @@ fn assert_daemon_stats_parity(on_lnsd: &Value, on_rnsd: &Value) {
         "tx_queue_dedup",
         "tx_stale_drops",
         "tx_unaccounted",
+        // +ciris: more than a neighbour may send (leviculum#48).
+        "refused_packets",
         "origin",
         // Order 1678: the sampled row is the spawned connection, which lnsd
         // logs by a daily pseudonym served here beside its address.

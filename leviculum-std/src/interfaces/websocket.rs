@@ -53,15 +53,18 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
+use super::guard::{Guard, Neighbour, Next};
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
 use super::tcp::{
-    apply_liveness_options, reconnect_delay, should_log_failure, Outbox, TcpLiveness,
-    TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH, WRITE_BUFFER_LEN,
+    apply_liveness_options, pause, reconnect_delay, refuse, report_silent_close,
+    should_log_failure, ConnLease, Outbox, TcpLiveness, TCP_BITRATE_GUESS, TCP_HW_MTU, WRITE_BATCH,
+    WRITE_BUFFER_LEN,
 };
 use super::tcp_admission::{
     effective_total_cap, fd_usage, open_fds, raise_nofile_limit, AcceptBackoff, Admission,
-    AdmissionConfig, Closed, ConnTracker, Refusal, SourceKey, MIN_SERVER_FDS,
+    AdmissionConfig, ConnTracker, MIN_SERVER_FDS,
 };
+use super::udp_batch::TURN;
 use super::{
     deframer, max_frame, IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo,
     OutgoingPacket, ReadySignal,
@@ -293,6 +296,16 @@ fn tls_connector() -> io::Result<tokio_tungstenite::Connector> {
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
+/// Resolves when the listener's tracker tells a connection to end.
+async fn closed(close: &mut Option<oneshot::Receiver<()>>) {
+    match close {
+        Some(told) => {
+            let _ = told.await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Why a served connection ended.
 enum ServeEnd {
     /// Closed, an error, silence past [`WS_IDLE_TIMEOUT`], or a closed
@@ -300,19 +313,6 @@ enum ServeEnd {
     Lost,
     /// The host asked for a reconnect (leviculum#84).
     Kicked,
-}
-
-/// A server connection's place in its listener's [`ConnTracker`], as
-/// [`super::tcp::ConnLease`] is for a TCP server's.
-struct WsLease {
-    tracker: Arc<Mutex<ConnTracker>>,
-    id: u64,
-}
-
-impl Drop for WsLease {
-    fn drop(&mut self) {
-        self.tracker.lock_recover().remove(self.id);
-    }
 }
 
 /// How far writing may get ahead of reading. An end whose writes never wait
@@ -353,10 +353,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// Go on with both directions until one has something to report: write
     /// what is handed over, and read when that has to wait. From
     /// [`WRITE_AHEAD`] on reading goes first, until it has caught up or there
-    /// is nothing to read.
-    async fn go_on(&mut self) -> Io {
+    /// is nothing to read. Without `reads` it only writes.
+    async fn go_on(&mut self, reads: bool) -> Io {
         std::future::poll_fn(|cx| {
-            let read_first = self.ahead >= WRITE_AHEAD;
+            let read_first = reads && self.ahead >= WRITE_AHEAD;
             if read_first {
                 if let Poll::Ready(read) = self.poll_read(cx) {
                     return Poll::Ready(read);
@@ -368,7 +368,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     return Poll::Ready(Io::Written(done));
                 }
             }
-            if read_first {
+            if read_first || !reads {
                 return Poll::Pending;
             }
             self.poll_read(cx)
@@ -467,7 +467,7 @@ async fn ws_interface_task<S>(
     outbox: &mut Outbox,
     counters: Arc<InterfaceCounters>,
     honour_kick: bool,
-    lease: Option<WsLease>,
+    mut lease: Option<ConnLease>,
     mut close: Option<oneshot::Receiver<()>>,
     framing: WsFraming,
     hw_mtu: u32,
@@ -476,6 +476,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut conn = Conn::new(ws);
+    // What the other end may send, and until when nothing it sends is read.
+    let mut watch = lease.as_mut().and_then(ConnLease::take_watch);
+    let mut paused: Option<tokio::time::Instant> = None;
     let mut spoken = false;
     let max_packet = max_frame(hw_mtu);
     // `rns.hdlc` only: the TCP interface's deframer, bounded the same way.
@@ -487,8 +490,14 @@ where
         WS_PING_INTERVAL,
     );
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // When this task last gave its thread away, as on TCP.
+    let mut turn = Instant::now();
 
     loop {
+        if turn.elapsed() >= TURN {
+            tokio::task::yield_now().await;
+            turn = Instant::now();
+        }
         // At first this is what an earlier connection left behind.
         if !conn.writing && !outbox.taken.is_empty() {
             if let Err(e) = conn.send_packets(outbox, framing, &counters) {
@@ -504,14 +513,7 @@ where
             }
             // The listener's admission tracker closed this connection as
             // silent, or to make room for a newcomer.
-            _ = async {
-                match close.as_mut() {
-                    Some(rx) => {
-                        let _ = rx.await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = closed(&mut close) => {
                 tracing::debug!("WebSocket interface {} closed by admission control", name);
                 conn.close_now();
                 return ServeEnd::Lost;
@@ -526,7 +528,8 @@ where
                     return ServeEnd::Lost;
                 }
             }
-            io = conn.go_on() => {
+            _ = pause(paused), if paused.is_some() => paused = None,
+            io = conn.go_on(paused.is_none()) => {
                 let message = match io {
                     Io::Written(Ok(())) => continue,
                     Io::Read(Some(Ok(message))) => message,
@@ -587,13 +590,25 @@ where
                 if !packets.is_empty() {
                     if let Some(l) = lease.as_ref().filter(|_| !spoken) {
                         // Spoken once is spoken for good, as on TCP.
-                        l.tracker.lock_recover().mark_spoken(l.id);
+                        l.has_spoken();
                         spoken = true;
                     }
                 }
                 for data in packets {
+                    if watch.as_mut().is_some_and(|w| !w.takes(&data, last_rx)) {
+                        continue;
+                    }
                     let packet = IncomingPacket { data, peer: None, radio: None };
                     if incoming_tx.send(packet).await.is_err() {
+                        return ServeEnd::Lost;
+                    }
+                }
+                match watch.as_mut().map_or(Next::Read, |w| w.next(last_rx)) {
+                    Next::Read => {}
+                    Next::ReadAt(at) => paused = Some(at.into()),
+                    Next::End => {
+                        tracing::debug!("WebSocket interface {} blocked for what it sent", name);
+                        conn.close_now();
                         return ServeEnd::Lost;
                     }
                 }
@@ -632,6 +647,8 @@ pub(crate) struct WsServerConfig {
     pub liveness: TcpLiveness,
     /// The MTU links over it are offered, as a TCP server's (leviculum#81).
     pub hw_mtu: u32,
+    /// Who may connect (leviculum#48).
+    pub guard: Arc<Guard>,
 }
 
 /// How often the accept loop looks for connections past the silent timeout.
@@ -664,6 +681,7 @@ pub(crate) fn spawn_ws_server(config: WsServerConfig) -> Result<SocketAddr, io::
         admission,
         liveness,
         hw_mtu,
+        guard,
     } = config;
 
     let nofile = raise_nofile_limit();
@@ -692,6 +710,7 @@ pub(crate) fn spawn_ws_server(config: WsServerConfig) -> Result<SocketAddr, io::
     std_listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(std_listener)?;
     let bound = listener.local_addr().unwrap_or(bind_addr);
+    guard.serves(&tracker);
     tracing::info!("WebSocket server listening on {}", bound);
 
     inventory.lock_recover().add_listener(
@@ -739,18 +758,20 @@ pub(crate) fn spawn_ws_server(config: WsServerConfig) -> Result<SocketAddr, io::
                     Ok((stream, peer)) => {
                         backoff.on_success();
                         let now = Instant::now();
-                        let decision = tracker.lock_recover().admit(peer.ip(), now);
+                        let ip = peer.ip();
+                        let decision = tracker.lock_recover().admit_by(&guard, ip, now);
                         match decision {
                             Admission::Accept { id, close, evicted } => {
                                 if let Some(victim) = evicted {
                                     report_silent_close(&tracker, &section, &victim, now);
                                     victim.close();
                                 }
-                                let lease = WsLease { tracker: Arc::clone(&tracker), id };
+                                let (lease, neighbour) =
+                                    ConnLease::new(&guard, &tracker, id, close, ip, now);
                                 stream.set_nodelay(true).ok();
                                 apply_liveness_options(&stream, &liveness).ok();
                                 tokio::spawn(serve_accepted(
-                                    Arc::clone(&child), stream, peer, lease, close,
+                                    Arc::clone(&child), stream, peer, lease, neighbour,
                                 ));
                             }
                             Admission::Refuse { reason, source, held, report } => {
@@ -817,9 +838,10 @@ async fn serve_accepted(
     child: Arc<ChildTemplate>,
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
-    lease: WsLease,
-    mut close: oneshot::Receiver<()>,
+    mut lease: ConnLease,
+    neighbour: Arc<Neighbour>,
 ) {
+    let mut close = lease.take_close();
     // The subprotocol the client asked for decides the framing; the answer
     // names the one picked, and no protocol when the client named none it
     // knows (served raw).
@@ -862,7 +884,7 @@ async fn serve_accepted(
                 return;
             }
         },
-        _ = &mut close => return,
+        _ = closed(&mut close) => return,
     };
     let framing = *picked.lock_recover();
 
@@ -890,6 +912,7 @@ async fn serve_accepted(
     let (outgoing_tx, outgoing_rx) = mpsc::channel(child.buffer_size);
     let counters = Arc::new(InterfaceCounters::new());
     counters.remote.set(peer);
+    counters.connects_from(neighbour);
     let mut info = interface_info(id, name.clone(), child.hw_mtu);
     info.ifac = child.ifac.clone();
     info.mode = child.mode;
@@ -924,59 +947,11 @@ async fn serve_accepted(
         counters,
         false,
         Some(lease),
-        Some(close),
+        close,
         framing,
         child.hw_mtu,
     )
     .await;
-}
-
-/// Close a refused connection with a reset, and report it when the tracker
-/// says a report is due, under the TCP server's event names (the `iface`
-/// key names the WebSocket section).
-fn refuse(
-    stream: tokio::net::TcpStream,
-    reason: Refusal,
-    source: SourceKey,
-    held: usize,
-    report: bool,
-    section: &str,
-    peer: SocketAddr,
-) {
-    socket2::SockRef::from(&stream)
-        .set_linger(Some(Duration::ZERO))
-        .ok();
-    drop(stream);
-    if !report {
-        return;
-    }
-    match reason {
-        Refusal::Source => tracing::warn!(
-            event = "TCP_SOURCE_CAPPED",
-            iface = %section,
-            source = %crate::peer_tag::show_ip(source.ip()),
-            held = held,
-        ),
-        Refusal::Total => tracing::warn!(
-            event = "TCP_TOTAL_CAPPED",
-            iface = %section,
-            source = %crate::peer_tag::show_ip(peer.ip()),
-            held = held,
-        ),
-    }
-}
-
-fn report_silent_close(tracker: &Mutex<ConnTracker>, section: &str, closed: &Closed, now: Instant) {
-    if let Some(suppressed) = tracker.lock_recover().silent_report(now) {
-        tracing::info!(
-            event = "TCP_SILENT_CLOSED",
-            iface = %section,
-            source = %crate::peer_tag::show_ip(closed.peer),
-            after_s = closed.after.as_secs(),
-            reason = closed.reason,
-            suppressed = suppressed,
-        );
-    }
 }
 
 /// Configuration for a reconnecting WebSocket client
@@ -1283,12 +1258,23 @@ mod tests {
         framing: WsFraming,
         hw_mtu: u32,
     ) -> (mpsc::Sender<OutgoingPacket>, mpsc::Receiver<IncomingPacket>) {
+        let counters = Arc::new(InterfaceCounters::new());
+        end_that_counts(io, role, framing, hw_mtu, &counters).await
+    }
+
+    async fn end_that_counts(
+        io: tokio::io::DuplexStream,
+        role: tokio_tungstenite::tungstenite::protocol::Role,
+        framing: WsFraming,
+        hw_mtu: u32,
+        counters: &Arc<InterfaceCounters>,
+    ) -> (mpsc::Sender<OutgoingPacket>, mpsc::Receiver<IncomingPacket>) {
         let ws = WebSocketStream::from_raw_socket(io, role, Some(ws_config(hw_mtu))).await;
         let (in_tx, in_rx) = mpsc::channel(1_000);
         let (out_tx, out_rx) = mpsc::channel(1_000);
+        let counters = Arc::clone(counters);
         tokio::spawn(async move {
             let mut outbox = Outbox::new(out_rx);
-            let counters = Arc::new(InterfaceCounters::new());
             ws_interface_task(
                 "test".into(),
                 ws,
@@ -1476,7 +1462,7 @@ mod tests {
             ours.send_packets(&mut outbox, WsFraming::Raw, &counters)
                 .expect("handed over");
             loop {
-                match ours.go_on().await {
+                match ours.go_on(true).await {
                     Io::Written(done) => break done.expect("room in the connection"),
                     Io::Read(Some(Ok(message))) => read += message.len(),
                     Io::Read(other) => panic!("{other:?}"),
@@ -1519,6 +1505,7 @@ mod tests {
             },
             liveness: TcpLiveness::default(),
             hw_mtu: TCP_HW_MTU,
+            guard: Guard::quiet(),
         })
         .unwrap();
         let url = format!("ws://{addr}/");
@@ -1569,9 +1556,41 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // And what was on its way in both directions.
-        let limit = ws_config(500).max_write_buffer_size + 2 * PIPE;
+        // And what was on its way in both directions, or read and not looked at
+        // yet when the other end gave its thread away.
+        let limit = ws_config(500).max_write_buffer_size + 3 * PIPE;
         assert!(answers > 0 && answers * PING <= limit, "{answers} answers");
+    }
+
+    /// +ciris (leviculum#48): a flood that is read and thrown away takes turns with
+    /// whatever else runs on the thread, as on TCP.
+    #[tokio::test]
+    async fn a_flood_leaves_the_thread_to_others() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        const ALL: usize = 32 << 20;
+        let mut frames = Vec::new();
+        while frames.len() < 8 << 10 {
+            append_frame(&[0x42; HEADER_MINSIZE - 1], &mut frames);
+        }
+        let (a, b) = tokio::io::duplex(ALL + (ALL >> 4));
+        let mut stranger = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        let message = Message::Binary(frames.into());
+        let mut sent = 0;
+        while sent < ALL {
+            sent += message.len();
+            stranger.send(message.clone()).await.unwrap();
+        }
+        let counters = Arc::new(InterfaceCounters::new());
+        let (hdlc, mtu) = (WsFraming::Hdlc, TCP_HW_MTU);
+        let _end = end_that_counts(a, Role::Server, hdlc, mtu, &counters).await;
+        let (mut read, mut most) = (0, 0);
+        while read < sent as u64 {
+            tokio::task::yield_now().await;
+            let now = counters.rx_bytes.load(Ordering::Relaxed);
+            most = most.max(now - read);
+            read = now;
+        }
+        assert!(most < 2 << 20, "{most} bytes in one go");
     }
 
     /// The peer that closes gets its answer: without one it sees the

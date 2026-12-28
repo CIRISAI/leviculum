@@ -1,7 +1,7 @@
 # The Core Lock Budget
 
 The async driver owns exactly one `NodeCore` behind one mutex
-(`leviculum-std/src/driver/mod.rs:1782`). Every packet the node decrypts,
+(`leviculum-std/src/driver/mod.rs:1785`). Every packet the node decrypts,
 routes, forwards or emits passes through it. It is the narrowest point
 in the stack, and the rule that follows from that is:
 
@@ -25,18 +25,18 @@ anything with the same profile:
 
 | phase | lock | code |
 | --- | --- | --- |
-| `NodeCore::resource_send_params` | brief | `leviculum-core/src/node/mod.rs:1740` |
-| `resource::prepare_resource_send` | **none** | `leviculum-core/src/resource/outgoing.rs:103` |
-| `NodeCore::commit_resource_send` | brief | `leviculum-core/src/node/mod.rs:1775` |
+| `NodeCore::resource_send_params` | brief | `leviculum-core/src/node/mod.rs#NodeCore::resource_send_params` |
+| `resource::prepare_resource_send` | **none** | `leviculum-core/src/resource/outgoing.rs#prepare_resource_send` |
+| `NodeCore::commit_resource_send` | brief | `leviculum-core/src/node/mod.rs#NodeCore::commit_resource_send` |
 
 Commit re-validates what could have changed while the build ran
 unlocked: link gone, a transfer raced in, or the link re-keyed (#66) —
 the last returns the retryable `ResourceError::LinkStateChanged` and
 the caller rebuilds once. The std driver calls the three phases itself
-(`leviculum-std/src/driver/mod.rs:5004`).
+(`leviculum-std/src/driver/mod.rs#ReticulumNode::send_resource`).
 
 `NodeCore::send_resource` still exists as the composed single call
-(`leviculum-core/src/node/mod.rs:1860`) because no_std and FFI callers
+(`leviculum-core/src/node/mod.rs#NodeCore::send_resource`) because no_std and FFI callers
 have no lock to hold and no second thread to starve. It is the
 composed form that is dangerous behind the driver, not the code it
 composes.
@@ -259,7 +259,7 @@ reach the bounded channel at all, because `PacketSender::send`
 block and releases it *before* its `.await`. It deadlocks one line
 earlier, on the mutex.
 
-And no `block_on` is needed. The number is **110** in this fork (63 upstream), and it is a number
+And no `block_on` is needed. The number is **113** in this fork (63 upstream), and it is a number
 rather than a phrase on purpose: `scripts/check-core-lock-census.py`
 rebuilds the list of public methods that lock the core out of the
 sources on every `just fast` and pins it, name by name, in a
@@ -268,7 +268,7 @@ Two earlier revisions of this page estimated the size of this set in words
 and were low by nearly half — which is what an estimate nothing can
 check is worth.
 
-97 of them are on `ReticulumNode` — plain synchronous `pub fn`s that
+100 of them are on `ReticulumNode` — plain synchronous `pub fn`s that
 open by locking the core, of which `has_path`
 (`leviculum-std/src/driver/mod.rs#ReticulumNode::has_path`) is
 `self.inner.lock_recover().has_path(dest_hash)` and entirely typical.
@@ -296,7 +296,7 @@ offering one.
 ### The one call the seam hands out that this page forbids
 
 `NodeCore::send_resource` is `pub`
-(`leviculum-core/src/node/mod.rs:2074`) and therefore reachable on the
+(`leviculum-core/src/node/mod.rs:2079`) and therefore reachable on the
 `&mut StdNodeCore` a processor hook holds. It is the 141 ms composed
 call this page opens with — one line, in consumer code, behind the
 driver and under the lock. `PROCESSOR_TICK_BUDGET` reports it 141 ms
@@ -369,7 +369,7 @@ The emission can. Until #418 the event-log layer wrote each line with
 a blocking `write(2)`, flushed, under a process-global mutex, on the
 thread that emitted it — and the event loop emits while it holds the
 core mutex (`apply_inbound`,
-`leviculum-std/src/driver/mod.rs:6252`). A `write(2)` to a USB disk
+`leviculum-std/src/driver/mod.rs:6291`). A `write(2)` to a USB disk
 under writeback throttling blocks for seconds, so the loop stopped,
 and everything that wanted the core queued behind it. That is why the
 symptom was total silence rather than a missing log line.
@@ -397,7 +397,7 @@ informatively:
 | event | where | says |
 | --- | --- | --- |
 | `ANN_SLOW` | `handle_announce` (`leviculum-core/src/transport.rs:7421`) | announce handling itself took ≥ 100 ms |
-| `CORE_STALL` | `spawn_core_stall_watchdog` (`leviculum-std/src/driver/mod.rs:5787`) | an outside thread waited ≥ 250 ms for the core lock |
+| `CORE_STALL` | `spawn_core_stall_watchdog` (`leviculum-std/src/driver/mod.rs:5824`) | an outside thread waited ≥ 250 ms for the core lock |
 | `EVENT_LOG_WRITE_SLOW` | `leviculum-std/src/event_log.rs#writer_loop` | one batch write to the log file took ≥ 50 ms |
 
 `CORE_STALL` without `ANN_SLOW` means the loop was stopped by

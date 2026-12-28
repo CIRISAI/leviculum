@@ -12,6 +12,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::guard::Guard;
+use super::udp_batch;
+use super::udp_senders::Senders;
 use super::{IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket};
 use leviculum_core::transport::InterfaceId;
 use tokio::sync::mpsc;
@@ -23,7 +26,7 @@ use tokio::time::Instant;
 /// so this only bounds the recv buffer.
 ///
 /// It is NOT the MTU this interface signals: see the `hw_mtu` field below.
-const UDP_MTU: usize = 1064;
+pub(super) const UDP_MTU: usize = 1064;
 
 /// Default channel buffer size for UDP interfaces.
 const UDP_DEFAULT_BUFFER_SIZE: usize = 256;
@@ -200,15 +203,19 @@ impl Default for UdpResolveOpts {
 ///   Python UDPInterface whose config carries bind but no forward
 ///   parameters (UDPInterface.py:89 and :110 are independent `if`s, and
 ///   `process_outgoing` swallows the resulting send failure).
+/// * `guard` - What the node takes from its neighbours (+ciris, leviculum#48)
 pub(crate) fn spawn_udp_interface(
     id: InterfaceId,
     name: String,
     listen_addr: SocketAddr,
     forward_targets: Vec<ForwardTarget>,
+    guard: &Arc<Guard>,
 ) -> io::Result<InterfaceHandle> {
     // Bind synchronously so errors propagate to the caller immediately.
     let std_socket = std::net::UdpSocket::bind(listen_addr)?;
-    spawn_udp_interface_from_socket(id, name, std_socket, forward_targets)
+    let resolve_opts = UdpResolveOpts::default();
+    let guard = Some(Arc::clone(guard));
+    spawn_udp_interface_inner(id, name, std_socket, forward_targets, guard, resolve_opts)
 }
 
 /// Spawn a send-only UDP interface: no configured bind address, so nothing
@@ -247,7 +254,7 @@ pub(crate) fn spawn_udp_forward_only(
         name,
         std_socket,
         forward_targets,
-        false,
+        None,
         UdpResolveOpts::default(),
     )
 }
@@ -258,6 +265,7 @@ pub(crate) fn spawn_udp_forward_only(
 /// other) can bind, read `local_addr()`, and hand over the live socket without
 /// the bind -> drop -> rebind window that races another binder for the same
 /// port under parallel test execution.
+#[cfg(test)]
 pub(crate) fn spawn_udp_interface_from_socket(
     id: InterfaceId,
     name: String,
@@ -275,6 +283,7 @@ pub(crate) fn spawn_udp_interface_from_socket(
 
 /// Like [`spawn_udp_interface_from_socket`] with explicit resolution options
 /// (injectable resolver and refresh timing) for tests.
+#[cfg(test)]
 pub(crate) fn spawn_udp_interface_with_opts(
     id: InterfaceId,
     name: String,
@@ -282,20 +291,21 @@ pub(crate) fn spawn_udp_interface_with_opts(
     forward_targets: Vec<ForwardTarget>,
     resolve_opts: UdpResolveOpts,
 ) -> io::Result<InterfaceHandle> {
-    spawn_udp_interface_inner(id, name, std_socket, forward_targets, true, resolve_opts)
+    let guard = Some(Guard::quiet());
+    spawn_udp_interface_inner(id, name, std_socket, forward_targets, guard, resolve_opts)
 }
 
-/// Shared body of every spawn form. `receives` is false only for the
-/// send-only interface, whose socket exists solely to transmit from.
+/// Shared body of every spawn form. `guard` is there if the interface receives:
+/// a send-only one has none, and its socket exists solely to transmit from.
 fn spawn_udp_interface_inner(
     id: InterfaceId,
     name: String,
     std_socket: std::net::UdpSocket,
     forward_targets: Vec<ForwardTarget>,
-    receives: bool,
+    guard: Option<Arc<Guard>>,
     resolve_opts: UdpResolveOpts,
 ) -> io::Result<InterfaceHandle> {
-    if forward_targets.is_empty() && !receives {
+    if forward_targets.is_empty() && guard.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "UDP interface that does not receive needs at least one forward address",
@@ -306,6 +316,10 @@ fn spawn_udp_interface_inner(
     // Matches Python behavior (UDPInterface.py:123).
     std_socket.set_broadcast(true)?;
     let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+    if guard.is_some() {
+        udp_batch::enlarge_receive_buffer(&socket);
+        udp_batch::receive_runs(&socket);
+    }
 
     let (incoming_tx, incoming_rx) = mpsc::channel(UDP_DEFAULT_BUFFER_SIZE);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(UDP_DEFAULT_BUFFER_SIZE);
@@ -320,7 +334,7 @@ fn spawn_udp_interface_inner(
             socket,
             UdpDirections {
                 forward_targets,
-                receives,
+                guard,
             },
             resolve_opts,
             incoming_tx,
@@ -384,9 +398,9 @@ struct UdpDirections {
     /// Remote targets for outgoing datagrams. Empty on a receive-only
     /// interface, whose outgoing packets are dropped.
     forward_targets: Vec<ForwardTarget>,
-    /// False on a send-only interface, whose socket exists only to transmit
+    /// None on a send-only interface, whose socket exists only to transmit
     /// from: whatever arrives on it is discarded.
-    receives: bool,
+    guard: Option<Arc<Guard>>,
 }
 
 /// Runtime state of one forward target inside the I/O task.
@@ -500,6 +514,14 @@ fn apply_resolution(
     }
 }
 
+/// Where these targets are, as far as that is known (+ciris).
+fn addresses(targets: &[TargetState]) -> impl Iterator<Item = IpAddr> + '_ {
+    targets.iter().filter_map(|target| match target {
+        TargetState::Literal(addr) => Some(addr.ip()),
+        TargetState::Named(st) => st.cached.map(|addr| addr.ip()),
+    })
+}
+
 fn keeping_note(st: &NamedState) -> String {
     match st.cached {
         Some(addr) => format!("; keeping last-known address {}", addr),
@@ -510,7 +532,8 @@ fn keeping_note(st: &NamedState) -> String {
 /// Single I/O task owning the UDP socket.
 ///
 /// Handles bidirectional I/O:
-/// - Read path: `recv_from()` → `incoming_tx.send()`
+/// - Read path: a batch of datagrams → [`Senders`], which sorts them →
+///   `incoming_tx`, as many as the event loop takes (+ciris, leviculum#48)
 /// - Write path: `outgoing_rx.recv()` → `send_to()` to every forward target
 /// - Resolution path: background lookups for named targets report back over
 ///   an internal channel; the loop itself never blocks on the resolver
@@ -540,9 +563,8 @@ async fn udp_io_task(
 ) {
     let UdpDirections {
         forward_targets,
-        receives,
+        guard,
     } = directions;
-    let mut buf = [0u8; UDP_MTU];
     let local_is_v6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
 
     let mut targets: Vec<TargetState> = forward_targets
@@ -580,31 +602,75 @@ async fn udp_io_task(
     // Outgoing packets dropped for want of any forward destination.
     let mut undeliverable: u64 = 0;
 
+    // A send-only interface drains its ephemeral socket but ingests nothing:
+    // the reference never starts a server for this config form, so nothing may
+    // enter the stack through it.
+    let now = std::time::Instant::now();
+    let mut senders = guard.map(|guard| Senders::new(&guard, &counters, now));
+    if let Some(senders) = &mut senders {
+        senders.sends_to(addresses(&targets), now);
+    }
+
     loop {
+        let waits = senders.as_ref().is_some_and(Senders::has_some);
+        let sieves = senders.as_ref().and_then(Senders::sieves_until);
         tokio::select! {
-            result = socket.recv_from(&mut buf) => {
+            // Nothing came in this time, and the kernel may let in all again.
+            () = tokio::time::sleep_until(sieves.unwrap_or(now).into()), if sieves.is_some() => {
+                if let Some(senders) = &mut senders {
+                    senders.sieve(&socket, std::time::Instant::now());
+                }
+            }
+
+            room = incoming_tx.reserve(), if waits => {
+                let taken = room.map_err(|_| ()).and_then(|room| {
+                    let Some(senders) = &mut senders else {
+                        return Ok(());
+                    };
+                    if let Some(packet) = senders.next() {
+                        room.send(packet);
+                    }
+                    senders.hand_on(&incoming_tx)
+                });
+                if taken.is_err() {
+                    // Event loop dropped its receiver
+                    tracing::debug!("UDP {} incoming channel closed", name);
+                    return;
+                }
+            }
+
+            ready = socket.readable() => {
+                let now = std::time::Instant::now();
+                if let Some(senders) = &mut senders {
+                    senders.keeps_to_the_limits(now);
+                }
+                let mut heard = 0;
+                let result = ready.and_then(|()| {
+                    udp_batch::recv_for_a_turn(&socket, |datagram, from| {
+                        heard += 1;
+                        let Some(senders) = &mut senders else { return };
+                        let len = datagram.len() as u64;
+                        counters.rx_bytes.fetch_add(len, Ordering::Relaxed);
+                        senders.came(datagram, from.ip(), now);
+                    })
+                });
+                if let Some(senders) = &mut senders {
+                    senders.sieve(&socket, std::time::Instant::now());
+                    if senders.hand_on(&incoming_tx).is_err() {
+                        // Event loop dropped its receiver
+                        tracing::debug!("UDP {} incoming channel closed", name);
+                        return;
+                    }
+                }
                 match result {
-                    Ok((len, _src_addr)) => {
-                        recv_error_streak = 0;
-                        // A send-only interface drains its ephemeral socket
-                        // but ingests nothing: the reference never starts a
-                        // server for this config form, so nothing may enter
-                        // the stack through it.
-                        if receives && len > 0 && len <= UDP_MTU {
-                            counters.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                            if incoming_tx
-                                .send(IncomingPacket {
-                                    data: buf[..len].to_vec(),
-                                    peer: None,
-                                    radio: None,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                // Event loop dropped its receiver
-                                tracing::debug!("UDP {} incoming channel closed", name);
-                                return;
-                            }
+                    Ok(more) => {
+                        if heard > 0 {
+                            recv_error_streak = 0;
+                        }
+                        if more {
+                            // Whoever sends without a pause does not get all of
+                            // the thread.
+                            tokio::task::yield_now().await;
                         }
                     }
                     Err(e) => {
@@ -639,6 +705,9 @@ async fn udp_io_task(
                     if let Some(TargetState::Named(st)) = targets.get_mut(idx) {
                         apply_resolution(&name, st, result, local_is_v6);
                     }
+                    if let Some(senders) = &mut senders {
+                        senders.sends_to(addresses(&targets), std::time::Instant::now());
+                    }
                 }
             }
 
@@ -646,6 +715,9 @@ async fn udp_io_task(
                 counters.made_room();
                 match msg {
                     Some(pkt) => {
+                        if let Some(senders) = &mut senders {
+                            senders.sent(&pkt.data);
+                        }
                         if targets.is_empty() {
                             // Receive-only: the config named no forward
                             // destination. Python reaches the same outcome
@@ -727,6 +799,239 @@ async fn udp_io_task(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A packet for whoever hears it: what is none does not reach the event loop
+    /// (+ciris, leviculum#48).
+    fn packet(says: &str) -> Vec<u8> {
+        let mut packet = vec![0x08, 0];
+        packet.extend([0x11; 16]);
+        packet.push(0);
+        packet.extend(says.as_bytes());
+        packet
+    }
+
+    /// What becomes of a flood at a real socket (+ciris, leviculum#48). Who may
+    /// bring what is tested in `udp_senders`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod in_a_flood {
+        use tokio::net::UdpSocket;
+
+        use super::super::super::guard::packets::*;
+        use super::super::super::guard::PeerLimits;
+        use super::super::super::udp_filter::Sieve;
+        use super::*;
+        use leviculum_core::link::Link;
+
+        struct Net {
+            handle: InterfaceHandle,
+            guard: Arc<Guard>,
+            to: SocketAddr,
+        }
+
+        /// An interface that sends to 127.0.0.2.
+        async fn net(limit: u32) -> Net {
+            net_with(limit, []).await
+        }
+
+        /// It also sends to these names, each of which turns out to be 127.0.0.3.
+        async fn net_with<const N: usize>(limit: u32, names: [&str; N]) -> Net {
+            let guard = Guard::quiet();
+            guard.set_limits(PeerLimits::new().key_work(limit));
+            let resolver: Resolver = Arc::new(|_, port| {
+                Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 3], port))]) })
+            });
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = socket.local_addr().unwrap();
+            // The port is this socket's, and nobody has it at those addresses.
+            let mut targets = vec![SocketAddr::from(([127, 0, 0, 2], to.port())).into()];
+            targets.extend(names.map(|host| ForwardTarget::Named {
+                host: host.into(),
+                port: to.port(),
+            }));
+            let opts = UdpResolveOpts {
+                resolver,
+                ..UdpResolveOpts::default()
+            };
+            let handle = spawn_udp_interface_inner(
+                InterfaceId(0),
+                "flooded".into(),
+                socket,
+                targets,
+                Some(Arc::clone(&guard)),
+                opts,
+            )
+            .unwrap();
+            // Names are found meanwhile.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Net { handle, guard, to }
+        }
+
+        impl Net {
+            /// So many of `packet` come from there, a few at a time. How many the
+            /// event loop gets.
+            async fn gets(&mut self, packet: &[u8], from: u8, count: usize) -> usize {
+                let from = SocketAddr::from(([127, 0, 0, from], 0));
+                let from = UdpSocket::bind(from).await.unwrap();
+                let mut gets = 0;
+                for n in 1..=count {
+                    from.send_to(packet, self.to).await.unwrap();
+                    if n % 50 > 0 && n < count {
+                        continue;
+                    }
+                    let pause = Duration::from_millis(20);
+                    while let Ok(Some(_)) =
+                        tokio::time::timeout(pause, self.handle.incoming.recv()).await
+                    {
+                        gets += 1;
+                    }
+                }
+                gets
+            }
+
+            fn read(&self) -> u64 {
+                self.handle.counters.rx_bytes.load(Ordering::Relaxed)
+            }
+
+            /// The node has something to say.
+            async fn sends(&self, packet: &[u8]) {
+                let packet = OutgoingPacket {
+                    ph: None,
+                    data: packet.to_vec().into(),
+                    high_priority: false,
+                    peer: None,
+                };
+                self.handle.outgoing.send(packet).await.unwrap();
+            }
+        }
+
+        /// What each of these gets through of a hundred: at least so many, and no more
+        /// than ten at once and ten a second from then on.
+        async fn get_theirs(net: &mut Net, began: Instant, of: &[(u8, usize)]) {
+            for &(from, at_least) in of {
+                let gets = net.gets(&sealed(0), from, 100).await;
+                let at_most = 11 + began.elapsed().as_millis() as usize / 100;
+                assert!((at_least..=at_most).contains(&gets), "{gets} of {from}");
+            }
+        }
+
+        /// The task tells its senders what it knows: where it sends to, also when a
+        /// name turns out to be an address, what goes out, and the host's limits.
+        #[tokio::test]
+        async fn everybody_has_what_is_theirs() {
+            let began = Instant::now();
+            get_theirs(&mut net(10).await, began, &[(4, 5), (2, 10)]).await;
+            let began = Instant::now();
+            let mut net = net_with(10, ["peer"]).await;
+            get_theirs(&mut net, began, &[(4, 5), (2, 10), (3, 10)]).await;
+
+            // A link that this node asks for, and speaks on.
+            let request = link_request(0);
+            let link = Link::calculate_link_id(&request).into_bytes();
+            let mut on_the_link = datagram();
+            on_the_link[2..18].copy_from_slice(&link);
+            for packet in [&request, &on_the_link] {
+                net.sends(packet).await;
+            }
+            // They go out, and what came is no flood any more: in one, an address
+            // that no link's packet came from yet, or that brought one, has to be
+            // lucky.
+            nothing_comes().await;
+            assert_eq!(net.gets(&on_the_link, 5, 200).await, 200);
+
+            net.guard.set_limits(PeerLimits::new().key_work(0));
+            assert_eq!(net.gets(&sealed(0), 5, 200).await, 200);
+        }
+
+        /// What can't be a packet, as it is empty or too long, is as much of a flood as
+        /// anything else.
+        #[tokio::test]
+        async fn the_kernel_helps_whatever_it_is_a_flood_of() {
+            for flood in [&path_request(0)[..], &[], &[7; UDP_MTU + 1], &[7; 5_000]] {
+                let net = net(10).await;
+                let stranger = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+                for _ in 0..200 {
+                    for _ in 0..20 {
+                        stranger.send_to(flood, net.to).await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let packet = path_request(0);
+                let before = net.read();
+                for _ in 0..100 {
+                    stranger.send_to(&packet, net.to).await.unwrap();
+                }
+                nothing_comes().await;
+                let read = (net.read() - before) as usize / packet.len();
+                assert!(read < 40, "{read} beside a flood of {} bytes", flood.len());
+                // What the kernel drops is worked out from what it lets in.
+                let counts = &net.handle.counters.neighbour().unwrap().counts;
+                let refused = counts.refused.load(Ordering::Relaxed);
+                assert!((2_000..8_000).contains(&refused), "{refused} of 4,100");
+            }
+        }
+
+        /// The kernel drops what a stranger sends far too much of, and no more when
+        /// it is over, whether or not anything else comes.
+        #[tokio::test]
+        async fn the_kernel_helps_for_as_long_as_it_lasts() {
+            let mut net = net(10).await;
+            let packet = path_request(0);
+            let stranger = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+            for sends in [false, true] {
+                let before = net.read();
+                for _ in 0..400 {
+                    for _ in 0..10 {
+                        stranger.send_to(&packet, net.to).await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let read = (net.read() - before) as usize / packet.len();
+                assert!(read < 2_000, "{read} of 4,000");
+
+                // This node may say something itself all the while.
+                for _ in 0..100 {
+                    if sends {
+                        net.sends(&packet).await;
+                    }
+                    tokio::time::sleep(Sieve::PERIOD / 10).await;
+                }
+                let before = net.read();
+                for _ in 0..50 {
+                    stranger.try_send_to(&packet, net.to).unwrap();
+                }
+                tokio::time::sleep(Sieve::PERIOD).await;
+                assert_eq!(net.read() - before, 50 * packet.len() as u64);
+            }
+            net.handle.incoming.close();
+        }
+
+        /// The event loop is busy and takes nothing for a while. What it left comes
+        /// when it is back, though nothing else does.
+        #[tokio::test]
+        async fn what_waits_comes_when_there_is_room() {
+            let mut net = net(0).await;
+            let target = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+            let count = 3 * UDP_DEFAULT_BUFFER_SIZE;
+            target.writable().await.unwrap();
+            for _ in 0..count {
+                target.try_send_to(&sealed(0), net.to).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for n in 0..count {
+                let next = tokio::time::timeout(SOON, net.handle.incoming.recv());
+                assert!(next.await.is_ok(), "{n} of {count}");
+            }
+        }
+
+        const SOON: Duration = Duration::from_secs(5);
+
+        /// For long enough that a flood is over.
+        async fn nothing_comes() {
+            for _ in 0..10 {
+                tokio::time::sleep(Sieve::PERIOD).await;
+            }
+        }
+    }
 
     /// Codeberg #357: a UDP interface must signal NO hardware MTU, so a link
     /// crossing it stays at the base protocol MTU.
@@ -817,7 +1122,8 @@ mod tests {
             .expect("rebind the freed port as the peer");
         let mut received = None;
         for _ in 0..20 {
-            sender.send_to(b"still-alive", victim_addr).await.unwrap();
+            let still_alive = packet("still-alive");
+            sender.send_to(&still_alive, victim_addr).await.unwrap();
             if let Ok(Some(pkt)) =
                 tokio::time::timeout(Duration::from_millis(250), handle.incoming.recv()).await
             {
@@ -829,7 +1135,7 @@ mod tests {
             "L-0021: the UDP interface died on a single recv error \
              (no datagram surfaced after it)",
         );
-        assert_eq!(received.data, b"still-alive");
+        assert_eq!(received.data, packet("still-alive"));
     }
 
     #[tokio::test]
@@ -865,7 +1171,7 @@ mod tests {
         .unwrap();
 
         // Send from A → B
-        let payload = b"hello from A";
+        let payload = packet("hello from A");
         handle_a
             .outgoing
             .send(OutgoingPacket {
@@ -884,7 +1190,7 @@ mod tests {
         assert_eq!(pkt.data, payload);
 
         // Send from B → A
-        let payload2 = b"hello from B";
+        let payload2 = packet("hello from B");
         handle_b
             .outgoing
             .send(OutgoingPacket {
@@ -943,13 +1249,14 @@ mod tests {
 
         // Verify we can still receive: send a datagram directly to the interface
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        sender.send_to(b"still alive", bound).await.unwrap();
+        let still_alive = packet("still alive");
+        sender.send_to(&still_alive, bound).await.unwrap();
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), handle.incoming.recv())
             .await
             .expect("timeout — interface should still receive")
             .expect("channel closed");
-        assert_eq!(pkt.data, b"still alive");
+        assert_eq!(pkt.data, still_alive);
     }
 
     #[tokio::test]
@@ -962,6 +1269,7 @@ mod tests {
             "my_udp".into(),
             listen,
             vec![forward.into()],
+            &Guard::quiet(),
         )
         .unwrap();
 
@@ -984,6 +1292,7 @@ mod tests {
             "udp_multi".into(),
             listen,
             vec![addr_1.into(), addr_2.into()],
+            &Guard::quiet(),
         )
         .unwrap();
 
@@ -1026,6 +1335,7 @@ mod tests {
             "udp_multi_err".into(),
             listen,
             vec![unreachable.into(), reachable.into()],
+            &Guard::quiet(),
         )
         .unwrap();
 
@@ -1080,12 +1390,12 @@ mod tests {
         .expect("a receive-only UDP interface must spawn");
 
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        peer.send_to(b"inbound", bound).await.unwrap();
+        peer.send_to(&packet("inbound"), bound).await.unwrap();
         let pkt = tokio::time::timeout(Duration::from_secs(2), handle.incoming.recv())
             .await
             .expect("timeout — a receive-only interface must still receive")
             .expect("channel closed");
-        assert_eq!(pkt.data, b"inbound");
+        assert_eq!(pkt.data, packet("inbound"));
 
         handle
             .outgoing
@@ -1099,12 +1409,12 @@ mod tests {
             .unwrap();
 
         // Still alive afterwards: the next inbound datagram arrives.
-        peer.send_to(b"after", bound).await.unwrap();
+        peer.send_to(&packet("after"), bound).await.unwrap();
         let pkt = tokio::time::timeout(Duration::from_secs(2), handle.incoming.recv())
             .await
             .expect("timeout — an undeliverable packet must not kill the interface")
             .expect("channel closed");
-        assert_eq!(pkt.data, b"after");
+        assert_eq!(pkt.data, packet("after"));
     }
 
     /// Send-only (the reference's forward block without its bind block): it
@@ -1114,7 +1424,7 @@ mod tests {
     /// The silence assertion is a timeout, so it needs a positive control
     /// that inbound delivery works at all on this path:
     /// `receive_only_interface_receives_and_drops_outgoing` above is it —
-    /// same channel, same task, only `receives` differs.
+    /// same channel, same task, only `guard` differs.
     #[tokio::test]
     async fn send_only_interface_sends_and_ignores_inbound() {
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1147,7 +1457,7 @@ mod tests {
 
         // Its socket is reachable at `src`, but a datagram sent there must
         // not enter the stack.
-        listener.send_to(b"reply", src).await.unwrap();
+        listener.send_to(&packet("reply"), src).await.unwrap();
         let quiet = tokio::time::timeout(Duration::from_millis(500), handle.incoming.recv())
             .await
             .map(|pkt| pkt.map(|p| p.data.len()));
@@ -1326,12 +1636,13 @@ mod tests {
 
         // Receive path must still work.
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        sender.send_to(b"still alive", bound).await.unwrap();
+        let still_alive = packet("still alive");
+        sender.send_to(&still_alive, bound).await.unwrap();
         let pkt = tokio::time::timeout(Duration::from_secs(2), handle.incoming.recv())
             .await
             .expect("timeout — interface must still receive with failing resolver")
             .expect("channel closed");
-        assert_eq!(pkt.data, b"still alive");
+        assert_eq!(pkt.data, still_alive);
     }
 
     /// A changed hostname→address mapping is picked up: after the refresh
@@ -1440,6 +1751,7 @@ mod tests {
             "udp_drop".into(),
             listen,
             vec![forward.into()],
+            &Guard::quiet(),
         )
         .unwrap();
 

@@ -416,32 +416,39 @@ fn tcp_server_admission_renders_once_it_refused_or_closed_something() {
     // 1190: a TCP server serves `connections`, `silent`, `capped` and
     // `silent_closed`. The line appears once the server has refused or closed
     // a connection; a server nobody floods, and an rnsd entry without the
-    // keys, renders as rnstatus renders it.
+    // keys, renders as rnstatus renders it. +ciris (leviculum#48): `blocked` are
+    // the connections it refused because their address was blocked.
     let mut flooded = iface("TCPServerInterface[Public/0.0.0.0:4242]", 10_000_000, 0, 0);
     flooded["connections"] = serde_json::json!(190);
     flooded["silent"] = serde_json::json!(16);
     flooded["capped"] = serde_json::json!(972);
     flooded["silent_closed"] = serde_json::json!(40);
+    let mut blocking = flooded.clone();
+    for (key, count) in [("capped", 0), ("silent_closed", 0), ("blocked", 5)] {
+        blocking[key] = serde_json::json!(count);
+    }
     let mut quiet = iface("TCPServerInterface[Quiet/0.0.0.0:4243]", 10_000_000, 0, 0);
     quiet["connections"] = serde_json::json!(3);
     quiet["silent"] = serde_json::json!(1);
     quiet["capped"] = serde_json::json!(0);
     quiet["silent_closed"] = serde_json::json!(0);
+    quiet["blocked"] = serde_json::json!(0);
     let rnsd_shaped = iface("TCPServerInterface[Rnsd/0.0.0.0:4244]", 10_000_000, 0, 0);
     let stats = serde_json::json!({
-        "interfaces": [flooded, quiet, rnsd_shaped],
+        "interfaces": [flooded, quiet, rnsd_shaped, blocking],
         "rxb": 0, "txb": 0, "rxs": 0.0, "txs": 0.0, "rss": null
     });
 
     let text = render_status(&stats, None, &StatusOptions::default());
     let blocks: Vec<&str> = text.split("TCPServerInterface[").collect();
-    assert_eq!(blocks.len(), 4, "all three interfaces render:\n{text}");
-    assert!(
-        blocks[1].contains(
-            "    Admission : connections=190 silent=16 capped=972 silent_closed=40 since start\n"
-        ),
-        "a flooded server shows its counters:\n{text}"
-    );
+    assert_eq!(blocks.len(), 5, "all four interfaces render:\n{text}");
+    for (block, counters) in [
+        (blocks[1], "capped=972 silent_closed=40 blocked=0"),
+        (blocks[4], "capped=0 silent_closed=0 blocked=5"),
+    ] {
+        let line = format!("    Admission : connections=190 silent=16 {counters} since start\n");
+        assert!(block.contains(&line), "{line} is in:\n{text}");
+    }
     assert!(
         !blocks[2].contains("Admission"),
         "an unflooded server stays silent:\n{text}"
@@ -453,6 +460,39 @@ fn tcp_server_admission_renders_once_it_refused_or_closed_something() {
 
     let json: Value = serde_json::from_str(&render_json(&stats)).unwrap();
     assert_eq!(json["interfaces"][0]["capped"], serde_json::json!(972));
+}
+
+/// +ciris (leviculum#48): what a connection sent and the node did not take, and
+/// what of it was wrong. The second line is the reference's.
+#[test]
+fn what_was_not_taken_renders_when_there_was_something() {
+    let mut stats = serde_json::json!({
+        "interfaces": [],
+        "rxb": 0, "txb": 0, "rxs": 0.0, "txs": 0.0, "rss": null
+    });
+    let cases = [
+        ((0, 0, 0), ""),
+        ((1, 0, 0), "    Refused   : 1 packet\n"),
+        (
+            (12, 3, 0),
+            "    Refused   : 12 packets\n    Violatns. : 3 protocol\n",
+        ),
+        ((0, 0, 7), "    Violatns. : 7 IFAC\n"),
+        ((0, 3, 7), "    Violatns. : 3 protocol, 7 IFAC\n"),
+    ];
+    for ((refused, protocol, ifac), lines) in cases {
+        let mut one = iface("TCPInterface[Client on Public]", 10_000_000, 0, 0);
+        one["refused_packets"] = serde_json::json!(refused);
+        one["protocol_violations"] = serde_json::json!(protocol);
+        one["ifac_violations"] = serde_json::json!(ifac);
+        stats["interfaces"] = serde_json::json!([one]);
+        let text = render_status(&stats, None, &StatusOptions::default());
+        let ours = text
+            .lines()
+            .filter(|line| line.contains("Refused") || line.contains("Violatns."));
+        let ours: String = ours.map(|line| format!("{line}\n")).collect();
+        assert_eq!(ours, lines, "{text}");
+    }
 }
 
 #[test]

@@ -446,6 +446,7 @@ mod tests {
                     kind: Default::default(),
                     circuit_open: false,
                     shed_packets: 0,
+                    refused_packets: 0,
                 })
                 .collect(),
         }

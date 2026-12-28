@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use leviculum_core::resource::ResourceStrategy;
 use leviculum_core::{Destination, DestinationType, Direction, Identity};
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
-use leviculum_std::{EventReceiver, NodeEvent};
+use leviculum_std::{EventReceiver, NodeEvent, PeerLimits};
 
 #[path = "support/port_alloc.rs"]
 #[allow(dead_code)]
@@ -581,10 +581,12 @@ async fn single_dest_datagram_flood() {
     let packets = env_usize("PACKETS", 200);
     let payload = env_usize("PAYLOAD", 64);
 
-    // Serve node with a ratcheted Single destination.
+    // Serve node with a ratcheted Single destination, and no limit for a client:
+    // what they may send is not what this measures.
     let storage = tempfile::tempdir().expect("serve tempdir");
     let mut serve = ReticulumNodeBuilder::new()
         .enable_transport(false)
+        .peer_limits(PeerLimits::new().key_work(0))
         .add_tcp_server(ports::LOOPBACK_ANY_PORT)
         .storage_path(storage.path().to_path_buf())
         .build()
@@ -719,7 +721,8 @@ async fn announce_verify_flood() {
     let storage = tempfile::tempdir().expect("serve tempdir");
     // ingress_control defaults ON for listeners (#189) and quarantines exactly
     // the burst this mode measures; the field case (#29) is announce churn from
-    // established peers, so measure the verify path with the limiter off.
+    // established peers, so measure the verify path with the limiter off, and
+    // with none for each peer.
     let mut cfg = leviculum_std::config::Config::default();
     cfg.interfaces.insert(
         "bench-listener".to_string(),
@@ -735,6 +738,7 @@ async fn announce_verify_flood() {
     let mut serve = ReticulumNodeBuilder::new()
         .config(cfg)
         .enable_transport(false)
+        .peer_limits(PeerLimits::new().key_work(0))
         .storage_path(storage.path().to_path_buf())
         .build()
         .await

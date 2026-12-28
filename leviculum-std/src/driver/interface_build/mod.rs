@@ -88,6 +88,8 @@ pub(super) struct InterfaceBuildCtx<'a> {
     /// its task ends, so the node's stop waits for the goodbye (1567).
     #[cfg_attr(not(feature = "serial"), allow(dead_code))]
     pub goodbyes: crate::interfaces::RadioGoodbyes,
+    /// Who may connect to a server (+ciris, leviculum#48).
+    pub guard: Arc<crate::interfaces::guard::Guard>,
 }
 
 /// Outcome of building one configured interface section.
@@ -387,6 +389,7 @@ mod tests {
                 default_announce_rate: Default::default(),
                 identity_hash: [0u8; 16],
                 goodbyes: crate::interfaces::RadioGoodbyes::new(),
+                guard: crate::interfaces::guard::Guard::quiet(),
             }
         }
     }

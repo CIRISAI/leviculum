@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::guard::{Guard, Neighbour, Next, Watch};
 use super::inventory::{self as inventory_names, InterfaceIdentity, ListenerRow, SharedInventory};
 use super::tcp_admission::{
     effective_total_cap, fd_usage, open_fds, raise_nofile_limit, AcceptBackoff, Admission,
@@ -685,6 +686,50 @@ pub(crate) struct ConnLease {
     tracker: Arc<Mutex<ConnTracker>>,
     id: u64,
     close: Option<oneshot::Receiver<()>>,
+    /// What it may send (+ciris, leviculum#48).
+    watch: Option<Watch>,
+}
+
+impl ConnLease {
+    /// The place `id` of a connection from `ip`, and whom the driver may blame
+    /// for what comes over it.
+    pub(super) fn new(
+        guard: &Arc<Guard>,
+        tracker: &Arc<Mutex<ConnTracker>>,
+        id: u64,
+        close: oneshot::Receiver<()>,
+        ip: std::net::IpAddr,
+        now: Instant,
+    ) -> (Self, Arc<Neighbour>) {
+        let at = Arc::clone(tracker);
+        let dismiss = Box::new(move || at.lock_recover().dismiss(id));
+        let (itself, counts) = {
+            let tracker = tracker.lock_recover();
+            (tracker.blocks_peers(), tracker.counts(id))
+        };
+        let neighbour = Neighbour::new(guard, ip, itself, dismiss, counts, now);
+        let lease = Self {
+            tracker: Arc::clone(tracker),
+            id,
+            close: Some(close),
+            watch: Some(Watch::new(Arc::clone(&neighbour), now)),
+        };
+        (lease, neighbour)
+    }
+
+    /// What tells the connection's task to end.
+    pub(super) fn take_close(&mut self) -> Option<oneshot::Receiver<()>> {
+        self.close.take()
+    }
+
+    pub(super) fn take_watch(&mut self) -> Option<Watch> {
+        self.watch.take()
+    }
+
+    /// The connection has delivered a frame.
+    pub(super) fn has_spoken(&self) {
+        self.tracker.lock_recover().mark_spoken(self.id);
+    }
 }
 
 impl Drop for ConnLease {
@@ -695,14 +740,16 @@ impl Drop for ConnLease {
 
 #[cfg(test)]
 pub(crate) fn spawn_tcp_server(config: TcpServerConfig) -> Result<(), io::Error> {
-    spawn_tcp_server_with_mtu(config, TCP_HW_MTU)
+    spawn_tcp_server_with_mtu(config, TCP_HW_MTU, &Guard::quiet())
 }
 
 /// Start the server `config` describes. +ciris (leviculum#81): every connection
-/// it accepts has the MTU `hw_mtu`.
+/// it accepts has the MTU `hw_mtu`, and `guard` says who may connect
+/// (leviculum#48).
 pub(crate) fn spawn_tcp_server_with_mtu(
     config: TcpServerConfig,
     hw_mtu: u32,
+    guard: &Arc<Guard>,
 ) -> Result<(), io::Error> {
     let TcpServerConfig {
         bind_addr,
@@ -751,6 +798,7 @@ pub(crate) fn spawn_tcp_server_with_mtu(
         max_connections: total_cap,
         ..admission
     })));
+    let guard = Arc::clone(guard);
 
     // Bind synchronously so errors propagate to the caller immediately. A
     // prebound listener is taken as it is: its port has been held since the
@@ -765,6 +813,7 @@ pub(crate) fn spawn_tcp_server_with_mtu(
     // The bound address is what Python reports (`self.bind_ip`/`bind_port`),
     // which matters for a wildcard or port-0 bind.
     let bound = listener.local_addr().unwrap_or(bind_addr);
+    guard.serves(&tracker);
     tracing::info!("TCP server listening on {}", bound);
 
     inventory.lock_recover().add_listener(
@@ -799,7 +848,8 @@ pub(crate) fn spawn_tcp_server_with_mtu(
                         Ok((stream, peer_addr)) => {
                             backoff.on_success();
                             let now = Instant::now();
-                            let decision = tracker.lock_recover().admit(peer_addr.ip(), now);
+                            let ip = peer_addr.ip();
+                            let decision = tracker.lock_recover().admit_by(&guard, ip, now);
                             let (conn_id, close) = match decision {
                                 Admission::Accept { id, close, evicted } => {
                                     if let Some(victim) = evicted {
@@ -813,11 +863,8 @@ pub(crate) fn spawn_tcp_server_with_mtu(
                                     continue;
                                 }
                             };
-                            let lease = ConnLease {
-                                tracker: Arc::clone(&tracker),
-                                id: conn_id,
-                                close: Some(close),
-                            };
+                            let (lease, neighbour) =
+                                ConnLease::new(&guard, &tracker, conn_id, close, ip, now);
                             let id = InterfaceId(next_id.fetch_add(1, Ordering::Relaxed));
                             // The driver's name goes into every log line about
                             // this connection, so it carries the source's
@@ -865,6 +912,7 @@ pub(crate) fn spawn_tcp_server_with_mtu(
                             // accepted connection.
                             handle.info.ingress_control = Some(ingress_control);
                             handle.counters.remote.set(peer_addr); // +ciris leviculum#79
+                            handle.counters.connects_from(neighbour); // +ciris leviculum#48
                             tracing::info!("Accepted connection: {} ({}) src={}", name, id, shown);
                             if new_interface_tx.send(handle).await.is_err() {
                                 break; // event loop shut down
@@ -917,7 +965,7 @@ const SILENT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// say so when the tracker says a report is due. The close is a reset
 /// (`SO_LINGER` 0): a refused flood would otherwise leave one `TIME_WAIT`
 /// per attempt on our side.
-fn refuse(
+pub(super) fn refuse(
     stream: tokio::net::TcpStream,
     reason: Refusal,
     source: SourceKey,
@@ -946,12 +994,25 @@ fn refuse(
             source = %crate::peer_tag::show_ip(peer.ip()),
             held = held,
         ),
+        Refusal::Hurry => tracing::warn!(
+            event = "TCP_SOURCE_HURRIES",
+            iface = %section,
+            source = %crate::peer_tag::show_ip(source.ip()),
+            held = held,
+        ),
+        // `PEER_BLOCKED` said so when it was.
+        Refusal::Blocked => {}
     }
 }
 
 /// Log a silent close, at most once per ten seconds (the tracker counts the
 /// rest into `suppressed`).
-fn report_silent_close(tracker: &Mutex<ConnTracker>, section: &str, closed: &Closed, now: Instant) {
+pub(super) fn report_silent_close(
+    tracker: &Mutex<ConnTracker>,
+    section: &str,
+    closed: &Closed,
+    now: Instant,
+) {
     if let Some(suppressed) = tracker.lock_recover().silent_report(now) {
         tracing::info!(
             event = "TCP_SILENT_CLOSED",
@@ -1819,6 +1880,14 @@ fn read_frames(
     })
 }
 
+/// Resolves at the end of a pause.
+pub(super) async fn pause(until: Option<tokio::time::Instant>) {
+    match until {
+        Some(until) => tokio::time::sleep_until(until).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Interface task owning the TCP stream
 ///
 /// Handles bidirectional I/O:
@@ -1849,7 +1918,11 @@ async fn tcp_interface_task(
     // A connection holds no buffer until it needs one: no deframer until its
     // first byte, and the read and write buffers are the thread's (1190; the
     // incident's flood never sent a byte).
-    let mut close = lease.as_mut().and_then(|l| l.close.take());
+    let mut close = lease.as_mut().and_then(ConnLease::take_close);
+    // +ciris (leviculum#48): what the other end may send, and until when
+    // nothing it sends is read.
+    let mut watch = lease.as_mut().and_then(ConnLease::take_watch);
+    let mut paused: Option<tokio::time::Instant> = None;
     let mut spoken = false;
     let mut deframer: Option<Deframer> = None;
     let mut writing = Writing::default();
@@ -1887,8 +1960,15 @@ async fn tcp_interface_task(
     let mut heard = std::time::Instant::now();
     // The first turn writes what an earlier connection left behind.
     let mut idle = outbox.taken.is_empty();
+    // +ciris (leviculum#48): when this task last gave its thread away. Whoever it
+    // wakes waits for that thread, and a flood leaves it no other pause.
+    let mut turn = std::time::Instant::now();
 
     loop {
+        if turn.elapsed() >= super::udp_batch::TURN {
+            tokio::task::yield_now().await;
+            turn = std::time::Instant::now();
+        }
         tokio::select! {
             // The host's "reconnect now" (leviculum#84). Returning drops both
             // halves of the stream, which closes the socket.
@@ -1910,9 +1990,12 @@ async fn tcp_interface_task(
                 return ServeEnd::Lost("closed by admission control".into());
             }
 
+            // +ciris (leviculum#48): a flood waits with whoever sends it.
+            _ = pause(paused), if paused.is_some() => paused = None,
+
             // Read path: wait for socket readability, then one read, so a
             // fast sender cannot keep this task from its other branches
-            result = reader.readable() => {
+            result = reader.readable(), if paused.is_none() => {
                 match result.and_then(|()| read_frames(&reader, &mut deframer, hw_mtu)) {
                     Ok((0, _)) => {
                         tracing::debug!("TCP interface {} disconnected (EOF)", name);
@@ -1926,7 +2009,7 @@ async fn tcp_interface_task(
                                 // Spoken once is spoken for good; the lease
                                 // stays until the task ends, so the connection
                                 // keeps counting against its source's cap.
-                                l.tracker.lock_recover().mark_spoken(l.id);
+                                l.has_spoken();
                                 spoken = true;
                             }
                         }
@@ -1937,11 +2020,19 @@ async fn tcp_interface_task(
                                 continue;
                             }
                             if let DeframeResult::Frame(data) = r {
+                                if watch.as_mut().is_some_and(|w| !w.takes(&data, heard)) {
+                                    continue;
+                                }
                                 if incoming_tx.send(IncomingPacket { data, peer: None, radio: None }).await.is_err() {
                                     // Event loop dropped its receiver
                                     return ServeEnd::Lost("node stopping".into());
                                 }
                             }
+                        }
+                        match watch.as_mut().map_or(Next::Read, |w| w.next(heard)) {
+                            Next::Read => {}
+                            Next::ReadAt(at) => paused = Some(at.into()),
+                            Next::End => return ServeEnd::Lost("blocked for what it sent".into()),
                         }
                     }
                     // Readable no more, go back to select!
@@ -3157,7 +3248,7 @@ mod tests {
                 admission: AdmissionConfig::default(),
                 liveness: TcpLiveness::default(),
             };
-            spawn_tcp_server_with_mtu(config, hw_mtu).unwrap();
+            spawn_tcp_server_with_mtu(config, hw_mtu, &Guard::quiet()).unwrap();
             let row = inventory
                 .lock_recover()
                 .listeners()
@@ -3197,7 +3288,7 @@ mod tests {
                 let mut frames = Vec::new();
                 for len in [longest, longest + 1, 20] {
                     let mut framed = Vec::new();
-                    append_frame(&vec![0x42; len], &mut framed);
+                    append_frame(&vec![0x02; len], &mut framed);
                     frames.extend(framed);
                 }
                 // On a task of its own: they are more than the socket buffers.
@@ -3258,6 +3349,46 @@ mod tests {
             .await
             .expect("a connection that says nothing is closed");
         assert!(first.is_none(), "{} bytes", first.unwrap().data.len());
+    }
+
+    /// +ciris (leviculum#48): a flood that is read and thrown away takes turns with
+    /// whatever else runs on the thread.
+    #[tokio::test]
+    async fn a_flood_leaves_the_thread_to_others() {
+        const TIMES: usize = 32;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stranger = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        accepted.set_nonblocking(true).unwrap();
+        let end = spawn_tcp_interface_from_stream(
+            InterfaceId(0),
+            "end".into(),
+            tokio::net::TcpStream::from_std(accepted).unwrap(),
+            4,
+            None,
+            None,
+            TCP_HW_MTU,
+        );
+        let mut flood = Vec::new();
+        while flood.len() < 1 << 20 {
+            append_frame(&[0x42; 18], &mut flood);
+        }
+        let all = (TIMES * flood.len()) as u64;
+        let sends = std::thread::spawn(move || {
+            for _ in 0..TIMES {
+                std::io::Write::write_all(&mut stranger, &flood).unwrap();
+            }
+            stranger
+        });
+        let (mut read, mut most) = (0, 0);
+        while read < all {
+            tokio::task::yield_now().await;
+            let now = end.counters.rx_bytes.load(Ordering::Relaxed);
+            most = most.max(now - read);
+            read = now;
+        }
+        assert!(most < 2 << 20, "{most} bytes in one go");
+        sends.join().unwrap();
     }
 
     #[tokio::test]

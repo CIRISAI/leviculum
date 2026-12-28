@@ -430,6 +430,23 @@ pub struct ReticulumConfig {
     /// +ciris (leviculum#70): direct-link upgrade keys.
     #[serde(flatten)]
     pub direct_link: crate::direct_link::DirectLinkKeys,
+    /// +ciris (leviculum#48): how many packets a second whoever connects to a
+    /// server of this node may send that cost it a key operation
+    /// ([`PeerLimits::key_work`](crate::PeerLimits::key_work)). `0` is no limit.
+    #[serde(default)]
+    pub peer_key_work: Option<u32>,
+    /// +ciris (leviculum#48): for how many seconds an address that sends far more
+    /// is blocked the first time ([`PeerLimits::block_for`](crate::PeerLimits::block_for)).
+    /// `0` blocks nobody.
+    #[serde(default)]
+    pub peer_block_secs: Option<u64>,
+    /// +ciris (leviculum#48): and at the longest.
+    #[serde(default)]
+    pub peer_block_max_secs: Option<u64>,
+    /// +ciris (leviculum#48): whether an address inside a network is blocked too
+    /// ([`PeerLimits::private_addresses`](crate::PeerLimits::private_addresses)).
+    #[serde(default)]
+    pub peer_block_private: Option<bool>,
 }
 
 impl ReticulumConfig {
@@ -695,6 +712,10 @@ impl Default for ReticulumConfig {
             ic_max_held_announces: None,
             panic_on_interface_error: false,
             direct_link: crate::direct_link::DirectLinkKeys::default(),
+            peer_key_work: None,
+            peer_block_secs: None,
+            peer_block_max_secs: None,
+            peer_block_private: None,
         }
     }
 }
@@ -1222,6 +1243,11 @@ pub struct InterfaceConfig {
     /// Fraction of `max_connections` above which a TCP server is under
     /// pressure (1190). Absent is 0.8; outside `(0, 1]` is refused.
     pub pressure_fraction: Option<f64>,
+    /// +ciris (leviculum#48): whether a TCP or WebSocket server blocks an address
+    /// for what it sends ([`PeerLimits`](crate::PeerLimits)). Absent is yes. No
+    /// for a server behind a proxy, where everybody has the proxy's address; with
+    /// `max_connections_per_source = 0` it is no in any case.
+    pub block_peers: Option<bool>,
     /// Seconds a TCP connection stays idle before the kernel sends its
     /// first keepalive probe, on a TCP client or server section (1176).
     /// Absent is 5, the reference's `TCP_PROBE_AFTER`; 1 to 32767. No
@@ -1441,6 +1467,7 @@ impl Default for InterfaceConfig {
             silent_timeout_secs: None,
             silent_timeout_pressure_secs: None,
             pressure_fraction: None,
+            block_peers: None,
             tcp_keepalive_idle_secs: None,
             tcp_keepalive_interval_secs: None,
             tcp_keepalive_probes: None,

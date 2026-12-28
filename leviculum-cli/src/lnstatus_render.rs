@@ -1021,19 +1021,42 @@ fn render_interface(out: &mut String, ifstat: &Value, opts: &StatusOptions) {
     // `connections`, `silent`, `capped` and `silent_closed`. Ours, and
     // silent until the server has refused or closed a connection, on the same
     // terms as the TX lines above: a server nobody floods renders as rnstatus
-    // renders it.
+    // renders it. +ciris (leviculum#48): `blocked` are those refused because
+    // their address was blocked.
     if let (Some(capped), Some(closed)) = (ji(ifstat, "capped"), ji(ifstat, "silent_closed")) {
-        if capped > 0 || closed > 0 {
+        let blocked = ji(ifstat, "blocked").unwrap_or(0);
+        if capped > 0 || closed > 0 || blocked > 0 {
             let conns = ji(ifstat, "connections").unwrap_or(0);
             let silent = ji(ifstat, "silent").unwrap_or(0);
             pln(
                 out,
                 &format!(
                     "    Admission : connections={conns} silent={silent} capped={capped} \
-                     silent_closed={closed} since start"
+                     silent_closed={closed} blocked={blocked} since start"
                 ),
             );
         }
+    }
+
+    // +ciris (leviculum#48): what a connection sent and the node did not take,
+    // and what of it was wrong; the second line as rnstatus has it. Silent at
+    // zero on the same terms.
+    if let Some(refused) = ji(ifstat, "refused_packets").filter(|refused| *refused > 0) {
+        let word = if refused == 1 { "packet" } else { "packets" };
+        pln(out, &format!("    Refused   : {refused} {word}"));
+    }
+    let violations = [
+        ("protocol_violations", "protocol"),
+        ("ifac_violations", "IFAC"),
+    ];
+    let violations = violations.map(|(key, of)| (ji(ifstat, key).unwrap_or(0), of));
+    let violations: Vec<String> = violations
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, of)| format!("{count} {of}"))
+        .collect();
+    if !violations.is_empty() {
+        pln(out, &format!("    Violatns. : {}", violations.join(", ")));
     }
 
     render_traffic_block(out, ifstat, opts, name, clients);

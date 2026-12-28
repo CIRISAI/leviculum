@@ -22,7 +22,7 @@ use crate::interfaces::IncomingPacket;
 use crate::sync_ext::MutexRecover;
 
 /// What all sessions of a node together may promise their peers to hold.
-const MEMORY: u64 = 256 << 20;
+pub(crate) const MEMORY: u64 = 256 << 20;
 /// The first window of a session that got no share of it.
 const FIRST_WINDOW_MIN: u64 = 64 * 1024;
 /// The least a packet has to hold for a link to be of any use to a stream, and

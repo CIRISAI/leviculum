@@ -67,7 +67,7 @@ pub use tcp::{disable_fault_injection, enable_fault_injection, TcpClientHandle};
 pub(crate) mod udp;
 pub(crate) mod udp_batch;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::counter64::Counter64;
@@ -258,6 +258,12 @@ pub(crate) struct InterfaceCounters {
     room: Notify,
     /// The address at the other end, where there is one (+ciris, leviculum#79).
     pub remote: remote_addr::RemoteAddr,
+    /// Whoever connected to a server of this node, if that is what this is
+    /// (+ciris, leviculum#48).
+    neighbour: OnceLock<Arc<guard::Neighbour>>,
+    /// Whether this interface has an access code: 0 until the event loop knows,
+    /// then 1 for no and 2 for yes (+ciris, leviculum#48).
+    masked: AtomicU8,
 }
 
 /// The process's count of carrier changes, see [`carrier_changes`].
@@ -306,7 +312,36 @@ impl InterfaceCounters {
             reconnect_kick: Notify::new(),
             room: Notify::new(),
             remote: Default::default(),
+            neighbour: OnceLock::new(),
+            masked: AtomicU8::new(0),
         }
+    }
+
+    /// Whether what comes in here has an access code, if that is known yet.
+    pub(crate) fn masked(&self) -> Option<bool> {
+        match self.masked.load(Ordering::Relaxed) {
+            0 => None,
+            known => Some(known == 2),
+        }
+    }
+
+    pub(crate) fn set_masked(&self, masked: bool) {
+        self.masked.store(1 + u8::from(masked), Ordering::Relaxed);
+    }
+
+    /// This is a connection that somebody made to a server of this node.
+    pub(crate) fn connects_from(&self, neighbour: Arc<guard::Neighbour>) {
+        let _ = self.neighbour.set(neighbour);
+    }
+
+    pub(crate) fn neighbour(&self) -> Option<&guard::Neighbour> {
+        self.neighbour.get().map(Arc::as_ref)
+    }
+
+    /// Packets that whoever connected here sent and this node did not take.
+    pub(crate) fn refused_packets(&self) -> u64 {
+        let refused = |n: &guard::Neighbour| n.counts.refused.load(Ordering::Relaxed);
+        self.neighbour().map_or(0, refused)
     }
 
     /// The owning task has taken packets off its outgoing channel. Every
@@ -1189,7 +1224,9 @@ impl InterfaceRegistry {
     /// whether what they bring has it (+ciris).
     pub(crate) fn mark_masked<T>(&mut self, codes: &std::collections::BTreeMap<usize, T>) {
         for handle in &mut self.handles {
-            handle.egress.masked = codes.contains_key(&handle.info.id.0);
+            let masked = codes.contains_key(&handle.info.id.0);
+            handle.egress.masked = masked;
+            handle.counters.set_masked(masked);
         }
     }
 
@@ -1843,3 +1880,11 @@ pub(crate) mod websocket;
 pub use websocket::{WsFraming, SUBPROTOCOL_HDLC, SUBPROTOCOL_RAW};
 pub(crate) mod key_work; // +ciris leviculum#48, last so no cited line moves
 pub(crate) mod remote_addr; // +ciris leviculum#79, last so no cited line moves
+
+pub(crate) mod guard; // +ciris leviculum#48, last so no cited line moves
+
+pub(crate) mod lines; // +ciris leviculum#48, last so no cited line moves
+
+mod udp_filter; // +ciris leviculum#48, last so no cited line moves
+
+mod udp_senders; // +ciris leviculum#48, last so no cited line moves

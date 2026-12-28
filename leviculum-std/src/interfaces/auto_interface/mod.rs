@@ -20,6 +20,8 @@ use tokio::net::UdpSocket;
 use leviculum_core::auto_wire as wire;
 use leviculum_core::crypto::full_hash;
 
+use super::udp_batch;
+
 // Constants (match Python exactly; the values live in `auto_wire`)
 pub(crate) use wire::{
     Discovery as DiscoveryFields, DEFAULT_DATA_PORT, DEFAULT_DISCOVERY_PORT, DEFAULT_GROUP_ID,
@@ -461,6 +463,8 @@ pub(crate) fn bind_unicast_socket(nic: &AdoptedNic, port: u16) -> io::Result<Udp
 ///
 /// Used for receiving Reticulum packets from discovered peers.
 /// Binds to the configured `port` with SO_REUSEPORT for multi-process coexistence.
+/// It holds what comes while the task is away, however fast (+ciris,
+/// leviculum#48).
 pub(crate) fn bind_data_socket(nic: &AdoptedNic, port: u16) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
@@ -471,7 +475,10 @@ pub(crate) fn bind_data_socket(nic: &AdoptedNic, port: u16) -> io::Result<UdpSoc
     let bind_addr = SocketAddrV6::new(nic.link_local, port, 0, nic.index);
     socket.bind(&SockAddr::from(bind_addr))?;
 
-    UdpSocket::from_std(socket.into())
+    let socket = UdpSocket::from_std(socket.into())?;
+    udp_batch::enlarge_receive_buffer(&socket);
+    udp_batch::receive_runs(&socket);
+    Ok(socket)
 }
 
 /// Bind a UDP socket on `[::]:0` (any available port).
@@ -500,15 +507,44 @@ pub(crate) struct RecvResult {
 
 /// Poll the UDP socket of every item and return data from the first one ready.
 ///
+/// Uses [`readable_any_by`] + `try_recv_from()`. On `WouldBlock`, loops back to
+/// re-register the waker.
+pub(crate) async fn recv_from_any_by<T, F>(
+    items: &[T],
+    pick: F,
+    buf: &mut [u8],
+    poll_start: &mut usize,
+) -> io::Result<RecvResult>
+where
+    F: Fn(&T) -> &UdpSocket,
+{
+    loop {
+        let ready_idx = readable_any_by(items, &pick, poll_start).await?;
+        match pick(&items[ready_idx]).try_recv_from(buf) {
+            Ok((n, addr)) => {
+                let v6 = match addr {
+                    std::net::SocketAddr::V6(v6) => v6,
+                    std::net::SocketAddr::V4(_) => continue,
+                };
+                return Ok(RecvResult {
+                    bytes_read: n,
+                    source: v6,
+                    socket_index: ready_idx,
+                });
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Wait until the UDP socket of any item is readable, and return which.
+///
 /// For small N (1-3 NICs), iterative polling is efficient.
-/// Returns when any socket has data available.
 ///
 /// `poll_start` provides round-robin fairness: iteration starts at
-/// `*poll_start` and wraps. After a successful recv, `*poll_start` advances
-/// past the served socket so the next call starts elsewhere.
-///
-/// Uses `readable()` + `try_recv_from()` pattern (edge-triggered).
-/// On `WouldBlock`, loops back to `readable()` to re-register waker.
+/// `*poll_start` and wraps. Then `*poll_start` advances past the socket that was
+/// ready, so the next call starts elsewhere.
 ///
 /// `pick` projects the socket out of each item, so a caller that keeps one
 /// struct per NIC does not need a socket vec parallel to it. It projects
@@ -518,12 +554,11 @@ pub(crate) struct RecvResult {
 ///
 /// `pick` is called on each poll rather than once, so it must be cheap: a
 /// field access or an `Arc` deref, which is what the orchestrator passes.
-pub(crate) async fn recv_from_any_by<T, F>(
+pub(crate) async fn readable_any_by<T, F>(
     items: &[T],
     pick: F,
-    buf: &mut [u8],
     poll_start: &mut usize,
-) -> io::Result<RecvResult>
+) -> io::Result<usize>
 where
     F: Fn(&T) -> &UdpSocket,
 {
@@ -534,50 +569,24 @@ where
 
     let len = items.len();
     let start = *poll_start;
-
-    loop {
-        // Wait for any socket to become readable (round-robin from poll_start)
-        let ready_idx = {
-            let idx = std::future::poll_fn(|cx| {
-                for offset in 0..len {
-                    let idx = (start + offset) % len;
-                    match pick(&items[idx]).poll_recv_ready(cx) {
-                        std::task::Poll::Ready(Ok(())) => {
-                            return std::task::Poll::Ready(Ok(idx));
-                        }
-                        std::task::Poll::Ready(Err(e)) => {
-                            return std::task::Poll::Ready(Err(e));
-                        }
-                        std::task::Poll::Pending => {}
-                    }
+    let ready_idx = std::future::poll_fn(|cx| {
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match pick(&items[idx]).poll_recv_ready(cx) {
+                std::task::Poll::Ready(Ok(())) => {
+                    return std::task::Poll::Ready(Ok(idx));
                 }
-                std::task::Poll::Pending
-            })
-            .await?;
-            idx
-        };
-
-        // Try non-blocking recv on the ready socket
-        match pick(&items[ready_idx]).try_recv_from(buf) {
-            Ok((n, addr)) => {
-                let v6 = match addr {
-                    std::net::SocketAddr::V6(v6) => v6,
-                    std::net::SocketAddr::V4(_) => continue,
-                };
-                *poll_start = (ready_idx + 1) % len;
-                return Ok(RecvResult {
-                    bytes_read: n,
-                    source: v6,
-                    socket_index: ready_idx,
-                });
+                std::task::Poll::Ready(Err(e)) => {
+                    return std::task::Poll::Ready(Err(e));
+                }
+                std::task::Poll::Pending => {}
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // Spurious wakeup, re-register by looping back to poll_recv_ready
-                continue;
-            }
-            Err(e) => return Err(e),
         }
-    }
+        std::task::Poll::Pending
+    })
+    .await?;
+    *poll_start = (ready_idx + 1) % len;
+    Ok(ready_idx)
 }
 
 #[cfg(test)]

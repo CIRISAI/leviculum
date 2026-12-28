@@ -44,6 +44,7 @@ use tokio::task::AbortHandle;
 
 use crate::error::Error;
 use crate::interfaces::direct_udp::{spawn_direct_udp_interface, DirectUdpTiming};
+use crate::interfaces::guard::Guard;
 use crate::interfaces::InterfaceHandle;
 use crate::sync_ext::MutexRecover;
 
@@ -4082,9 +4083,12 @@ fn global_v6_of(local: &[SocketAddr]) -> Option<SocketAddr> {
 /// +ciris (gap 5): it answers change requests (the filtering test) from
 /// another port always, and from `alt_ip` (a second local IP of this host)
 /// when given.
+///
+/// +ciris (leviculum#48): an address that the host blocked gets no answer.
 pub(crate) async fn spawn_facilitator_with(
     port: u16,
     alt_ip: Option<std::net::IpAddr>,
+    guard: &Arc<Guard>,
 ) -> io::Result<AbortHandle> {
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
     let other_ip = match alt_ip {
@@ -4100,14 +4104,14 @@ pub(crate) async fn spawn_facilitator_with(
         },
         None => None,
     };
-    Ok(serve_facilitator_with(socket, other_ip))
+    Ok(serve_facilitator_with(socket, other_ip, Arc::clone(guard)))
 }
 
 /// [`spawn_facilitator_with`] on a socket the caller holds: a test that picks a
 /// free port, lets it go and binds it again can lose it to another test.
 #[cfg(test)]
 pub(crate) fn serve_facilitator(socket: UdpSocket) -> AbortHandle {
-    serve_facilitator_with(socket, None)
+    serve_facilitator_with(socket, None, Guard::quiet())
 }
 
 /// +ciris (gap 5): a socket on the facilitator's own IP and another port,
@@ -4150,7 +4154,11 @@ async fn answer_change_request(
 }
 
 /// [`serve_facilitator`], with a socket on a second IP for change requests.
-fn serve_facilitator_with(socket: UdpSocket, other_ip: Option<UdpSocket>) -> AbortHandle {
+fn serve_facilitator_with(
+    socket: UdpSocket,
+    other_ip: Option<UdpSocket>,
+    guard: Arc<Guard>,
+) -> AbortHandle {
     // By role, never by number (the no-addresses rule covers ports).
     tracing::info!("direct link: facilitator listening (udp)");
     let other_port = other_port_socket(&socket);
@@ -4167,7 +4175,8 @@ fn serve_facilitator_with(socket: UdpSocket, other_ip: Option<UdpSocket>) -> Abo
             };
             // A stateless responder must not be a reflector (third review
             // N4): at most FACILITATOR_REPLIES_PER_SEC replies per source.
-            if !limit.allow(src, std::time::Instant::now()) {
+            let now = std::time::Instant::now();
+            if !limit.allow(src, now) || !guard.lets_in(src.ip(), false, now) {
                 continue;
             }
             let request = &buf[..len];
@@ -4361,6 +4370,9 @@ type ObserverSlots = Arc<std::sync::Mutex<Vec<Option<(SocketAddr, ProbeProtocol)
 /// the event loop.
 pub(crate) struct DirectLinkRuntime {
     outcomes: mpsc::Sender<Outcome>,
+    /// +ciris (leviculum#48): the addresses that the host blocked, and what a
+    /// peer may send.
+    guard: Arc<Guard>,
     /// Each session's socket: bound by the probe, reused by the punch, and
     /// finally owned by the interface.
     sockets: HashMap<SessionId, Arc<UdpSocket>>,
@@ -4431,9 +4443,14 @@ pub(crate) struct DirectLinkRuntime {
 }
 
 impl DirectLinkRuntime {
-    pub(crate) fn new(outcomes: mpsc::Sender<Outcome>, facilitators: Arc<Facilitators>) -> Self {
+    pub(crate) fn new(
+        outcomes: mpsc::Sender<Outcome>,
+        facilitators: Arc<Facilitators>,
+        guard: Arc<Guard>,
+    ) -> Self {
         DirectLinkRuntime {
             outcomes,
+            guard,
             sockets: HashMap::new(),
             tokens: HashMap::new(),
             tasks: HashMap::new(),
@@ -5225,6 +5242,15 @@ impl DirectLinkRuntime {
         // +ciris: a birthday socket the peer reached carries the path.
         let socket = winner.unwrap_or(probe_socket);
         let token = self.tokens.remove(&session)?;
+        // +ciris (leviculum#48): the punch may have found an address that the
+        // host blocked.
+        if !self
+            .guard
+            .lets_in(peer.ip(), false, std::time::Instant::now())
+        {
+            tracing::info!("direct link: the host blocked the peer's address, no direct path");
+            return None;
+        }
         if let (true, Some(m)) = (on_session_socket, mapping) {
             self.iface_mappings.insert(id.0, m);
         }
@@ -5249,8 +5275,9 @@ impl DirectLinkRuntime {
             };
             self.asking.insert(id, ask);
         }
+        let guard = &self.guard;
         let (handle, task) = spawn_direct_udp_interface(
-            id, socket, peer, session, token, early, timing, hw_mtu, acked_tx,
+            id, socket, peer, session, token, early, timing, hw_mtu, acked_tx, guard,
         );
         self.registering.insert(id, session);
         self.interfaces.insert(id.0, task);
@@ -5511,8 +5538,11 @@ mod tests {
     #[test]
     fn a_host_set_keepalive_is_the_fast_timing() {
         let (tx, _rx) = mpsc::channel(1);
-        let mut runtime =
-            DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
+        let mut runtime = DirectLinkRuntime::new(
+            tx,
+            Facilitators::new(&DirectLinkSettings::default()),
+            Guard::quiet(),
+        );
         assert_eq!(runtime.fast_timing.keepalive, Duration::from_secs(5));
         assert_eq!(runtime.fast_timing.inactivity, Duration::from_secs(15));
         runtime.set_fast_timing(Duration::from_secs(25), Duration::from_secs(80));
@@ -5576,6 +5606,7 @@ mod tests {
                 timing,
                 None,
                 watch::channel(0).0,
+                &Guard::quiet(),
             );
             let seen = ask_nat(&fresh, iface_addr, true, 1).await;
             if answer_probes {
@@ -5640,6 +5671,7 @@ mod tests {
                 DirectUdpTiming::default(),
                 None,
                 watch::channel(0).0,
+                &Guard::quiet(),
             );
             tasks.push((_h, task));
         }
@@ -5674,6 +5706,41 @@ mod tests {
         let (len, _) = socket.recv_from(&mut buf).await.unwrap();
         assert!(len <= request.len());
         task.abort();
+    }
+
+    /// +ciris (leviculum#48): an address that the host blocked gets no answer,
+    /// and no direct path.
+    #[tokio::test]
+    async fn a_blocked_address_is_told_nothing_and_gets_no_path() {
+        let guard = Guard::quiet();
+        let now = std::time::Instant::now();
+        guard.block([127, 0, 0, 1].into(), None, now);
+        let facilitator = loopback().await;
+        let server = facilitator.local_addr().unwrap();
+        let _task = AbortOnDrop(serve_facilitator_with(
+            facilitator,
+            None,
+            Arc::clone(&guard),
+        ));
+        let blocked = loopback().await;
+        assert_eq!(ask_nat(&blocked, server, false, 1).await, None);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let facilitators = Facilitators::new(&DirectLinkSettings::default());
+        let mut rt = DirectLinkRuntime::new(tx, facilitators, Arc::clone(&guard));
+        let path_to = |rt: &mut DirectLinkRuntime, n: u8, socket| {
+            rt.sockets.insert([n; 16], Arc::new(socket));
+            rt.tokens.insert([n; 16], [2; 32]);
+            let (id, peer) = (InterfaceId(n.into()), blocked.local_addr().unwrap());
+            rt.interface_for([n; 16], peer, Vec::new(), None, id, None)
+        };
+        assert!(path_to(&mut rt, 1, loopback().await).is_none());
+        assert!(rt.interfaces.is_empty() && rt.registering.is_empty());
+
+        assert!(guard.unblock([127, 0, 0, 1].into(), now));
+        let own = blocked.local_addr().unwrap();
+        assert_eq!(ask_nat(&blocked, server, false, 2).await, Some(own));
+        assert!(path_to(&mut rt, 2, loopback().await).is_some());
     }
 
     #[test]
@@ -6833,7 +6900,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let facilitators = Facilitators::new(&DirectLinkSettings::default());
         facilitators.set_resolved(vec![(second_addr, ProbeProtocol::Rnsp)]);
-        let mut rt = DirectLinkRuntime::new(tx, facilitators);
+        let mut rt = DirectLinkRuntime::new(tx, facilitators, Guard::quiet());
         rt.run(DirectLinkJob::Probe {
             session: [31u8; 16],
             server: first_addr,
@@ -7788,6 +7855,7 @@ mod tests {
                 DirectUdpTiming::fast(),
                 None,
                 acked,
+                &Guard::quiet(),
             );
             (handle, AbortOnDrop(task))
         };
@@ -8122,7 +8190,7 @@ mod tests {
     async fn a_new_direct_interface_announces_again_while_it_lives() {
         let (tx, _rx) = mpsc::channel(4);
         let facilitators = Facilitators::new(&DirectLinkSettings::default());
-        let mut rt = DirectLinkRuntime::new(tx, facilitators);
+        let mut rt = DirectLinkRuntime::new(tx, facilitators, Guard::quiet());
         let live = InterfaceId(41);
         let gone = InterfaceId(42);
         for id in [live, gone] {
@@ -8298,7 +8366,7 @@ mod tests {
                 .map(|o| (*o, ProbeProtocol::Rnsp))
                 .collect(),
         );
-        let mut rt = DirectLinkRuntime::new(tx, facilitators);
+        let mut rt = DirectLinkRuntime::new(tx, facilitators, Guard::quiet());
         rt.run(DirectLinkJob::Probe {
             session,
             server,
@@ -8574,6 +8642,7 @@ mod tests {
                     s.set_nonblocking(true).unwrap();
                     UdpSocket::from_std(s).unwrap()
                 }),
+                Guard::quiet(),
             );
             let socket = loopback().await;
             let now = tokio::time::Instant::now();
@@ -8717,8 +8786,11 @@ mod tests {
         let run = |extra: Option<SocketAddr>, session: SessionId| async move {
             let (server, _f) = random_nat_facilitator(Duration::ZERO).await;
             let (tx, mut rx) = mpsc::channel(4);
-            let mut rt =
-                DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
+            let mut rt = DirectLinkRuntime::new(
+                tx,
+                Facilitators::new(&DirectLinkSettings::default()),
+                Guard::quiet(),
+            );
             rt.facilitators
                 .set_resolved(vec![(dial1_addr, ProbeProtocol::Rnsp)]);
             if let Some(o) = extra {
@@ -8771,7 +8843,11 @@ mod tests {
     #[tokio::test]
     async fn the_observers_are_capped_and_deduplicated() {
         let (tx, _rx) = mpsc::channel(4);
-        let rt = DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
+        let rt = DirectLinkRuntime::new(
+            tx,
+            Facilitators::new(&DirectLinkSettings::default()),
+            Guard::quiet(),
+        );
         let a: SocketAddr = "192.0.2.1:4343".parse().unwrap();
         rt.facilitators.set_resolved(vec![(a, ProbeProtocol::Rnsp)]);
         *rt.observers.lock().unwrap() = (0..6u8)
@@ -8814,7 +8890,11 @@ mod tests {
     #[tokio::test]
     async fn the_punch_mapping_switch_holds_at_once_both_ways() {
         let (tx, _rx) = mpsc::channel(4);
-        let mut rt = DirectLinkRuntime::new(tx, Facilitators::new(&DirectLinkSettings::default()));
+        let mut rt = DirectLinkRuntime::new(
+            tx,
+            Facilitators::new(&DirectLinkSettings::default()),
+            Guard::quiet(),
+        );
         let gauge = |rt: &DirectLinkRuntime| rt.port_map_counters.snapshot().enabled;
         rt.set_port_mapping(false, &[7; 16]);
         assert!(rt.port_map.is_none() && !gauge(&rt));

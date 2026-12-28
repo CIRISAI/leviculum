@@ -405,18 +405,12 @@ impl EventSink {
     /// field run dropped 466 announces that way and never surfaced a single
     /// marker (Codeberg #419).
     fn emit_control(&mut self, event: NodeEvent) {
-        // +ciris (leviculum#48): the room beyond is not for everything.
-        let beyond = (self.control_tx.max_capacity()).saturating_sub(self.control_capacity);
-        let sent = if planes::gives_way(&event) && self.control_tx.capacity() <= beyond {
-            Err(TrySendError::Full(event))
-        } else {
-            self.control_tx.try_send(event)
-        };
-        match sent {
+        // +ciris (leviculum#48): not every event has all of the room.
+        match planes::try_send(&self.control_tx, self.control_capacity, event) {
             Ok(()) => {
                 self.check_control_watermark();
             }
-            Err(TrySendError::Full(ev)) => {
+            Err(TrySendError::Full(dropped_event)) => {
                 self.counters
                     .control_dropped
                     .fetch_add(1, Ordering::Relaxed);
@@ -437,17 +431,17 @@ impl EventSink {
                     tracing::warn!(
                         event = "EVENT_CHANNEL_FULL",
                         queue_capacity = self.control_capacity,
-                        dropped_event_type = ev.variant_name(),
+                        dropped_event_type = dropped_event,
                         pending_dropped = pending,
                         next_report_at = self.control_warn_at.saturating_mul(2),
                     );
                     self.control_warn_at = self.control_warn_at.saturating_mul(2);
                 }
             }
-            Err(TrySendError::Closed(ev)) => {
+            Err(TrySendError::Closed(dropped_event)) => {
                 tracing::warn!(
                     event = "EVENT_CHANNEL_CLOSED",
-                    dropped_event_type = ev.variant_name(),
+                    dropped_event_type = dropped_event,
                 );
             }
         }
@@ -1218,6 +1212,7 @@ fn reattach_bootstrap_interfaces(
     reconnect_tx: &mpsc::Sender<InterfaceId>,
     corrupt_every: Option<u64>,
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
+    guard: &Arc<crate::interfaces::guard::Guard>,
     inventory: &crate::interfaces::inventory::SharedInventory,
     transport_enabled: bool,
     default_announce_rate: &leviculum_core::transport::AnnounceRateConfig,
@@ -1247,6 +1242,7 @@ fn reattach_bootstrap_interfaces(
         default_announce_rate: default_announce_rate.clone(),
         identity_hash: *identity_hash,
         goodbyes: goodbyes.clone(),
+        guard: Arc::clone(guard),
     };
     for b in ifaces.iter_mut() {
         if !b.ids.is_empty() {
@@ -1345,6 +1341,9 @@ struct AutoConnectWiring {
     /// `bootstrap_only` sections, if any (Codeberg #416). `None` when the
     /// config has none, which is the usual case.
     bootstrap: Option<BootstrapWiring>,
+    /// The node's, for a re-attached server, a direct path and the facilitator
+    /// (+ciris, leviculum#48).
+    guard: Arc<crate::interfaces::guard::Guard>,
 }
 
 /// Runtime lifecycle of the `bootstrap_only` interfaces (Codeberg #416).
@@ -1692,6 +1691,10 @@ pub struct InterfaceStatusSnapshot {
     /// Transport medium the interface runs over (TCP, UDP, I2P, LoRa, …), so a
     /// status consumer can group by transport rather than by the peer-label name.
     pub kind: leviculum_core::traits::InterfaceKind,
+    /// Packets that whoever connected here sent and this node did not take: more
+    /// than [`PeerLimits`](crate::PeerLimits) allow, or none at all (+ciris,
+    /// leviculum#48).
+    pub refused_packets: u64,
 }
 
 /// Aggregated AutoInterface peer count across every configured section.
@@ -1802,6 +1805,9 @@ pub struct ReticulumNode {
     /// Cumulative plane drop counters, shared with the runner's `EventSink`
     /// so [`plane_stats`](Self::plane_stats) can report them (leviculum#60).
     plane_counters: Arc<PlaneCounters>,
+    /// Who may connect to a server, and what they may send (+ciris,
+    /// leviculum#48).
+    guard: Arc<crate::interfaces::guard::Guard>,
     /// The node's egress scheduler (+ciris, `crate::egress`), shared by every
     /// interface handle the run registers.
     pub(crate) egress: Arc<crate::egress::EgressScheduler>,
@@ -2025,6 +2031,16 @@ impl ReticulumNode {
         let action_dispatch_tx = ActionTx::detached(action_dispatch_tx);
         let inner = Arc::new(Mutex::new(core));
         let egress = crate::egress::EgressScheduler::new();
+        let plane_counters = Arc::new(PlaneCounters::default());
+        let guard = crate::interfaces::guard::Guard::new(
+            Default::default(),
+            peer_limits::teller(
+                control_tx.as_ref(),
+                control_channel_capacity,
+                Arc::clone(&control_dropped),
+                Arc::clone(&plane_counters),
+            ),
+        );
 
         Self {
             bulk: crate::bulk::Hub::new(Arc::clone(&inner), Arc::clone(&egress)),
@@ -2036,7 +2052,8 @@ impl ReticulumNode {
             data_tx,
             control_channel_capacity,
             control_dropped,
-            plane_counters: Arc::new(PlaneCounters::default()),
+            plane_counters,
+            guard,
             egress,
             max_assembled_resource_size: segments::DEFAULT_MAX_ASSEMBLED_RESOURCE_SIZE,
             metrics_baseline: Mutex::default(),
@@ -2617,6 +2634,7 @@ impl ReticulumNode {
             host_resolver: self.host_resolver.clone(),
             goodbyes: self.goodbyes.clone(),
         });
+        let guard = Arc::clone(&self.guard);
 
         // A previous stop() closed the completion registry when its event loop
         // exited; this loop is about to observe events again, so registrations
@@ -2672,6 +2690,7 @@ impl ReticulumNode {
                     corrupt_every: autoconnect_corrupt_every,
                     outbound_socket_hook: autoconnect_socket_hook,
                     bootstrap,
+                    guard,
                 },
                 discovery_announce,
                 core_processor,
@@ -2776,6 +2795,7 @@ impl ReticulumNode {
                 default_announce_rate: self.default_announce_rate(),
                 identity_hash: self.identity_hash(),
                 goodbyes: self.goodbyes.clone(),
+                guard: Arc::clone(&self.guard),
             };
             {
                 // Every section once, enabled or not, before anything is
@@ -3604,6 +3624,7 @@ impl ReticulumNode {
             default_announce_rate: self.default_announce_rate(),
             identity_hash: self.identity_hash(),
             goodbyes: self.goodbyes.clone(),
+            guard: Arc::clone(&self.guard),
         };
 
         let built = {
@@ -4449,6 +4470,7 @@ impl ReticulumNode {
                         .unwrap_or(0),
                     configured_bitrate: e.configured_bitrate,
                     kind: e.kind,
+                    refused_packets: bytes.get(&e.id).map_or(0, |c| c.refused_packets()),
                 }
             })
             .collect()
@@ -5480,6 +5502,13 @@ async fn recv_any(
                 let idx = (*poll_start + offset) % len;
                 let handle = &mut handles[idx];
                 let id = handle.info.id;
+                // Closed, and this knows it: to hear it again would cost some of what
+                // this task may take in one go.
+                let is_over = handle.incoming.is_closed() && handle.incoming.is_empty();
+                if is_over && key_work.has_some_of(id) {
+                    offset += 1;
+                    continue;
+                }
 
                 match handle.incoming.poll_recv(cx) {
                     Poll::Ready(Some(pkt)) => {
@@ -5506,11 +5535,11 @@ async fn recv_any(
                             return Poll::Pending;
                         }
                     }
+                    // What came in on it before it closed still has its turns, and
+                    // no more than those: a thousand link requests in one go would
+                    // keep everybody else waiting for 100 ms.
+                    Poll::Ready(None) if key_work.has_some_of(id) => offset += 1,
                     Poll::Ready(None) => {
-                        // What came in on it before it closed goes first.
-                        if let Some(pkt) = key_work.next_of(id) {
-                            return Poll::Ready(RecvEvent::Packet(id, pkt));
-                        }
                         *poll_start = (idx + 1) % len;
                         return Poll::Ready(RecvEvent::Disconnected(
                             id,
@@ -5520,11 +5549,12 @@ async fn recv_any(
                     Poll::Pending => offset += 1,
                 }
             }
-        }
-        // Nothing else is there, or this task has had all it may take in one go:
-        // then the channels say nothing, and it is called again.
-        if !tokio::task::coop::has_budget_remaining() {
-            return Poll::Pending;
+            // This task has had all it may take in one go. From then on each channel
+            // says that it is empty, so it asks them again when it is called again.
+            if !tokio::task::coop::has_budget_remaining() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
         }
         match key_work.next() {
             Some((id, pkt)) => Poll::Ready(RecvEvent::Packet(id, pkt)),
@@ -5609,6 +5639,8 @@ struct PreparedRx {
     /// The off-lock decrypt failed against the cached key snapshot — evict it
     /// (most likely a ratchet rotated) and let the in-lock path decrypt.
     evict_decryptor_for: Option<[u8; 16]>,
+    /// +ciris: it announces a destination, which did not sign for it.
+    forged: bool,
 }
 
 /// Inbound crypto class, decided from a header peek (no lock, no decrypt).
@@ -5666,6 +5698,7 @@ fn prepare_with(
         data,
         pre,
         evict_decryptor_for: None,
+        forged: false,
     }
 }
 
@@ -5687,6 +5720,7 @@ fn precompute_announce(iface: InterfaceId, data: Vec<u8>) -> PreparedRx {
             ..Default::default()
         },
         evict_decryptor_for: None,
+        forged: !announce_verified,
     }
 }
 
@@ -5723,6 +5757,7 @@ fn precompute_single_dest(
             ..Default::default()
         },
         evict_decryptor_for: failed.then_some(dest),
+        forged: false,
     }
 }
 
@@ -5926,8 +5961,12 @@ async fn run_event_loop(
     let mut direct_link_active = facilitators.in_use();
     let (direct_outcome_tx, mut direct_outcome_rx) =
         mpsc::channel::<crate::direct_link::Outcome>(64);
-    let mut direct_links =
-        crate::direct_link::DirectLinkRuntime::new(direct_outcome_tx, Arc::clone(&facilitators));
+    let guard = Arc::clone(&autoconnect_wiring.guard);
+    let mut direct_links = crate::direct_link::DirectLinkRuntime::new(
+        direct_outcome_tx,
+        Arc::clone(&facilitators),
+        Arc::clone(&guard),
+    );
     // +ciris (leviculum#99, #100): the host's keepalive, and the servers each
     // session probes beside its facilitator for the NAT type.
     direct_links.configure(&direct_link, direct_link_extras);
@@ -5945,9 +5984,8 @@ async fn run_event_loop(
     );
     let _facilitator = match direct_link.facilitator_port {
         Some(port) => {
-            match crate::direct_link::spawn_facilitator_with(port, direct_link.facilitator_alt_ip)
-                .await
-            {
+            let alt_ip = direct_link.facilitator_alt_ip;
+            match crate::direct_link::spawn_facilitator_with(port, alt_ip, &guard).await {
                 Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
                 Err(e) => {
                     // No port number in the line (the no-addresses rule).
@@ -5964,9 +6002,8 @@ async fn run_event_loop(
     // is another service.
     let _facilitator2 = match direct_link.facilitator_port.and_then(|p| p.checked_add(1)) {
         Some(port2) if direct_link.facilitator_second_port => {
-            match crate::direct_link::spawn_facilitator_with(port2, direct_link.facilitator_alt_ip)
-                .await
-            {
+            let alt_ip = direct_link.facilitator_alt_ip;
+            match crate::direct_link::spawn_facilitator_with(port2, alt_ip, &guard).await {
                 Ok(task) => Some(crate::direct_link::AbortOnDrop(task)),
                 Err(e) => {
                     tracing::warn!(
@@ -6269,7 +6306,7 @@ async fn run_event_loop(
             }
             #[cfg(feature = "lock-probe")]
             let probe_span: std::time::Duration;
-            let output = {
+            let (output, offence) = {
                 let mut core = inner.lock_recover();
                 #[cfg(feature = "lock-probe")]
                 let probe_start = std::time::Instant::now();
@@ -6281,12 +6318,20 @@ async fn run_event_loop(
                 // there is room (748). Daemon-mode nodes (`without_events()`)
                 // have no sink and no limit.
                 core.set_channel_delivery_budget(event_sink.as_ref().map(EventSink::data_capacity));
+                // +ciris (leviculum#48)
+                let inquiry = peer_limits::Inquiry::open(
+                    &core,
+                    prepared.iface,
+                    &prepared.data,
+                    prepared.forged,
+                );
                 let output = core.handle_packet_precomputed_from_peer(
                     prepared.iface,
                     prepared.peer,
                     &prepared.data,
                     prepared.pre,
                 );
+                let offence = inquiry.close(&core);
                 if let Some(bulk) = registry.bulk() {
                     bulk.receive(&mut core); // +ciris
                 }
@@ -6301,10 +6346,13 @@ async fn run_event_loop(
                 {
                     probe_span = probe_start.elapsed();
                 }
-                output
+                (output, offence)
             };
             #[cfg(feature = "lock-probe")]
             lock_probe::push(&lock_probe::PACKET_NS, probe_span);
+            if let Some(offence) = offence {
+                peer_limits::blame(&iface_stats_map, offence);
+            }
             refresh_ifac!();
             dispatch_output(
                 output,
@@ -7471,6 +7519,7 @@ async fn run_event_loop(
                                     &autoconnect_wiring.reconnect_tx,
                                     autoconnect_wiring.corrupt_every,
                                     autoconnect_wiring.outbound_socket_hook.clone(),
+                                    &autoconnect_wiring.guard,
                                     &inventory,
                                     transport_enabled,
                                     &default_announce_rate,
@@ -13390,6 +13439,7 @@ mod tests {
                 corrupt_every: None,
                 outbound_socket_hook: None,
                 bootstrap: None,
+                guard: crate::interfaces::guard::Guard::quiet(),
             },
             None,
             processor,
@@ -16728,4 +16778,5 @@ mod port_mapping;
 
 #[cfg(test)]
 mod intake_tests; // +ciris leviculum#48
+mod peer_limits; // +ciris leviculum#48, own file so no cited line moves
 mod planes; // +ciris leviculum#48, own file so no cited line moves

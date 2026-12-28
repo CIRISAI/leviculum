@@ -531,6 +531,12 @@ fn apply_reticulum_key(config: &mut ReticulumConfig, key: &str, value: &str) -> 
         "max_links" => {
             config.max_links = value.trim().parse().ok().filter(|&n: &usize| n > 0);
         }
+        // What those who connect to a server may send (+ciris, leviculum#48).
+        // Whoever writes one of these means it, so a typo is an error.
+        "peer_key_work" => config.peer_key_work = Some(parse_whole(key, value)?),
+        "peer_block_secs" => config.peer_block_secs = Some(parse_whole(key, value)?),
+        "peer_block_max_secs" => config.peer_block_max_secs = Some(parse_whole(key, value)?),
+        "peer_block_private" => config.peer_block_private = Some(parse_bool(key, value)?),
         // Transport-table sizing (Codeberg #421). Leviculum-only keys; rnsd
         // has none, so a stock config is unaffected and keeps the desktop
         // profile. `storage_profile` sets all of them at once, the four caps
@@ -1049,6 +1055,8 @@ fn apply_interface_key(iface: &mut InterfaceConfig, key: &str, value: &str) -> R
         "silent_timeout_secs" => iface.silent_timeout_secs = value.parse().ok(),
         "silent_timeout_pressure_secs" => iface.silent_timeout_pressure_secs = value.parse().ok(),
         "pressure_fraction" => iface.pressure_fraction = value.parse().ok(),
+        // +ciris (leviculum#48): a misspelt no would block a proxy.
+        "block_peers" => iface.block_peers = Some(parse_bool(key, value)?),
         // TCP liveness (1176), on a client or a server. No Python equivalent:
         // the reference fixes the values (TCPInterface.py:84-87) and ignores
         // the keys. Range-checked when the interface is built.

@@ -10,16 +10,13 @@
 //!
 //! So the intake puts them aside here, whatever [`Traffic`] says costs a key, and
 //! goes on to what came behind them. One of them has its turn when nothing else
-//! is there, and a quarter of the time when something always is. The interfaces
-//! take turns, and in a full room the one that has more than its share waiting
-//! makes the room.
+//! is there, and a quarter of the time when something always is. Each interface
+//! has a line of its own ([`Lines`]).
 //!
 //! A link proof is of them too: a relay checks each one that comes for a link
 //! request it passed on, right or wrong. But somebody asked for it, so it goes
 //! before the rest of its line and is the last one to make room.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +25,7 @@ use leviculum_core::packet::PacketHeader;
 use leviculum_core::traffic::{Sender, Traffic};
 use leviculum_core::InterfaceId;
 
+use super::lines::Lines;
 use super::IncomingPacket;
 
 /// What may wait in all, in bytes. The shortest counts for [`LEAST`], so they
@@ -42,41 +40,26 @@ const OTHERS: u32 = 3;
 /// No one of them counts for more, whatever else the node did meanwhile.
 const LONGEST: Duration = Duration::from_millis(10);
 
-#[derive(Default)]
-struct Line {
-    /// Those that somebody asked for.
-    asked: VecDeque<IncomingPacket>,
-    waiting: VecDeque<IncomingPacket>,
-    holds: usize,
-}
-
-impl Line {
-    fn first(&mut self) -> Option<IncomingPacket> {
-        self.asked.pop_front().or_else(|| self.waiting.pop_front())
-    }
-
-    fn last(&mut self) -> Option<IncomingPacket> {
-        self.waiting.pop_back().or_else(|| self.asked.pop_back())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.asked.is_empty() && self.waiting.is_empty()
-    }
-}
-
 /// See the module.
-#[derive(Default)]
 pub(crate) struct KeyWork {
-    lines: BTreeMap<InterfaceId, Line>,
-    holds: usize,
-    /// Whose turn was last.
-    last: Option<InterfaceId>,
+    lines: Lines<InterfaceId, IncomingPacket>,
     /// When the node got the last one.
     began: Option<Instant>,
     /// Until when the others go first.
     others_until: Option<Instant>,
     /// Those there was no room for.
     shed: Arc<AtomicU64>,
+}
+
+impl Default for KeyWork {
+    fn default() -> Self {
+        Self {
+            lines: Lines::new(ROOM, counts_for),
+            began: None,
+            others_until: None,
+            shed: Arc::default(),
+        }
+    }
 }
 
 /// Who sent `frame`, if the node has to use a key for it, as far as its header
@@ -105,64 +88,11 @@ impl KeyWork {
         let Some(from) = costs_a_key(&packet.data) else {
             return Some(packet);
         };
-        let asked = from == Sender::Asked;
-        let holds = counts_for(&packet);
-        if self.make_room(on, holds, asked) {
-            let line = self.lines.entry(on).or_default();
-            let queue = if asked {
-                &mut line.asked
-            } else {
-                &mut line.waiting
-            };
-            queue.push_back(packet);
-            line.holds += holds;
-            self.holds += holds;
-        } else {
-            self.shed.fetch_add(1, Ordering::Relaxed);
+        let gone = self.lines.put(on, packet, from == Sender::Asked);
+        if gone > 0 {
+            self.shed.fetch_add(gone as u64, Ordering::Relaxed);
         }
         None
-    }
-
-    /// Whether there is room for one more from `on`, once those with more than
-    /// their share have given up what came last. One that somebody `asked` for
-    /// has the room of another of its line.
-    fn make_room(&mut self, on: InterfaceId, needs: usize, asked: bool) -> bool {
-        while self.holds + needs > ROOM {
-            let own = self.lines.get(&on);
-            let share = ROOM / (self.lines.len() + usize::from(own.is_none()));
-            let has = own.map_or(0, |line| line.holds);
-            let gives = if has + needs <= share {
-                let mut lines = self.lines.iter();
-                lines
-                    .find(|(_, line)| line.holds > share)
-                    .map(|(&on, _)| on)
-            } else {
-                own.filter(|own| asked && !own.waiting.is_empty())
-                    .map(|_| on)
-            };
-            let Some(gives) = gives else {
-                return false;
-            };
-            self.take(gives, Line::last);
-            self.shed.fetch_add(1, Ordering::Relaxed);
-        }
-        true
-    }
-
-    /// Take one out of the line of `on`.
-    fn take(
-        &mut self,
-        on: InterfaceId,
-        which: fn(&mut Line) -> Option<IncomingPacket>,
-    ) -> Option<IncomingPacket> {
-        let line = self.lines.get_mut(&on)?;
-        let packet = which(line)?;
-        line.holds -= counts_for(&packet);
-        self.holds -= counts_for(&packet);
-        if line.is_empty() {
-            self.lines.remove(&on);
-        }
-        Some(packet)
     }
 
     /// The next one, if its time has come whatever else is there.
@@ -193,25 +123,19 @@ impl KeyWork {
     }
 
     fn next_at(&mut self, now: Instant) -> Option<(InterfaceId, IncomingPacket)> {
-        let behind = self.last.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut behind = self.lines.range((behind, Bound::Unbounded));
-        let (&on, _) = behind.next().or_else(|| self.lines.iter().next())?;
-        self.last = Some(on);
-        let packet = self.next_of(on)?;
+        let next = self.lines.next()?;
         self.began = Some(now);
-        Some((on, packet))
+        Some(next)
     }
 
-    /// The next one that came in on `on`.
-    pub(crate) fn next_of(&mut self, on: InterfaceId) -> Option<IncomingPacket> {
-        self.take(on, Line::first)
+    /// Whether something waits that came in on `on`.
+    pub(crate) fn has_some_of(&self, on: InterfaceId) -> bool {
+        self.lines.has_some_of(on)
     }
 
     /// `on` is gone, and what came in on it.
     pub(crate) fn forget(&mut self, on: InterfaceId) {
-        if let Some(line) = self.lines.remove(&on) {
-            self.holds -= line.holds;
-        }
+        self.lines.forget(on);
     }
 }
 
@@ -222,11 +146,9 @@ mod tests {
     use leviculum_core::egress::PATH_REQUEST_DEST;
     use leviculum_core::packet::{PacketContext, PacketType};
     use leviculum_core::Destination;
-    use proptest::prelude::*;
 
     const A: InterfaceId = InterfaceId(1);
     const B: InterfaceId = InterfaceId(2);
-    const C: InterfaceId = InterfaceId(3);
 
     /// A link request, which one of those of its line, and its length.
     fn request(number: u32, len: usize) -> IncomingPacket {
@@ -250,12 +172,6 @@ mod tests {
         }
     }
 
-    impl Line {
-        fn queued(&self) -> impl Iterator<Item = &IncomingPacket> {
-            self.asked.iter().chain(&self.waiting)
-        }
-    }
-
     fn shed(work: &KeyWork) -> u64 {
         work.shed.load(Ordering::Relaxed)
     }
@@ -264,10 +180,6 @@ mod tests {
         packet.data[0] = PacketType::Proof as u8 | 0x0c;
         packet.data[18] = PacketContext::Lrproof.to_byte();
         packet
-    }
-
-    fn is_proof(packet: &IncomingPacket) -> bool {
-        packet.data[0] & 3 == PacketType::Proof as u8
     }
 
     fn link_proof(number: u32) -> IncomingPacket {
@@ -334,42 +246,7 @@ mod tests {
         put(&mut work, A, 0..all);
         assert!(work.put_aside(A, link_proof(all)).is_none());
         assert_eq!(shed(&work), 1, "the last of the others made room");
-        put(&mut work, B, 0..all);
-        assert_eq!(number(&work.next_of(A).unwrap()), all);
-        assert_eq!(number(&work.next_of(A).unwrap()), 0);
-
-        // It has no more room than the rest.
-        let mut work = KeyWork::default();
-        for n in 0..all + 5 {
-            assert!(work.put_aside(A, link_proof(n)).is_none());
-        }
-        assert_eq!((work.holds, shed(&work)), (ROOM, 5));
-        put(&mut work, B, 0..1);
-        assert_eq!(shed(&work), 6);
-        assert_eq!(work.next_of(B).map(|packet| number(&packet)), Some(0));
-    }
-
-    #[test]
-    fn interfaces_take_turns_and_each_keeps_its_order() {
-        let mut work = KeyWork::default();
-        put(&mut work, A, 0..5);
-        put(&mut work, C, 0..2);
-        put(&mut work, B, 0..1);
-        let order: Vec<_> = std::iter::from_fn(|| work.next())
-            .map(|(on, packet)| (on, number(&packet)))
-            .collect();
-        let expected = [
-            (A, 0),
-            (B, 0),
-            (C, 0),
-            (A, 1),
-            (C, 1),
-            (A, 2),
-            (A, 3),
-            (A, 4),
-        ];
-        assert_eq!(order, expected);
-        assert_eq!((work.holds, shed(&work)), (0, 0));
+        assert_eq!(number(&work.next().unwrap().1), all);
     }
 
     /// While something else is always there, each of these is followed by three
@@ -403,135 +280,23 @@ mod tests {
         assert!(work.first_at(late + LONGEST * OTHERS).is_some());
     }
 
-    /// One line alone may have all of the room. When others come it gives up
-    /// what is more than its share, the newest first.
+    /// The shortest count for 512 bytes, so that 2,048 are all that wait. What
+    /// there is no room for is counted, and what came in on an interface that is
+    /// gone is not.
     #[test]
-    fn a_full_room_is_made_by_the_line_with_more_than_its_share() {
-        let all = (ROOM / LEAST) as u32;
+    fn what_waits_is_bounded_and_the_rest_is_counted() {
         let mut work = KeyWork::default();
-        put(&mut work, A, 0..all);
+        put(&mut work, A, 0..2_048);
         assert_eq!(shed(&work), 0);
-        put(&mut work, A, all..all + 3);
-        assert_eq!((shed(&work), work.lines[&A].waiting.len()), (3, 2_048));
-
-        put(&mut work, B, 0..all);
-        assert_eq!(work.lines[&A].waiting.len(), 1_024);
-        assert_eq!(work.lines[&B].waiting.len(), 1_024);
-        assert_eq!(shed(&work), 3 + 2_048);
-        assert_eq!(number(&work.lines[&A].waiting[1_023]), 1_023);
-        assert_eq!(number(&work.lines[&B].waiting[1_023]), 1_023);
-
-        // Who asks for little gets in whatever the others send.
-        put(&mut work, C, 0..1);
-        assert_eq!(work.lines[&C].waiting.len(), 1);
-        assert!(work.holds <= ROOM);
-    }
-
-    #[test]
-    fn a_long_packet_counts_for_what_it_is() {
-        let mut work = KeyWork::default();
-        for n in 0..5 {
+        put(&mut work, A, 2_048..2_051);
+        assert_eq!(shed(&work), 3);
+        put(&mut work, B, 0..10);
+        assert_eq!(shed(&work), 13);
+        work.forget(A);
+        assert_eq!(shed(&work), 13);
+        for n in 0..4 {
             assert!(work.put_aside(A, request(n, ROOM / 4)).is_none());
         }
-        assert_eq!((work.holds, shed(&work)), (ROOM, 1));
-        assert!(work.put_aside(B, request(0, 2 * ROOM)).is_none());
-        assert_eq!((work.holds, shed(&work)), (ROOM, 2));
-    }
-
-    #[test]
-    fn what_came_in_on_an_interface_that_is_gone_goes_with_it() {
-        let mut work = KeyWork::default();
-        put(&mut work, A, 0..10);
-        put(&mut work, B, 0..1);
-        assert_eq!(number(&work.next_of(A).unwrap()), 0);
-        work.forget(A);
-        assert!(work.next_of(A).is_none());
-        assert_eq!(work.next().map(|(on, _)| on), Some(B));
-        assert!(work.next().is_none());
-        assert_eq!(work.holds, 0);
-        work.forget(A);
-    }
-
-    #[derive(Debug, Clone)]
-    enum Step {
-        Put(usize, usize, bool),
-        Next,
-        NextOf(usize),
-        Forget(usize),
-    }
-
-    proptest! {
-        /// The sums are right, the room is kept to, and every packet is given
-        /// back in its line's order, after the link proofs that were there, or
-        /// gone with its interface, or counted.
-        #[test]
-        fn nothing_is_lost_uncounted(
-            steps in prop::collection::vec(
-                prop_oneof![
-                    6 => (0usize..5, 19usize..300_000, any::<bool>())
-                        .prop_map(|(on, len, proof)| Step::Put(on, len, proof)),
-                    2 => Just(Step::Next),
-                    1 => (0usize..5).prop_map(Step::NextOf),
-                    1 => (0usize..5).prop_map(Step::Forget),
-                ],
-                1..200,
-            ),
-        ) {
-            let mut work = KeyWork::default();
-            let mut given = [[None; 2]; 5];
-            let (mut came, mut went) = (0, 0);
-            for step in steps {
-                let proofs: Vec<bool> = (0..5)
-                    .map(|on| work.lines.get(&InterfaceId(on)))
-                    .map(|line| line.is_some_and(|line| !line.asked.is_empty()))
-                    .collect();
-                let mut got = |on: usize, packet: IncomingPacket| {
-                    let n = number(&packet);
-                    let proof = is_proof(&packet);
-                    assert_eq!(proof, proofs[on], "link proofs first");
-                    let last = &mut given[on][usize::from(proof)];
-                    assert!(last.is_none_or(|last| last < n), "{on} is out of order");
-                    *last = Some(n);
-                    went += 1;
-                };
-                match step {
-                    Step::Put(on, len, proof) => {
-                        let mut packet = request(came, len);
-                        if proof {
-                            packet = as_link_proof(packet);
-                        }
-                        prop_assert!(work.put_aside(InterfaceId(on), packet).is_none());
-                        came += 1;
-                    }
-                    Step::Next => {
-                        if let Some((InterfaceId(on), packet)) = work.next() {
-                            got(on, packet);
-                        }
-                    }
-                    Step::NextOf(on) => {
-                        if let Some(packet) = work.next_of(InterfaceId(on)) {
-                            got(on, packet);
-                        }
-                    }
-                    Step::Forget(on) => {
-                        let line = work.lines.get(&InterfaceId(on));
-                        went += line.map_or(0, |line| line.queued().count() as u32);
-                        work.forget(InterfaceId(on));
-                    }
-                }
-                let mut holds = 0;
-                let mut waiting = 0;
-                for line in work.lines.values() {
-                    let sum: usize = line.queued().map(counts_for).sum();
-                    prop_assert_eq!(sum, line.holds);
-                    prop_assert!(sum > 0);
-                    holds += sum;
-                    waiting += line.queued().count() as u32;
-                }
-                prop_assert_eq!(holds, work.holds);
-                prop_assert!(holds <= ROOM);
-                prop_assert_eq!(u64::from(came), u64::from(went + waiting) + shed(&work));
-            }
-        }
+        assert_eq!(shed(&work), 13 + 1);
     }
 }

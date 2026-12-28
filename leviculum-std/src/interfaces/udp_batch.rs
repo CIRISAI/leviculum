@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 
@@ -32,6 +33,22 @@ thread_local! {
     /// it: a datagram is handed on before the next is read. One per thread
     /// instead of one per socket is 64 KB instead of 64 KB per peer.
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What a socket is asked to hold of what came and is not read yet. A picture of
+/// a 4K call is a thousand packets in a few hundredths of a second. What systems
+/// give by themselves is 64 KB (Windows) to 786 KB (macOS): on the first a reader
+/// that is away for 4 ms loses some.
+pub(super) const SOCKET_BUFFER: usize = 4 << 20;
+
+/// Ask for [`SOCKET_BUFFER`] for what comes. A system may give less, and a path
+/// works with less. What goes out keeps the system's own size: on a narrow line a
+/// large buffer is seconds of a picture, and the sound stands behind it.
+pub(super) fn enlarge_receive_buffer(socket: &UdpSocket) {
+    let asked = socket2::SockRef::from(socket).set_recv_buffer_size(SOCKET_BUFFER);
+    if let Err(e) = asked {
+        tracing::debug!("a UDP socket keeps its buffer: {e}");
+    }
 }
 
 /// Ask for runs of received datagrams, where the kernel has them. A refusal
@@ -58,6 +75,29 @@ pub(crate) fn try_recv(
         }
         Ok(())
     })
+}
+
+/// +ciris (leviculum#48): how long what came is read in one go, before what goes
+/// out has its turn, and whoever else runs on this thread. As long as the event
+/// loop works in one go: a flood is faster than a task that has less of a thread
+/// than that.
+pub(super) const TURN: Duration = Duration::from_micros(200);
+
+/// [`try_recv`] for so long, or until there is nothing. Whether there may be more:
+/// then somebody else should have the thread first (`yield_now`).
+pub(crate) fn recv_for_a_turn(
+    socket: &UdpSocket,
+    mut each: impl FnMut(&[u8], SocketAddr),
+) -> io::Result<bool> {
+    let began = Instant::now();
+    loop {
+        match try_recv(socket, &mut each) {
+            Ok(()) if began.elapsed() < TURN => {}
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// The sending half's state for one socket: whether runs still work on it.
@@ -365,6 +405,38 @@ mod tests {
             }
         }
         (got, calls)
+    }
+
+    /// Would catch: a flood that has the thread for as long as it lasts.
+    #[tokio::test]
+    async fn a_turn_ends_whatever_there_is() {
+        let (a, b, to) = pair(false).await;
+        a.writable().await.unwrap();
+        for _ in 0..100 {
+            a.try_send_to(&[7; 100], to).unwrap();
+        }
+        b.readable().await.unwrap();
+        let mut read = 0;
+        let mut turn = |takes: Duration| {
+            let began = Instant::now();
+            let more = recv_for_a_turn(&b, |_, _| {
+                read += 1;
+                std::thread::sleep(takes);
+            });
+            (more.unwrap(), std::mem::take(&mut read), began.elapsed())
+        };
+        let (more, read, _) = turn(TURN);
+        assert_eq!((more, read), (true, 1));
+        // The rest, in as many turns as it takes.
+        let mut rest = 0;
+        loop {
+            let (more, read, _) = turn(Duration::ZERO);
+            rest += read;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(rest, 99);
     }
 
     /// Datagrams of the lengths given, each told from the others.

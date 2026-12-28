@@ -1,5 +1,7 @@
 //! AutoInterface orchestrator builder.
 
+use std::sync::Arc;
+
 use crate::config::InterfaceConfig;
 use crate::error::Error;
 use crate::interfaces::auto_interface::orchestrator::spawn_auto_interface;
@@ -96,8 +98,12 @@ pub(super) fn build(
         auto_config.data_port,
         auto_config.multicast_address_type,
     );
-    let peer_count_rx =
-        spawn_auto_interface(ctx.next_id.clone(), ctx.new_iface_tx.clone(), auto_config);
+    let peer_count_rx = spawn_auto_interface(
+        ctx.next_id.clone(),
+        ctx.new_iface_tx.clone(),
+        auto_config,
+        Arc::clone(&ctx.guard),
+    );
     auto_peer_count.push(peer_count_rx);
     tracing::info!(
         "AutoInterface: starting orchestrator (discovery_port={}, data_port={}, \

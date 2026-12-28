@@ -13,6 +13,7 @@ use serde_pickle::value::{HashableValue, Value};
 use super::error::RpcError;
 use super::pickle::*;
 use crate::driver::StdNodeCore;
+use crate::interfaces::guard::NotTaken;
 use crate::interfaces::inventory::{InterfaceInventory, SharedInventory};
 use crate::interfaces::InterfaceStatsMap;
 
@@ -424,6 +425,9 @@ struct StatRow {
     /// airtime ledger (`InterfaceCounters::tx_unaccounted`). Reads 0 on every
     /// medium that keeps no such ledger, which is every medium but this one.
     tx_unaccounted: u64,
+    /// What there was of a neighbour's packets (+ciris, leviculum#48). A
+    /// server's are those of all its connections since start.
+    not_taken: NotTaken,
     /// The `mtu` key (upstream `interface.HW_MTU`). `None` when the driver
     /// registered none — the reference base class also initialises
     /// `HW_MTU` (Interface.py:103) to `None`, and rnstatus renders it
@@ -540,6 +544,13 @@ fn row_fields(row: &StatRow, epoch_base: f64) -> Value {
             pickle_str_key("tx_unaccounted"),
             pickle_int(row.tx_unaccounted as i64),
         ),
+        // +ciris (leviculum#48), additive in the same sense: more than a
+        // neighbour may send. The reference reads more slowly then and counts
+        // nothing.
+        (
+            pickle_str_key("refused_packets"),
+            pickle_int(row.not_taken.refused as i64),
+        ),
         // The post-1.3.5 upstream key set. These keys exist nowhere in our
         // pinned 1.3.5 reference; the authoritative shape was measured on
         // Reticulum 1.5.2 (`get_interface_stats`, the version the nightly
@@ -552,11 +563,13 @@ fn row_fields(row: &StatRow, epoch_base: f64) -> Value {
         // `txdrp`/`txdrb` carry our real shed-frame counters (the pair
         // behind RNODE_TX_QUEUE_DROP; upstream increments its
         // `tx_drops`/`tx_dropped_bytes` at its own send-buffer drop sites).
-        // `mtu` carries the registered HW_MTU. The rest report the value a
+        // `mtu` carries the registered HW_MTU, and the two violation counters
+        // what is held against whoever connected here (+ciris,
+        // leviculum#48). The rest report the value a
         // 1.5.2 interface holds when the mechanism has never fired: we do
         // not run those mechanisms — no per-interface announce/path-request
-        // byte or count ledger, no transmit buffer gauge, no violation or
-        // filter counters, no switch gravity — so the never-fired constant
+        // byte or count ledger, no transmit buffer gauge, no filter
+        // counter, no switch gravity — so the never-fired constant
         // is the truthful report, and rnstatus degrades to the same output
         // it shows for an idle rnsd.
         (pickle_str_key("mtu"), opt_int(row.mtu)),
@@ -588,8 +601,14 @@ fn row_fields(row: &StatRow, epoch_base: f64) -> Value {
         (pickle_str_key("pr_burst_count"), pickle_none()),
         (pickle_str_key("gravity"), pickle_int(0)),
         (pickle_str_key("announces_to_internal"), pickle_none()),
-        (pickle_str_key("protocol_violations"), pickle_int(0)),
-        (pickle_str_key("ifac_violations"), pickle_int(0)),
+        (
+            pickle_str_key("protocol_violations"),
+            pickle_int(row.not_taken.wrong as i64),
+        ),
+        (
+            pickle_str_key("ifac_violations"),
+            pickle_int(row.not_taken.wrong_codes as i64),
+        ),
         (pickle_str_key("packet_filter_hits"), pickle_int(0)),
         (pickle_str_key("autoconnect_source"), pickle_none()),
         // status: real `Interface::is_online()` (Codeberg #56). Source of
@@ -793,6 +812,8 @@ fn row_fields(row: &StatRow, epoch_base: f64) -> Value {
             pickle_str_key("silent_closed"),
             pickle_int(a.silent_closed as i64),
         ));
+        // +ciris (leviculum#48), as those two.
+        fields.push((pickle_str_key("blocked"), pickle_int(a.blocked as i64)));
     }
 
     // Order 1678: the source pseudonym of an accepted TCP connection, the
@@ -1007,6 +1028,8 @@ pub(crate) fn build_interface_stats(
             .unwrap_or_else(|| default_bitrate(&itype));
 
         let origin = inv.origin_of(&short, identity_of.and_then(|i| i.parent));
+        let neighbour = counters_map.get(&entry.id).and_then(|c| c.neighbour());
+        let not_taken = neighbour.map_or_else(NotTaken::default, |n| n.counts.now());
         rows.push(StatRow {
             sort_key: inv.sort_key(entry.id),
             name,
@@ -1026,6 +1049,7 @@ pub(crate) fn build_interface_stats(
             tx_queue_dedup,
             tx_stale_drops,
             tx_unaccounted,
+            not_taken,
             mtu: entry.hw_mtu.map(|m| m as i64),
             // Real `Interface::is_online()` (Codeberg #56): the shared
             // counters carry the live state the interface task flips at
@@ -1080,6 +1104,8 @@ pub(crate) fn build_interface_stats(
     for (id, listener) in inv.listeners() {
         let agg = aggregates.remove(&id).unwrap_or_default();
         let i2p = inv.i2p_endpoint(id);
+        let admission = listener.admission.as_ref();
+        let admission = admission.map(|t| t.lock_recover().stats());
         rows.push(StatRow {
             sort_key: inv.sort_key(id),
             name: listener.identity.name.clone(),
@@ -1096,6 +1122,9 @@ pub(crate) fn build_interface_stats(
             tx_queue_dedup: 0,
             tx_stale_drops: 0,
             tx_unaccounted: 0,
+            // +ciris (leviculum#48): a connection that sent too much is gone soon.
+            // What it was is still there.
+            not_taken: admission.map(|a| a.not_taken).unwrap_or_default(),
             mtu: Some(listener.hw_mtu),
             // An I2P parent is up once its endpoint is (I2PInterface.py:308),
             // and never when it is not connectable; every other listener is
@@ -1125,10 +1154,7 @@ pub(crate) fn build_interface_stats(
             tx_jitter_max_ms: None,
             tx_hold_spread_max_ms: None,
             acquisition: None,
-            admission: listener
-                .admission
-                .as_ref()
-                .map(|t| t.lock_recover().stats()),
+            admission,
             i2p: i2p.map(|e| I2pRow::Parent {
                 connectable: e.connectable,
                 b32: e.b32().map(|b| format!("{b}.b32.i2p")),
@@ -3540,6 +3566,38 @@ mod tests {
         let counters = Arc::new(InterfaceCounters::new());
         counters.rx_bytes.store(500, Ordering::Relaxed);
         counters.tx_bytes.store(90, Ordering::Relaxed);
+        // +ciris (leviculum#48): it sent what the node did not take, and so did
+        // one that is gone.
+        let (tracker, neighbour) = {
+            use crate::interfaces::guard::{Guard, Neighbour};
+            use crate::interfaces::tcp_admission::{Admission, AdmissionConfig, ConnTracker};
+            let (now, ip) = (std::time::Instant::now(), [192, 0, 2, 1].into());
+            let mut tracker = ConnTracker::new(AdmissionConfig {
+                max_connections_per_source: 16,
+                max_connections: 0,
+                silent_timeout: std::time::Duration::from_secs(120),
+                silent_timeout_pressure: std::time::Duration::from_secs(10),
+                pressure_fraction: 0.8,
+                block_peers: true,
+            });
+            let mut comes = |refused, wrong, wrong_codes| {
+                let Admission::Accept { id, .. } = tracker.admit(ip, now) else {
+                    panic!("there is room");
+                };
+                let counts = tracker.counts(id);
+                counts.refused.fetch_add(refused, Ordering::Relaxed);
+                counts.wrong.fetch_add(wrong, Ordering::Relaxed);
+                counts.wrong_codes.fetch_add(wrong_codes, Ordering::Relaxed);
+                (id, counts)
+            };
+            let (gone, _) = comes(1_000, 100, 10);
+            let (_, counts) = comes(3, 2, 1);
+            tracker.remove(gone);
+            let dismiss = Box::new(|| {});
+            let neighbour = Neighbour::new(&Guard::quiet(), ip, true, dismiss, counts, now);
+            (Arc::new(Mutex::new(tracker)), neighbour)
+        };
+        counters.connects_from(neighbour);
         let stats: InterfaceStatsMap = Arc::new(Mutex::new(BTreeMap::from([(7usize, counters)])));
 
         let listener_name = "TCPServerInterface[Srv/127.0.0.1:4242]";
@@ -3564,7 +3622,7 @@ mod tests {
                     departed_rxb: 100,
                     departed_txb: 10,
                     bound_addr: Some("127.0.0.1:4242".parse().unwrap()),
-                    admission: None,
+                    admission: Some(tracker),
                 },
             );
             inv.add_spawned(
@@ -3616,6 +3674,14 @@ mod tests {
         // Live child plus the bytes banked from the departed one.
         assert_eq!(field(&listener, "rxb"), Some(Value::I64(600)));
         assert_eq!(field(&listener, "txb"), Some(Value::I64(100)));
+        for (key, of_the_child, of_all) in [
+            ("refused_packets", 3, 1_003),
+            ("protocol_violations", 2, 102),
+            ("ifac_violations", 1, 11),
+        ] {
+            assert_eq!(field(&child, key), Some(Value::I64(of_the_child)), "{key}");
+            assert_eq!(field(&listener, key), Some(Value::I64(of_all)), "{key}");
+        }
         assert_eq!(
             field(&listener, "parent_interface_name"),
             None,
@@ -3944,6 +4010,7 @@ mod tests {
             "tx_queue_dedup",
             "tx_stale_drops",
             "tx_unaccounted",
+            "refused_packets",
             // The post-1.3.5 upstream key set.
             "mtu",
             "txdrp",
@@ -4198,7 +4265,7 @@ mod tests {
     // a peer/instance label that matches none of `interface_type`'s name
     // prefixes, so a LoRa radio is reported as the generic "Interface". That
     // is not only a wrong medium column in rnstatus: `itype` also picks the
-    // bitrate guess (handlers.rs:829-838), so the radio is advertised at 10 Mbps.
+    // bitrate guess (`default_bitrate`), so the radio is advertised at 10 Mbps.
     #[test]
     fn interface_type_comes_from_the_transport_not_the_name() {
         use crate::clock::SystemClock;

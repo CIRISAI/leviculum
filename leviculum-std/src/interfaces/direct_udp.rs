@@ -26,7 +26,11 @@
 //! - answers a late punch frame with its ack. The peer finishes punching
 //!   only once it has seen an ack; if this side finished first and the one
 //!   ack it sent was lost, the peer would otherwise punch into silence and
-//!   fail while this side believed the path was up.
+//!   fail while this side believed the path was up;
+//! - (+ciris, leviculum#48) takes no more of the packets that anybody can send
+//!   than from a neighbour on a connection ([`super::guard`]). Nothing is held
+//!   against the peer's address, since whoever knows it can write it on theirs.
+//!   Where the kernel can, it keeps everybody else's packets out of the socket.
 //!
 //! It is leaf-only (`transit: false`): it exists for one peer pair, and this
 //! node relays nobody else's traffic across it.
@@ -40,10 +44,12 @@ use leviculum_core::direct_link::wire::{self, PunchKind, SessionId};
 use leviculum_core::direct_link::DIRECT_LINK_MTU;
 use leviculum_core::transport::InterfaceId;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 
+use super::guard::{Guard, Neighbour, Watch};
 use super::udp_batch::{self, RunSender};
+use super::udp_filter;
 use super::{IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket};
 
 /// How often the pinhole is refreshed, with a peer that does not run the
@@ -115,28 +121,14 @@ impl Default for DirectUdpTiming {
     }
 }
 
-/// What a direct path's socket is asked to hold of what came and is not read yet.
-/// A picture of a 4K call is a thousand packets in a few hundredths of a second.
-/// What systems give by themselves is 64 KB (Windows) to 786 KB (macOS): on the
-/// first a reader that is away for 4 ms loses some.
-const SOCKET_BUFFER: usize = 4 << 20;
-
-/// Ask for [`SOCKET_BUFFER`] for what comes. A system may give less, and a path
-/// works with less. What goes out keeps the system's own size: on a narrow line a
-/// large buffer is seconds of a picture, and the sound stands behind it.
-fn enlarge_receive_buffer(socket: &UdpSocket) {
-    let asked = socket2::SockRef::from(socket).set_recv_buffer_size(SOCKET_BUFFER);
-    if let Err(e) = asked {
-        tracing::debug!("direct link: the socket keeps its buffer: {e}");
-    }
-}
-
 /// Bring a punched socket up as an interface.
 ///
 /// Returns the handle for the event loop and an abort handle for the I/O
 /// task; aborting it drops the incoming channel, which the loop reads as the
 /// interface disconnecting. The task puts the largest path MTU probe it hears
-/// acked into `acked` (+ciris, leviculum#133), and drops it when it ends.
+/// acked into `acked` (+ciris, leviculum#133), and drops it when it ends. The
+/// `guard` says how much the peer may send, and ends the path when the host
+/// blocks its address (+ciris, leviculum#48).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_direct_udp_interface(
     id: InterfaceId,
@@ -148,6 +140,7 @@ pub(crate) fn spawn_direct_udp_interface(
     timing: DirectUdpTiming,
     hw_mtu: Option<u32>,
     acked: watch::Sender<u32>,
+    guard: &Arc<Guard>,
 ) -> (InterfaceHandle, tokio::task::AbortHandle) {
     let name = format!(
         "DirectPeer/{}",
@@ -160,7 +153,10 @@ pub(crate) fn spawn_direct_udp_interface(
     let (outgoing_tx, outgoing_rx) = mpsc::channel(CHANNEL_DEPTH);
     let counters = Arc::new(InterfaceCounters::new());
     counters.remote.set(peer);
-    enlarge_receive_buffer(&socket);
+    udp_batch::enlarge_receive_buffer(&socket);
+    let now = std::time::Instant::now();
+    let neighbour = Neighbour::by_udp(guard, now);
+    counters.connects_from(Arc::clone(&neighbour));
 
     let task = tokio::spawn(direct_io_task(
         name.clone(),
@@ -174,6 +170,8 @@ pub(crate) fn spawn_direct_udp_interface(
         outgoing_rx,
         Arc::clone(&counters),
         acked,
+        Watch::new(neighbour, now),
+        guard.leads_to(peer.ip(), now),
     ));
 
     let handle = InterfaceHandle {
@@ -233,9 +231,12 @@ async fn direct_io_task(
     mut outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     counters: Arc<InterfaceCounters>,
     acked: watch::Sender<u32>,
+    mut watch: Watch,
+    blocked: Arc<Notify>,
 ) {
     // What the peer sent while this end was still punching comes first.
-    for data in early {
+    let now = std::time::Instant::now();
+    for data in early.into_iter().filter(|data| watch.takes(data, now)) {
         counters
             .rx_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -253,6 +254,9 @@ async fn direct_io_task(
     }
     let peer = crate::direct_link::canonical(peer);
     let send_to = crate::direct_link::on_socket(&socket, peer);
+    if let Err(e) = udp_filter::let_in(&socket, [peer.ip().into()], 0.0) {
+        tracing::debug!("{name}: the kernel drops nothing for this path: {e}");
+    }
     let mut probe_seq: u32 = 0;
     let mut ear = Ear {
         peer,
@@ -294,9 +298,11 @@ async fn direct_io_task(
                     }
                     let read = udp_batch::try_recv(&socket, |frame, src| {
                         match ear.hear(frame, src, now) {
-                            Heard::Packet => arrived.push(frame.to_vec()),
+                            Heard::Packet if watch.takes(frame, now.into_std()) => {
+                                arrived.push(frame.to_vec());
+                            }
                             Heard::Reply(frame, to) => replies.push((frame, to)),
-                            Heard::Nothing => {}
+                            Heard::Packet | Heard::Nothing => {}
                         }
                     });
                     match read {
@@ -351,6 +357,10 @@ async fn direct_io_task(
                     tracing::debug!("{name}: send error: {e}");
                 }
                 leaving.clear();
+            }
+            () = blocked.notified() => {
+                tracing::info!("{name}: the host blocked the peer's address, direct path down");
+                return;
             }
             () = &mut silence => {
                 let dead_at = ear.last_heard + timing.inactivity;
@@ -471,6 +481,7 @@ impl Ear {
 
 #[cfg(test)]
 mod tests {
+    use super::super::guard::packets::{announce, datagram, sealed};
     use super::*;
     use leviculum_core::direct_link::nat::rnsp_peer_request;
 
@@ -581,8 +592,13 @@ mod tests {
             DirectUdpTiming::default(),
             None,
             watch::channel(0).0,
+            &Guard::quiet(),
         );
-        let packet = |n: u8| vec![n; 1400];
+        let packet = |n: u8| {
+            let mut packet = datagram();
+            packet.resize(1400, n);
+            packet
+        };
         let probe = wire::mtu_probe_frame(&SESSION, &TOKEN, 1400);
         let probe_seq = wire::parse_mtu_probe(&probe, &SESSION, &TOKEN).unwrap();
         let mut burst: Vec<Vec<u8>> = (1..40).map(packet).collect();
@@ -593,12 +609,13 @@ mod tests {
         let mut sender = RunSender::default();
         assert!(sender.send_all(&peer, to, &burst, |_| {}).await.is_none());
         // The one held from before the interface existed comes first.
-        for n in std::iter::once(0xEE).chain(1..40) {
+        let early = std::iter::once(vec![0xEE; 1400]);
+        for (n, packet) in early.chain((1..40).map(packet)).enumerate() {
             let got = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv())
                 .await
                 .expect("every packet arrives")
                 .unwrap();
-            assert!(got.data == packet(n), "packet {n}");
+            assert!(got.data == packet, "packet {n}");
         }
         assert_eq!(
             handle.counters.rx_bytes.load(Ordering::Relaxed),
@@ -649,6 +666,7 @@ mod tests {
             DirectUdpTiming::default(),
             None,
             watch::channel(0).0,
+            &Guard::quiet(),
         );
         let mut turns = Vec::new();
         for n in [1, 2] {
@@ -668,6 +686,108 @@ mod tests {
         task.abort();
     }
 
+    /// A path to `peer`, with what the test hears from it, and its other end.
+    async fn path_to(
+        peer: &UdpSocket,
+        early: Vec<Vec<u8>>,
+        guard: &Arc<Guard>,
+    ) -> (InterfaceHandle, SocketAddr) {
+        let iface = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let to = iface.local_addr().unwrap();
+        let (handle, _) = spawn_direct_udp_interface(
+            InterfaceId(9),
+            iface,
+            peer.local_addr().unwrap(),
+            SESSION,
+            TOKEN,
+            early,
+            DirectUdpTiming::default(),
+            None,
+            watch::channel(0).0,
+            guard,
+        );
+        (handle, to)
+    }
+
+    /// Would catch: a peer that makes this node do as much key work as it can
+    /// send, and one that loses a call's packets over it.
+    #[tokio::test]
+    async fn a_peer_brings_no_more_key_work_than_a_neighbour_may() {
+        const EARLY: usize = 10;
+        const SENDS: usize = 5_000;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let began = Instant::now();
+        let early = vec![sealed(0); EARLY];
+        let (mut handle, to) = path_to(&peer, early, &Guard::quiet()).await;
+        let mut takes = [0; 2];
+        for _ in 0..SENDS / 50 {
+            for _ in 0..50 {
+                peer.send_to(&announce(0), to).await.unwrap();
+            }
+            peer.send_to(&datagram(), to).await.unwrap();
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv());
+                let packet = next.await.expect("the datagram comes").unwrap().data;
+                let is_the_datagram = packet == datagram();
+                takes[usize::from(is_the_datagram)] += 1;
+                if is_the_datagram {
+                    break;
+                }
+            }
+        }
+        let [key_work, datagrams] = takes;
+        assert_eq!(datagrams, SENDS / 50);
+        let since = (began.elapsed().as_secs_f64() * 1_000.0).ceil() as usize;
+        assert!(
+            (1_000..=1_001 + since).contains(&key_work),
+            "{key_work} in {since} ms"
+        );
+        let counts = &handle.counters.neighbour().expect("the peer").counts;
+        let refused = counts.refused.load(Ordering::Relaxed) as usize;
+        assert_eq!(refused, EARLY + SENDS - key_work);
+        assert_eq!(counts.wrong.load(Ordering::Relaxed), 0);
+    }
+
+    /// A stranger sends more than the socket holds before anybody reads. The
+    /// peer's packet behind it arrives all the same. It is as long as theirs: a
+    /// shorter one finds room where a longer one does not.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn strangers_do_not_fill_a_paths_socket() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stranger = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let (mut handle, to) = path_to(&peer, Vec::new(), &Guard::quiet()).await;
+        peer.send_to(&datagram(), to).await.unwrap();
+        handle.incoming.recv().await.expect("the path is up");
+        let packet = sealed(0);
+        for _ in 0..udp_batch::SOCKET_BUFFER / 256 {
+            // No turn for the path's task in here.
+            stranger.try_send_to(&packet, to).unwrap();
+        }
+        assert_eq!(peer.try_send_to(&packet, to).unwrap(), packet.len());
+        let next = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv());
+        assert_eq!(next.await.expect("it is there").unwrap().data, sealed(0));
+    }
+
+    #[tokio::test]
+    async fn a_path_ends_when_the_host_blocks_its_address() {
+        let guard = Guard::quiet();
+        let block = |ip: [u8; 4]| guard.block(ip.into(), None, std::time::Instant::now());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut handle, to) = path_to(&peer, Vec::new(), &guard).await;
+        block([127, 0, 0, 2]);
+        peer.send_to(&datagram(), to).await.unwrap();
+        assert!(handle.incoming.recv().await.is_some(), "somebody else's");
+
+        block([127, 0, 0, 1]);
+        let end = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv());
+        assert!(end.await.expect("it ends").is_none());
+        // One that comes up when the block is there already ends as well.
+        let (mut handle, _) = path_to(&peer, Vec::new(), &guard).await;
+        let end = tokio::time::timeout(Duration::from_secs(5), handle.incoming.recv());
+        assert!(end.await.expect("it ends").is_none());
+    }
+
     /// The other direction: what the event loop queued leaves in order and is
     /// counted, a packet over the path's size among them.
     #[tokio::test]
@@ -684,6 +804,7 @@ mod tests {
             DirectUdpTiming::default(),
             None,
             watch::channel(0).0,
+            &Guard::quiet(),
         );
         let lens: Vec<usize> = (0..200usize)
             .map(|n| match n % 10 {
@@ -744,6 +865,7 @@ mod tests {
             DirectUdpTiming::fast_with(Duration::from_secs(60), LIMIT),
             None,
             watch::channel(0).0,
+            &Guard::quiet(),
         );
         // What the peer sends puts the end off.
         for _ in 0..4 {
@@ -773,7 +895,7 @@ mod tests {
         let (socket, other) = (bound().await, bound().await);
         let other = socket2::SockRef::from(&*other);
         let plain = other.recv_buffer_size().unwrap();
-        let _ = other.set_recv_buffer_size(SOCKET_BUFFER);
+        let _ = other.set_recv_buffer_size(udp_batch::SOCKET_BUFFER);
         let peer = socket.local_addr().unwrap();
         let (_handle, task) = spawn_direct_udp_interface(
             InterfaceId(7),
@@ -785,6 +907,7 @@ mod tests {
             DirectUdpTiming::default(),
             None,
             watch::channel(0).0,
+            &Guard::quiet(),
         );
         let has = socket2::SockRef::from(&*socket).recv_buffer_size().unwrap();
         assert_eq!(has, other.recv_buffer_size().unwrap());

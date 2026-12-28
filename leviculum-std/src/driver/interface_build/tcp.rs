@@ -187,7 +187,7 @@ pub(super) fn build_server(
         // for an accepted connection (1176).
         liveness: liveness_config(config)?,
     };
-    spawn_tcp_server_with_mtu(tcp, hw_mtu)?;
+    spawn_tcp_server_with_mtu(tcp, hw_mtu, &ctx.guard)?;
     Ok(Built::SelfManaged)
 }
 
@@ -205,10 +205,11 @@ pub(super) fn admission_config(config: &InterfaceConfig) -> Result<AdmissionConf
             config.name, pressure_fraction
         )));
     }
+    let max_connections_per_source = config
+        .max_connections_per_source
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS_PER_SOURCE);
     Ok(AdmissionConfig {
-        max_connections_per_source: config
-            .max_connections_per_source
-            .unwrap_or(DEFAULT_MAX_CONNECTIONS_PER_SOURCE),
+        max_connections_per_source,
         max_connections: config.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
         silent_timeout: Duration::from_secs(
             config
@@ -221,6 +222,8 @@ pub(super) fn admission_config(config: &InterfaceConfig) -> Result<AdmissionConf
                 .unwrap_or(DEFAULT_SILENT_TIMEOUT_PRESSURE_SECS),
         ),
         pressure_fraction,
+        // +ciris (leviculum#48): without a cap an address is everybody's.
+        block_peers: config.block_peers.unwrap_or(true) && max_connections_per_source > 0,
     })
 }
 
@@ -266,6 +269,22 @@ mod tests {
         ))
         .expect("config parses");
         config.interfaces.get("Phones").expect("section").clone()
+    }
+
+    /// +ciris (leviculum#48): whether a server blocks addresses. One that caps
+    /// none of them stands behind a proxy, and there an address is everybody's.
+    #[test]
+    fn a_server_blocks_addresses_unless_they_are_everybodys() {
+        let blocks = |lines: &str| {
+            let admission = admission_config(&parsed(lines)).expect("in range");
+            admission.block_peers
+        };
+        assert!(blocks(""));
+        assert!(blocks("    block_peers = yes\n"));
+        assert!(!blocks("    block_peers = no\n"));
+        assert!(!blocks("    max_connections_per_source = 0\n"));
+        let both = "    max_connections_per_source = 0\n    block_peers = yes\n";
+        assert!(!blocks(both));
     }
 
     /// The four liveness keys (1176) survive the round trip from the config

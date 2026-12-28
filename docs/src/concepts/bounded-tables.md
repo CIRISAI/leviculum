@@ -111,6 +111,7 @@ Each key is held once where the table does not say otherwise.
 | `NatState::notes`, `DirectLinkOutcomes::recent` | FIFO | 32 | a look at all | direct link session | boards have the first, the second is read as a list |
 | `HalfOpen` | FIFO for each interface | 4,096 | a look at the interfaces, and at all after every quarter of the limit | link request for this node | whoever asks for the most gives up theirs, the oldest first; those that came up or are gone stay in it until that look |
 | `PathRequests` in `transport/path_requests.rs` | by the time an answer is due | one for each interface that asks for a path, 0.4 s | nothing | question for a path while an answer about it is under way | each answer has its own time |
+| `OlderKeys` in `node/older_keys.rs` | the interfaces take turns, on each the packet that was tried with the fewest keys is first | 64 packets | a look at all: the one that was tried with the most, of the interface that has the most | packet that none of a destination's newest keys opens, and a look at all each 10 ms | trying them all at once is 25 ms of the node's time, and nobody is to keep the others out |
 | `ForwardMeters`, all state of a link | none | goes with the link | nothing | link | |
 
 | In `leviculum-std` | Shape | Limit | Making room costs | Used for each | Why it is what it is |
@@ -119,6 +120,11 @@ Each key is held once where the table does not say otherwise.
 | established links in `CompletionRegistry` | none | none, with an alarm near 1,024 | nothing | link | a live link must not be forgotten |
 | `KeyWork` | FIFO for each interface, which take turns | 1 MiB, or 2,048 packets | one entry, of an interface with more than its share, the last one it brought, and the answers to link requests last of all | what costs a key ([Traffic rules](traffic-rules.md)) | [What a relay does for others](relaying.md#how-it-shares-its-time) |
 | `ReplyLimit` | LRU | 4,096 sources | an `LruMap` since leviculum#124 | reply of a facilitator | |
+| `Guard`: addresses that did something wrong | LRU | 4,096 | an `LruMap` | something wrong at a server, a new connection | who has forgotten an address starts afresh with it, and who comes with more than 4,096 is not stopped by a block |
+| `Guard`: addresses that the host blocked | none | the host's | a look at all when it grows | each packet over UDP, a new connection | the host counts them |
+| `ConnTracker::arrivals` | sliding window | 4,096 sources | a `RateWindow` since leviculum#124 | new connection | |
+| `Senders`: links, addresses, and where links come from | LRU | 4,096, 4,096 and 64 for each plain UDP interface | `LruMap`s | packet over UDP | |
+| `Lines` of a plain UDP interface | FIFO for each link and address, which take turns | 1 MiB, or 2,048 packets | one entry, of a line with more than its share, the last one | packet over UDP that the event loop has not taken yet | nobody pushes out what somebody else brought |
 | `KnockBudget` | sliding windows, token buckets | the last ten minutes | a walk for each datagram | escalated knock | a fixed window lets twice its limit through around its edge |
 | `Reprobe::probed` | a set | 256 | forgets all | address of a peer | starting over costs a probe or two |
 | link hints in `EgressScheduler` | no order | 4,096 | nothing, a new one is turned away | link with a class | |

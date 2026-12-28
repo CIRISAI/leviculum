@@ -1632,6 +1632,19 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
         name: "HOST_RULE_PANICKED",
         required_keys: &["rule", "about"],
     },
+    // +ciris (leviculum#48): this node blocks an address for `for_s` seconds
+    // (`interfaces/guard.rs`): `reason` is `flood`, `broken` or `forged`.
+    // `source` here and in the next one is a tag as in `TCP_SOURCE_CAPPED`.
+    EventSchema {
+        name: "PEER_BLOCKED",
+        required_keys: &["source", "reason", "for_s"],
+    },
+    // +ciris (leviculum#48): a source connects to a server again and again,
+    // faster than it may; once per source per minute.
+    EventSchema {
+        name: "TCP_SOURCE_HURRIES",
+        required_keys: &["iface", "source", "held"],
+    },
     // The self-deadlock tripwire (`sync_ext.rs`, Codeberg #198).
     // LOCK_DEPTH_OVERFLOW says the tripwire went inactive on a thread;
     // REENTRANT_LOCK is the tripwire firing, emitted immediately before the
@@ -2237,7 +2250,7 @@ enum SinkMode {
 /// hundred lines apart in `handle_announce`, and nothing between them
 /// can take seconds.  What can is the emission itself: the driver's
 /// event loop calls `tracing::debug!` while it holds the core mutex
-/// (`apply_inbound`, `leviculum-std/src/driver/mod.rs:6634`), the layer
+/// (`apply_inbound`, `leviculum-std/src/driver/mod.rs:6697`), the layer
 /// wrote the line with a blocking `write(2)` on that very thread, and a
 /// `write(2)` to a USB disk under writeback throttling blocks for
 /// seconds.  Every other task then queued behind the core mutex, so the

@@ -14,6 +14,7 @@ use rand_core::{OsRng, RngCore};
 use tokio::sync::mpsc;
 
 use super::{recv_any, RecvEvent, ReticulumNodeBuilder};
+use crate::interfaces::guard::PeerLimits;
 use crate::interfaces::IncomingPacket;
 use crate::interfaces::{
     InterfaceCounters, InterfaceHandle, InterfaceInfo, InterfaceRegistry, OutgoingPacket,
@@ -130,28 +131,33 @@ impl Lines {
 }
 
 /// A call's packets that come behind a flood on the same line are not kept
-/// waiting for it.
+/// waiting for it, though it is the last they bring.
 #[tokio::test]
 async fn packets_of_a_link_go_ahead_of_announces_that_came_before_them() {
-    let mut lines = Lines::new(1, |_| {});
-    for n in 0..200 {
-        lines.comes(0, announce(n));
+    for closes in [false, true] {
+        let mut lines = Lines::new(1, |_| {});
+        for n in 0..200 {
+            lines.comes(0, announce(n));
+        }
+        for n in 0..5 {
+            lines.comes(0, of_a_link(n));
+        }
+        if closes {
+            lines.ends[0] = None;
+        }
+        let all = lines.all().await;
+        let place = |packet| all.iter().position(|(_, got)| *got == Some(packet));
+        for n in 0..5 {
+            let at = place((true, n)).expect("a link's packet is lost");
+            assert!(at < 20, "number {n} came as number {at}");
+        }
+        let announces: Vec<u8> = all
+            .iter()
+            .filter_map(|(_, got)| got.filter(|(of_a_link, _)| !of_a_link))
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(announces, Vec::from_iter(0..200), "all, in their order");
     }
-    for n in 0..5 {
-        lines.comes(0, of_a_link(n));
-    }
-    let all = lines.all().await;
-    let place = |packet| all.iter().position(|(_, got)| *got == Some(packet));
-    for n in 0..5 {
-        let at = place((true, n)).expect("a link's packet is lost");
-        assert!(at < 20, "number {n} came as number {at}");
-    }
-    let announces: Vec<u8> = all
-        .iter()
-        .filter_map(|(_, got)| got.filter(|(of_a_link, _)| !of_a_link))
-        .map(|(_, n)| n)
-        .collect();
-    assert_eq!(announces, Vec::from_iter(0..200), "all, in their order");
 }
 
 /// However much else there is, what waits has its turn.
@@ -213,8 +219,10 @@ async fn an_interface_that_is_taken_away_leaves_nothing_to_do() {
 /// on its thread has its turn meanwhile, and what found no room is counted.
 #[tokio::test]
 async fn a_flood_leaves_the_thread_to_others_and_is_counted() {
+    // One connection may ask for all of them: this is about what comes after.
     let mut node = ReticulumNodeBuilder::new()
         .add_tcp_server(([127, 0, 0, 1], 0).into())
+        .peer_limits(PeerLimits::new().key_work(0))
         .build()
         .await
         .unwrap();
@@ -282,6 +290,88 @@ async fn a_line_that_closes_is_heard_of_after_what_it_brought() {
     assert_eq!(of_the_first.len(), 4, "{all:?}");
     assert_eq!(*of_the_first[3], (0, None));
     assert!(all.contains(&(1, Some((false, 3)))));
+}
+
+/// What it left has its turns, as if the line were still there. In one go it would
+/// keep everybody else waiting.
+#[tokio::test]
+async fn what_a_closed_line_left_keeps_nobody_waiting() {
+    let mut lines = Lines::new(2, |_| {});
+    for n in 0..60 {
+        lines.comes(0, announce(n));
+    }
+    lines.ends[0] = None;
+    for n in 0..5 {
+        lines.comes(1, of_a_link(n));
+    }
+    let all = lines.all().await;
+    for n in 0..5 {
+        let at = all.iter().position(|got| *got == (1, Some((true, n))));
+        assert!(at.is_some_and(|at| at < 20), "{n} is lost or late: {all:?}");
+    }
+    assert_eq!((all.len(), all.last()), (66, Some(&(0, None))));
+}
+
+/// Many lines that close with something left keep nobody waiting either: whoever
+/// is behind them has three quarters of the time. Nor do they keep the node from
+/// what they left, when nobody else is there. (Tokio counts each time that one says
+/// it is closed, and lets a task hear 128 of them in one go.)
+#[tokio::test]
+async fn many_closed_lines_keep_nobody_waiting() {
+    const CLOSED: usize = 300;
+    let mut lines = Lines::new(CLOSED + 1, |_| {});
+    for on in 0..CLOSED {
+        for n in 0..5 {
+            lines.comes(on, announce(n));
+        }
+        lines.ends[on] = None;
+    }
+    for n in 0..100 {
+        lines.comes(CLOSED, of_a_link(n));
+    }
+    let mut came = Vec::new();
+    let mut asked = 0;
+    loop {
+        let mut next = std::pin::pin!(lines.next());
+        let next = std::future::poll_fn(|cx| {
+            asked += 1;
+            std::future::Future::poll(next.as_mut(), cx)
+        });
+        let Ok((on, got)) = tokio::time::timeout(Duration::from_millis(50), next).await else {
+            break;
+        };
+        came.push((on == CLOSED, got));
+        if matches!(got, Some((false, _))) {
+            // The node looks at an announce.
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_micros(100) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    for n in 0..100 {
+        let at = came.iter().position(|got| *got == (true, Some((true, n))));
+        assert!(at.is_some_and(|at| at < 250), "{n} is lost or late: {at:?}");
+    }
+    // The node has all that they brought, and then hears of each that it closed.
+    let closed = came.iter().filter(|(_, got)| got.is_none()).count();
+    assert_eq!((came.len(), closed), (100 + 6 * CLOSED, CLOSED));
+    // It did not ask them over and over in between.
+    assert!(asked < 2 * came.len(), "asked {asked} times");
+}
+
+/// A task that has taken all it may in one go is called again, also when the last
+/// thing it did was to hear of the last line that it has closed.
+#[tokio::test]
+async fn what_waits_is_taken_when_the_last_line_has_closed() {
+    for count in 126..=130 {
+        let mut lines = Lines::new(count, |_| {});
+        for on in 0..count {
+            lines.comes(on, announce(0));
+            lines.ends[on] = None;
+        }
+        assert_eq!(lines.all().await.len(), 2 * count, "{count}");
+    }
 }
 
 /// What the node has to unmask first says nothing here, and what a program on

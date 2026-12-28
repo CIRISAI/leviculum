@@ -12,7 +12,7 @@ use super::{Built, InterfaceBuildCtx};
 pub(super) fn build(
     idx: usize,
     config: &InterfaceConfig,
-    _ctx: &InterfaceBuildCtx<'_>,
+    ctx: &InterfaceBuildCtx<'_>,
 ) -> Result<Built, Error> {
     // A configured `device` supplies the NIC's IPv4 broadcast address for
     // whichever of listen_ip / forward_ip is left unset (Codeberg #3,
@@ -107,7 +107,8 @@ pub(super) fn build(
                         ))
                     },
                 )?;
-            let handle = spawn_udp_interface(id, iface_name, listen_addr, forward_targets)?;
+            let handle =
+                spawn_udp_interface(id, iface_name, listen_addr, forward_targets, &ctx.guard)?;
             if forward_desc.is_empty() {
                 tracing::info!("UDP interface listening on {}, not forwarding", listen_addr);
             } else {
@@ -188,6 +189,7 @@ mod tests {
                 default_announce_rate: Default::default(),
                 identity_hash: [0x5A; 16],
                 goodbyes: crate::interfaces::RadioGoodbyes::new(),
+                guard: crate::interfaces::guard::Guard::quiet(),
             }
         }
     }

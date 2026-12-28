@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddrV6};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,11 +16,14 @@ use tokio::sync::{mpsc, watch};
 use super::{
     bind_data_socket, bind_multicast_socket, bind_unicast_socket, build_discovery_packet,
     derive_multicast_address, enumerate_nics, group_name_tag, make_discovery_token,
-    parse_discovery_packet, recv_from_any_by, unicast_discovery_port, verify_discovery_token,
-    AdoptedNic, AutoInterfaceConfig, DeduplicationCache, ANNOUNCE_INTERVAL_SECS, AUTO_HW_MTU,
-    DISCOVERY_PACKET_SIZE, MCAST_ECHO_TIMEOUT_SECS, NIC_RETRY_INTERVAL_SECS, NIC_WAIT_WARN_EVERY,
-    NONCE_SIZE, PEERING_TIMEOUT_SECS, PEER_JOB_INTERVAL_SECS,
+    parse_discovery_packet, readable_any_by, recv_from_any_by, unicast_discovery_port,
+    verify_discovery_token, AdoptedNic, AutoInterfaceConfig, DeduplicationCache,
+    ANNOUNCE_INTERVAL_SECS, AUTO_HW_MTU, DISCOVERY_PACKET_SIZE, MCAST_ECHO_TIMEOUT_SECS,
+    NIC_RETRY_INTERVAL_SECS, NIC_WAIT_WARN_EVERY, NONCE_SIZE, PEERING_TIMEOUT_SECS,
+    PEER_JOB_INTERVAL_SECS,
 };
+use crate::interfaces::guard::{Guard, Neighbour, Watch};
+use crate::interfaces::udp_batch;
 use crate::interfaces::{
     IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo, OutgoingPacket,
 };
@@ -49,6 +52,9 @@ struct PeerInfo {
     incoming_tx: mpsc::Sender<IncomingPacket>,
     /// Shared I/O counters (same Arc is in the InterfaceHandle)
     counters: Arc<InterfaceCounters>,
+    /// What it may send (+ciris, leviculum#48). Everybody on the network can
+    /// write its address on a packet, so nothing is held against it.
+    watch: Watch,
 }
 
 /// Least time between two `AUTO_PEER_REFUSED` lines. A flood refuses every
@@ -285,10 +291,12 @@ pub(crate) fn spawn_auto_interface(
     next_id: Arc<AtomicUsize>,
     new_iface_tx: mpsc::Sender<InterfaceHandle>,
     config: AutoInterfaceConfig,
+    guard: Arc<Guard>,
 ) -> watch::Receiver<usize> {
     let (peer_count_tx, peer_count_rx) = watch::channel(0usize);
     tokio::spawn(async move {
-        if let Err(e) = run_auto_interface(config, next_id, new_iface_tx, peer_count_tx).await {
+        let run = run_auto_interface(config, next_id, new_iface_tx, peer_count_tx, guard);
+        if let Err(e) = run.await {
             tracing::error!("AutoInterface orchestrator exited with error: {}", e);
         }
     });
@@ -495,6 +503,7 @@ async fn run_auto_interface(
     next_id: Arc<AtomicUsize>,
     new_iface_tx: mpsc::Sender<InterfaceHandle>,
     peer_count_tx: watch::Sender<usize>,
+    guard: Arc<Guard>,
 ) -> io::Result<()> {
     let mcast_addr = derive_multicast_address(
         &config.group_id,
@@ -516,6 +525,7 @@ async fn run_auto_interface(
         mcast_addr,
         setup,
         Duration::from_secs_f64(NIC_RETRY_INTERVAL_SECS),
+        guard,
     )
     .await
 }
@@ -525,6 +535,7 @@ async fn run_auto_interface(
 /// `setup` is the seam: everything that needs a real NIC (enumeration plus the
 /// three binds) lives behind it, so the wait-then-come-up behaviour is
 /// testable on a host that has no suitable NIC at all.
+#[allow(clippy::too_many_arguments)]
 async fn run_auto_interface_with<F>(
     config: AutoInterfaceConfig,
     next_id: Arc<AtomicUsize>,
@@ -533,6 +544,7 @@ async fn run_auto_interface_with<F>(
     mcast_addr: Ipv6Addr,
     setup: F,
     retry_interval: Duration,
+    guard: Arc<Guard>,
 ) -> io::Result<()>
 where
     F: FnMut(u64, &[u8; NONCE_SIZE]) -> Option<Vec<Nic>>,
@@ -585,7 +597,6 @@ where
 
     let mut mcast_buf = [0u8; 64];
     let mut unicast_buf = [0u8; 64];
-    let mut data_buf = [0u8; MAX_DATAGRAM_SIZE];
     let mut mcast_poll = 0usize;
     let mut unicast_poll = 0usize;
     let mut data_poll = 0usize;
@@ -615,6 +626,7 @@ where
                     &peer_count_tx,
                     &next_id,
                     &new_iface_tx,
+                    &guard,
                 );
             }
 
@@ -642,72 +654,24 @@ where
                     &peer_count_tx,
                     &next_id,
                     &new_iface_tx,
+                    &guard,
                 );
             }
 
             // Data recv + demux
-            result = recv_from_any_by(&nics, |n| n.data.as_ref(), &mut data_buf, &mut data_poll) => {
-                let recv = match result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!("AutoInterface: data recv error: {}", e);
-                        continue;
-                    }
-                };
-
-                let data = &data_buf[..recv.bytes_read];
-                if data.is_empty() {
-                    continue;
-                }
-
-                // Dedup (same packet from multiple NICs)
-                if dedup.is_duplicate(data) {
-                    continue;
-                }
-
-                // Two-tier peer lookup:
-                // 1. Try exact (ip, src_port), works for same-machine Rust peers
-                //    that send from their data_port via the NIC data socket.
-                // 2. Fall back to ip-only, works for cross-machine Python peers
-                //    that send from ephemeral ports.
-                let src_ip = *recv.source.ip();
-                let src_port = recv.source.port();
-
-                // Resolve the lookup key: exact match first, then ip-only fallback
-                let lookup_key = if peers.contains_key(&(src_ip, src_port)) {
-                    Some((src_ip, src_port))
-                } else {
-                    peers.keys().find(|(ip, _)| *ip == src_ip).copied()
-                };
-
-                if let Some(peer) = lookup_key.and_then(|k| peers.get_mut(&k)) {
-                    peer.last_heard = Instant::now();
-                    peer.counters.rx_bytes.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    // A per-peer sub-interface: the interface IS the peer.
-                    match peer.incoming_tx.try_send(IncomingPacket {
-                        data: data.to_vec(),
-                        peer: None,
-                        radio: None,
-                    }) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            tracing::debug!(
-                                "AutoInterface: incoming channel full for {}, dropping packet",
-                                crate::peer_tag::show_ip(src_ip.into())
-                            );
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            tracing::warn!(
-                                "AutoInterface: incoming channel closed for {}",
-                                crate::peer_tag::show_ip(src_ip.into())
-                            );
-                        }
-                    }
-                } else {
-                    tracing::debug!(
-                        "AutoInterface: data from unknown peer {}, dropping (no discovery yet)",
-                        crate::peer_tag::show_ip(src_ip.into())
-                    );
+            result = readable_any_by(&nics, |n| n.data.as_ref(), &mut data_poll) => {
+                let now = Instant::now();
+                let read = result.and_then(|nic| {
+                    udp_batch::recv_for_a_turn(&nics[nic].data, |data, from| {
+                        handle_data(data, from, &mut peers, &mut dedup, &guard, now);
+                    })
+                });
+                match read {
+                    // Whoever sends without a pause does not get all of the
+                    // thread.
+                    Ok(true) => tokio::task::yield_now().await,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("AutoInterface: data recv error: {}", e),
                 }
             }
 
@@ -816,6 +780,80 @@ where
     Ok(())
 }
 
+/// Hand a data packet on to the event loop, if a peer sent it that was discovered.
+fn handle_data(
+    data: &[u8],
+    source: SocketAddr,
+    peers: &mut HashMap<(Ipv6Addr, u16), PeerInfo>,
+    dedup: &mut DeduplicationCache,
+    guard: &Guard,
+    now: Instant,
+) {
+    let SocketAddr::V6(source) = source else {
+        return;
+    };
+    if data.len() > MAX_DATAGRAM_SIZE {
+        return;
+    }
+
+    // Two-tier peer lookup:
+    // 1. Try exact (ip, src_port), works for same-machine Rust peers
+    //    that send from their data_port via the NIC data socket.
+    // 2. Fall back to ip-only, works for cross-machine Python peers
+    //    that send from ephemeral ports.
+    let (src_ip, src_port) = (*source.ip(), source.port());
+    let lookup_key = if peers.contains_key(&(src_ip, src_port)) {
+        Some((src_ip, src_port))
+    } else {
+        peers.keys().find(|(ip, _)| *ip == src_ip).copied()
+    };
+    let Some(peer) = lookup_key.and_then(|k| peers.get_mut(&k)) else {
+        tracing::debug!(
+            "AutoInterface: data from unknown peer {}, dropping (no discovery yet)",
+            crate::peer_tag::show_ip(src_ip.into())
+        );
+        return;
+    };
+    // +ciris (leviculum#48): the host blocked it. It is no peer any more soon.
+    if !guard.lets_in(IpAddr::V6(src_ip), false, now) {
+        return;
+    }
+
+    // Dedup (same packet from multiple NICs). +ciris: after the lookup, or a
+    // stranger who sends on what a peer sent has the peer's own dropped.
+    if dedup.is_duplicate(data) {
+        return;
+    }
+
+    peer.last_heard = now;
+    peer.counters
+        .rx_bytes
+        .fetch_add(data.len() as u64, Ordering::Relaxed);
+    if !peer.watch.takes(data, now) {
+        return;
+    }
+    // A per-peer sub-interface: the interface IS the peer.
+    match peer.incoming_tx.try_send(IncomingPacket {
+        data: data.to_vec(),
+        peer: None,
+        radio: None,
+    }) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::debug!(
+                "AutoInterface: incoming channel full for {}, dropping packet",
+                crate::peer_tag::show_ip(src_ip.into())
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::warn!(
+                "AutoInterface: incoming channel closed for {}",
+                crate::peer_tag::show_ip(src_ip.into())
+            );
+        }
+    }
+}
+
 /// Process a discovery packet received via multicast or unicast.
 ///
 /// Accepts both 32-byte (Python: token only) and 40-byte (Rust: token + nonce)
@@ -838,6 +876,7 @@ fn handle_discovery_packet(
     peer_count_tx: &watch::Sender<usize>,
     next_id: &Arc<AtomicUsize>,
     new_iface_tx: &mpsc::Sender<InterfaceHandle>,
+    guard: &Arc<Guard>,
 ) {
     // Parse token (+ optional nonce)
     let parsed = match parse_discovery_packet(data) {
@@ -880,6 +919,11 @@ fn handle_discovery_packet(
         }
     }
 
+    // +ciris (leviculum#48): the host blocked it, and nothing it says counts.
+    if !guard.lets_in(IpAddr::V6(src_addr), false, Instant::now()) {
+        return;
+    }
+
     // Peer data_port: from discovery packet if present, else config default.
     // Used as destination port when sending TO this peer, and as part of the
     // peer map key for same-machine disambiguation.
@@ -913,6 +957,8 @@ fn handle_discovery_packet(
     let (outgoing_tx, outgoing_rx) = mpsc::channel(PEER_CHANNEL_BUFFER);
 
     let counters = Arc::new(InterfaceCounters::new());
+    let neighbour = Neighbour::by_udp(guard, now);
+    counters.connects_from(Arc::clone(&neighbour));
 
     // Spawn per-peer send task, sends via NIC data socket to peer's
     // (IP, data_port). Using the NIC data socket means our source port =
@@ -992,6 +1038,7 @@ fn handle_discovery_packet(
             last_reverse_peering: now,
             incoming_tx,
             counters,
+            watch: Watch::new(neighbour, now),
         },
     );
     let _ = peer_count_tx.send(peers.len());
@@ -1211,6 +1258,7 @@ mod tests {
             last_reverse_peering: Instant::now(),
             incoming_tx: tx,
             counters: Arc::new(InterfaceCounters::new()),
+            watch: watch(&Guard::quiet()),
         };
     }
 
@@ -1299,6 +1347,7 @@ mod tests {
         new_iface_rx: mpsc::Receiver<InterfaceHandle>,
         our_nonce: [u8; NONCE_SIZE],
         group_tag: Option<String>,
+        guard: Arc<Guard>,
     }
 
     impl DiscoveryTestCtx {
@@ -1321,6 +1370,7 @@ mod tests {
                 new_iface_rx,
                 our_nonce: TEST_NONCE,
                 group_tag,
+                guard: Guard::quiet(),
             }
         }
 
@@ -1337,8 +1387,137 @@ mod tests {
                 &self.peer_count_tx,
                 &self.next_id,
                 &self.new_iface_tx,
+                &self.guard,
             );
         }
+    }
+
+    fn watch(guard: &Arc<Guard>) -> Watch {
+        let now = Instant::now();
+        Watch::new(Neighbour::by_udp(guard, now), now)
+    }
+
+    /// Two peers on one network, and what the event loop hears of them.
+    struct DataTestCtx {
+        guard: Arc<Guard>,
+        peers: HashMap<(Ipv6Addr, u16), PeerInfo>,
+        dedup: DeduplicationCache,
+        hears: HashMap<Ipv6Addr, mpsc::Receiver<IncomingPacket>>,
+    }
+
+    impl DataTestCtx {
+        const PORT: u16 = 42_671;
+
+        fn new(peers: &[Ipv6Addr], now: Instant) -> Self {
+            let guard = Guard::quiet();
+            let mut ctx = Self {
+                guard: Arc::clone(&guard),
+                peers: HashMap::new(),
+                dedup: DeduplicationCache::new(),
+                hears: HashMap::new(),
+            };
+            for ip in peers {
+                let (incoming_tx, hears) = mpsc::channel(PEER_CHANNEL_BUFFER);
+                let neighbour = Neighbour::by_udp(&guard, now);
+                let counters = Arc::new(InterfaceCounters::new());
+                counters.connects_from(Arc::clone(&neighbour));
+                let peer = PeerInfo {
+                    nic_name: "eth0".to_string(),
+                    scope_id: 2,
+                    last_heard: now,
+                    registered_at: now,
+                    last_reverse_peering: now,
+                    incoming_tx,
+                    counters,
+                    watch: Watch::new(neighbour, now),
+                };
+                ctx.peers.insert((*ip, Self::PORT), peer);
+                ctx.hears.insert(*ip, hears);
+            }
+            ctx
+        }
+
+        /// `packet` comes from there. Whether the event loop gets it.
+        fn comes(&mut self, packet: &[u8], from: Ipv6Addr, now: Instant) -> bool {
+            let source = SocketAddrV6::new(from, Self::PORT, 0, 2).into();
+            let (peers, dedup) = (&mut self.peers, &mut self.dedup);
+            handle_data(packet, source, peers, dedup, &self.guard, now);
+            let heard = |hears: &mut mpsc::Receiver<_>| hears.try_recv().is_ok();
+            self.hears.get_mut(&from).is_some_and(heard)
+        }
+    }
+
+    fn neighbour(n: u16) -> Ipv6Addr {
+        Ipv6Addr::from([0xfe80, 0, 0, 0, 0, 0, 0, n])
+    }
+
+    /// `packet`, and nobody has sent it before.
+    fn new_one(mut packet: Vec<u8>, n: usize) -> Vec<u8> {
+        packet.extend(n.to_le_bytes());
+        packet
+    }
+
+    #[test]
+    fn a_peer_on_the_network_brings_no_more_key_work_than_a_neighbour_may() {
+        use crate::interfaces::guard::packets::{datagram, sealed};
+        let (one, two) = (neighbour(1), neighbour(2));
+        let now = Instant::now();
+        let mut ctx = DataTestCtx::new(&[one, two], now);
+        let takes = (0..5_000).filter(|n| ctx.comes(&new_one(sealed(0), *n), one, now));
+        assert_eq!(takes.count(), 1_000);
+        for n in 5_000..5_100 {
+            assert!(ctx.comes(&new_one(datagram(), n), one, now), "of a link");
+            assert!(ctx.comes(&new_one(sealed(0), n), two, now), "somebody else");
+        }
+        let counts = &ctx.peers[&(one, DataTestCtx::PORT)].counters;
+        let refused = &counts.neighbour().expect("the peer").counts.refused;
+        assert_eq!(refused.load(Ordering::Relaxed), 4_000);
+    }
+
+    /// Would catch: a stranger who sends what a peer sent before it, so that the
+    /// peer's own is taken for a repeat.
+    #[test]
+    fn a_packet_from_nobody_does_not_stand_for_a_peers() {
+        use crate::interfaces::guard::packets::datagram;
+        let peer = neighbour(1);
+        let now = Instant::now();
+        let mut ctx = DataTestCtx::new(&[peer], now);
+        assert!(!ctx.comes(&datagram(), neighbour(9), now));
+        assert!(ctx.comes(&datagram(), peer, now));
+        assert!(!ctx.comes(&datagram(), peer, now), "from its other NIC");
+        assert!(
+            !ctx.comes(&[7; MAX_DATAGRAM_SIZE + 1], peer, now),
+            "too long"
+        );
+        assert!(!ctx.comes(&[], peer, now));
+    }
+
+    /// Every address on a network begins with the same half.
+    #[test]
+    fn what_a_blocked_neighbour_sends_is_not_taken() {
+        use crate::interfaces::guard::packets::datagram;
+        let (one, two) = (neighbour(1), neighbour(2));
+        let now = Instant::now();
+        let mut ctx = DataTestCtx::new(&[one, two], now);
+        ctx.guard.block(one.into(), None, now);
+        assert!(!ctx.comes(&new_one(datagram(), 0), one, now));
+        assert!(ctx.comes(&new_one(datagram(), 1), two, now));
+        assert!(ctx.guard.unblock(one.into(), now));
+        assert!(ctx.comes(&new_one(datagram(), 2), one, now));
+    }
+
+    #[tokio::test]
+    async fn whom_the_host_blocked_does_not_become_a_peer() {
+        let mut ctx = DiscoveryTestCtx::new();
+        let now = Instant::now();
+        ctx.guard.block(neighbour(1).into(), None, now);
+        for ip in [neighbour(1), neighbour(2)] {
+            let token = make_discovery_token(&ctx.config.group_id, &ip.to_string());
+            let hello = build_discovery_packet(&token, &[0x99; NONCE_SIZE], 42_671);
+            ctx.call(&hello, ip);
+        }
+        let peers: Vec<_> = ctx.peers.keys().collect();
+        assert_eq!(peers, [&(neighbour(2), 42_671)]);
     }
 
     #[tokio::test]
@@ -1807,8 +1986,10 @@ mod tests {
         let distinct: std::collections::HashSet<u16> = ports.into_iter().collect();
         assert_eq!(distinct.len(), ports.len(), "ports overlap: {ports:?}");
 
-        let rx_a = spawn_auto_interface(next_id.clone(), new_iface_tx.clone(), cfg_a);
-        let rx_b = spawn_auto_interface(next_id.clone(), new_iface_tx.clone(), cfg_b);
+        let rx_a =
+            spawn_auto_interface(next_id.clone(), new_iface_tx.clone(), cfg_a, Guard::quiet());
+        let rx_b =
+            spawn_auto_interface(next_id.clone(), new_iface_tx.clone(), cfg_b, Guard::quiet());
 
         // Give the orchestrators a moment to bind or exit cleanly.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1907,6 +2088,7 @@ mod tests {
             mcast_addr,
             setup,
             Duration::from_millis(20),
+            Guard::quiet(),
         ));
 
         // A peer announces itself on the NIC that just appeared. The datagram
@@ -1968,6 +2150,7 @@ mod tests {
             mcast_addr,
             setup,
             Duration::from_millis(10),
+            Guard::quiet(),
         ));
 
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2063,6 +2246,7 @@ mod tests {
             mcast_addr,
             setup,
             Duration::from_millis(20),
+            Guard::quiet(),
         ));
 
         // The peer announces itself, then sends one packet as long as they get.

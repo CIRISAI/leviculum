@@ -55,6 +55,8 @@ mod task;
 mod tests;
 
 pub(crate) use hub::Hub;
+#[cfg(test)]
+pub(crate) use hub::MEMORY;
 pub use leviculum_core::bulk::{Chunk, SessionStats as BulkStats};
 pub use stream::{BulkIncoming, BulkReader, BulkWriter};
 

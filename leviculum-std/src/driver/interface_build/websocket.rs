@@ -142,6 +142,7 @@ pub(super) fn build_server(
         admission: admission_config(config)?,
         liveness: liveness_config(config)?,
         hw_mtu: hw_mtu_config(config)?,
+        guard: Arc::clone(&ctx.guard),
     })?;
     Ok(Built::SelfManaged)
 }

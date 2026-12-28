@@ -114,6 +114,8 @@ pub struct ReticulumNodeBuilder {
     host_ram_explicit: Option<Option<u64>>,
     /// +ciris (leviculum#101): over config; methods in `port_mapping.rs`.
     pub(super) port_map_cfg: Option<crate::port_mapping::PortMappingConfig>,
+    /// +ciris (leviculum#48): over config; the method is in `peer_limits.rs`.
+    pub(super) peer_limits_explicit: Option<crate::PeerLimits>,
 }
 
 impl Default for ReticulumNodeBuilder {
@@ -162,6 +164,7 @@ impl ReticulumNodeBuilder {
             core_processor: None,
             host_ram_explicit: None,
             port_map_cfg: None,
+            peer_limits_explicit: None,
         }
     }
 
@@ -1463,6 +1466,10 @@ impl ReticulumNodeBuilder {
         let extras = std::mem::take(&mut self.direct_link_extras);
         node.direct_link_extras = extras.resolve(&config.reticulum)?;
         super::port_mapping::configure(&mut node, self.port_map_cfg.take(), &config.reticulum)?;
+        node.set_peer_limits(
+            self.peer_limits_explicit
+                .unwrap_or(crate::PeerLimits::of(&config.reticulum)),
+        );
         node.outbound_socket_hook = self.outbound_socket_hook.clone();
         node.host_resolver = self.host_resolver.clone();
         // Where both shared-instance channels live (D2 of the 2026-10-11

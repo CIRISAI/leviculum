@@ -14,6 +14,29 @@ git tag, not the version string. -->
 
 ### Added
 
+- **What one neighbour may send has a limit, and an address that floods a node is
+  blocked** (#48). Both are on by default. A connection to a TCP or WebSocket server
+  may bring 1,000 packets a second that cost the node a key, and ten times as many
+  that it passes on for others. What belongs to a link has no limit. What is above is
+  dropped, a connection that only floods is not read for a second at a time, and one
+  that goes on is closed and its address blocked, for 10 minutes the first time and
+  an hour at the most. Private addresses are not blocked: there may be a proxy behind
+  one. A server behind a proxy with a public address needs `block_peers = no`. In a
+  config: `peer_key_work`, `peer_block_secs`, `peer_block_max_secs` and
+  `peer_block_private`. [Traffic rules](docs/src/concepts/traffic-rules.md) has the
+  whole of it.
+- **UDP is covered too.** Anybody can write any address on a datagram, so nobody is
+  blocked for one. What is too much is dropped, and what is there for a link, or for
+  an address that the interface sends to, has room that nobody else can fill. On
+  Linux and Android the kernel throws away most of a flood before it takes up any. In
+  a flood on the same interface, 0 to 3 of 600 packets of a call were lost, and 67 to
+  475 in `0.36.0+ciris.3`.
+- **A host can block somebody**: `block_address()` and `block_identity()`, for a time
+  or until it says otherwise, with `unblock_address()`, `blocked_addresses()`,
+  `unblock_identity()` and `blocked_identities()`. `set_peer_limits()` changes the
+  limits while the node runs. `NodeEvent::PeerBlocked` says whom the node blocked
+  itself. `lnstatus` shows what was refused, and what was broken or forged as
+  `rnstatus` does.
 - **One table for every kind of packet** (#48): who can send it, whether it costs
   a key, and its place in the queue of an interface. `leviculum_core::traffic` has
   it, and what takes packets in and what sends them both ask there.
@@ -26,14 +49,49 @@ git tag, not the version string. -->
 
 ### Changed
 
+- An address may connect to a server 64 times in 16 seconds (four times
+  `max_connections_per_source`). What is more is refused. It is not blocked.
 - **`lnsd`, `lnpnd` and `lnomad` have WebSocket and port mapping.** Both are on by
   default in `leviculum-std`, and these three were built without them: a
   `WebSocketServerInterface` section kept `lnsd` from starting. With port mapping in
   it, `lnsd` now asks the router for the ports it listens on, as every other node of
   this fork does. `port_mapping = no` turns that off.
+- **A packet for an older key of a destination waits.** A destination with ratchets
+  keeps up to 512 keys, and a packet does not say which one it is sealed for. The two
+  newest and the identity's own are tried when it comes. Then it waits, one of 64 at
+  the most, and the older ones are tried a few at a time: eight keys in 10 ms, which is
+  four hours of new keys. Whoever sends packets that nothing opens does not keep out
+  those that come elsewhere.
 
 ### Fixed
 
+- **One small packet does not take 50 ms of a node's time.** That was what a packet
+  sealed for no key at all cost a destination with 512 ratchets: all of them, twice.
+- **Wrong proofs do not keep a node busy.** Whoever saw a packet go by could send any
+  number of them, and each took a signature to refuse. Eight are looked at for each
+  packet, and beyond that one every 2 ms. To keep the right one out, somebody has to
+  send thousands a second for as long as it takes. A host hears of the first wrong
+  one.
+- **A node signs 1,000 answers a second to who asks for a path**, and not one for
+  each question. One interface gets no more of them than it leaves for the others.
+- **A new key that an answer to a path request brings is stored.** Every announce can
+  bring a destination's next ratchet, and so can such an answer, but there the node
+  only stored it with its next announce. If it ended before that, whoever had heard
+  the answer sealed for a key that was gone.
+- **A flood of packets that a host has to answer, or that no key opens, does not
+  crowd out its other events.** Each of them has half of its plane, as announces
+  have.
+- **What reads from a TCP or WebSocket connection gives its thread back** every
+  200 µs. While a stranger filled one, whatever else had to run on that thread waited,
+  a call's packets too. And what a closed connection had left behind is taken in
+  turns with the others, not all at once: that could be 130 ms.
+
+- **A peer on the local network is heard, whoever repeats its packets.** Local
+  discovery looked whether it had seen a packet before it looked who sent it. So a
+  copy that a stranger sent first made the peer's own a repeat, and it was lost.
+- **Neighbours on the local network do not share their places at a server.** All
+  link-local IPv6 addresses counted as one, so 16 connections were all that a whole
+  network could have.
 - **A relay checks forged answers to link requests only when nothing else is there
   to do.** Each costs it a signature, right or wrong, and so does a packet that
   claims a tunnel. Those two did not wait as announces and link requests do, so a

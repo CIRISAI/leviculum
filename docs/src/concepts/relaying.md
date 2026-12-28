@@ -67,24 +67,33 @@ Two things more keep a call going while strangers call:
 
 ## A relay under a flood
 
-A call and a stream go through a relay, while a stranger sends to it as fast as
-it takes things in. How long 19 in 20 of the call's packets took, what the stream
-had, and what it was with 0.36.0+ciris.2:
+A call and a stream go through a relay, while a stranger on one connection sends to
+it as fast as it takes things in. How much it read of that, how long 19 in 20 of the
+call's packets took and the longest of them, what the stream had, and what it was with
+0.36.0+ciris.2:
 
-| The stranger sends | per second | 19 in 20 | stream | before |
-| --- | ---: | ---: | ---: | --- |
-| nothing | | 0.7 ms | 2.6 Gbit/s | 0.9 ms, 2.2 Gbit/s |
-| packets for nowhere | 428,000 | 1.1 ms | 1.4 Gbit/s | 7 ms, 1.8 Gbit/s, of 68,000 |
-| packets for one of the two | 373,000 | 1.5 ms | 1.3 Gbit/s | nine in ten lost, no stream |
-| packets for the relay | 381,000 | 1.2 ms | 1.3 Gbit/s | 40 ms, 0.4 Gbit/s, of 16,000 |
-| link requests for one of the two | 501,000 | 1.2 ms | 1.1 Gbit/s | eight in ten lost, no stream |
-| link requests for the relay | 461,000 | 1.0 ms | 1.5 Gbit/s | 35 ms, 0.4 Gbit/s |
-| forged announces | 436,000 | 1.3 ms | 1.3 Gbit/s | 48 ms, 0.3 Gbit/s |
-| questions for paths | 311,000 | 1.6 ms | 2.3 Gbit/s | 2.8 ms, 1.9 Gbit/s |
-| noise | 1,046,000 | 3.1 ms | 2.1 Gbit/s | 3.0 ms, 2.1 Gbit/s |
+| The stranger sends | per second | 19 in 20 | the longest | stream | before |
+| --- | ---: | ---: | ---: | ---: | --- |
+| nothing | | 0.9 ms | 5 ms | 2.3 Gbit/s | 0.9 ms, 2.2 Gbit/s |
+| packets for nowhere | 17,000 | 0.9 ms | 3 ms | 2.2 Gbit/s | 7 ms, 1.8 Gbit/s, of 68,000 |
+| packets for one of the two | 17,000 | 1.2 ms | 4 ms | 2.2 Gbit/s | nine in ten lost, no stream |
+| packets for the relay | 17,000 | 1.1 ms | 3 ms | 2.1 Gbit/s | 40 ms, 0.4 Gbit/s, of 16,000 |
+| link requests for one of the two | 26,000 | 1.4 ms | 5 ms | 2.1 Gbit/s | eight in ten lost, no stream |
+| link requests for the relay | 29,000 | 1.5 ms | 5 ms | 1.9 Gbit/s | 35 ms, 0.4 Gbit/s |
+| packets of links that do not exist | 142,000 | 1.7 ms | 4 ms | 1.8 Gbit/s | not measured |
+| forged announces | 148,000 | 1.2 ms | 4 ms | 1.9 Gbit/s | 48 ms, 0.3 Gbit/s |
+| questions for paths | 153,000 | 3.1 ms | 5 ms | 2.1 Gbit/s | 2.8 ms, 1.9 Gbit/s |
+| noise | 173,000 | 1.0 ms | 6 ms | 1.8 Gbit/s | 3.0 ms, 2.1 Gbit/s |
 
-No packet of the call was lost, and none was later than 11 ms. The relay's own
-call was quicker than that in each row.
+No packet of the call was lost. The relay's own call was quicker than that in each row.
+
+The relay looks at a thousand of the stranger's packets that cost a key in a second,
+and stops reading for a second when far too many come
+([Traffic rules](traffic-rules.md#what-one-neighbour-may-send)). Who brings forged
+announces or noise is disconnected again and again, and blocked if they have a public
+address. Without that limit (`peer_key_work = 0`) the relay reads 300,000 to a million
+a second. Then 19 in 20 of the call's packets are there after 1 to 3 ms all the same,
+none is lost, and the stream has 1.1 to 2.3 Gbit/s.
 
 `leviculum-std/tests/relay_flood.rs` measures it. The call is 200 bytes every
 5 ms. Everything runs in one process on a virtual machine with four cores, the
@@ -128,12 +137,15 @@ interface only, and `NodeEvent::RelayRouteLearned` says that there is one more.
 
 ## What it does not prevent
 
-**A stranger can fill the line of somebody behind the relay**, as anybody can who
-knows an address on the internet. When that line takes 20 Mbit/s and the packets
-above are for the one behind it, a call's packet is there after 0.14 s and the
-stream has a third of the line. With 0.36.0+ciris.2 it was 0.7 s, and nine in ten
-were lost. What is for somebody else, or for nobody, takes no room on that line.
-An access code on the relay's interfaces keeps strangers out altogether.
+**Many strangers can fill the line of somebody behind the relay**, as anybody can who
+knows an address on the internet. One cannot: when that line takes 20 Mbit/s and the
+packets above are for the one behind it, the stream has 19 of them, a call's packet
+typically takes 0.7 ms, and 19 in 20 are there after 57 ms, for a connection may begin
+with a thousand packets at once. Without the limit, or from many connections, a call's
+packet is there after 0.11 s and the stream has a fifth of the line. With
+0.36.0+ciris.2 it was 0.7 s, and nine in ten were lost. What is for somebody else, or
+for nobody, takes no room on that line. An access code on the relay's interfaces keeps
+strangers out altogether.
 
 **A stranger can make it hard to call somebody.** Link requests are all alike
 until the other end has spoken. On an interface where others send more of them

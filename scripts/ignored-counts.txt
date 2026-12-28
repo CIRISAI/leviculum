@@ -287,10 +287,11 @@
 2    -p leviculum-map --test globe
 
 # +ciris: benchmarks and probes of the fork, all by hand. high_rate_bench,
-# transport_fanout_bench and relay_flood print rates and pass no judgement; three
-# cases of direct_link_upgrade need an rns-rs peer or relay outside this
-# repository.
+# transport_fanout_bench, relay_flood and udp_flood print rates and pass no
+# judgement; three cases of direct_link_upgrade need an rns-rs peer or relay
+# outside this repository.
 2    -p leviculum-std --test high_rate_bench
 8    -p leviculum-std --test transport_fanout_bench
 1    -p leviculum-std --test relay_flood
+1    -p leviculum-std --test udp_flood
 3    -p leviculum-std --test direct_link_upgrade

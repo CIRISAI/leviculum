@@ -55,7 +55,7 @@ pub struct Pair {
     pub link: LinkId,
     pub handle: LinkHandle,
     pub relay: Option<TestNode>,
-    dest: DestinationHash,
+    pub dest: DestinationHash,
 }
 
 pub async fn start(builder: ReticulumNodeBuilder) -> TestNode {

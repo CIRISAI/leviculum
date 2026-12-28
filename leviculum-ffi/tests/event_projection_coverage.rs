@@ -118,6 +118,9 @@ const INTENTIONALLY_OTHER: &[&str] = &[
     // (leviculum#101). The detail is in `port_mappings`, which C cannot ask;
     // the node asks the router and renews by itself.
     "PortMappingChanged",
+    // An address this node blocked for what it sent (leviculum#48). A C
+    // application cannot unblock one, or block another; the log says so too.
+    "PeerBlocked",
 ];
 
 /// Variants whose `destination_hash` is deliberately not projected into

@@ -165,6 +165,10 @@ pub use egress::{
     EgressClass, EgressClassCounters, EgressClassDepth, EgressDepth, EgressFloor, EgressStats,
     MediaKind,
 };
+/// What `ReticulumNodeBuilder::peer_limits` takes and
+/// `ReticulumNode::blocked_addresses` returns (+ciris, leviculum#48). Last for
+/// the same reason.
+pub use interfaces::guard::{BlockedAddress, PeerLimits};
 /// The rule `ReticulumNode::set_link_admission` takes (+ciris, leviculum#79).
 /// Last for the same reason.
 pub use leviculum_core::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest};

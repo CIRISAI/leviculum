@@ -851,6 +851,57 @@ async fn an_asking_host_accepts_and_a_retired_link_returns_to_the_relay() {
     );
 }
 
+/// +ciris leviculum#48: A's host blocks the address that B sends from. The path
+/// ends, the link goes on through the relay, and there is no new path from there
+/// until the host lets it in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_address_has_no_direct_path() {
+    if has_global_ipv6() {
+        eprintln!("skipped: a global IPv6 host candidate would bypass the path");
+        return;
+    }
+    let (_t, mut a, mut b, link_id, handle, hash) = linked_through_relay(accepter(), None).await;
+    let established = |ev: &Option<NodeEvent>| {
+        assert!(
+            matches!(ev, Some(NodeEvent::DirectLinkEstablished { .. })),
+            "{ev:?}"
+        );
+    };
+    let lost = |ev: &NodeEvent| matches!(ev, NodeEvent::DirectLinkLost { .. });
+    let from: std::net::IpAddr = [127, 0, 0, 1].into();
+
+    b.node.propose_direct_link(&link_id).await.expect("propose");
+    established(&outcome(&mut b.rx).await);
+    established(&outcome(&mut a.rx).await);
+    a.node.block_address(from, None);
+    for end in [&mut a, &mut b] {
+        let heard = next_event(&mut end.rx, Duration::from_secs(30), lost).await;
+        assert!(heard.is_some(), "both ends leave the path");
+        assert_eq!(end.node.direct_link_interface(&link_id), None);
+    }
+    handle.send(b"after the block").await.expect("send");
+    let window = Duration::from_secs(8);
+    let heard = next_event(&mut a.rx, window, received(b"after the block")).await;
+    assert!(heard.is_some(), "the same link, over the relay");
+
+    // A link proposes once a minute, so these are others.
+    for blocked in [true, false] {
+        if !blocked {
+            assert!(a.node.unblock_address(from));
+        }
+        let (_next, id) = dial_again(&b, &hash).await;
+        b.node.await_link_established(&id).await.expect("a link");
+        b.node.propose_direct_link(&id).await.expect("propose");
+        let ends = outcome(&mut b.rx).await;
+        if blocked {
+            let failed = matches!(ends, Some(NodeEvent::DirectLinkFailed { .. }));
+            assert!(failed, "{ends:?}");
+        } else {
+            established(&ends);
+        }
+    }
+}
+
 /// +ciris leviculum#82: the host refuses; the proposer hears `Rejected`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_asking_host_refuses_and_the_proposer_hears_rejected() {

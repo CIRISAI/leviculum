@@ -21,9 +21,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use leviculum_core::bounded_map::{Denied, RateRule, RateWindow, WhenFull, WindowStart};
 use tokio::sync::oneshot;
+
+use super::guard::{Counts, Guard, NotTaken};
 
 /// Default `max_connections_per_source`. A household behind one NAT address
 /// runs a handful of Reticulum programs; 16 leaves room for a busy one and is
@@ -45,6 +49,15 @@ pub(crate) const MIN_SERVER_FDS: u64 = 256;
 /// Descriptors kept free of the total cap for everything else the daemon
 /// opens (other interfaces, storage, the shared-instance socket).
 pub(crate) const FD_RESERVE: u64 = 64;
+
+/// +ciris (leviculum#48): a source connects no more often than this many times
+/// what it may hold in [`ARRIVALS_WINDOW`]: enough to lose all of them and be back
+/// at once, a few times over. Each connection is an interface that comes and goes,
+/// which costs the event loop more than many a packet.
+const ARRIVALS_PER_PLACE: usize = 4;
+const ARRIVALS_WINDOW: Duration = Duration::from_secs(16);
+/// How many sources are counted, the last ones.
+const ARRIVALS_SOURCES: usize = 4096;
 
 /// Least time between two reports of the same capped source.
 const CAP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -69,6 +82,9 @@ pub(crate) struct AdmissionConfig {
     pub silent_timeout: Duration,
     pub silent_timeout_pressure: Duration,
     pub pressure_fraction: f64,
+    /// +ciris (leviculum#48): whether an address stands for one neighbour here
+    /// and is blocked for what it sends ([`Guard`]). Not behind a proxy.
+    pub block_peers: bool,
 }
 
 impl Default for AdmissionConfig {
@@ -79,6 +95,7 @@ impl Default for AdmissionConfig {
             silent_timeout: Duration::from_secs(DEFAULT_SILENT_TIMEOUT_SECS),
             silent_timeout_pressure: Duration::from_secs(DEFAULT_SILENT_TIMEOUT_PRESSURE_SECS),
             pressure_fraction: DEFAULT_PRESSURE_FRACTION,
+            block_peers: true,
         }
     }
 }
@@ -86,12 +103,17 @@ impl Default for AdmissionConfig {
 /// What one source is: an IPv4 address, or the /64 an IPv6 address sits in
 /// (one subscriber's prefix; an address inside it costs nothing to change).
 /// An IPv4-mapped IPv6 peer, which a dual-stack listener reports, is its
-/// IPv4 address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// IPv4 address. A link-local address is one neighbour's, though all of them
+/// sit in one /64 (+ciris): its second half tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum SourceKey {
     V4(Ipv4Addr),
     V6Prefix(u64),
+    V6Neighbour(u64),
 }
+
+/// The first half of every link-local address.
+const LINK_LOCAL: u64 = 0xfe80 << 48;
 
 impl From<IpAddr> for SourceKey {
     fn from(ip: IpAddr) -> Self {
@@ -99,6 +121,7 @@ impl From<IpAddr> for SourceKey {
             IpAddr::V4(v4) => SourceKey::V4(v4),
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) => SourceKey::V4(v4),
+                None if v6.is_unicast_link_local() => SourceKey::V6Neighbour(v6.to_bits() as u64),
                 None => SourceKey::V6Prefix((u128::from(v6) >> 64) as u64),
             },
         }
@@ -113,6 +136,10 @@ impl SourceKey {
         match self {
             SourceKey::V4(v4) => IpAddr::V4(*v4),
             SourceKey::V6Prefix(p) => IpAddr::V6(Ipv6Addr::from(u128::from(*p) << 64)),
+            SourceKey::V6Neighbour(host) => {
+                let first = u128::from(LINK_LOCAL) << 64;
+                IpAddr::V6(Ipv6Addr::from(first | u128::from(*host)))
+            }
         }
     }
 }
@@ -122,6 +149,7 @@ impl fmt::Display for SourceKey {
         match self {
             SourceKey::V4(v4) => write!(f, "{v4}"),
             SourceKey::V6Prefix(p) => write!(f, "{}/64", Ipv6Addr::from(u128::from(*p) << 64)),
+            SourceKey::V6Neighbour(_) => self.ip().fmt(f),
         }
     }
 }
@@ -133,6 +161,8 @@ struct Conn {
     accepted: Instant,
     spoken: bool,
     close: Option<oneshot::Sender<()>>,
+    /// What there was of its packets (+ciris, leviculum#48).
+    counts: Arc<Counts>,
 }
 
 /// Why a new connection was closed right after accept.
@@ -143,6 +173,11 @@ pub(crate) enum Refusal {
     /// The server holds `max_connections` and no silent connection could be
     /// evicted for it.
     Total,
+    /// +ciris (leviculum#48): its source connects all the time.
+    Hurry,
+    /// +ciris (leviculum#48): its source is blocked. That was reported when it
+    /// was.
+    Blocked,
 }
 
 /// A connection the tracker let go of: closed as silent, or evicted to make
@@ -196,10 +231,15 @@ pub(crate) struct AdmissionStats {
     pub capped: u64,
     /// Connections closed as silent (timeout or eviction) since start.
     pub silent_closed: u64,
+    /// +ciris (leviculum#48): connections refused since start because their
+    /// source was blocked.
+    pub blocked: u64,
+    /// +ciris (leviculum#48): what its connections sent since start and this node
+    /// did not take.
+    pub not_taken: NotTaken,
 }
 
 /// Per-server connection bookkeeping (see the module docs).
-#[derive(Debug)]
 pub(crate) struct ConnTracker {
     config: AdmissionConfig,
     next_id: u64,
@@ -213,10 +253,31 @@ pub(crate) struct ConnTracker {
     total_reported: Option<Instant>,
     silent_reported: Option<Instant>,
     silent_suppressed: u64,
+    blocked: u64,
+    /// Of the connections that ended.
+    not_taken: NotTaken,
+    /// How often each source connected lately, in milliseconds since `began`.
+    arrivals: RateWindow<SourceKey>,
+    began: Instant,
+}
+
+impl fmt::Debug for ConnTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.stats().fmt(f)
+    }
 }
 
 impl ConnTracker {
     pub(crate) fn new(config: AdmissionConfig) -> Self {
+        let places = config.max_connections_per_source;
+        let arrivals = RateRule {
+            limit: places.saturating_mul(ARRIVALS_PER_PLACE) as u64,
+            window: ARRIVALS_WINDOW.as_millis() as u64,
+            start: WindowStart::FirstUse,
+            denied: Denied::Ignore,
+            max_keys: ARRIVALS_SOURCES,
+            when_full: WhenFull::Evict,
+        };
         Self {
             config,
             next_id: 0,
@@ -228,6 +289,79 @@ impl ConnTracker {
             total_reported: None,
             silent_reported: None,
             silent_suppressed: 0,
+            blocked: 0,
+            not_taken: NotTaken::default(),
+            arrivals: RateWindow::new(arrivals),
+            began: Instant::now(),
+        }
+    }
+
+    /// +ciris (leviculum#48): [`admit`](Self::admit) a connection, if its source
+    /// is not blocked and does not connect all the time.
+    pub(crate) fn admit_by(&mut self, guard: &Guard, peer: IpAddr, now: Instant) -> Admission {
+        let source = SourceKey::from(peer);
+        let itself = self.config.block_peers;
+        let reason = if !guard.lets_in(peer, itself, now) {
+            self.blocked += 1;
+            Refusal::Blocked
+        } else if itself && guard.limits().is_one_neighbour(peer) && !self.arrives(source, now) {
+            self.capped += 1;
+            Refusal::Hurry
+        } else {
+            return self.admit(peer, now);
+        };
+        Admission::Refuse {
+            reason,
+            source,
+            held: self.per_source.get(&source).copied().unwrap_or(0),
+            report: reason == Refusal::Hurry && self.reports_source(source, now),
+        }
+    }
+
+    /// Whether an address stands for one neighbour here.
+    pub(crate) fn blocks_peers(&self) -> bool {
+        self.config.block_peers
+    }
+
+    /// What there was of a connection's packets, for who counts them. They are the
+    /// server's too, when it has ended.
+    pub(crate) fn counts(&self, id: u64) -> Arc<Counts> {
+        let conn = self.conns.get(&id);
+        conn.map(|conn| Arc::clone(&conn.counts))
+            .unwrap_or_default()
+    }
+
+    /// Whether the source may connect once more.
+    fn arrives(&mut self, source: SourceKey, now: Instant) -> bool {
+        let at = now.saturating_duration_since(self.began);
+        self.arrivals.charge(source, 1, at.as_millis() as u64)
+    }
+
+    /// Whether to say something about a source: once a minute for each.
+    fn reports_source(&mut self, source: SourceKey, now: Instant) -> bool {
+        match self.cap_reported.get(&source) {
+            Some(last) if now.duration_since(*last) < CAP_REPORT_INTERVAL => false,
+            _ => {
+                self.cap_reported.insert(source, now);
+                true
+            }
+        }
+    }
+
+    /// +ciris (leviculum#48): tell a connection's task to end. It keeps its place
+    /// until it has.
+    pub(crate) fn dismiss(&mut self, id: u64) {
+        let close = self.conns.get_mut(&id).and_then(|conn| conn.close.take());
+        if let Some(close) = close {
+            let _ = close.send(());
+        }
+    }
+
+    /// [`dismiss`](Self::dismiss) every connection that comes from there.
+    pub(crate) fn dismiss_from(&mut self, source: SourceKey) {
+        let from = self.conns.values_mut().filter(|conn| conn.source == source);
+        for close in from.filter_map(|conn| conn.close.take()) {
+            let _ = close.send(());
         }
     }
 
@@ -238,13 +372,7 @@ impl ConnTracker {
         let per_source_cap = self.config.max_connections_per_source;
         if per_source_cap > 0 && held >= per_source_cap {
             self.capped += 1;
-            let report = match self.cap_reported.get(&source) {
-                Some(last) if now.duration_since(*last) < CAP_REPORT_INTERVAL => false,
-                _ => {
-                    self.cap_reported.insert(source, now);
-                    true
-                }
-            };
+            let report = self.reports_source(source, now);
             return Admission::Refuse {
                 reason: Refusal::Source,
                 source,
@@ -286,6 +414,7 @@ impl ConnTracker {
                 accepted: now,
                 spoken: false,
                 close: Some(tx),
+                counts: Arc::default(),
             },
         );
         *self.per_source.entry(source).or_insert(0) += 1;
@@ -307,8 +436,13 @@ impl ConnTracker {
     /// The connection's task ended. Idempotent.
     pub(crate) fn remove(&mut self, id: u64) {
         if let Some(c) = self.conns.remove(&id) {
-            self.drop_source(c.source);
+            self.ends(&c);
         }
+    }
+
+    fn ends(&mut self, conn: &Conn) {
+        self.drop_source(conn.source);
+        self.not_taken += conn.counts.now();
     }
 
     fn drop_source(&mut self, source: SourceKey) {
@@ -322,7 +456,7 @@ impl ConnTracker {
 
     fn release(&mut self, id: u64, now: Instant, reason: &'static str) -> Option<Closed> {
         let mut c = self.conns.remove(&id)?;
-        self.drop_source(c.source);
+        self.ends(&c);
         self.silent_closed += 1;
         Some(Closed {
             peer: c.peer,
@@ -405,11 +539,17 @@ impl ConnTracker {
     }
 
     pub(crate) fn stats(&self) -> AdmissionStats {
+        let mut not_taken = self.not_taken;
+        for conn in self.conns.values() {
+            not_taken += conn.counts.now();
+        }
         AdmissionStats {
             connections: self.conns.len(),
             silent: self.conns.values().filter(|c| !c.spoken).count(),
             capped: self.capped,
             silent_closed: self.silent_closed,
+            blocked: self.blocked,
+            not_taken,
         }
     }
 }
@@ -622,6 +762,7 @@ mod tests {
             silent_timeout: Duration::from_secs(120),
             silent_timeout_pressure: Duration::from_secs(10),
             pressure_fraction: 0.8,
+            block_peers: true,
         }
     }
 
@@ -648,6 +789,50 @@ mod tests {
             SourceKey::from(ip("::ffff:192.0.2.7")),
             SourceKey::from(ip("192.0.2.7"))
         );
+    }
+
+    /// +ciris (leviculum#48): a connection that sent too much does not last, and
+    /// the status tools still say what came.
+    #[test]
+    fn what_a_connection_sent_is_the_servers_when_it_has_ended() {
+        use std::sync::atomic::Ordering;
+        let mut t = ConnTracker::new(cfg(0, 0));
+        let now = Instant::now();
+        let ids = [1, 2, 3].map(|n| accept_id(t.admit(ip(&format!("192.0.2.{n}")), now)));
+        for (id, n) in ids.into_iter().zip([1, 10, 100]) {
+            let counts = t.counts(id);
+            counts.refused.fetch_add(3 * n, Ordering::Relaxed);
+            counts.wrong.fetch_add(2 * n, Ordering::Relaxed);
+            counts.wrong_codes.fetch_add(n, Ordering::Relaxed);
+        }
+        let all = NotTaken {
+            refused: 333,
+            wrong: 222,
+            wrong_codes: 111,
+        };
+        assert_eq!(t.stats().not_taken, all);
+        t.remove(ids[0]);
+        t.mark_spoken(ids[1]);
+        assert_eq!(t.expire(now + Duration::from_secs(1_000)).len(), 1);
+        assert_eq!((t.stats().connections, t.stats().not_taken), (1, all));
+        t.remove(ids[1]);
+        t.remove(ids[1]);
+        assert_eq!((t.stats().connections, t.stats().not_taken), (0, all));
+    }
+
+    /// +ciris: every link-local address begins with the same half, and a block of
+    /// one of them, or its share of the connections, is not everybody's.
+    #[test]
+    fn a_link_local_address_is_one_neighbour() {
+        let a = SourceKey::from(ip("fe80::1:2"));
+        assert_ne!(a, SourceKey::from(ip("fe80::1:3")));
+        assert_eq!(a, SourceKey::from(a.ip()));
+        assert_eq!(
+            (a.ip(), a.to_string()),
+            (ip("fe80::1:2"), "fe80::1:2".into())
+        );
+        // The same second half elsewhere is somebody else.
+        assert_ne!(a, SourceKey::from(ip("2001:db8::1:2")));
     }
 
     #[test]

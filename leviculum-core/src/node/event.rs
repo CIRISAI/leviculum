@@ -850,6 +850,20 @@ pub enum NodeEvent {
         /// The report, with the observations behind the verdict.
         report: alloc::boxed::Box<crate::direct_link::NatReport>,
     },
+
+    /// +ciris (leviculum#48): an address that connects to this node sent far
+    /// more than it may, or packets that are none, and is blocked for a while.
+    /// The core never raises it; the std driver's servers do, and
+    /// `ReticulumNode::blocked_addresses` says who is blocked now. One that the
+    /// host blocks itself raises nothing.
+    PeerBlocked {
+        /// An IPv4 address, or the first one of the IPv6 /64 that is blocked.
+        address: core::net::IpAddr,
+        /// What it did last: `"flood"`, `"broken"` or `"forged"`.
+        reason: &'static str,
+        /// For how long it is blocked.
+        seconds: u64,
+    },
 }
 
 /// Delivery plane a [`NodeEvent`] belongs to.
@@ -939,7 +953,9 @@ impl NodeEvent {
             | NodeEvent::InterfaceReconnected(_)
             | NodeEvent::FramesDropped { .. }
             // A node's NAT is about its sockets, not any one link.
-            | NodeEvent::NatTypeChanged { .. } => None,
+            | NodeEvent::NatTypeChanged { .. }
+            // An address has many links or none.
+            | NodeEvent::PeerBlocked { .. } => None,
         }
     }
 
@@ -1112,6 +1128,8 @@ impl NodeEvent {
             // +ciris (leviculum#100): rare (a change of network), and the
             // host's record of NAT type against punch outcome needs each.
             NodeEvent::NatTypeChanged { .. } => EventClass::Control,
+            // +ciris (leviculum#48): at most one per address in ten minutes.
+            NodeEvent::PeerBlocked { .. } => EventClass::Control,
         }
     }
 
@@ -1175,6 +1193,7 @@ impl NodeEvent {
             NodeEvent::CoreProcessorPanicked { .. } => "CoreProcessorPanicked",
             NodeEvent::PortMappingChanged { .. } => "PortMappingChanged",
             NodeEvent::NatTypeChanged { .. } => "NatTypeChanged",
+            NodeEvent::PeerBlocked { .. } => "PeerBlocked",
         }
     }
 }

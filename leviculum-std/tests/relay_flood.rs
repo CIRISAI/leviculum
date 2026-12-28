@@ -12,30 +12,28 @@
 //!   its own.
 //! - **others got**: what the relay had to say to its neighbour meanwhile.
 //! - **reached it**: what came to the one that takes the call.
+//! - **dials**: how often the stranger connected. It has an address of its own,
+//!   and as soon as the relay ends its connection it dials again.
 //!
 //! ```text
 //! cargo test --release -p leviculum-std --test relay_flood -- \
 //!   --ignored --nocapture
 //! SECS=5 ONLY="announces"
 //! DOWN=20     # Mbit/s from the relay to the one that takes the call
+//! LIMITS=off  # no limit for a neighbour, and nobody is blocked
 //! ```
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use leviculum_core::constants::MTU;
 use leviculum_core::framing::hdlc::append_frame;
-use leviculum_core::packet::{
-    HeaderType, Packet, PacketContext, PacketData, PacketFlags, PacketType, TransportType,
-};
-use leviculum_core::{Destination, DestinationHash, DestinationType, Direction, Identity};
+use leviculum_core::DestinationHash;
 use leviculum_std::bulk::BulkError;
 use leviculum_std::driver::{LinkHandle, ReticulumNode, ReticulumNodeBuilder};
-use leviculum_std::{EventReceiver, NodeEvent};
-use rand_core::{OsRng, RngCore};
+use leviculum_std::PeerLimits;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -51,162 +49,42 @@ mod ports;
 #[allow(dead_code)]
 mod pairs;
 
+#[path = "support/flood.rs"]
+mod flood;
+
+use flood::{memory, strangers, Kind, Stranger, Talk, KINDS};
 use pairs::{join, start, TestNode};
 
-type Hash = [u8; 16];
+/// Where the stranger is, as its connections say.
+const ITS_ADDRESS: [u8; 4] = [127, 0, 0, 9];
 
-/// What a stranger sends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Nothing,
-    /// To pass on, for a destination that the relay does not know.
-    Packets,
-    /// Sealed for the one that takes the call, or so they look.
-    PacketsForOneOfThem,
-    PacketsForTheRelay,
-    LinkRequests,
-    LinkRequestsToOneOfThem,
-    LinkRequestsToTheRelay,
-    /// Of links that the relay does not know.
-    LinkPackets,
-    Announces,
-    /// With a signature that does not fit.
-    ForgedAnnounces,
-    /// For the paths to destinations that nobody knows.
-    Questions,
-    QuestionsForOneOfThem,
-    /// No packets at all.
-    Noise,
+/// What a stranger got rid of.
+#[derive(Default)]
+struct Flood {
+    frames: u64,
+    bytes: u64,
+    dials: u64,
 }
 
-const KINDS: [Kind; 13] = [
-    Kind::Nothing,
-    Kind::Packets,
-    Kind::PacketsForOneOfThem,
-    Kind::PacketsForTheRelay,
-    Kind::LinkRequests,
-    Kind::LinkRequestsToOneOfThem,
-    Kind::LinkRequestsToTheRelay,
-    Kind::LinkPackets,
-    Kind::Announces,
-    Kind::ForgedAnnounces,
-    Kind::Questions,
-    Kind::QuestionsForOneOfThem,
-    Kind::Noise,
-];
-
-struct Stranger {
-    kind: Kind,
-    relay: Hash,
-    /// The one that takes the call.
-    known: Hash,
-    /// The relay's own.
-    own: Hash,
-    /// Where questions for a path go.
-    asks: Hash,
-    announces: Vec<Vec<u8>>,
-    /// How many it has sent of them.
-    sent: usize,
-    dice: u64,
-}
-
-impl Stranger {
-    fn random<const N: usize>(&mut self) -> [u8; N] {
-        let mut bytes = [0; N];
-        for part in bytes.chunks_mut(8) {
-            self.dice ^= self.dice << 13;
-            self.dice ^= self.dice >> 7;
-            self.dice ^= self.dice << 17;
-            part.copy_from_slice(&self.dice.to_le_bytes()[..part.len()]);
+impl Flood {
+    /// `stranger` floods the relay until `stop`, and dials again when the relay
+    /// has thrown it out.
+    fn of(mut stranger: Stranger, relay: SocketAddr, stop: &AtomicBool) -> Flood {
+        let mut flood = Flood::default();
+        while !stop.load(Ordering::Relaxed) {
+            let line = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+            let line = line.expect("socket");
+            let here = SocketAddr::from((ITS_ADDRESS, 0)); // port-handoff: any
+            line.bind(&here.into()).expect("bind");
+            flood.dials += 1;
+            if line.connect(&relay.into()).is_ok() {
+                flood.goes_over(line.into(), &mut stranger, stop);
+            }
         }
-        bytes
+        flood
     }
 
-    fn packet(&self, packet_type: PacketType, to: Hash, dest_type: DestinationType) -> Packet {
-        let relayed = dest_type == DestinationType::Single && to != self.own;
-        Packet {
-            flags: PacketFlags {
-                ifac_flag: false,
-                header_type: [HeaderType::Type1, HeaderType::Type2][usize::from(relayed)],
-                context_flag: false,
-                transport_type: [TransportType::Broadcast, TransportType::Transport]
-                    [usize::from(relayed)],
-                dest_type,
-                packet_type,
-            },
-            hops: 0,
-            transport_id: relayed.then_some(self.relay),
-            destination_hash: to,
-            context: PacketContext::None,
-            data: PacketData::Owned(Vec::new()),
-        }
-    }
-
-    /// The next one, behind what `out` holds.
-    fn say(&mut self, out: &mut Vec<u8>) {
-        use {DestinationType as To, PacketType as Type};
-        let somewhere = self.random::<16>();
-        let (mut packet, data) = match self.kind {
-            Kind::Nothing => return,
-            Kind::Packets | Kind::PacketsForOneOfThem | Kind::PacketsForTheRelay => {
-                let to = match self.kind {
-                    Kind::Packets => somewhere,
-                    Kind::PacketsForOneOfThem => self.known,
-                    _ => self.own,
-                };
-                // A key, what fills whole blocks, and a code.
-                (
-                    self.packet(Type::Data, to, To::Single),
-                    self.random::<{ 32 + 16 + 160 + 32 }>().to_vec(),
-                )
-            }
-            Kind::LinkRequests | Kind::LinkRequestsToOneOfThem | Kind::LinkRequestsToTheRelay => {
-                let to = match self.kind {
-                    Kind::LinkRequests => somewhere,
-                    Kind::LinkRequestsToOneOfThem => self.known,
-                    _ => self.own,
-                };
-                (
-                    self.packet(Type::LinkRequest, to, To::Single),
-                    self.random::<64>().to_vec(),
-                )
-            }
-            Kind::LinkPackets => (
-                self.packet(Type::Data, somewhere, To::Link),
-                self.random::<200>().to_vec(),
-            ),
-            Kind::Questions | Kind::QuestionsForOneOfThem => {
-                let about =
-                    [somewhere, self.known][usize::from(self.kind == Kind::QuestionsForOneOfThem)];
-                let tag = self.random::<32>();
-                (
-                    self.packet(Type::Data, self.asks, To::Plain),
-                    [&about[..], &tag[..]].concat(),
-                )
-            }
-            Kind::Announces | Kind::ForgedAnnounces => {
-                let n = self.sent;
-                self.sent += 1;
-                let mut raw = self.announces[n % self.announces.len()].clone();
-                if self.kind == Kind::ForgedAnnounces {
-                    // The random part, which the signature covers.
-                    let other = self.random::<8>();
-                    let at = 19 + 64 + 10;
-                    raw[at..at + 8].copy_from_slice(&other);
-                }
-                return append_frame(&raw, out);
-            }
-            Kind::Noise => return out.extend_from_slice(&self.random::<200>()),
-        };
-        packet.data = PacketData::Owned(data);
-        let mut raw = [0; MTU];
-        let len = packet.pack(&mut raw).expect("a packet");
-        append_frame(&raw[..len], out);
-    }
-
-    /// Floods the relay until `stop`. How much it took: frames, and bytes.
-    fn flood(mut self, relay: SocketAddr, stop: &AtomicBool) -> (u64, u64) {
-        let mut line = TcpStream::connect(relay).expect("connect");
+    fn goes_over(&mut self, mut line: TcpStream, stranger: &mut Stranger, stop: &AtomicBool) {
         line.set_write_timeout(Some(Duration::from_millis(50)))
             .expect("write timeout");
         let mut answers = line.try_clone().expect("the other half");
@@ -214,13 +92,13 @@ impl Stranger {
             let mut heard = vec![0; 65_536];
             while matches!(answers.read(&mut heard), Ok(1..)) {}
         });
-        let (mut frames, mut bytes) = (0, 0);
         let mut batch = Vec::new();
-        while !stop.load(Ordering::Relaxed) {
+        'open: while !stop.load(Ordering::Relaxed) {
             batch.clear();
             let mut said = 0;
-            while batch.len() < 32_768 && self.kind != Kind::Nothing {
-                self.say(&mut batch);
+            while batch.len() < 32_768 {
+                let Some(packet) = stranger.say() else { break };
+                append_frame(&packet, &mut batch);
                 said += 1;
             }
             if batch.is_empty() {
@@ -232,76 +110,14 @@ impl Stranger {
                 match line.write(left) {
                     Ok(written) => left = &left[written..],
                     Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                    Err(e) => panic!("the relay hung up: {e}"),
+                    Err(_) => break 'open,
                 }
             }
-            frames += said;
-            bytes += (batch.len() - left.len()) as u64;
+            self.frames += said;
+            self.bytes += (batch.len() - left.len()) as u64;
         }
         let _ = line.shutdown(Shutdown::Both);
         let _ = reader.join();
-        (frames, bytes)
-    }
-}
-
-fn micros() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_micros() as u64
-}
-
-/// What this process holds, in MB.
-fn memory() -> f64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-    let pages = statm.split_whitespace().nth(1);
-    pages.and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0) * 4_096.0 / 1e6
-}
-
-/// How long the packets took that one end sent, in ms.
-#[derive(Default)]
-struct Talk {
-    sent: AtomicU64,
-    took: Mutex<Vec<f64>>,
-}
-
-impl Talk {
-    /// Takes note of what comes, and the node's other events off its hands.
-    fn listen(self: &Arc<Self>, mut events: EventReceiver) {
-        let talk = Arc::clone(self);
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                if let NodeEvent::LinkDatagramReceived { data, .. } = event {
-                    let sent_at = u64::from_le_bytes(data[..8].try_into().unwrap());
-                    let ms = (micros() - sent_at) as f64 / 1e3;
-                    talk.took.lock().unwrap().push(ms);
-                }
-            }
-        });
-    }
-
-    async fn say(self: Arc<Self>, link: Arc<LinkHandle>, stop: Arc<AtomicBool>) {
-        let mut each = tokio::time::interval(Duration::from_millis(5));
-        while !stop.load(Ordering::Relaxed) {
-            each.tick().await;
-            let mut data = vec![0x5A; 200];
-            data[..8].copy_from_slice(&micros().to_le_bytes());
-            if link.send_unordered(&data).await.is_ok() {
-                self.sent.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Half of them, 19 in 20 and all took this long, and so many never came.
-    fn told(&self) -> (f64, f64, f64, u64) {
-        let mut took = std::mem::take(&mut *self.took.lock().unwrap());
-        let lost = self.sent.swap(0, Ordering::Relaxed) - took.len() as u64;
-        took.sort_by(f64::total_cmp);
-        let at = |part: f64| {
-            let last = took.len().saturating_sub(1);
-            took.get((last as f64 * part) as usize)
-                .copied()
-                .unwrap_or(f64::NAN)
-        };
-        (at(0.5), at(0.95), at(1.0), lost)
     }
 }
 
@@ -364,7 +180,12 @@ async fn slow_line(to: SocketAddr, mbit: f64) -> SocketAddr {
 impl World {
     async fn new(announces: usize) -> World {
         let end = || ReticulumNodeBuilder::new();
-        let relay = end().enable_transport(true);
+        // The stranger's address is a private one too.
+        let limits = match std::env::var("LIMITS").as_deref() {
+            Ok("off") => PeerLimits::new().key_work(0),
+            _ => PeerLimits::new().private_addresses(true),
+        };
+        let relay = end().enable_transport(true).peer_limits(limits);
         let relay = start(relay.add_tcp_server(ports::LOOPBACK_ANY_PORT)).await;
         let to = ports::bound_tcp_addr(&relay.node.tcp_listen_addrs());
         let of_a = match std::env::var("DOWN") {
@@ -406,28 +227,18 @@ impl World {
     }
 
     fn stranger(&self, kind: Kind) -> Stranger {
-        let asks = Destination::new(
-            None,
-            Direction::In,
-            DestinationType::Plain,
-            "rnstransport",
-            &["path", "request"],
-        );
-        Stranger {
+        Stranger::new(
             kind,
-            relay: self.relay.identity_hash(),
-            known: self.dest.into_bytes(),
-            own: self.own_dest.into_bytes(),
-            asks: asks.unwrap().hash().into_bytes(),
-            announces: self.announces.clone(),
-            sent: 0,
-            dice: OsRng.next_u64() | 1,
-        }
+            self.relay.identity_hash(),
+            self.dest.into_bytes(),
+            self.own_dest.into_bytes(),
+            self.announces.clone(),
+        )
     }
 
     /// Both talks for `secs` while the stranger does its worst. What it got
     /// through, and what the neighbour and `a` were told meanwhile in bytes.
-    async fn talk_through(&self, kind: Kind, secs: f64) -> (u64, u64, [u64; 2]) {
+    async fn talk_through(&self, kind: Kind, secs: f64) -> (Flood, [u64; 2]) {
         let stop = Arc::new(AtomicBool::new(false));
         let heard = || {
             [&self.neighbour, &self.a].map(|node| -> u64 {
@@ -437,7 +248,7 @@ impl World {
         };
         let before = heard();
         let (stranger, addr, until) = (self.stranger(kind), self.addr(), Arc::clone(&stop));
-        let flood = tokio::task::spawn_blocking(move || stranger.flood(addr, &until));
+        let flood = tokio::task::spawn_blocking(move || Flood::of(stranger, addr, &until));
         let talks = [(&self.call, &self.link), (&self.own, &self.own_link)];
         let talks = talks.map(|(talk, link)| {
             tokio::spawn(Arc::clone(talk).say(Arc::clone(link), Arc::clone(&stop)))
@@ -447,19 +258,19 @@ impl World {
         for talk in talks {
             talk.await.expect("a talk");
         }
-        let (frames, bytes) = flood.await.expect("the flood");
+        let flood = flood.await.expect("the flood");
         let now = heard();
         let told = [now[0] - before[0], now[1] - before[1]];
         // For what is still on its way.
         tokio::time::sleep(Duration::from_millis(1_000)).await;
-        (frames, bytes, told)
+        (flood, told)
     }
 
     /// A stream through the relay for `secs`, in Mbit/s, or why there is none.
     async fn stream_through(&self, kind: Kind, secs: f64) -> Result<f64, BulkError> {
         let stop = Arc::new(AtomicBool::new(false));
         let (stranger, addr, until) = (self.stranger(kind), self.addr(), Arc::clone(&stop));
-        let flood = tokio::task::spawn_blocking(move || stranger.flood(addr, &until));
+        let flood = tokio::task::spawn_blocking(move || Flood::of(stranger, addr, &until));
         let mut reader = self.a.bulk_incoming();
         let stream = self.b.open_bulk(self.link.link_id(), &[0]);
         let mut stream = match stream.await {
@@ -498,38 +309,13 @@ impl World {
     }
 }
 
-/// Announces of destinations that nobody has heard of.
-fn strangers(how_many: usize) -> Vec<Vec<u8>> {
-    let made = |many: usize| -> Vec<Vec<u8>> {
-        let one = |_| {
-            let identity = Some(Identity::generate(&mut OsRng));
-            let (way, kind) = (Direction::In, DestinationType::Single);
-            let mut one = Destination::new(identity, way, kind, "flood", &["one"]).unwrap();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap();
-            let packet = one
-                .announce(None, &mut OsRng, now.as_millis() as u64, now.as_secs())
-                .unwrap();
-            let mut raw = [0; MTU];
-            let len = packet.pack(&mut raw).unwrap();
-            raw[..len].to_vec()
-        };
-        (0..many).map(one).collect()
-    };
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = (0..4).map(|_| scope.spawn(|| made(how_many / 4))).collect();
-        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
-    })
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
 async fn a_relay_under_a_flood() {
     let secs = std::env::var("SECS").map_or(4.0, |s| s.parse().expect("a number"));
     let only = std::env::var("ONLY").unwrap_or_default().to_lowercase();
     println!(
-        "{:<26} {:>18} {:>26} {:>26} {:>9} {:>11} {:>8} {:>12}",
+        "{:<26} {:>18} {:>26} {:>26} {:>9} {:>11} {:>8} {:>12} {:>7}",
         "the stranger sends",
         "k/s   Mbit/s",
         "call ms: 1/2 19/20 all lost",
@@ -537,7 +323,8 @@ async fn a_relay_under_a_flood() {
         "stream",
         "others got",
         "memory",
-        "reached it"
+        "reached it",
+        "dials"
     );
     for kind in KINDS {
         let name = format!("{kind:?}");
@@ -546,7 +333,7 @@ async fn a_relay_under_a_flood() {
         }
         let world = World::new(40_000).await;
         let before = memory();
-        let (frames, bytes, told) = world.talk_through(kind, secs).await;
+        let (flood, told) = world.talk_through(kind, secs).await;
         let grew = memory() - before;
         let line = |talk: &Talk| {
             let (half, most, all, lost) = talk.told();
@@ -555,8 +342,8 @@ async fn a_relay_under_a_flood() {
         let (call, own) = (line(&world.call), line(&world.own));
         print!(
             "{name:<26} {:>7.0} {:>8.0} {call:>28} {own:>28}",
-            frames as f64 / secs / 1e3,
-            bytes as f64 * 8.0 / secs / 1e6,
+            flood.frames as f64 / secs / 1e3,
+            flood.bytes as f64 * 8.0 / secs / 1e6,
         );
         let stream = match world.stream_through(kind, secs).await {
             Ok(mbit) => format!("{mbit:.0}"),
@@ -564,8 +351,9 @@ async fn a_relay_under_a_flood() {
         };
         let [others, it] = told.map(|bytes| bytes as f64 / secs);
         println!(
-            " {stream:>9} {others:>8.0} B/s {grew:>5.0} MB {:>5.0} Mbit/s",
-            it * 8.0 / 1e6
+            " {stream:>9} {others:>8.0} B/s {grew:>5.0} MB {:>5.0} Mbit/s {:>7}",
+            it * 8.0 / 1e6,
+            flood.dials
         );
     }
 }

@@ -408,6 +408,7 @@ skip  leviculum-std   multi_segment_resource     # nodes over loopback sockets u
 skip  leviculum-std   never_announce             # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   node_restart               # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   own_lines_announce         # nodes over loopback sockets under a tokio runtime
+skip  leviculum-std   peer_limits                # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   relay_flood                # a benchmark over loopback sockets, #[ignore]d
 skip  leviculum-std   relay_steering             # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   request_response_contract  # nodes over loopback sockets under a tokio runtime
@@ -415,4 +416,5 @@ skip  leviculum-std   scoped_transit             # nodes over loopback sockets u
 skip  leviculum-std   send_seq                   # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   telemetry_publish          # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   transport_fanout_bench     # load benchmarks over loopback sockets, #[ignore]d
+skip  leviculum-std   udp_flood                  # a benchmark over loopback sockets, #[ignore]d
 skip  leviculum-std   websocket_interface        # nodes over loopback sockets under a tokio runtime
