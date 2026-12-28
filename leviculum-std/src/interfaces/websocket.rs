@@ -22,9 +22,9 @@
 //!   frames. A longer frame is discarded, as on TCP.
 //!
 //! In both, a **text** message ends the connection with close code 1003
-//! (unsupported data): a peer that sends text is not speaking this protocol,
-//! and a close says so where silently dropping it would not. Ping and pong
-//! are answered and count as liveness, never as traffic.
+//! (unsupported data): the close says that such a peer is not speaking this
+//! protocol. One over the limit of `ws_config` (64 KiB or more) just ends it.
+//! Ping and pong are answered and count as liveness, never as traffic.
 //!
 //! # Structure
 //!

@@ -6,7 +6,7 @@
 //! (rns-rs changed its wire in v0.14; that later wire is not implemented):
 //!
 //! - **Signals**: channel messages on the existing link, MSGTYPE
-//!   `0xFE00..=0xFE04`, each body a msgpack map keyed by one-letter strings.
+//!   `0xFE00..=0xFE05`, each body a msgpack map keyed by one-letter strings.
 //! - **Probes**: raw UDP to the facilitator, outside Reticulum framing. Either
 //!   the 21-byte `RNSP` request, or a plain RFC 5389 STUN Binding Request so
 //!   any public STUN server can stand in for the facilitator.

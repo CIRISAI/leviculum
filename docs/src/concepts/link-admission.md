@@ -48,9 +48,9 @@ Two things to mind when limiting by it:
 
 ## When it is asked
 
-About each request that would open a new link here. The destination accepts links
-and the table has room (`max_links`): a request that fails on either is dropped
-as before, without a question.
+About each request that would open a new link here. The destination accepts links,
+and the table has room (`max_links`) or holds a link that nobody has come back to: a
+request that fails on either is dropped as before, without a question.
 
 - A repeat of a request that was refused is a new question. So is a copy of it on
   another interface, which has the same `link_id`.

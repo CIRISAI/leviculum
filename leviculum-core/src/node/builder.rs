@@ -169,12 +169,12 @@ impl NodeCoreBuilder {
         self
     }
 
-    /// Cap the number of concurrent endpoint links (#388). `None`
-    /// (default) is unbounded; `Some(n)` refuses inbound link requests
-    /// (no link, no proof, one `LINK_REFUSED` line) and makes
-    /// [`NodeCore::connect`](super::NodeCore::connect) return
-    /// [`LinkError::TableFull`](crate::link::LinkError::TableFull) once
-    /// `n` links are live. See
+    /// Cap the number of concurrent endpoint links (#388), `None` (default)
+    /// is unbounded. Once `n` are live, inbound link requests are refused (no
+    /// link, no proof, one `LINK_REFUSED` line) and
+    /// [`NodeCore::connect`](super::NodeCore::connect) returns
+    /// [`LinkError::TableFull`](crate::link::LinkError::TableFull); above 64
+    /// a half-open link gives way first (+ciris, leviculum#48). See
     /// [`TransportConfig::max_links`](crate::transport::TransportConfig::max_links).
     pub fn max_links(mut self, n: Option<usize>) -> Self {
         self.transport_config.max_links = n;

@@ -60,11 +60,14 @@ leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5584`).
 - Every accepted shared-instance IPC client becomes a handle
   (`add_spawned`, `leviculum-std/src/interfaces/local.rs:276`).
 
-Four multi-peer carriers, one model: a child interface per peer.
+- Every connection a WebSocket server accepts becomes one as well (`+ciris`,
+  [The WebSocket interface](websocket-interface.md)).
+
+Five multi-peer carriers, one model: a child interface per peer.
 
 ### BLE: one interface, many links, a peer hint
 
-The fifth is different. One configured `BLEInterface` section is one
+The sixth is different. One configured `BLEInterface` section is one
 Reticulum interface and one broadcast domain (`BLEInterface`,
 `leviculum-std/src/interfaces/ble/mod.rs:5`). Every outbound packet
 goes through one planner that decides which links get a copy

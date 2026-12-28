@@ -54,6 +54,7 @@ is decrypted and nothing is added to the wire.
 | DATA Datagram (leviculum#102) | Media | Audio or Video |
 | ANNOUNCE (path responses too); a path request | Announce | Announce |
 | DATA Resource, ResourceAdv/Req/Hmu/Prf/Icl/Rcl | Bulk | Bulk |
+| DATA Bulk (`0xF1`, a packet of [streams](#streams)) | Bulk | Bulk at a relay and on an interface with an access code; else by the priority of what is in it |
 
 The order, highest first: **Control and Proof** (one tier, oldest first
 between them), **LinkSetup**, **Audio**, **Video**, **Announce**, **Bulk**.
@@ -173,7 +174,8 @@ Bulk, and a Channel frame a link hint moved into a media class, never are.
 `ReticulumNode::egress_depth() -> EgressDepth`: the rate in force, and per
 class the queued packets, the queued bytes and the age of the oldest queued
 packet. `egress_stats() -> EgressStats`: per class the packets and bytes
-sent, dropped (by age, or because their interface went away) and refused,
+sent, dropped (by age, because their interface went away, or for want of room if
+they pass through for strangers) and refused,
 plus how many frames went straight through and how many waited. Both are
 copies taken under the scheduler's lock in one pass, with no allocation.
 Packets of streams count as Bulk in both, whatever their priority.
@@ -207,14 +209,14 @@ What the scheduler can and cannot see, per kind:
 
 | Kind | Observable | Not observable |
 |---|---|---|
-| TCP | channel occupancy; the writer task's `write_all` blocks when the kernel send buffer is full, so a full kernel buffer shows as a full channel | the bytes in the kernel send buffer (`SIOCOUTQ` is not read), anything past the host |
+| TCP and WebSocket | channel occupancy; the connection takes no more while the kernel holds 256 KiB that it has not sent (on Linux and Android; elsewhere while its send buffer is full), and the channel fills up behind it | the bytes in the kernel send buffer (`SIOCOUTQ` is not read), anything past the host |
 | UDP | channel occupancy | the socket's `send_to` almost never blocks: the qdisc, the NIC and a bottleneck past the host are invisible, so pacing is the only control |
 | Punched direct UDP | as UDP | as UDP; and its punch, ack, MTU-probe and keepalive frames are written by the interface task itself and bypass the scheduler (one small frame per keepalive interval) |
 
 Exempt, and sent as before: serial, RNode, KISS, BLE, pipe and local IPC.
 The radios carry their own airtime credit and high/normal queue, and pacing
-a loopback client at the uplink's rate would be wrong. TCP, UDP (punched
-too), I2P, Auto, byte-channel and unknown kinds are scheduled.
+a loopback client at the uplink's rate would be wrong. TCP, WebSocket, UDP
+(punched too), I2P, Auto, byte-channel and unknown kinds are scheduled.
 
 ## Known limits
 

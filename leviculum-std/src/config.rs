@@ -215,13 +215,13 @@ pub struct ReticulumConfig {
     #[serde(default)]
     pub link_establishment_timeout_ms: Option<u32>,
     /// Cap on concurrent endpoint links (#388). Leviculum-only key (rnsd
-    /// has none); absent or 0 means unbounded, the Python behaviour. With
-    /// `Some(n)` the daemon refuses inbound link requests (no link, no
-    /// proof, one `LINK_REFUSED` line) and fails outbound connects once
-    /// `n` links are live; a slot frees the moment a link closes. Wire
-    /// and semantics unchanged — a refused request is a request that got
-    /// no proof, which every initiator's establishment timeout and retry
-    /// already handle.
+    /// has none); absent or 0 means unbounded, the Python behaviour. Once
+    /// `n` links are live the daemon refuses inbound link requests (no link,
+    /// no proof, one `LINK_REFUSED` line) and fails outbound connects; a slot
+    /// frees the moment a link closes, and above 64 (+ciris, leviculum#48) a
+    /// link asked for that nobody has come back to gives up its own. Wire
+    /// unchanged — a refused request is one that got no proof, which every
+    /// initiator's establishment timeout and retry already handle.
     #[serde(default)]
     pub max_links: Option<usize>,
     /// Emit the per-path `PATH_TABLE_ENTRY` diagnostic dump into the

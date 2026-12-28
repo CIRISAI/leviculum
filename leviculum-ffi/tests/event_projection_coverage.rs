@@ -87,9 +87,9 @@ const INTENTIONALLY_OTHER: &[&str] = &[
     // +ciris, from here on: what the fork adds is for hosts in Rust, and the C
     // interface has no call for any of it.
     //
-    // Links on a direct path (leviculum#70, #82, #88). A node made through the
-    // C interface refuses every request for one and has no call to propose one
-    // or to let one through, so none of these is raised.
+    // Links on a direct path (leviculum#70, #82, #88). The C interface has no
+    // call to propose one or to let one through. A node takes a peer's only if
+    // its config file says so, and its host sees the link go on as before.
     "DirectLinkAddressDue",
     "DirectLinkEstablished",
     "DirectLinkFailed",

@@ -47,7 +47,7 @@ same order as Python Reticulum
 The config *file* is always named `config` inside that directory
 (`leviculum-std/src/config.rs#Config::default_config_path`). The storage directory
 defaults to `<config_dir>/storage` and can be overridden with `--storage`
-(`lnsd.rs`, `-s/--storage`).
+(`lnsd.rs`; it has no short form, `-s` is `--service`).
 
 This order is why the Debian package can install a system-wide config
 under `/etc/reticulum` and have Python clients connect to the live
@@ -131,9 +131,10 @@ Core daemon settings. Every key below is parsed in
 | `storage_profile` | `desktop`/`compact` | `desktop` | Transport-table sizing profile (Codeberg #421). `compact` is sized to leave a Raspberry Pi Zero 2W (512 MB shared with the GPU, no swap) usable. Whichever profile, its ceilings are fitted to an eighth of the memory the process may use (`MemTotal`, or the smallest cgroup v2 `memory.max` or `memory.high` on its path when that is lower, LV-1014), all by one factor and none below 256, priced per entry at an upper bound of what it costs; a ceiling set by one of the keys below is kept as written, with a warning at start when the result asks for more than that share (order 1586). A node attached to a shared instance, such as lnpnd or Loquax, keeps `TableCaps::local_client()` at most whatever this file says (2 048 identities and destinations, 1 024 paths, order 1585): a path it no longer holds is one path request the instance answers from its own table. An unrecognised value keeps `desktop`. (`leviculum-std/src/table_budget.rs`; `config.rs`, `profile_caps`; `ini_config.rs`, `storage_profile`) |
 | `path_table_cap` | usize | profile | Maximum `path_table` entries, and with them `path_states`, `path_requests` and `discovery_path_requests`. Desktop `32768`, compact `8192`. The path table expires after seven days, so on a node up less than a week this is its only bound. (`leviculum-std/src/config.rs#ReticulumConfig::path_table_cap`; `ini_config.rs:546-548`) |
 | `reverse_table_cap` | usize | profile | Maximum `reverse_table` entries. Desktop `200000`, compact `16384`. Entries expire after 8 minutes, so the working size is forwarding rate times that window; a field node measured 73 901. (`leviculum-std/src/config.rs#ReticulumConfig::reverse_table_cap`; `ini_config.rs:549-551`) |
-| `link_table_cap` | usize | profile | Maximum `link_table` entries — links this node routes for, not its own (that is `max_links`). Desktop `8192`, compact `1024`. (`leviculum-std/src/config.rs#ReticulumConfig::link_table_cap`; `ini_config.rs:552-554`) |
-| `announce_table_cap` | usize | profile | Maximum `announce_table` entries, the pending-rebroadcast queue. Each holds a full copy of an announce packet. Desktop `16384`, compact `2048`. (`leviculum-std/src/config.rs#ReticulumConfig::announce_table_cap`; `ini_config.rs:555-557`) |
-| `destination_cap` | usize | profile | Maximum entries in the destination-keyed tables: `announce_cache`, `announce_rate_table`, `known_ratchets`, `known_dest_use`. Desktop `50000`, compact `4096`. One key for four tables because they share one population. (`leviculum-std/src/config.rs#ReticulumConfig::destination_cap`; `ini_config.rs:558-560`) |
+| `max_links` | usize | no limit | The most links this node has itself at once, those it opens included; `0` is no limit. Above 64 (+ciris, leviculum#48), a link that somebody asked for and has not come back to gives up its place for the next one. At 64 or less the next request gets no answer. (`leviculum-std/src/config.rs#ReticulumConfig::max_links`) |
+| `link_table_cap` | usize | profile | Maximum `link_table` entries — links this node routes for, not its own (that is `max_links`). Links that are asked for and not up yet have places of their own (+ciris, leviculum#48), an eighth of this. Desktop `8192`, compact `1024`. (`leviculum-std/src/config.rs#ReticulumConfig::link_table_cap`; `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
+| `announce_table_cap` | usize | profile | Maximum `announce_table` entries, the pending-rebroadcast queue. Each holds a full copy of an announce packet. Desktop `16384`, compact `2048`. (`leviculum-std/src/config.rs#ReticulumConfig::announce_table_cap`; `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
+| `destination_cap` | usize | profile | Maximum entries in the destination-keyed tables: `announce_cache`, `announce_rate_table`, `known_ratchets`, `known_dest_use`. Desktop `50000`, compact `4096`. One key for four tables because they share one population. (`leviculum-std/src/config.rs#ReticulumConfig::destination_cap`; `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
 | `max_identities` | usize | profile | Maximum `known_identities` entries, the public keys of remote destinations this node has heard announce (Codeberg #464). Desktop `50000`, compact `1000`. About 550 bytes an entry, the most expensive table per entry. Below `1` the config is refused with the key named. |
 | `max_packet_hashes` | usize | `100000` | Packet hashes the duplicate filter remembers across its two generations; each rotates at half this (Codeberg #464). A lower value forgets a packet sooner, so a late copy over a slow path is forwarded once more instead of dropped. Below `2` the config is refused with the key named. |
 | `max_known_destinations` | usize | profile | The #464 name for the `destination_cap` ceiling: desktop `50000`, compact `4096`. Setting it beside `destination_cap` is refused, so no reader has to guess which won. Below `1` the config is refused with the key named. |
@@ -205,8 +206,9 @@ number the neighbours choose, not the operator.
 
 The eviction order is oldest-first for most tables and argued per table in
 `TableCaps` and the field docs of `memory_storage.rs`; three tables
-deviate, because plain FIFO would do damage there: `link_table` drops an
-unvalidated link request before a live link, `announce_cache` drops an
+deviate, because plain FIFO would do damage there: `link_table` drops the
+link unused for longest, of the interface that asked for the most (+ciris,
+leviculum#48), `announce_cache` drops an
 unretained destination before a pinned one, and `receipts` drops a
 terminal receipt before a pending one — and a pending one it does have to
 drop is still reported as a timeout, which is what Python does on the same
@@ -334,13 +336,16 @@ ignored.
 
 Interfaces are ConfigObj subsections under `[interfaces]`, each named in
 double brackets `[[Name]]`. The name is free-form; the `type` key
-selects the interface implementation. Twelve types pass the
+selects the interface implementation. Fourteen types pass the
 supported-type filter (`interface_type` (`ini_config.rs:335-361`)):
 
 `TCPServerInterface`, `TCPClientInterface`, `UDPInterface`,
 `AutoInterface`, `RNodeInterface`, `RNodeMultiInterface`,
 `SerialInterface`, `PipeInterface`, `KISSInterface`,
-`AX25KISSInterface`, `I2PInterface`, `BLEInterface`.
+`AX25KISSInterface`, `I2PInterface`, `BLEInterface`, and the two of the fork
+(+ciris, leviculum#109), `WebSocketServerInterface` and
+`WebSocketClientInterface`, whose keys are on
+[The WebSocket interface](../concepts/websocket-interface.md).
 
 `BackboneInterface` and `BackboneClientInterface` are accepted too:
 they are wire-identical to TCP and are mapped onto the TCP interface at
@@ -358,7 +363,7 @@ is `InterfaceConfig` (`leviculum-std/src/config.rs#InterfaceConfig`).
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `type` | string | (required) | Interface type, one of the twelve above. (`type` (`ini_config.rs:797`)) |
+| `type` | string | (required) | Interface type, one of the fourteen above. (`type` (`ini_config.rs:797`)) |
 | `enabled` | bool | `true` | Bring this interface up; the legacy spelling `interface_enabled` is honoured too. (`enabled` (`ini_config.rs:801`); `InterfaceConfig::enabled` (`leviculum-std/src/config.rs#InterfaceConfig::enabled`)) |
 | `outgoing` | bool | `true` | Allow sending outgoing packets. (`outgoing` (`ini_config.rs:802`); `InterfaceConfig::outgoing` (`leviculum-std/src/config.rs#InterfaceConfig::outgoing`)) |
 | `transit` (+ciris, leviculum#51) | bool | `true` | Pass on through this interface what is for others. `no` makes it a leaf: only what starts or ends at this node crosses it, and no announce of another is repeated on it, so nobody finds a path through it. A node that must not relay at all says `enable_transport = false`. (`InterfaceConfig::transit`) |
@@ -446,7 +451,7 @@ accepted connection inherits the listener's mode, as in the reference
 |-----|------|---------|---------|
 | `target_host` | string | unset | Remote host to connect to. (`target_host` (`ini_config.rs:811`)) |
 | `target_port` | u16 | unset | Remote port. (`target_port` (`ini_config.rs:812`)) |
-| `reconnect_interval` | u64 (sec) | `5` | Delay between reconnect attempts. (`reconnect_interval` (`ini_config.rs:904`); `InterfaceConfig::reconnect_interval_secs` (`leviculum-std/src/config.rs#InterfaceConfig::reconnect_interval_secs`)) |
+| `reconnect_interval` | u64 (sec) | `5` | The wait before dialling again, 20 at the most. The first three dials are this far apart, then the wait doubles up to 20 s, and each is up to a fifth longer or shorter. After a connection that had stood for 10 s (+ciris) three quick dials come first, after about 0.5, 1 and 2 s. (`reconnect_interval` (`ini_config.rs:904`); `InterfaceConfig::reconnect_interval_secs` (`leviculum-std/src/config.rs#InterfaceConfig::reconnect_interval_secs`)) |
 | `max_reconnect_tries` | u64 | unlimited | Give up after this many attempts; unset means never. (`max_reconnect_tries` (`ini_config.rs:905`); `InterfaceConfig::max_reconnect_tries` (`leviculum-std/src/config.rs#InterfaceConfig::max_reconnect_tries`)) |
 | `tcp_keepalive_idle_secs` | u64 (sec) | `5` | Idle time before the kernel sends the first TCP keepalive probe on a connection (`TCP_KEEPIDLE`), 1 to 32767. (`tcp_keepalive_idle_secs` (`ini_config.rs:1055`); `InterfaceConfig::tcp_keepalive_idle_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_idle_secs`)) |
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`ini_config.rs:1056`); `InterfaceConfig::tcp_keepalive_interval_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_interval_secs`)) |
@@ -477,7 +482,7 @@ client of either (`hw_mtu` is the same key) sets another:
 An interface drops a longer packet than its own MTU, so the key also decides
 how much memory a peer can make it hold: each of its two queues has room for
 `buffer_size` packets (256 by default) of that size. Below 500 or above 524288
-the node does not start; `0` is the same as no key. Python Reticulum reads the
+the node does not start; `0` is the same as no key (in TOML it is refused). Python Reticulum reads the
 key on a client only, and ignores it on a server.
 
 ### UDP (`UDPInterface`)
@@ -822,22 +827,42 @@ Two nodes that both dialled out to a transport node can move a link between
 them onto a direct UDP path, punched through both NATs. Each side learns its
 public address from a *facilitator*, the two swap addresses over the link
 they already share, and both send at once. When the punch works the link moves
-onto a new point-to-point interface; when it does not (symmetric NAT, common
-on cellular) the link stays where it was. The wire protocol is rns-rs's
+onto a new point-to-point interface; when it does not, the link stays where it
+was. That is so when both ends are behind a NAT that gives each peer another
+port at random (symmetric NAT, common on cellular). With one such NAT it can
+work, if the ends trust each other (see
+[Direct links](../concepts/direct-links.md)). The wire protocol is rns-rs's
 DirectLink as of rns-net 0.13, so a leviculum node can upgrade a link to an
 rns-rs node of that version and use its facilitator. rns-net 0.14 changed the
 wire; leviculum does not speak that form. The feature is off unless configured:
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `probe_port` | u16 | unset | Run a facilitator on this UDP port (all IPv4 addresses). It answers RNSP and STUN Binding requests with the address each request came from, and holds no state. Put it on a node with a public address, usually the transport node. |
+| `probe_port` | u16 | unset | Run a facilitator on this UDP port (all IPv4 addresses). It answers RNSP and STUN Binding requests with the address each request came from, and keeps only how often each of them asked, to limit its answers. Put it on a node with a public address, usually the transport node. |
 | `probe_addr` | `host:port` | unset | The facilitator this node probes when it proposes an upgrade. Without it a proposal has to name its own (`propose_direct_link_via`); one that names it asks that one first. |
 | `probe_protocol` | `rnsp`/`stun` | `rnsp` | `stun` lets any public STUN server stand in for the facilitator. |
 | `direct_connect_policy` | `reject`/`accept_all`/`identified_only`/`ask_host` | `reject` | Which peers' proposals to accept. Accepting tells the peer this node's public address and the ones it has on private networks; `identified_only` accepts only from a peer that identified itself on the link; `ask_host` holds each proposal and raises `DirectLinkRequested` for the host to answer with `accept_direct_link` or `reject_direct_link` (no answer within 5 s refuses it, and nothing is probed before an accept). |
+| `probe_addr2` | `host:port` | unset | A second facilitator, asked from the same socket: the one to turn to when the first stays silent, and an observer that shows whether this node's NAT gives each peer another port. It can be the first one's next UDP port, if that node has `probe_second_port`. |
+| `probe_protocol2` | `rnsp`/`stun` | `rnsp` | How to ask `probe_addr2`. |
+| `probe_observers` | list of `host:port` | unset | More observers, at other IP addresses than the facilitator's, separated by commas; four are asked at the most. Only one at another address shows a NAT that goes by the address. Each learns this node's public address. |
+| `probe_observers_protocol` | `rnsp`/`stun` | `rnsp` | How to ask them. |
+| `nat_probe_addrs` | list of `host:port` | unset | Servers to ask for the kind of NAT this node is behind, separated by commas, with `stun:` in front of one that speaks STUN. An entry without a port is a config error. |
+| `answer_probes` | bool | `yes` | Answer the NAT probes of peers this node has a direct path with: six at once, then one every two seconds. |
+| `probe_second_port` | yes/no | `no` | A node with a `probe_port` answers on the next UDP port too, so that it can be two observers. In TOML a string; any other word counts as `no`. |
+| `probe_alt_ip` | IP address | unset | On a node with a `probe_port`: a second address of this host, from which it answers a peer that wants to know whether strangers get through its NAT. |
+| `punch_port_mapping` | yes/no | `no` | Ask the router for a port for each socket of a direct link as well, see [Punch port mapping](../concepts/punch-port-mapping.md). In TOML a string. |
 
-An upgrade is never automatic: the application calls
+`lnsd` has no links of its own to move, so only the keys of a facilitator are of use
+there: `probe_port`, `probe_second_port`, `probe_alt_ip`. The others are for a program
+that has links. Under `ask_host` nobody answers in `lnsd`, and every proposal is
+refused.
+
+The first upgrade of a link is never automatic: the application calls
 `ReticulumNode::propose_direct_link` and gets `DirectLinkEstablished` or
-`DirectLinkFailed`. Only propose to a peer known to run leviculum, or rns-rs
+`DirectLinkFailed`. After a failure that may pass, or when a direct path is lost,
+the node that proposed asks again by itself, after 1, 2, 5, 10, 15 and 15 minutes,
+each up to a quarter longer; `set_direct_link_retry(false)` turns that off. Only
+propose to a peer known to run leviculum, or rns-rs
 with rns-net up to 0.13. A
 Python RNS peer cannot skip the request, and every later channel message on
 that link stalls behind it.

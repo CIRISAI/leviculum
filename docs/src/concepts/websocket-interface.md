@@ -38,6 +38,8 @@ WebSocket as one more byte stream behind a generic stream interface.
 
 The rest applies to both framings:
 
+- A message may have 64 KiB at the most, or four times the hardware MTU if that is
+  more. A longer one ends the connection without a close code.
 - A **text** message ends the connection with close code 1003 (unsupported
   data). A peer that sends text is not speaking this protocol. Closing
   tells it so, where silently dropping the message would not.
@@ -81,7 +83,7 @@ stream, so the resource window's by-medium policy treats it as it treats TCP.
 | `path` | client | `/` | The path of the opening handshake request. |
 | `tls` | client | `no` | `yes` dials `wss://`. A value that is not a boolean is a config error. |
 | `framing` | client | `raw` | `raw` asks for `rns.raw`, `hdlc` for `rns.hdlc`. Any other value is a config error. |
-| `reconnect_interval_secs`, `max_reconnect_tries` | client | 5, never give up | Redial pacing, as on a TCP client. |
+| `reconnect_interval`, `max_reconnect_tries` | client | 5, never give up | Redial pacing, as on a [TCP client](../guide/configuration.md#tcpclientinterface). (In TOML and in `InterfaceConfig` the first is `reconnect_interval_secs`.) |
 | `tcp_keepalive_*`, `tcp_user_timeout_secs` | both | TCP's | Keepalive and user timeout of the TCP socket underneath. |
 | `fixed_mtu` | both | 16384 | The largest packet, as on a [TCP interface](../guide/configuration.md#the-mtu-of-a-tcp-interface-ciris-leviculum81). To raise it, set it on both ends. |
 | `mode`, `transit`, `ingress_control`, `networkname`/`passphrase`, `announce_rate_*`, `buffer_size` | both | as TCP | Every accepted connection inherits the listener's values, as a TCP server's do. |
@@ -94,8 +96,7 @@ From code, `ReticulumNodeBuilder` has `add_websocket_server(addr)`,
 `add_websocket_server_listener(listener)` (on a listener the caller already
 bound), `add_websocket_client(host, port, path, tls)`, and
 `add_websocket_interface(url)`, which dials one `ws://` or `wss://` URL with
-raw framing. A browser driver will offer the same `add_websocket_interface`
-signature. A URL that does not parse is an error when the node builds. For
+raw framing. A URL that does not parse is an error when the node builds. For
 `framing = hdlc` from code, pass an `InterfaceConfig` to
 `add_interface_config`. With the feature
 off, a WebSocket section is a configuration error that names the feature.
@@ -119,8 +120,9 @@ encrypted, and does not get smaller.
 
 ## Reconnecting
 
-A client whose connection ended dials again after `reconnect_interval_secs`.
-What it had queued goes over the next connection, except for the last write. As
+A client whose connection ended dials again. If it had stood for 10 s, the first
+three dials come after about 0.5, 1 and 2 s, and then at the pace that
+`reconnect_interval` says, at most 20 s apart. What it had queued goes over the next connection, except for the last write. As
 a TCP client does, it then says which tunnel it is, and the server moves the
 paths behind it to the new connection at once. Without that they come back only
 with their next announces.
@@ -175,6 +177,8 @@ location /reticulum {
 
 ## Not yet
 
+- No browser node. The core builds for WebAssembly and the server speaks to a
+  browser's `WebSocket`; what runs the core in a page is missing (leviculum#109).
 - No built-in server TLS, and no `X-Forwarded-For` (see above).
 - No `wss://` test against a local server. The loopback tests run plain
   `ws://`, and a unit test checks that the TLS connector builds.

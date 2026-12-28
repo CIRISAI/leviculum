@@ -13,12 +13,13 @@ has it. One that does not is reported as `BulkError::Unsupported`.
 | reliable | no | yes | yes | yes |
 | ordered | no | yes | whole only | within a stream |
 | many at once | yes | one queue | few | a thousand |
-| speaks to the reference | yes | yes | yes | no |
-| loopback, one direct path | 0.3 Gbit/s | | 0.3 Gbit/s | 3.4 Gbit/s |
+| speaks to the reference | no | yes | yes | no |
+| loopback, one direct path | 0.3 Gbit/s | | 0.3 Gbit/s | 2.7 Gbit/s |
 
 The last row is `leviculum-std/tests/high_rate_bench.rs` on four cores, both
-ends in one process. Over TCP or a WebSocket a stream carries about 5 Gbit/s,
-through a relay 3.
+ends in one process. Over TCP or a WebSocket a stream carries about 4.5 Gbit/s,
+through a relay 2.7. QUIC carries 5.3 there
+([Compared with the state of the art](state-of-the-art.md)).
 
 One stream per message is the intended use. Opening one costs no round trip
 after the link's first, and one that waits holds up no other.
@@ -38,7 +39,9 @@ while let Some(mut stream) = incoming.next().await {
 ```
 
 Both ends are also tokio `AsyncWrite` and `AsyncRead`. The receiving end has to
-have asked for its `bulk_incoming()`; a node nobody asks at refuses streams.
+have called `bulk_incoming()`. A node that has not ignores streams, and whoever
+opens one gets `Unsupported` after some seconds. One taker gets them all: a second
+call ends the first.
 
 What a stream is worth is said when it is opened:
 
@@ -54,8 +57,9 @@ let mut stream = node.open_bulk_with(&link, &header, picture).await?;
 |---|---|
 | `BulkWriter::set_priority(p)` | Another priority, for what is not sent yet. |
 | `BulkWriter::reset(code)` | Give the stream up: what was not sent is not sent, and the reader gets `Reset(code)`. Dropping a writer before `finish` resets it with 0. |
-| `BulkReader::stop(code)` | The same from the reading end; the writer gets `Stopped(code)`. |
-| `bulk_stats(&link)` | What was delivered and lost, the rate, the round trip, and the queue on the way. |
+| `BulkReader::read_all(limit)` | The whole stream at once. One with more than `limit` bytes is stopped, and is `None`. |
+| `BulkReader::stop(code)` | The same as `reset` from the reading end; the writer gets `Stopped(code)`. |
+| `bulk_stats(&link)` | What was delivered and lost, the rate in **bytes** a second, the round trip and the queue on the way in microseconds. |
 | `set_bulk_memory(bytes)` | What the node may promise to hold for all links together, 256 MiB unless set. |
 
 ## What it promises
@@ -101,8 +105,8 @@ Priority 0 is for what is small: beside it the queue is kept short, but nothing
 is halved.
 
 **Who is short takes only from what is less important.** A session whose stream
-waits for longer than a round trip tries for more: for as much as all that is
-less important is known to have, and no more. The rest it would take from those
+waits for longer than a round trip, and 50 ms at least, tries for more: for as much
+as all that is less important is known to have, and no more. The rest it would take from those
 before it. So a fine picture that finds no room slows down a file, and not the
 faces of the others.
 
@@ -121,8 +125,8 @@ of 24 such lines.
 With 120 % at least 36 % of the fine ones have to be late.
 
 **With a rate set, order replaces courtesy.** Sending less takes a round trip or
-two to show. If the node was told what its uplink takes (`set_egress_rate`, a
-little under it), packets wait in the node's own queue instead of the router's,
+two to show. If the node was told what its uplink takes (`set_egress_rate`, in
+**bits** a second, a little under it), packets wait in the node's own queue instead of the router's,
 and there the most important goes first, whichever peer it is for. How that
 queue works is in `docs/egress-scheduler.md`.
 
@@ -144,7 +148,7 @@ data that waits, and say when a packet arrived, so that a queue on the way back
 is not taken for one on the way there.
 
 A relay does not know priorities. Pictures beside a file at full speed through
-one wait in its queue: 6 ms instead of 3, and the slowest 35.
+one wait in its queue: 7 ms instead of 3, and the slowest 49.
 
 ## How fast it sends
 
@@ -189,10 +193,10 @@ pictures arrive in time, not at once to what `rate` says.
 | Taken from a link's writers ahead of the path | For a stream 256 KiB to 32 MiB, four times what the path holds; for all of a priority and those above it twice that; and 16 KiB for each stream at least |
 | First answer of a peer | 8 round trips, 4 to 30 s; then `Unsupported`, and not asked again for a minute |
 
-- Both ends need this version.
-- A link whose first hop is a radio or a serial line takes no streams: a resource
-  gets through, and shares the air. Nor does one with packets of less than 128
-  bytes.
+- Both ends need `0.35.0+ciris.8` or later.
+- A link whose first hop is a radio, a serial line or a pipe takes no streams: a
+  resource gets through, and shares the air. Nor does one with packets of less than
+  128 bytes.
 - On an interface with an access code each packet goes through the node, which
   signs it. That is correct and slow, and the priorities count within the link
   only.

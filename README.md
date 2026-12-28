@@ -15,43 +15,50 @@ relay for others without reading what it carries.
 | | |
 |---|---|
 | [Bulk streams](docs/src/concepts/bulk-streams.md) | Reliable, ordered byte streams over a link, up to a thousand side by side, with priorities. For files, and for the pictures of a video call. |
-| [Direct links](docs/src/concepts/direct-links.md) | A relayed link moves to a direct UDP path between the two nodes, through their NATs, and back if that path dies. |
+| [Direct links](docs/src/concepts/direct-links.md) | A relayed link moves to a direct UDP path between the two nodes, through their NATs, and back if that path dies. When the host asks for it, and the other end allows it. |
 | [WebSocket](docs/src/concepts/websocket-interface.md) | Listen and dial over `ws://`, dial `wss://`. As fast as TCP, and it passes where only web traffic does. |
 | [Port mapping](docs/src/concepts/port-mapping.md) | Asks the router to forward the listening ports (PCP, NAT-PMP, UPnP). On by default; `port_mapping = no` turns it off. |
-| Unordered datagrams | For audio and other media that is worthless when late. They go ahead of messages and files. |
-| Admission and privacy | Refuse a link request before answering it, by who and where from; destinations that are never announced; dialling through one named neighbour. |
+| [Datagrams](docs/src/concepts/datagrams.md) | For audio and other media that is worthless when late: unordered, and never sent twice. They go ahead of files. |
+| [Order on the uplink](docs/egress-scheduler.md) | What is urgent goes first, whichever peer it is for, once the node is told what its uplink takes. |
+| [Relays under load](docs/src/concepts/relaying.md) | A stranger who floods a relay ends no call that goes through it. |
+| Admission and privacy | [Refuse a link request](docs/src/concepts/link-admission.md) before answering it, by where it comes from; [destinations that are never announced](docs/src/concepts/private-destinations.md); dialling through one named neighbour. |
 
-The [changelog](CHANGELOG.md) lists all of it by version. In the code, a change
-that only the fork has is marked `+ciris`.
+[What is on, and what a host turns on](docs/src/concepts/what-is-on.md) lists each
+with its switch, and [Compared with the state of the art](docs/src/concepts/state-of-the-art.md)
+says what is still missing. The [changelog](CHANGELOG.md) has all of it by version.
+In the code, a change that only the fork has is marked `+ciris`.
 
-**Both ends.** Bulk streams, direct links and WebSocket need Leviculum at both
-ends, bulk streams from version `0.35.0+ciris.8` on. CIRIS nodes talk to CIRIS
-nodes, and that is what the fork is tested for first. Plain Reticulum links
-still work with other implementations.
+**Both ends.** Bulk streams, WebSocket and datagrams need this fork at both ends:
+streams from version `0.35.0+ciris.8` on, WebSocket from `0.35.0+ciris.1`,
+datagrams from `0.34.0+ciris.2`. CIRIS nodes talk to CIRIS nodes, and that is what
+the fork is tested for first. Plain Reticulum links still work with other
+implementations.
 
 ## Speed
 
 One link between two nodes on one machine, over loopback, four cores, release
-build. QUIC is quinn 0.11 with CUBIC, on the same machine in the same runs
-(2026-12-26 and 27; the machine was a fifth slower on the second day):
+build. QUIC is quinn 0.11 with CUBIC, on the same machine and in turns with it
+(`0.36.0+ciris.3`, 2026-12-28, three rounds):
 
-| Path | One stream | One each way | A picture of 160 kB, 60 a second | The same beside a file at full speed |
+| Path | One stream | One each way | A picture of 160 kB, 30 a second each way | The same beside a file at full speed |
 |---|---|---|---|---|
-| WebSocket | 4.1 to 5.7 Gbit/s | 5.4 to 7.2 Gbit/s | 2 ms, slowest 18 ms | 5 ms, slowest 26 ms |
-| TCP | 3.9 to 5.6 Gbit/s | 4.3 to 6.3 Gbit/s | 2 ms, slowest 18 ms | 5 ms, slowest 29 ms |
-| Direct UDP | 2.4 to 3.4 Gbit/s | 3.3 to 4.3 Gbit/s | 2 ms, slowest 22 ms | 3 ms, slowest 26 ms |
-| Through a relay | 2.4 to 3.2 Gbit/s | 2.7 to 3.5 Gbit/s | 3 ms, slowest 32 ms | 6 ms, slowest 35 ms |
-| QUIC, to compare | 4.9 to 6.1 Gbit/s | 6.0 to 7.6 Gbit/s | 1 ms, slowest 37 ms | 2 ms, slowest 62 ms |
+| WebSocket | 4.3 to 4.5 Gbit/s | 5.8 to 6.3 Gbit/s | 2 to 3 ms, slowest 20 ms | 5 ms, slowest 27 ms |
+| TCP | 4.5 to 4.6 Gbit/s | 4.4 to 5.0 Gbit/s | 2 ms, slowest 23 ms | 6 ms, slowest 29 ms |
+| Direct UDP | 2.6 to 2.7 Gbit/s | 3.1 to 3.4 Gbit/s | 2 ms, slowest 21 ms | 3 ms, slowest 20 ms |
+| Through a relay | 2.5 to 2.8 Gbit/s | 2.4 to 2.6 Gbit/s | 3 ms, slowest 26 ms | 7 ms, slowest 49 ms |
+| QUIC, to compare | 5.3 Gbit/s | 6.1 to 6.4 Gbit/s | 1 ms, slowest 38 ms | 1 to 2 ms, slowest 34 ms |
 
 The first figure of a pair is the typical time to deliver one picture. None came
-too late. Real networks add their own delay and loss, which loopback has not.
+too late. Real networks add their own delay and loss, which loopback has not. On a
+long, fast TCP or WebSocket line a stream takes ten seconds until it is at full
+speed.
 
 A Reticulum resource, the protocol's own file transfer, carries 0.3 to 0.4
 Gbit/s on the same machine. To measure yours:
 
 ```sh
-cargo test --release -p leviculum-std --test high_rate_bench -- --ignored --nocapture
-ONLY=ws cargo test --release -p leviculum-std --test high_rate_bench -- --ignored --nocapture
+cargo test --release -p leviculum-std --test high_rate_bench one_link -- --ignored --nocapture
+ONLY=ws cargo test --release -p leviculum-std --test high_rate_bench one_link -- --ignored --nocapture
 ```
 
 ## Use it
@@ -67,31 +74,49 @@ leviculum-std = { git = "https://github.com/CIRISAI/leviculum", tag = "vX.Y.Z+ci
 A server that listens for WebSocket connections and relays, and a client that
 sends a file over it:
 
-```rust
-let mut server = ReticulumNodeBuilder::new()
-    .enable_transport(true)
-    .add_websocket_server("0.0.0.0:8765".parse()?)
-    .storage_path("server")
-    .build()
-    .await?;
-server.start().await?;
+```rust,no_run
+use leviculum_core::DestinationHash;
+use leviculum_std::driver::ReticulumNodeBuilder;
 
-let mut client = ReticulumNodeBuilder::new()
-    .add_websocket_interface("wss://node.example.org/reticulum")
-    .storage_path("client")
-    .build()
-    .await?;
-client.start().await?;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-// `address` and `signing_key` are those of a destination the server announced.
-let link = *client.connect(&address, &signing_key).await?.link_id();
-client.await_link_established(&link).await?;
-let mut stream = client.open_bulk(&link, b"holiday.mov").await?;
-stream.write(bytes).await?;
-stream.finish().await?; // every byte is delivered
+async fn server() -> Result<()> {
+    let mut node = ReticulumNodeBuilder::new()
+        .add_websocket_server("0.0.0.0:8765".parse()?)
+        .storage_path("server".into())
+        .build()
+        .await?;
+    node.start().await?;
+    // A node that does not ask for them takes no streams.
+    let mut incoming = node.bulk_incoming();
+    while let Some(mut stream) = incoming.next().await {
+        println!("{}", String::from_utf8_lossy(stream.meta()));
+        while let Some(bytes) = stream.chunk().await? {
+            println!("{} bytes", bytes.len());
+        }
+    }
+    Ok(())
+}
+
+/// `address` and `key` are those of a destination that the server announces.
+async fn client(address: DestinationHash, key: [u8; 32], file: Vec<u8>) -> Result<()> {
+    let mut node = ReticulumNodeBuilder::new()
+        .enable_transport(false) // a node relays for others unless told not to
+        .add_websocket_interface("wss://node.example.org/reticulum")
+        .storage_path("client".into())
+        .build()
+        .await?;
+    node.start().await?;
+    let link = *node.connect(&address, &key).await?.link_id();
+    node.await_link_established(&link).await?;
+    let mut stream = node.open_bulk(&link, b"holiday.mov").await?;
+    stream.write(file).await?;
+    stream.finish().await?; // every byte is delivered
+    Ok(())
+}
 ```
 
-The whole program is
+The whole program, with the destination it announces, is
 [`bulk_websocket.rs`](leviculum-std/examples/bulk_websocket.rs):
 
 ```sh

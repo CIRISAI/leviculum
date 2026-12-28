@@ -110,12 +110,12 @@ would be longer than the finding, and it would grow with every
 legitimate status field. The rule is stated here and on the enum
 instead.
 
-The fork has two that do decide something, both older than the rule and
-both silent until a host asks for them (`+ciris`):
-`WindowPolicy::ByMedium`, which picks a resource's window by the kind
-(`leviculum-core/src/resource/window.rs#WindowPolicy::for_path`), and the
+The fork has three that do decide something, all silent until a host asks for
+them (`+ciris`): `WindowPolicy::ByMedium`, which picks a resource's window by the
+kind (`leviculum-core/src/resource/window.rs#WindowPolicy::for_path`), the
 uplink scheduler, which leaves an interface alone that keeps an airtime
-budget of its own (`leviculum-std/src/egress.rs#exempt`). An interface
+budget of its own (`leviculum-std/src/egress.rs#exempt`), and the bulk streams,
+which take no link whose first hop is such an interface. An interface
 should say of itself what they want to know, as it does for tunnels
 (`InterfaceInfo::carries_tunnel`). A new one belongs there from the start.
 

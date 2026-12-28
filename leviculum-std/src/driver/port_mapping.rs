@@ -435,8 +435,8 @@ impl ReticulumNode {
     }
 
     /// +ciris (leviculum#101): every mapping this run asked for, with its
-    /// state, external address and lease. Empty while port mapping is off
-    /// or before the first start.
+    /// state, external address and lease. Empty before the first start; once
+    /// port mapping is turned off they stay in it, as `Removed`.
     pub fn port_mappings(&self) -> Vec<PortMappingStatus> {
         current(&self.port_mapping.lock().statuses)
     }

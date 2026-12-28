@@ -13,9 +13,9 @@ What it keeps for others has limits too: see [Bounded tables](bounded-tables.md)
 | --- | --- |
 | a packet for a destination it knows a path to | one copy, on the way there |
 | a packet of a link that goes through it | one copy, to the other end. The second time it comes, nothing, except for what a link repeats on purpose: parts of a resource, channel frames, keepalives, and the numbered packets of datagrams and streams |
-| an announce that is new to it | one copy on each other interface, and one more if no neighbour is heard repeating it |
-| a question for a path it knows | one answer, to whoever asked, 0.4 s later. Everybody who asks has one |
-| a question for a path it does not know, on a gateway interface | the same question on each other interface, at most 7 times in 30 s |
+| an announce that is new to it | one copy on each other interface but those in the mode access point, and one more if no neighbour is heard repeating it. One with more than 317 bytes of the application's (285 with a ratchet) goes no further, for with the relay's id it would be longer than a packet can be: only direct neighbours hear it, and the host of the relay gets `AnnounceLearnedNotRelayed` |
+| a question for a path it knows | one answer, to whoever asked, 0.4 s later (1.9 s on an interface in the mode roaming). Everybody who asks has one |
+| a question for a path it does not know, on an interface in the mode gateway, access point or roaming | the same question on each other interface, at most 7 times in 30 s. On any other interface it goes on to connected Bluetooth neighbours only |
 | a packet that names it as the next hop to a destination it does not know, or a link request that nobody answers | nothing, and a question for the path: on each interface, 16 of them in 16 s for all strangers together, and 8 at the most for what came in on one interface |
 
 `leviculum-core/src/node/mvr_relay_copies.rs` holds every kind of packet to that,
@@ -92,20 +92,36 @@ stranger too, so a relay of its own does better.
 | Where | What it says |
 | --- | --- |
 | `plane_stats().key_work_shed_total`, `leviculum.shed.key_work` | announces, link requests and sealed packets that found no room |
-| `TransportStats::path_request_stranger_withholds()`, `leviculum.transport.suppressed` | paths that it did not ask for |
+| `TransportStats::path_request_stranger_withholds()`, `leviculum.transport.suppressed` with `kind="path_request_stranger"` | paths that it did not ask for |
 | `forwarded_links()` | the links through it, with packets and bytes each way |
+| `forward_refusals()` | those that the host's rule turned away |
+| `wire_totals()` | bytes in and out by medium since the node was built, direct paths apart |
 | `lnstatus -j --tables`, `leviculum.table.evictions` | what had to go from a full table |
 | `LINK_DIED … detail=half_open_limit` in the log at `debug` | a link that nobody came back to, given up before its time |
 
+The metrics (`leviculum.…`) come when the host calls `publish_metrics()`, with a
+recorder installed. Their names are in `leviculum_std::telemetry::METRIC_CATALOG`.
+
 ## Who may use it
 
-- `enable_transport = false` is no relay at all. That is the default of the
-  library, and not of `lnsd`, which relays unless it is told otherwise.
+- `enable_transport = false` is no relay at all. **A program built on
+  `leviculum-std` relays unless it is told not to**: `enable_transport(false)` on
+  the builder, or the key in its config. So does `lnsd` with a config file that does
+  not name the key. The file that `lnsd` writes on its first start says
+  `enable_transport = False`.
 - `transit = no` on an interface: nothing of others passes through that one.
 - A `networkname` and `passphrase` on an interface: whoever does not know them is
   not heard. The node checks a signature for each packet of such an interface.
 - `set_forward_admission` asks the host about each link that would go through, and
   can limit its bytes and packets per second.
+
+## Choosing a relay
+
+A node can choose which relay a link goes through. `relay_routes(&destination)` lists
+those that a destination was heard through, and `connect_via(&destination, &key,
+relay, budget)` dials through one of them. When that one is not known, or its line is
+down, it says `NoRouteViaRelay` at once. `request_path_on` asks for a path on one
+interface only, and `NodeEvent::RelayRouteLearned` says that there is one more.
 
 ## What it does not prevent
 

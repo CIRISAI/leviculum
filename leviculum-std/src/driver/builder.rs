@@ -1011,10 +1011,10 @@ impl ReticulumNodeBuilder {
         self
     }
 
-    /// +ciris (leviculum#70): direct-link upgrade settings, overriding the
-    /// config's `probe_port` / `probe_addr` / `probe_protocol` /
-    /// `direct_connect_policy`. The default is off: no facilitator, and
-    /// every peer's request refused.
+    /// +ciris (leviculum#70): direct-link upgrade settings, in place of all
+    /// the config's keys for direct links but `nat_probe_addrs` and
+    /// `answer_probes`. The default is off: no facilitator, and every peer's
+    /// request refused.
     pub fn direct_link(mut self, settings: crate::direct_link::DirectLinkSettings) -> Self {
         self.direct_link_explicit = Some(settings);
         self
@@ -1028,7 +1028,7 @@ impl ReticulumNodeBuilder {
     /// trade detection time for battery, within the NAT's mapping lifetime
     /// (often 30 s on carrier NATs). `build` refuses an `interval` of zero or
     /// a `dead_after` not longer than it. Peers that do not ack keepalives
-    /// (rns-rs) keep 30 s and 120 s.
+    /// (rns-rs) keep 15 s and 120 s.
     pub fn direct_link_keepalive(
         mut self,
         interval: std::time::Duration,

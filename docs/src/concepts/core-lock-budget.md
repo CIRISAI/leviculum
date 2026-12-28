@@ -268,11 +268,11 @@ Two earlier revisions of this page estimated the size of this set in words
 and were low by nearly half — which is what an estimate nothing can
 check is worth.
 
-53 of them are on `ReticulumNode` — plain synchronous `pub fn`s that
+97 of them are on `ReticulumNode` — plain synchronous `pub fn`s that
 open by locking the core, of which `has_path`
 (`leviculum-std/src/driver/mod.rs#ReticulumNode::has_path`) is
 `self.inner.lock_recover().has_path(dest_hash)` and entirely typical.
-The other five are on `PacketSender` and `LinkHandle`, which matters
+The other thirteen are on `PacketSender` and `LinkHandle`, which matters
 more than the count suggests: those are the two handles a callee is
 most likely to have been handed in the first place.
 

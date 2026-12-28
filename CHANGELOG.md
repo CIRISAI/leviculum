@@ -10,6 +10,36 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.36.0+ciris.4] — CIRIS fork
+
+### Added
+
+- Four pages: [what is on, and what a host turns on](docs/src/concepts/what-is-on.md),
+  [compared with the state of the art](docs/src/concepts/state-of-the-art.md),
+  [datagrams](docs/src/concepts/datagrams.md), and for Edge
+  [which handle for what](docs/src/developer/edge-handles.md).
+
+### Changed
+
+- **`lnsd`, `lnpnd` and `lnomad` have WebSocket and port mapping.** Both are on by
+  default in `leviculum-std`, and these three were built without them: a
+  `WebSocketServerInterface` section kept `lnsd` from starting. With port mapping in
+  it, `lnsd` now asks the router for the ports it listens on, as every other node of
+  this fork does. `port_mapping = no` turns that off.
+
+### Fixed
+
+- **Direct links can be set up while a node runs.** A node that was started without
+  any setting for them took `set_direct_link_facilitators()` and
+  `propose_direct_link_via()`, answered that all was well, and did nothing. Now both
+  work, and so does the port at the router for a direct link.
+- **A node whose uplink rate is taken away passes on for others again.** After
+  `set_egress_rate(None)` it could go on dropping what it passes on beyond 32 KiB a
+  second, until somebody set a rate again.
+- The guide for Edge said that a picture's units can go into a stream as they are.
+  They would have gone around Edge's seal for the link. It says now what has to be
+  decided first.
+
 ## [0.36.0+ciris.3] — CIRIS fork
 
 ### Added

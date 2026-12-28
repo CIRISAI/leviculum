@@ -2,7 +2,8 @@
 
 For whoever works on CIRISEdge: what leviculum offers a call since
 `0.35.0+ciris.8`, where it goes in Edge's code, and what is still missing for a
-call with many people. Edge's files are named as they are in Edge 47.9.0.
+call with many people. Edge's files are named as they are in Edge 47.10.0. All
+the other handles are in [Edge: which handle for what](edge-handles.md).
 
 ## What gets better
 
@@ -21,12 +22,12 @@ stream for each picture and layer:
   oldest;
 - the path is measured: its rate, its round trip, its loss, its queue.
 
-Between two nodes on one machine, a picture of 160 kB, 60 times a second,
-arrives in 2 ms, through a relay in 3. With a file at full speed on the same
-link it takes 3 to 5 ms on a direct path, over TCP or over a WebSocket.
+Between two nodes on one machine, a picture of 160 kB, 30 times a second each way,
+arrives in 2 to 3 ms, also through a relay. With a file at full speed on the same
+link it takes 3 ms on a direct path, and 5 to 6 over TCP or a WebSocket.
 
 Sound stays in datagrams: a sound chunk fits one, and nobody wants it late.
-Sealing and signatures stay as they are.
+Signatures stay as they are. The seal does not: see 2.
 
 ## 1. Move the pin
 
@@ -45,92 +46,42 @@ a warning.
 What else comes with it is in the changelog under `0.36.0+ciris.3`,
 `0.36.0+ciris.2`, `0.36.0+ciris.1` and `0.35.0+ciris.8`.
 
-## 2. Give the link layer streams
+## 2. The seal comes first
 
-`LinkLayer` (`src/mesh/link.rs`) gets two methods. Both have a default, so the
-other layers and the doubles stay as they are.
+The link layer has streams since Edge 47.10.0: `LinkLayer::open_stream` and
+`take_streams` (`src/mesh/rns/streams.rs`). Nothing uses them yet, and they carry
+bytes as they are. Today every datagram and every message passes Edge's seal for
+the link (`src/mesh/seal.rs`), which is what holds against a quantum computer. What
+goes into a stream has only Reticulum's own encryption, X25519 and AES-256, and that
+is not enough by the constitution (CC 5.3.3.10, E1, rule 3).
 
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum StreamError {
-    #[error("link_stream_closed")]
-    Closed,
-    /// The layer or the far end carries no streams: use datagrams.
-    #[error("link_stream_unsupported")]
-    Unsupported,
-    /// The far end gave the stream up, with its code.
-    #[error("link_stream_given_up")]
-    GivenUp(u32),
-    /// It had not arrived in the time it was given.
-    #[error("link_stream_late")]
-    Late,
-    #[error("link_stream_failed")]
-    Failed,
-}
+The seal as it is does not fit streams. It counts the frames of a lane and refuses
+one that is more than 128 behind. Streams overtake each other: that is what ranks
+are for, and then a frame of the lower rank is easily that far behind.
 
-/// How a stream goes among others.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StreamOptions {
-    /// 0 goes first, 3 last: on its link, and beside what the node's other
-    /// links carry.
-    pub rank: u8,
-    /// Of the streams in one group the one opened first goes first.
-    pub group: Option<u64>,
-    /// Given up if the far node does not have all of it by then.
-    pub within: Option<Duration>,
-}
+- **Give each stream a key and a count of its own.** The bytes of a stream come in
+  order, without a gap and without a repeat, so its count needs no window. The key
+  comes from the link's keys and a number that the sender counts up for each stream
+  and puts in front of the `meta`. The receiver refuses a number it has had. The last frame says that it is the last, so that a stream that
+  was cut off is told from one that ended.
+- **That is a new construction**, and the lanes are not Edge's to define: it belongs
+  in CIRISVerify and in the constitution. Decide it before anything else here.
+- **For files alone there is a way without it**: the lane `Resource`, which nothing
+  uses, with one stream at a time on a link. Pictures can't go like that, because they
+  would wait for each other.
+- **Of a picture's units, the hop seal covers all but the header**, and its count can
+  be sent with it, as divided media does already. The header, and with it who sends
+  which stream, would lose the cover that it has today.
 
-#[async_trait::async_trait]
-pub trait StreamOut: Send {
-    /// Append `bytes`. Waits while the path holds as much as it can use.
-    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), StreamError>;
-    /// Nothing more comes. Returns once the far node has all of it.
-    async fn finish(&mut self) -> Result<(), StreamError>;
-    /// Another rank, for what of it has not left yet.
-    fn set_rank(&self, rank: u8);
-    /// Give it up, finished or not. Dropping it unfinished does the same.
-    fn give_up(self: Box<Self>, code: u32);
-}
-
-#[async_trait::async_trait]
-pub trait StreamIn: Send {
-    fn link(&self) -> LinkHandle;
-    /// What the far end said it is.
-    fn meta(&self) -> &[u8];
-    /// The next bytes, `None` at the end.
-    async fn next(&mut self) -> Result<Option<Vec<u8>>, StreamError>;
-}
-
-// In `LinkLayer`:
-
-async fn open_stream(&self, _link: LinkHandle, _meta: &[u8], _options: StreamOptions)
-    -> Result<Box<dyn StreamOut>, StreamError> {
-    Err(StreamError::Unsupported)
-}
-
-/// The streams far ends open. Taken once.
-fn take_streams(&self) -> Option<mpsc::Receiver<Box<dyn StreamIn>>> {
-    None
-}
-```
-
-Over leviculum they are a few lines each (`src/mesh/rns/streams.rs`).
-`open_stream` is `node.open_bulk_with(&id, meta, options)` with the same three
-things in `BulkOptions`, `write` and `set_rank` are `BulkWriter::write` and
-`set_priority`, `give_up` is `reset`, `next` is `BulkReader::chunk`. `finish` is
-tokio's `shutdown()`: it does the same as `BulkWriter::finish` and leaves the
-writer here.
-
-One task, started in `RnsLink::new`, takes every stream from
-`node.bulk_incoming()`, finds its link's handle in the table and passes it on. It
-has to run from the start: a node that takes no streams refuses them.
+A stream can also come before the link's handshake is over. Refuse it then, as
+`src/mesh/media.rs` refuses datagrams: dropping the `StreamIn` tells the far end.
 
 ## 3. Send a picture
 
 One stream for each picture, layer and child link. Its `meta` is the header all
 its units share: stream, epoch, codec, layer, capture time. Its bytes are the
-units as `HopLink` seals them, each with its hop counter and its length before
-it. `divide`, the copies kept to send again and the asks fall away.
+units, sealed as 2 says, each with its length before it. `divide`, the copies kept
+to send again and the asks fall away for pictures.
 
 ```rust
 /// The pictures of the call, so that of those that wait the oldest goes first.
@@ -165,8 +116,8 @@ async fn send_picture(
   each child and layer a queue of two or three pictures at most.
 
 At the other end every stream gets a task that reads unit by unit. A unit goes
-in where `on_part` (`src/call/recv.rs`) hands over a whole one, with the hop
-counter it came with; everything after that stays. A relay passes a unit on as
+in where `on_part` (`src/call/recv.rs`) hands over a whole one; everything after
+that stays. A relay passes a unit on as
 soon as its signature was checked, not when the picture is whole: it opens the
 children's streams with the first unit and gives them up when its own is given
 up.
@@ -208,12 +159,20 @@ more:
 | 100 Mbit/s | 12 ms | 25 ms | 98 % |
 | 500 Mbit/s | 13 ms | 25 ms | 99 % |
 
-`set_egress` does it, and Edge has it (`PacerTask` in `src/mesh/pace.rs`). But:
+`ReticulumNode::set_egress_rate(Some(bits per second))` does it. **Edge 47.10.0 sets
+none**, on TCP, UDP, WebSocket or direct paths: `LayerEgress::set_egress`
+(`src/mesh/node.rs`), which the pacer of `src/mesh/pace.rs` calls, is empty, and the
+pacers of the links pass a rate on only if every link states a bitrate, which those
+do not. To use it:
 
-- **The rate now holds for everything**, streams and files too. The pacer sets
-  twice its budget, and only while it has one. For streams set what the uplink
+- **Fill in `LayerEgress::set_egress`, and let nothing else set the rate.** A link's
+  pacer that passes on `None` clears it.
+- **Move the files first.** Edge sends them as messages of the Channel, and those go
+  ahead of everything, sound and pictures too. As streams of rank 3 they go last.
+  Until then `LinkHandle::send_as(…, EgressClass::Bulk)` ranks them there.
+- **The rate holds for everything**, streams and files too. Set what the uplink
   takes, less five in a hundred: a server is told that number, elsewhere the
-  budget is the best there is.
+  pacer's budget is the best there is.
 - **Do not charge streams against `R`**, and leave them out of the pacer. Each
   link's session measures its path and paces itself.
 - `egress_age_ms` does not count streams. They wait with their session, not in the
@@ -223,8 +182,8 @@ more:
 ## 6. Choose the quality
 
 `bulk_stats(&link)` tells the encoder what the path does. `rate` is what the path
-takes, also while the call leaves room (before `0.36.0+ciris.1` it was then only
-what the call sent). Over a radio it can be the rate of a short turn, which is
+takes, in bytes a second (`set_egress_rate` takes bits), also while the call leaves
+room (before `0.36.0+ciris.1` it was then only what the call sent). Over a radio it can be the rate of a short turn, which is
 more than the call gets in the long run. So raise the encoder in steps while
 pictures arrive in time, and lower it to under `rate` when one was late or
 `finish` takes longer from picture to picture. For a node with many
@@ -248,7 +207,7 @@ said so, and as today to the others. A tree can hold both.
 |---|---|
 | **The viewer's say.** The receiving end can't tell its senders how to share its downlink: they make room for what is more important, and share evenly what is not. | The parent decides, by the child's policy. |
 | **Who gets how much.** Ranks say who goes first, not that the camera of somebody nobody looks at should be smaller. | Edge chooses the layers, from `rate` and `queue_us`. |
-| **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 6 ms, the slowest 35. | A rate at the sender, below what the relay passes on. |
+| **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 7 ms, the slowest 49. | A rate at the sender, below what the relay passes on. |
 | **Repair without asking.** A lost packet costs a round trip. | Nothing to do up to 50 ms; beyond that a longer `within`. |
 
 They come as additions; nothing above changes.
@@ -263,4 +222,4 @@ They come as additions; nothing above changes.
 - `lost_bytes` over `sent_bytes` in `bulk_stats` says whether the path or the
   sender is at fault.
 - For comparison, without Edge:
-  `cargo test --release -p leviculum-std --test high_rate_bench -- --ignored --nocapture`.
+  `cargo test --release -p leviculum-std --test high_rate_bench one_link -- --ignored --nocapture`.
