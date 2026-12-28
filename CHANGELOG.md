@@ -30,7 +30,7 @@ git tag, not the version string. -->
 - **A host hears nothing of a stranger's link request that came to nothing**
   (#48). Anybody can send any number of them, and each was a `LinkClosed` after a
   minute. A host with a rule for them (`set_link_admission`) still gets one for
-  each, and so does one with a `max_links` of 4,096 or less.
+  each, and so does one with a `max_links` of 64 or less.
 - **What strangers send through a relay goes behind every call.** A link request
   that passes by, and a packet sealed for a destination, need nobody's consent. In
   the queue of an interface they had the rank of what a link needs to live. Now
@@ -54,6 +54,11 @@ git tag, not the version string. -->
   and keeps the link for a minute until the other end speaks up. It kept any
   number of them, 46 MB of them after two seconds. Now it is 4,096, and the
   interface that asks for the most gives up its oldest.
+- **Strangers do not fill the table of a node with a `max_links`.** As many link
+  requests as that kept everybody from calling it for a minute, and it could call
+  nobody either: 28 requests a second did it to a node with 1,664 links. Now one
+  that nobody came back to gives its place to whoever asks next, or to a link of
+  the node's own. With a `max_links` of 64 or less all is as it was.
 - **Strangers do not crowd out what a host has to hear.** Announces, paths and
   questions for paths have the control plane that the host asked for, and what
   happens to its links has half as much again. What a relay passes on or drops has

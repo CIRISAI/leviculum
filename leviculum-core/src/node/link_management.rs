@@ -640,7 +640,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         route: Option<crate::link_route::LinkRoute>,
     ) -> Result<(LinkId, bool, crate::transport::TickOutput), LinkError> {
         if let Some(max) = self.transport_config().max_links {
-            if self.links.len() >= max {
+            // +ciris (leviculum#48): a stranger's request may have to make room.
+            if !self.make_place_for_link() {
                 self.log_link_refused(&dest_hash, max);
                 return Err(LinkError::TableFull { max });
             }
@@ -1562,7 +1563,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // already handle. Checked after the duplicate branch above, which
         // re-serves an existing entry and adds none.
         if let Some(max) = self.transport_config().max_links {
-            if self.links.len() >= max {
+            // +ciris (leviculum#48): one that waits gives up its place below.
+            if self.links.len() >= max && !self.has_half_open() {
                 self.log_link_refused(&dest_hash, max);
                 return;
             }
@@ -1612,6 +1614,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Copy the packet's hop count so establishment_timeout_ms() scales correctly
         link.set_hops(packet.hops);
+
+        // +ciris (leviculum#48): it found one above if none was free.
+        if !self.make_place_for_link() {
+            return;
+        }
 
         // Store the link
         self.links.insert(link_id, Box::new(link));

@@ -1226,6 +1226,10 @@ pub struct TransportConfig {
     /// which every peer already handles with its establishment timeout
     /// and retry. Set by the boards, whose heap budget (#388) sums a
     /// fixed per-link cost.
+    ///
+    /// +ciris (leviculum#48): above 64, a link that somebody asked for and
+    /// has not come back to gives its place up to either, so strangers do
+    /// not fill the table.
     pub max_links: Option<usize>,
     /// Emit the per-path `PATH_TABLE_ENTRY` diagnostic dump on the
     /// `PATH_ENTRIES_DUMP_INTERVAL_MS` cadence. `false` (default) emits none.

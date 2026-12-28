@@ -880,6 +880,7 @@ impl ReticulumNodeBuilder {
     /// Shared-instance client programs that want a config-file cap to
     /// bind them (the LXMF helper does) read the key themselves and pass
     /// it here, because a client build never loads the daemon's config.
+    /// What happens at the cap: [`TransportConfig::max_links`](leviculum_core::transport::TransportConfig::max_links).
     pub fn max_links(mut self, n: Option<usize>) -> Self {
         self.max_links_explicit = Some(n);
         self

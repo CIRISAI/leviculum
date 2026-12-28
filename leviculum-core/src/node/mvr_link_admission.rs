@@ -593,6 +593,70 @@ fn a_node_with_a_small_table_keeps_no_list() {
     assert_eq!(ends, asked_for.into_iter().collect());
 }
 
+/// A host may limit its links, to a thousand or two. Strangers who ask for as
+/// many as that and do not come back keep nobody out, on their own line or on
+/// another, and do not keep the host from calling either.
+#[test]
+fn strangers_do_not_fill_a_table_with_a_limit() {
+    const LIMIT: usize = 100;
+    let mut world = World::with(false, Some(LIMIT));
+    let asked_for = world.strangers(BEHIND, LIMIT);
+    assert_eq!(world.host.link_count(), LIMIT);
+
+    // Whoever calls has a link, and the oldest that waits is gone for it.
+    world.dial();
+    assert!(world.is_up());
+    assert!(!world.has(&asked_for[0]) && world.has(&asked_for[1]));
+
+    // So has the host when it calls somebody.
+    let somebody = Identity::generate(&mut OsRng);
+    let there = *destination(&somebody, "there").hash();
+    let key = somebody.ed25519_verifying().to_bytes();
+    assert!(world.host.connect(there, &key).is_ok());
+    assert!(!world.has(&asked_for[1]) && world.has(&asked_for[2]));
+
+    // Neither is given up for more of them, and the limit holds.
+    world.strangers(BEHIND, 2 * LIMIT);
+    world.strangers(LINE, 2 * LIMIT);
+    assert_eq!(world.host.link_count(), LIMIT);
+    assert_eq!(world.host.established_link_count(), 1);
+
+    // The host hears nothing of all those.
+    let quiet = |e: &&NodeEvent| {
+        !matches!(
+            e,
+            NodeEvent::LinkClosed { .. } | NodeEvent::LinkRefused { .. }
+        )
+    };
+    let heard = world.host_events.len();
+    assert_eq!(world.host_events.iter().filter(quiet).count(), heard);
+}
+
+/// A link that is up gives its place to nobody. When all are, a request is
+/// refused, as it always was, and so is one that the host's rule has nothing
+/// against, or does not want: that one costs none of those that wait its place.
+#[test]
+fn a_full_table_gives_up_only_what_waits() {
+    const LIMIT: usize = 65;
+    let mut world = World::with(false, Some(LIMIT));
+    for _ in 0..LIMIT {
+        world.dial();
+    }
+    assert_eq!(world.host.established_link_count(), LIMIT);
+    let one_more = world.a_request("open");
+    let cost = world.cost;
+    assert!(world.host_reads(LINE, &one_more).is_empty());
+    assert_eq!((world.host.link_count(), world.cost), (LIMIT, cost));
+    assert!((world.host_events.iter()).any(|e| matches!(e, NodeEvent::LinkRefused { .. })));
+
+    let mut world = World::with(false, Some(LIMIT));
+    let asked_for = world.strangers(LINE, LIMIT);
+    world.rule(|_| NO);
+    let one_more = world.a_request("open");
+    assert!(world.host_reads(LINE, &one_more).is_empty());
+    assert!(asked_for.iter().all(|link| world.has(link)));
+}
+
 /// Closing one that waits is the host's own doing, and is reported.
 #[test]
 fn a_host_that_closes_one_that_waits_hears_of_it() {

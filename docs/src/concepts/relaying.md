@@ -51,8 +51,11 @@ Two things more keep a call going while strangers call:
 
 - **Links that nobody comes back to.** A node answers a link request and keeps
   the link for about a minute until the other end speaks up. It keeps 4,096 of
-  them, and gives up the oldest of the interface that asked for the most. With a
-  `max_links` of 4,096 or less that limit is the only one, as before.
+  them, and gives up the oldest of the interface that asked for the most. When it
+  has all the links that `max_links` allows, that one goes as well, for whoever
+  asks next and for a link of its own. A node with a `max_links` of 64 or less,
+  like a board, gives up none: its lines are slow, and two who call at once would
+  keep each other out.
 - **Events.** What any packet can raise (an announce, a path, a question for a
   path) has the capacity of the control plane that the host asked for. Half as
   much again is there for what happens to links. What a relay drops or passes on

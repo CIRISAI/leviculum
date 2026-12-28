@@ -5,13 +5,20 @@ use alloc::boxed::Box;
 
 use rand_core::CryptoRngCore;
 
+use crate::due::DueMap;
 use crate::hex_fmt::HexShort;
-use crate::link::{LinkCloseReason, LinkId, LinkPhase};
-use crate::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest, HALF_OPEN_LINKS_MAX};
+use crate::link::{Link, LinkCloseReason, LinkId, LinkPhase};
+use crate::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest, FEW_LINKS_MAX};
 use crate::packet::Packet;
 use crate::traits::{Clock, Storage};
 
 use super::NodeCore;
+
+/// Whether somebody asked for this link and has not come back to it.
+fn waits(links: &DueMap<LinkId, Box<Link>>, id: &LinkId) -> bool {
+    let link = links.get(id);
+    link.is_some_and(|link| matches!(link.phase(), LinkPhase::PendingIncoming { .. }))
+}
 
 impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Set the rule that says which link requests for this node's destinations
@@ -85,10 +92,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.holds_few_links() || admission.is_some_and(|admission| admission.hook.is_some())
     }
 
-    /// Whether the limit for all links is the lower one, as on a board.
     fn holds_few_links(&self) -> bool {
         let max = self.transport.config().max_links;
-        max.is_some_and(|max| max <= HALF_OPEN_LINKS_MAX)
+        max.is_some_and(|max| max <= FEW_LINKS_MAX)
     }
 
     /// Note a link that a request on `interface_index` has just made, and give
@@ -97,18 +103,48 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if self.holds_few_links() {
             return;
         }
-        let links = &self.links;
-        let waits = |id: &LinkId| {
-            let link = links.get(id);
-            link.is_some_and(|link| matches!(link.phase(), LinkPhase::PendingIncoming { .. }))
-        };
         let admission = self.link_admission.get_or_insert_with(Box::default);
-        let gives_up = admission.half_open.note(link_id, interface_index, waits);
-        let Some((link_id, destination)) =
-            gives_up.and_then(|id| Some((id, *self.links.get(&id)?.destination_hash())))
-        else {
+        let half_open = &mut admission.half_open;
+        let links = &self.links;
+        let gives_up = half_open.note(link_id, interface_index, |id| waits(links, id));
+        if let Some(link_id) = gives_up {
+            self.give_up_half_open(link_id);
+        }
+    }
+
+    /// Whether a link that waits for the other end could give up its place,
+    /// because the node has all the links it may have (leviculum#48).
+    pub(super) fn has_half_open(&mut self) -> bool {
+        let links = &self.links;
+        self.link_admission
+            .as_mut()
+            .is_some_and(|admission| admission.half_open.has_any(|id| waits(links, id)))
+    }
+
+    /// If the node has all the links it may have, make a place for one more.
+    /// Without one that waits there is none, and this is false.
+    pub(super) fn make_place_for_link(&mut self) -> bool {
+        let max = self.transport.config().max_links;
+        if max.is_none_or(|max| self.links.len() < max) {
+            return true;
+        }
+        let links = &self.links;
+        let gives_up = self
+            .link_admission
+            .as_mut()
+            .and_then(|admission| admission.half_open.give_up(|id| waits(links, id)));
+        let Some(link_id) = gives_up else {
+            return false;
+        };
+        self.give_up_half_open(link_id);
+        true
+    }
+
+    fn give_up_half_open(&mut self, link_id: LinkId) {
+        let Some(link) = self.links.get(&link_id) else {
             return;
         };
+        let destination = *link.destination_hash();
         crate::tracing::debug!(
             target: "leviculum_core::link",
             "LINK_DIED link={} reason=other detail=half_open_limit",

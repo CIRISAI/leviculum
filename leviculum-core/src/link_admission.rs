@@ -73,8 +73,13 @@ pub(crate) struct LinkAdmission {
 /// Each takes two kilobytes for a minute, and anybody can ask, with a hundred
 /// bytes. This is what a node answers in half a second, so whoever comes back
 /// within that time finds their link when others ask for as many as it can
-/// make. A node with a lower limit for all its links keeps to that.
+/// make.
 pub(crate) const HALF_OPEN_LINKS_MAX: usize = 4_096;
+
+/// A node that holds no more links than this in all, like a board, gives up none
+/// of those that wait. Its lines are slow, and two who call at once would keep
+/// each other out.
+pub(crate) const FEW_LINKS_MAX: usize = 64;
 
 /// Links that this node has answered for and that nobody has come back to, by
 /// the interface they were asked for on, in the order they were.
@@ -108,29 +113,68 @@ impl HalfOpen {
         side: usize,
         waits: impl Fn(&LinkId) -> bool,
     ) -> Option<LinkId> {
-        if self.held >= self.limit && self.since * 4 >= self.limit {
-            self.since = 0;
-            self.sides.retain(|_, links| {
-                links.retain(&waits);
-                !links.is_empty()
-            });
-            self.held = self.sides.values().map(VecDeque::len).sum();
-        }
-        let mut gives_up = None;
         if self.held >= self.limit {
-            let most = self.sides.iter_mut().max_by_key(|(_, links)| links.len());
-            if let Some((&side, links)) = most {
-                gives_up = links.pop_front().filter(waits);
-                self.held -= 1;
-                if links.is_empty() {
-                    self.sides.remove(&side);
-                }
-            }
+            self.forget_others(&waits);
         }
+        let gives_up = match self.held >= self.limit {
+            true => self.oldest_of_the_most().filter(waits),
+            false => None,
+        };
         self.sides.entry(side).or_default().push_back(link);
         self.held += 1;
         self.since += 1;
         gives_up
+    }
+
+    /// The one to give up when there is no place left for any other link, chosen
+    /// in the same way.
+    pub(crate) fn give_up(&mut self, waits: impl Fn(&LinkId) -> bool) -> Option<LinkId> {
+        self.forget_others(&waits);
+        while self.held > 0 {
+            let oldest = self.oldest_of_the_most().filter(&waits);
+            if oldest.is_some() {
+                return oldest;
+            }
+        }
+        None
+    }
+
+    /// Whether [`give_up`](Self::give_up) would find one.
+    pub(crate) fn has_any(&mut self, waits: impl Fn(&LinkId) -> bool) -> bool {
+        let held = &mut self.held;
+        self.sides.retain(|_, links| {
+            while links.front().is_some_and(|link| !waits(link)) {
+                links.pop_front();
+                *held -= 1;
+            }
+            !links.is_empty()
+        });
+        self.held > 0
+    }
+
+    /// Let go of those that are up or gone, when enough came since the last look
+    /// to make it worth going through all.
+    fn forget_others(&mut self, waits: impl Fn(&LinkId) -> bool) {
+        if self.since * 4 < self.held {
+            return;
+        }
+        self.since = 0;
+        self.sides.retain(|_, links| {
+            links.retain(&waits);
+            !links.is_empty()
+        });
+        self.held = self.sides.values().map(VecDeque::len).sum();
+    }
+
+    fn oldest_of_the_most(&mut self) -> Option<LinkId> {
+        let most = self.sides.iter_mut().max_by_key(|(_, links)| links.len());
+        let (&side, links) = most?;
+        let oldest = links.pop_front();
+        if links.is_empty() {
+            self.sides.remove(&side);
+        }
+        self.held -= 1;
+        oldest
     }
 }
 
@@ -195,20 +239,33 @@ mod tests {
     proptest! {
         /// Never more than the limit wait, only one that does is given up, it is
         /// the oldest of its side, and that side is one of those with the most,
-        /// but for a quarter of the limit that may have come up unseen.
+        /// but for a quarter of the limit that may have come up unseen. So it is
+        /// when somebody needs a place that no limit of these asks for, and then
+        /// there is one as long as any waits.
         #[test]
         fn no_more_than_the_limit_wait(
             limit in 1usize..40,
-            steps in prop::collection::vec((0usize..4, any::<prop::sample::Index>(), any::<bool>()), 1..400),
+            steps in prop::collection::vec(
+                (0usize..4, any::<prop::sample::Index>(), any::<bool>(), prop::bool::weighted(0.2)),
+                1..400,
+            ),
         ) {
             let mut half_open = HalfOpen { limit, ..HalfOpen::default() };
             let mut waiting = Waiting::default();
-            for (n, (side, which, comes_up)) in steps.into_iter().enumerate() {
+            for (n, (side, which, comes_up, place)) in steps.into_iter().enumerate() {
                 if comes_up && !waiting.0.is_empty() {
                     waiting.0.remove(which.index(waiting.0.len()));
                 }
                 let there: BTreeSet<LinkId> = waiting.0.iter().map(|(link, _)| *link).collect();
-                let gives_up = half_open.note(link(n), side, |link| there.contains(link));
+                let waits = |link: &LinkId| there.contains(link);
+                let gives_up = if place {
+                    prop_assert_eq!(half_open.has_any(waits), !there.is_empty());
+                    let gives_up = half_open.give_up(waits);
+                    prop_assert_eq!(gives_up.is_some(), !there.is_empty());
+                    gives_up
+                } else {
+                    half_open.note(link(n), side, waits)
+                };
                 if let Some(link) = gives_up {
                     let at = waiting.0.iter().position(|(id, _)| *id == link);
                     let (_, on) = waiting.0[at.expect("one that waits")];
@@ -218,7 +275,9 @@ mod tests {
                     prop_assert!((0..4).all(|side| waiting.on(side) <= waiting.on(on) + unseen));
                     waiting.0.remove(at.unwrap());
                 }
-                waiting.0.push((link(n), side));
+                if !place {
+                    waiting.0.push((link(n), side));
+                }
                 prop_assert!(waiting.0.len() <= limit);
                 let listed: usize = half_open.sides.values().map(VecDeque::len).sum();
                 prop_assert_eq!(listed, half_open.held);

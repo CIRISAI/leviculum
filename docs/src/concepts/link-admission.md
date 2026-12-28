@@ -65,9 +65,11 @@ was an event. If the request is malformed, it is dropped without one. To count
 links, count `LinkEstablished` and `LinkClosed`.
 
 4,096 of them wait at the most. For one more the interface that asked for the most
-gives up its oldest, and the log says `LINK_DIED … detail=half_open_limit`. A node
-with a `max_links` of 4,096 or less has that limit alone, and tells its host of
-each that ran out.
+gives up its oldest, and the log says `LINK_DIED … detail=half_open_limit`. So it
+does when the node has all the links that `max_links` allows. Those who never come
+back do not fill the table, and the next one finds a place, as does a link of the
+node's own. A node with a `max_links` of 64 or less, like a board, refuses the next
+one instead, and tells its host of each that ran out.
 
 ## What the peer sees
 
