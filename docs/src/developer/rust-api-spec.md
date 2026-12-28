@@ -55,10 +55,10 @@ returns `self`.
 | `fn config(self, config: Config) -> Self` — `builder.rs:301` | Use a pre-loaded `Config` |
 | `fn config_file(self, path: PathBuf) -> Self` — `builder.rs:311` | Load an INI config file |
 | `fn storage_path(self, path: PathBuf) -> Self` — `leviculum-std/src/driver/builder.rs#fn:ReticulumNodeBuilder::storage_path` | Identity / known-destinations / ratchet store dir |
-| `fn connect_to_shared_instance(self, name: impl Into<String>) -> Self` — `builder.rs:914` | Attach to a running `lnsd`/`rnsd` instead of bringing up own interfaces |
+| `fn connect_to_shared_instance(self, name: impl Into<String>) -> Self` — `builder.rs:915` | Attach to a running `lnsd`/`rnsd` instead of bringing up own interfaces |
 | `fn without_events(self) -> Self` — `builder.rs:255` | Daemon mode: no application event channel |
-| `async fn build(self) -> Result<ReticulumNode, Error>` — `builder.rs:1547` | Build the node (not yet running) |
-| `fn build_sync(self) -> Result<ReticulumNode, Error>` — `builder.rs:1135` | Same as `build`, outside an async context |
+| `async fn build(self) -> Result<ReticulumNode, Error>` — `builder.rs:1548` | Build the node (not yet running) |
+| `fn build_sync(self) -> Result<ReticulumNode, Error>` — `builder.rs:1136` | Same as `build`, outside an async context |
 
 ### `ReticulumNode`
 
