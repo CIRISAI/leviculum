@@ -14,6 +14,11 @@ git tag, not the version string. -->
 
 ### Added
 
+- **One table for every kind of packet** (#48): who can send it, whether it costs
+  a key, and its place in the queue of an interface. `leviculum_core::traffic` has
+  it, and what takes packets in and what sends them both ask there.
+  `docs/src/concepts/traffic-rules.md` has it with the limits of each kind, and a
+  test holds the page to the code.
 - Four pages: [what is on, and what a host turns on](docs/src/concepts/what-is-on.md),
   [compared with the state of the art](docs/src/concepts/state-of-the-art.md),
   [datagrams](docs/src/concepts/datagrams.md), and for Edge
@@ -29,6 +34,11 @@ git tag, not the version string. -->
 
 ### Fixed
 
+- **A relay checks forged answers to link requests only when nothing else is there
+  to do.** Each costs it a signature, right or wrong, and so does a packet that
+  claims a tunnel. Those two did not wait as announces and link requests do, so a
+  stranger could still slow down a call with them. The answers go before whatever
+  else waits on their interface, because somebody asked for them.
 - **Direct links can be set up while a node runs.** A node that was started without
   any setting for them took `set_direct_link_facilitators()` and
   `propose_direct_link_via()`, answered that all was well, and did nothing. Now both

@@ -1789,7 +1789,7 @@ mod tests {
         use crate::egress::{EgressClass, EgressScheduler};
         use leviculum_core::transport::{dispatch_actions, Action};
         let raw = |context: u8, len: usize| {
-            let mut v = vec![0u8, 0];
+            let mut v = vec![0x0C, 0];
             v.extend_from_slice(&[0x42; 16]);
             v.push(context);
             v.resize(len, 0x5A);

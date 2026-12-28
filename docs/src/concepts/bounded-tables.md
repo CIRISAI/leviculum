@@ -117,7 +117,7 @@ Each key is held once where the table does not say otherwise.
 | --- | --- | --- | --- | --- | --- |
 | outcomes in `CompletionRegistry` | FIFO, the last of each key | 256 | a `BoundedMap` since leviculum#124 | link closed, transfer, request | |
 | established links in `CompletionRegistry` | none | none, with an alarm near 1,024 | nothing | link | a live link must not be forgotten |
-| `KeyWork` | FIFO for each interface, which take turns | 1 MiB, or 2,048 packets | one entry, of an interface with more than its share, the last one it brought | announce, link request, packet sealed for a destination | [What a relay does for others](relaying.md#how-it-shares-its-time) |
+| `KeyWork` | FIFO for each interface, which take turns | 1 MiB, or 2,048 packets | one entry, of an interface with more than its share, the last one it brought, and the answers to link requests last of all | what costs a key ([Traffic rules](traffic-rules.md)) | [What a relay does for others](relaying.md#how-it-shares-its-time) |
 | `ReplyLimit` | LRU | 4,096 sources | an `LruMap` since leviculum#124 | reply of a facilitator | |
 | `KnockBudget` | sliding windows, token buckets | the last ten minutes | a walk for each datagram | escalated knock | a fixed window lets twice its limit through around its edge |
 | `Reprobe::probed` | a set | 256 | forgets all | address of a peer | starting over costs a probe or two |

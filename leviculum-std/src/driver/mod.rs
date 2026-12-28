@@ -279,11 +279,11 @@ pub struct PlaneStats {
     /// `retry_dropped_total` is the breaker working: the same traffic is
     /// being discarded, but without paying to mask it first.
     pub shed_packets_total: u64,
-    /// Announces, link requests and packets sealed for a destination that came
-    /// in faster than the node can use its keys, dropped since it started
-    /// (leviculum#48). They wait behind everything else that comes in, so a
-    /// rising number is somebody who sends far too many, and not a node that
-    /// neglects its links.
+    /// Packets that take a key to deal with (`Rule::costs_a_key`: announces,
+    /// link requests and the like) and came in faster than the node can use it,
+    /// dropped since it started (leviculum#48). They wait behind everything
+    /// else that comes in, so a rising number is somebody who sends far too
+    /// many, and not a node that neglects its links.
     pub key_work_shed_total: u64,
 }
 
@@ -5625,21 +5625,21 @@ enum RxClass {
 }
 
 fn classify_rx(data: &[u8]) -> RxClass {
-    use leviculum_core::packet::{HeaderType, PacketContext, PacketHeader, PacketType};
+    use leviculum_core::packet::{HeaderType, PacketContext, PacketHeader};
+    // +ciris (leviculum#48): the kinds are told apart in one place.
+    use leviculum_core::traffic::Traffic;
     // The header alone, not `Packet::unpack`: it refuses the same frames
     // and does not copy the payload, one allocation per received packet
     // saved (513).
     match PacketHeader::parse(data) {
-        Ok(p) => match p.flags.packet_type {
-            PacketType::Announce => RxClass::Announce,
-            PacketType::Data
-                if p.flags.header_type == HeaderType::Type1
-                    && p.flags.dest_type == leviculum_core::DestinationType::Single
-                    && p.context == PacketContext::None =>
+        Ok(p) => match Traffic::of(&p) {
+            Traffic::Announce => RxClass::Announce,
+            Traffic::Sealed
+                if p.flags.header_type == HeaderType::Type1 && p.context == PacketContext::None =>
             {
                 RxClass::SingleDest(p.destination_hash)
             }
-            PacketType::Data if p.context.is_numbered() => RxClass::Numbered,
+            Traffic::Datagram | Traffic::Stream => RxClass::Numbered,
             _ => RxClass::Cheap,
         },
         Err(_) => RxClass::Cheap,

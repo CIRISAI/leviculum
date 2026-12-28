@@ -16,7 +16,8 @@
 //! [`FrameHint::dst`] and [`FrameHint::fingerprint`].
 
 use crate::constants::TRUNCATED_HASHBYTES;
-use crate::packet::{PacketContext, FLAG_HEADER_TYPE_MASK};
+use crate::packet::{PacketHeader, FLAG_HEADER_TYPE_MASK};
+use crate::traffic::Traffic;
 
 /// The class of an outbound frame, read from its header.
 ///
@@ -84,53 +85,21 @@ fn dst_at(flags: u8) -> usize {
 
 /// Classify raw outbound frame bytes, as the core built them (before IFAC).
 ///
-/// Total and allocation-free. A frame too short for a context byte is
+/// Total and allocation-free. What is too short for a packet is
 /// [`FrameClass::Control`], which a scheduler never drops by age.
 pub fn classify_frame(data: &[u8]) -> FrameHint {
-    let flags = data.first().copied().unwrap_or(0);
-    let at = dst_at(flags);
-    let mut dst = [0u8; TRUNCATED_HASHBYTES];
-    if let Some(d) = data.get(at..at + TRUNCATED_HASHBYTES) {
-        dst.copy_from_slice(d);
-    }
-    let context = data
-        .get(at + TRUNCATED_HASHBYTES)
-        .map(|b| PacketContext::from_byte(*b));
+    let header = PacketHeader::parse(data).ok();
+    let rule = header.as_ref().map(|header| Traffic::of(header).rule());
     // What starts here has made no hop yet.
-    let on_its_way = data.get(1).is_some_and(|hops| *hops > 0);
-    let link_request = flags & 0x03 == 0x02;
-    let sealed_for_a_destination = flags & 0x0F == 0;
-    let passing = on_its_way && (link_request || sealed_for_a_destination);
-    let class = match flags & 0x03 {
-        0x01 => FrameClass::Announce,
-        0x00 | 0x02 if passing => FrameClass::Announce,
-        0x02 => FrameClass::LinkSetup,
-        0x03 => FrameClass::Proof,
-        _ => match context {
-            Some(PacketContext::Datagram) => FrameClass::Media,
-            Some(PacketContext::Bulk) => FrameClass::Bulk,
-            Some(
-                PacketContext::Resource
-                | PacketContext::ResourceAdv
-                | PacketContext::ResourceReq
-                | PacketContext::ResourceHmu
-                | PacketContext::ResourcePrf
-                | PacketContext::ResourceIcl
-                | PacketContext::ResourceRcl,
-            ) => FrameClass::Bulk,
-            Some(
-                PacketContext::Lrrtt
-                | PacketContext::LinkIdentify
-                | PacketContext::LinkClose
-                | PacketContext::Keepalive,
-            ) => FrameClass::LinkSetup,
-            Some(PacketContext::None) if dst == PATH_REQUEST_DEST => FrameClass::Announce,
-            _ => FrameClass::Control,
-        },
-    };
+    let on_its_way = header.as_ref().is_some_and(|header| header.hops > 0);
+    let passing = on_its_way && rule.is_some_and(|rule| rule.last_in_passing);
     FrameHint {
-        class,
-        dst,
+        class: match rule {
+            _ if passing => FrameClass::Announce,
+            Some(rule) => rule.class,
+            None => FrameClass::Control,
+        },
+        dst: header.map_or([0; TRUNCATED_HASHBYTES], |header| header.destination_hash),
         fingerprint: frame_fingerprint(data),
         passing,
     }
@@ -154,7 +123,9 @@ pub fn frame_fingerprint(data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{HeaderType, Packet, PacketData, PacketFlags, PacketType, TransportType};
+    use crate::packet::{
+        HeaderType, Packet, PacketContext, PacketData, PacketFlags, PacketType, TransportType,
+    };
     use crate::DestinationType;
     use alloc::vec;
     use alloc::vec::Vec;

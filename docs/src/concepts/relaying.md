@@ -6,6 +6,8 @@ one packet, how it shares its time among many of them, what it counts, and how t
 keep strangers out (`+ciris`, leviculum#48).
 
 What it keeps for others has limits too: see [Bounded tables](bounded-tables.md).
+[Traffic rules](traffic-rules.md) has every kind of packet and its limits, for a
+node that is no relay as well.
 
 ## What it sends for a packet
 
@@ -24,16 +26,17 @@ whatever its header says of itself.
 ## How it shares its time
 
 What is new to a node costs it a key: it checks the signature of an announce, it
-makes two key pairs for a link request, and it opens what is sealed for a
-destination of its own. That takes 40 to 150 µs. A packet of a link costs a few,
-whether it passes by or is for this node.
+makes two key pairs for a link request and checks the signature of the answer to
+one, and it opens what is sealed for a destination of its own. That takes 40 to
+150 µs. A packet of a link costs a few, whether it passes by or is for this node.
 
-So a node takes in what comes on all its interfaces and puts announces, link
-requests and sealed packets aside. They have their turn when nothing else is
-there, and a quarter of the time when something always is. One MiB of them can
-wait, 2,048 if they are short. The interfaces take turns, and when there is no
-room left, those that send the most lose theirs. A relay puts aside what it only
-passes on as well, because that is as new to the one it goes to.
+So a node takes in what comes on all its interfaces and puts what costs a key
+aside. That has its turn when nothing else is there, and a quarter of the time
+when something always is. One MiB of it can wait, 2,048 packets if they are short.
+The interfaces take turns, and when there is no room left, those that send the
+most lose theirs. The answers to link requests go before the rest of their
+interface: somebody waits for them. A relay puts aside what it only passes on as
+well, because that is as new to the one it goes to.
 
 The core is one lock (see [The core lock budget](core-lock-budget.md)), and the
 loop that holds it gives its thread to the other tasks every 0.2 ms. A packet
@@ -91,7 +94,7 @@ stranger too, so a relay of its own does better.
 
 | Where | What it says |
 | --- | --- |
-| `plane_stats().key_work_shed_total`, `leviculum.shed.key_work` | announces, link requests and sealed packets that found no room |
+| `plane_stats().key_work_shed_total`, `leviculum.shed.key_work` | packets that cost a key and found no room |
 | `TransportStats::path_request_stranger_withholds()`, `leviculum.transport.suppressed` with `kind="path_request_stranger"` | paths that it did not ask for |
 | `forwarded_links()` | the links through it, with packets and bytes each way |
 | `forward_refusals()` | those that the host's rule turned away |

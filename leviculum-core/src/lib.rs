@@ -211,3 +211,7 @@ pub(crate) mod link_route;
 /// The host's say on each link request (+ciris, leviculum#79), last for the
 /// same reason.
 pub mod link_admission;
+
+/// The kinds of packets there are, and how this node treats each (+ciris,
+/// leviculum#48), last for the same reason.
+pub mod traffic;

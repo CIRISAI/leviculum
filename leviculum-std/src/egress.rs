@@ -1197,10 +1197,10 @@ mod tests {
     const DST: [u8; 16] = [0x42; 16];
 
     /// Raw frame bytes as the core builds them: flags (packet type in the
-    /// low two bits), hops, destination, context, payload. `salt` fills the
-    /// payload head so fingerprints differ.
+    /// low two bits, and data is for a link), hops, destination, context,
+    /// payload. `salt` fills the payload head so fingerprints differ.
     fn raw(ptype: u8, context: u8, len: usize, salt: u8) -> Vec<u8> {
-        let mut v = vec![ptype & 0x03, 0];
+        let mut v = vec![[0x0C, 1, 2, 3][usize::from(ptype)], 0];
         v.extend_from_slice(&DST);
         v.push(context);
         v.resize(len.max(20), salt);

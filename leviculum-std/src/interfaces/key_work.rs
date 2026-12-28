@@ -8,10 +8,15 @@
 //! calls: they come over the same lines, those of a stranger behind a relay as
 //! well.
 //!
-//! So the intake puts them aside here and goes on to what came behind them. One
-//! of them has its turn when nothing else is there, and a quarter of the time
-//! when something always is. The interfaces take turns, and in a full room the
-//! one that has more than its share waiting makes the room.
+//! So the intake puts them aside here, whatever [`Traffic`] says costs a key, and
+//! goes on to what came behind them. One of them has its turn when nothing else
+//! is there, and a quarter of the time when something always is. The interfaces
+//! take turns, and in a full room the one that has more than its share waiting
+//! makes the room.
+//!
+//! A link proof is of them too: a relay checks each one that comes for a link
+//! request it passed on, right or wrong. But somebody asked for it, so it goes
+//! before the rest of its line and is the last one to make room.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
@@ -19,8 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use leviculum_core::packet::{PacketFlags, PacketType};
-use leviculum_core::{DestinationType, InterfaceId};
+use leviculum_core::packet::PacketHeader;
+use leviculum_core::traffic::{Sender, Traffic};
+use leviculum_core::InterfaceId;
 
 use super::IncomingPacket;
 
@@ -38,8 +44,24 @@ const LONGEST: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 struct Line {
+    /// Those that somebody asked for.
+    asked: VecDeque<IncomingPacket>,
     waiting: VecDeque<IncomingPacket>,
     holds: usize,
+}
+
+impl Line {
+    fn first(&mut self) -> Option<IncomingPacket> {
+        self.asked.pop_front().or_else(|| self.waiting.pop_front())
+    }
+
+    fn last(&mut self) -> Option<IncomingPacket> {
+        self.waiting.pop_back().or_else(|| self.asked.pop_back())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.asked.is_empty() && self.waiting.is_empty()
+    }
 }
 
 /// See the module.
@@ -57,18 +79,11 @@ pub(crate) struct KeyWork {
     shed: Arc<AtomicU64>,
 }
 
-/// Whether the node has to use a key for `frame`, as far as its first byte
+/// Who sent `frame`, if the node has to use a key for it, as far as its header
 /// says.
-fn costs_a_key(frame: &[u8]) -> bool {
-    let flags = frame.first().map(|&byte| PacketFlags::from_byte(byte));
-    let Some(Ok(flags)) = flags else {
-        return false;
-    };
-    match flags.packet_type {
-        PacketType::Announce | PacketType::LinkRequest => true,
-        PacketType::Data => flags.dest_type == DestinationType::Single,
-        PacketType::Proof => false,
-    }
+fn costs_a_key(frame: &[u8]) -> Option<Sender> {
+    let rule = Traffic::of(&PacketHeader::parse(frame).ok()?).rule();
+    rule.costs_a_key.then_some(rule.from)
 }
 
 fn counts_for(packet: &IncomingPacket) -> usize {
@@ -87,13 +102,19 @@ impl KeyWork {
         on: InterfaceId,
         packet: IncomingPacket,
     ) -> Option<IncomingPacket> {
-        if !costs_a_key(&packet.data) {
+        let Some(from) = costs_a_key(&packet.data) else {
             return Some(packet);
-        }
+        };
+        let asked = from == Sender::Asked;
         let holds = counts_for(&packet);
-        if self.make_room(on, holds) {
+        if self.make_room(on, holds, asked) {
             let line = self.lines.entry(on).or_default();
-            line.waiting.push_back(packet);
+            let queue = if asked {
+                &mut line.asked
+            } else {
+                &mut line.waiting
+            };
+            queue.push_back(packet);
             line.holds += holds;
             self.holds += holds;
         } else {
@@ -103,28 +124,45 @@ impl KeyWork {
     }
 
     /// Whether there is room for one more from `on`, once those with more than
-    /// their share have given up what came last.
-    fn make_room(&mut self, on: InterfaceId, needs: usize) -> bool {
+    /// their share have given up what came last. One that somebody `asked` for
+    /// has the room of another of its line.
+    fn make_room(&mut self, on: InterfaceId, needs: usize, asked: bool) -> bool {
         while self.holds + needs > ROOM {
             let own = self.lines.get(&on);
             let share = ROOM / (self.lines.len() + usize::from(own.is_none()));
-            if own.map_or(0, |line| line.holds) + needs > share {
-                return false;
-            }
-            let more = self.lines.iter_mut().find(|(_, line)| line.holds > share);
-            let Some((&whose, line)) = more else {
+            let has = own.map_or(0, |line| line.holds);
+            let gives = if has + needs <= share {
+                let mut lines = self.lines.iter();
+                lines
+                    .find(|(_, line)| line.holds > share)
+                    .map(|(&on, _)| on)
+            } else {
+                own.filter(|own| asked && !own.waiting.is_empty())
+                    .map(|_| on)
+            };
+            let Some(gives) = gives else {
                 return false;
             };
-            if let Some(packet) = line.waiting.pop_back() {
-                line.holds -= counts_for(&packet);
-                self.holds -= counts_for(&packet);
-                self.shed.fetch_add(1, Ordering::Relaxed);
-            }
-            if line.waiting.is_empty() {
-                self.lines.remove(&whose);
-            }
+            self.take(gives, Line::last);
+            self.shed.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Take one out of the line of `on`.
+    fn take(
+        &mut self,
+        on: InterfaceId,
+        which: fn(&mut Line) -> Option<IncomingPacket>,
+    ) -> Option<IncomingPacket> {
+        let line = self.lines.get_mut(&on)?;
+        let packet = which(line)?;
+        line.holds -= counts_for(&packet);
+        self.holds -= counts_for(&packet);
+        if line.is_empty() {
+            self.lines.remove(&on);
+        }
+        Some(packet)
     }
 
     /// The next one, if its time has come whatever else is there.
@@ -166,14 +204,7 @@ impl KeyWork {
 
     /// The next one that came in on `on`.
     pub(crate) fn next_of(&mut self, on: InterfaceId) -> Option<IncomingPacket> {
-        let line = self.lines.get_mut(&on)?;
-        let packet = line.waiting.pop_front()?;
-        line.holds -= counts_for(&packet);
-        self.holds -= counts_for(&packet);
-        if line.waiting.is_empty() {
-            self.lines.remove(&on);
-        }
-        Some(packet)
+        self.take(on, Line::first)
     }
 
     /// `on` is gone, and what came in on it.
@@ -188,6 +219,9 @@ impl KeyWork {
 mod tests {
     use super::*;
 
+    use leviculum_core::egress::PATH_REQUEST_DEST;
+    use leviculum_core::packet::{PacketContext, PacketType};
+    use leviculum_core::Destination;
     use proptest::prelude::*;
 
     const A: InterfaceId = InterfaceId(1);
@@ -216,30 +250,103 @@ mod tests {
         }
     }
 
+    impl Line {
+        fn queued(&self) -> impl Iterator<Item = &IncomingPacket> {
+            self.asked.iter().chain(&self.waiting)
+        }
+    }
+
     fn shed(work: &KeyWork) -> u64 {
         work.shed.load(Ordering::Relaxed)
     }
 
-    /// By the two fields of the first byte that say it, for every such byte.
+    fn as_link_proof(mut packet: IncomingPacket) -> IncomingPacket {
+        packet.data[0] = PacketType::Proof as u8 | 0x0c;
+        packet.data[18] = PacketContext::Lrproof.to_byte();
+        packet
+    }
+
+    fn is_proof(packet: &IncomingPacket) -> bool {
+        packet.data[0] & 3 == PacketType::Proof as u8
+    }
+
+    fn link_proof(number: u32) -> IncomingPacket {
+        as_link_proof(request(number, 118))
+    }
+
+    /// Whatever the rules say costs a key, and nothing else. What is no packet
+    /// costs nothing: the node drops it as it sees it.
     #[test]
-    fn it_is_for_announces_link_requests_and_what_is_sealed_for_a_destination() {
-        for byte in 0..=u8::MAX {
-            let (kind, dest) = (byte & 3, byte >> 2 & 3);
-            let (data, announce, link_request) = (0, 1, 2);
-            let single = 0;
-            let costs = kind == announce || kind == link_request || kind == data && dest == single;
-            assert_eq!(costs_a_key(&[byte, 0]), costs, "{byte:08b}");
+    fn it_is_for_what_costs_a_key() {
+        let tunnel = Destination::compute_name_hash("rnstransport", &["tunnel", "synthesize"]);
+        let to = [
+            [0x11; 16],
+            PATH_REQUEST_DEST,
+            leviculum_core::crypto::truncated_hash(&tunnel),
+        ];
+        let headers = (0..=0x7f).flat_map(|f| (0..=0xff).map(move |c| (f, c)));
+        let mut kinds = std::collections::HashSet::new();
+        for (to, (flags, context)) in to
+            .iter()
+            .flat_map(|to| headers.clone().map(move |h| (to, h)))
+        {
+            let mut packet = request(0, 90);
+            packet.data[0] = flags;
+            let at = if flags & 0x40 == 0 { 2 } else { 18 };
+            packet.data[at..at + 16].copy_from_slice(to);
+            packet.data[at + 16] = context;
+            let kind = Traffic::of(&PacketHeader::parse(&packet.data).expect("a packet"));
+            let mut work = KeyWork::default();
+            let costs = work.put_aside(A, packet).is_none();
+            assert_eq!(costs, kind.rule().costs_a_key, "{kind:?}");
+            assert_eq!(work.next().is_some(), costs, "{kind:?}");
+            kinds.insert(kind);
         }
-        assert!(!costs_a_key(&[]));
+        assert_eq!(kinds.len(), Traffic::ALL.len(), "{kinds:?}");
+
+        for len in [0, 1, 18] {
+            let mut broken = request(0, 90);
+            broken.data.truncate(len);
+            assert!(KeyWork::default().put_aside(A, broken).is_some(), "{len}");
+        }
+    }
+
+    /// Somebody waits for a link proof, and it answers a link request that went
+    /// through here: it goes before the rest of its line, and is the last to go
+    /// when there is no room.
+    #[test]
+    fn a_link_proof_goes_before_the_rest_of_its_line() {
+        let all = (ROOM / LEAST) as u32;
+        let mut work = KeyWork::default();
+        put(&mut work, A, 0..5);
+        put(&mut work, B, 0..5);
+        for n in 5..7 {
+            assert!(work.put_aside(A, link_proof(n)).is_none());
+        }
+        let order: Vec<_> = std::iter::from_fn(|| work.next())
+            .take(6)
+            .map(|(on, packet)| (on, number(&packet)))
+            .collect();
+        let expected = [(A, 5), (B, 0), (A, 6), (B, 1), (A, 0), (B, 2)];
+        assert_eq!(order, expected);
 
         let mut work = KeyWork::default();
-        let proof = IncomingPacket {
-            data: vec![PacketType::Proof as u8; 90],
-            peer: None,
-            radio: None,
-        };
-        assert!(work.put_aside(A, proof).is_some());
-        assert!(work.next().is_none());
+        put(&mut work, A, 0..all);
+        assert!(work.put_aside(A, link_proof(all)).is_none());
+        assert_eq!(shed(&work), 1, "the last of the others made room");
+        put(&mut work, B, 0..all);
+        assert_eq!(number(&work.next_of(A).unwrap()), all);
+        assert_eq!(number(&work.next_of(A).unwrap()), 0);
+
+        // It has no more room than the rest.
+        let mut work = KeyWork::default();
+        for n in 0..all + 5 {
+            assert!(work.put_aside(A, link_proof(n)).is_none());
+        }
+        assert_eq!((work.holds, shed(&work)), (ROOM, 5));
+        put(&mut work, B, 0..1);
+        assert_eq!(shed(&work), 6);
+        assert_eq!(work.next_of(B).map(|packet| number(&packet)), Some(0));
     }
 
     #[test]
@@ -347,7 +454,7 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Step {
-        Put(usize, usize),
+        Put(usize, usize, bool),
         Next,
         NextOf(usize),
         Forget(usize),
@@ -355,12 +462,14 @@ mod tests {
 
     proptest! {
         /// The sums are right, the room is kept to, and every packet is given
-        /// back in its line's order, gone with its interface, or counted.
+        /// back in its line's order, after the link proofs that were there, or
+        /// gone with its interface, or counted.
         #[test]
         fn nothing_is_lost_uncounted(
             steps in prop::collection::vec(
                 prop_oneof![
-                    6 => (0usize..5, 5usize..300_000).prop_map(|(on, len)| Step::Put(on, len)),
+                    6 => (0usize..5, 19usize..300_000, any::<bool>())
+                        .prop_map(|(on, len, proof)| Step::Put(on, len, proof)),
                     2 => Just(Step::Next),
                     1 => (0usize..5).prop_map(Step::NextOf),
                     1 => (0usize..5).prop_map(Step::Forget),
@@ -369,18 +478,28 @@ mod tests {
             ),
         ) {
             let mut work = KeyWork::default();
-            let mut given = [None; 5];
+            let mut given = [[None; 2]; 5];
             let (mut came, mut went) = (0, 0);
             for step in steps {
+                let proofs: Vec<bool> = (0..5)
+                    .map(|on| work.lines.get(&InterfaceId(on)))
+                    .map(|line| line.is_some_and(|line| !line.asked.is_empty()))
+                    .collect();
                 let mut got = |on: usize, packet: IncomingPacket| {
                     let n = number(&packet);
-                    assert!(given[on].is_none_or(|last| last < n), "{on} is out of order");
-                    given[on] = Some(n);
+                    let proof = is_proof(&packet);
+                    assert_eq!(proof, proofs[on], "link proofs first");
+                    let last = &mut given[on][usize::from(proof)];
+                    assert!(last.is_none_or(|last| last < n), "{on} is out of order");
+                    *last = Some(n);
                     went += 1;
                 };
                 match step {
-                    Step::Put(on, len) => {
-                        let packet = request(came, len);
+                    Step::Put(on, len, proof) => {
+                        let mut packet = request(came, len);
+                        if proof {
+                            packet = as_link_proof(packet);
+                        }
                         prop_assert!(work.put_aside(InterfaceId(on), packet).is_none());
                         came += 1;
                     }
@@ -396,18 +515,18 @@ mod tests {
                     }
                     Step::Forget(on) => {
                         let line = work.lines.get(&InterfaceId(on));
-                        went += line.map_or(0, |line| line.waiting.len() as u32);
+                        went += line.map_or(0, |line| line.queued().count() as u32);
                         work.forget(InterfaceId(on));
                     }
                 }
                 let mut holds = 0;
                 let mut waiting = 0;
                 for line in work.lines.values() {
-                    let sum: usize = line.waiting.iter().map(counts_for).sum();
+                    let sum: usize = line.queued().map(counts_for).sum();
                     prop_assert_eq!(sum, line.holds);
                     prop_assert!(sum > 0);
                     holds += sum;
-                    waiting += line.waiting.len() as u32;
+                    waiting += line.queued().count() as u32;
                 }
                 prop_assert_eq!(holds, work.holds);
                 prop_assert!(holds <= ROOM);

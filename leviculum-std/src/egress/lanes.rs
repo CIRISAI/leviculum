@@ -370,11 +370,11 @@ mod tests {
                 .submit_at(at, InterfaceId(0), tx, Some(hint), packet);
             sent.unwrap();
         };
-        submit(8, 0, 0x01, 7); // a Resource's part
+        submit(8, 0x0C, 0x01, 7); // a Resource's part
         submit(9, 1, 0, 6); // an announce
-        submit(10, 0, 0xF0, 3); // a datagram, video
-        submit(11, 0, 0xF0, 1); // a datagram, audio
-        submit(12, 0, 0x0E, 0); // a Channel message
+        submit(10, 0x0C, 0xF0, 3); // a datagram, video
+        submit(11, 0x0C, 0xF0, 1); // a datagram, audio
+        submit(12, 0x0C, 0x0E, 0); // a Channel message
         assert!(w.rx[0].try_recv().is_err());
         w.egress.run(w.at(60));
         let order: Vec<u8> = std::iter::from_fn(|| w.rx[0].try_recv().ok())

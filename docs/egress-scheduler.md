@@ -43,7 +43,8 @@ The class is read in `dispatch_actions` from the wire type and the context
 byte, before the IFAC wrap masks the header, and handed to the interface
 beside the frame (`Interface::hint_next_frame`, next to the journey tag).
 IFAC'd interfaces are therefore scheduled exactly like the others. Nothing
-is decrypted and nothing is added to the wire.
+is decrypted and nothing is added to the wire. What kinds there are, and what else
+follows from each, is in `docs/src/concepts/traffic-rules.md`.
 
 | Header | Core `FrameClass` | Scheduled as |
 |---|---|---|

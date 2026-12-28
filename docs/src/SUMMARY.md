@@ -12,6 +12,7 @@
 - [What is on, and what a host turns on](concepts/what-is-on.md)
 - [Compared with the state of the art](concepts/state-of-the-art.md)
 - [What a relay does for others](concepts/relaying.md)
+- [Traffic rules](concepts/traffic-rules.md)
 - [Direct links](concepts/direct-links.md)
 - [Punch port mapping and connection reversal](concepts/punch-port-mapping.md)
 - [The self-deadlock tripwire](concepts/self-deadlock-tripwire.md)
