@@ -122,6 +122,7 @@ fn the_page_says_what_a_node_does_that_nobody_told_anything() {
     assert_eq!(breaker::BREAKER_TRIP_THRESHOLD, 3);
     assert_eq!(breaker::BREAKER_COOLDOWN_BASE_MS, 500);
     assert_eq!(breaker::BREAKER_COOLDOWN_MAX_MS, 5 * 60_000);
-    let left_alone = "after three refused\n  sends for half a second, and for up to 5 minutes.";
-    assert!(PAGE.contains(left_alone));
+    let words = PAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+    let left_alone = "after three refused sends for half a second, and for up to 5 minutes.";
+    assert!(words.contains(left_alone));
 }

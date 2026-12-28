@@ -1013,8 +1013,12 @@ mod tests {
             let target = UdpSocket::bind("127.0.0.2:0").await.unwrap();
             let count = 3 * UDP_DEFAULT_BUFFER_SIZE;
             target.writable().await.unwrap();
-            for _ in 0..count {
+            for n in 0..count {
                 target.try_send_to(&sealed(0), net.to).unwrap();
+                if n % 50 == 0 {
+                    // However few the kernel keeps for a socket.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             for n in 0..count {
