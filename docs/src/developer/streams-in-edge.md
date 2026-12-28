@@ -197,8 +197,9 @@ but control, and files keep the queue short beside it.
 ## 7. Agree on it
 
 A peer without streams ignores them, and `open_stream` says `Unsupported` only
-after some seconds. So say it before: `Carries` lets more follow its two
-numbers, and older nodes ignore that. Send pictures as streams to an end that
+after some seconds. **Edge 47.10.0 says nothing at all**: it takes every stream into
+a queue that nothing reads, so `finish` returns as if all were well. So say it
+before: `Carries` lets more follow its two numbers, and older nodes ignore that. Send pictures as streams to an end that
 said so, and as today to the others. A tree can hold both.
 
 ## What is still missing

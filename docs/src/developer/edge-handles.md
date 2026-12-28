@@ -48,7 +48,8 @@ the pin itself. What comes later comes as additions.
    set, leave one set: a node on `0.36.0+ciris.3` whose rate is taken away again can
    drop what it passes on for others. The next version has that right.
 5. **Pictures onto streams**, with the rank by whom the viewer looks at. Say it to the
-   other end in `Carries`, and keep the old way for those who do not know it.
+   other end in `Carries`, and keep the old way for those who do not say it. That goes
+   for files as well: Edge 47.10.0 takes streams and reads none, without a word.
 6. **Mark the sound**, once the pictures have left the datagrams. Before, it would
    overtake them, and the seal refuses what is more than 128 behind.
 7. **Strangers**: the rule for link requests, and the limit for TCP.
