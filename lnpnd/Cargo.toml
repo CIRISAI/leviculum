@@ -145,10 +145,13 @@ package; installing either one swaps the other out.
 # allocator for every program. `alloc-mimalloc` (1592) and the libc build
 # under `--no-default-features` are gone; with `heap-accounting` the
 # counting shim wraps the same allocator, so the census reports live bytes.
-default = ["ble", "serial", "i2p"]
+default = ["ble", "serial", "i2p", "websocket", "port-mapping"]
 ble = ["leviculum-std/ble"]
 serial = ["leviculum-std/serial"]
 i2p = ["leviculum-std/i2p"]
+# +ciris (leviculum#109, #101), as in leviculum-cli's manifest.
+websocket = ["leviculum-std/websocket"]
+port-mapping = ["leviculum-std/port-mapping"]
 heap-accounting = ["leviculum-std/heap-accounting"]
 
 [dependencies]

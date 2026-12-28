@@ -116,6 +116,11 @@ jobs:
       # onto its own path (leviculum#70, CIRISEdge#1214).
       - name: cargo test -p leviculum-std --test direct_link_upgrade
         run: cargo test -p leviculum-std --test direct_link_upgrade
+      # `lnsd` as `cargo build -p leviculum-cli` builds it. It had no WebSocket
+      # and no port mapping, and a build of the whole workspace does not show
+      # that: there every crate gets the features that any of them asks for.
+      - name: cargo test -p leviculum-cli --test lnsd_default_features
+        run: cargo test -p leviculum-cli --test lnsd_default_features
 
   # ─── arm: the same tests on 64-bit ARM ──────────────────────────────
   # The core encrypts and hashes there with other crates than on x86-64, and

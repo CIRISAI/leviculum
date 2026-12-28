@@ -74,7 +74,7 @@ path = "src/bin/punch_probe.rs"
 # allocator"): one allocator for every program, measured by the allocator
 # study of 2026-11-13. `alloc-mimalloc` (766, 1592) and its libc-allocator
 # build under `--no-default-features` are gone.
-default = ["compression", "ble", "serial", "i2p"]
+default = ["compression", "ble", "serial", "i2p", "websocket", "port-mapping"]
 # leviculum-std's optional parts, forwarded (#463). `compression` is the bz2
 # codec a Python peer's compressed resources need. `ble` is the Columba
 # `BLEInterface`, `serial` the byte-stream family (`SerialInterface`,
@@ -85,6 +85,10 @@ compression = ["leviculum-std/compression"]
 ble = ["leviculum-std/ble"]
 serial = ["leviculum-std/serial"]
 i2p = ["leviculum-std/i2p"]
+# +ciris (leviculum#109, #101): `ws://` and `wss://`, and asking the router for
+# the listening ports. leviculum-std has both on by default, and so has lnsd.
+websocket = ["leviculum-std/websocket"]
+port-mapping = ["leviculum-std/port-mapping"]
 # Forwarded so the census gap line in leviculum-std subtracts the measured
 # live bytes; the global allocator itself is installed in src/lnsd.rs.
 heap-accounting = ["leviculum-std/heap-accounting"]
