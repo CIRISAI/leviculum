@@ -945,6 +945,15 @@ impl Destination {
     /// * `DecryptionFailed` - No ratchet or identity key could decrypt
     /// * `RatchetRequired` - Ratchets enforced but decrypted with identity key
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, DestinationError> {
+        self.decrypt_with(ciphertext, &self.ratchets)
+    }
+
+    /// [`Self::decrypt`] with these of the ratchets, and the identity key.
+    fn decrypt_with(
+        &self,
+        ciphertext: &[u8],
+        ratchets: &[Ratchet],
+    ) -> Result<Vec<u8>, DestinationError> {
         // GROUP destinations decrypt with the shared symmetric RNS Token.
         if self.dest_type == DestinationType::Group {
             return self.group_decrypt(ciphertext);
@@ -953,8 +962,7 @@ impl Destination {
         let identity = self.identity.as_ref().ok_or(DestinationError::NoIdentity)?;
 
         // Always try with identity fallback to know if ratchet was used
-        let (plaintext, ratchet_id) =
-            identity.decrypt_with_ratchets(ciphertext, &self.ratchets, true)?;
+        let (plaintext, ratchet_id) = identity.decrypt_with_ratchets(ciphertext, ratchets, true)?;
 
         // If ratchets are enforced and we decrypted without a ratchet, reject
         if self.enforce_ratchets && ratchet_id.is_none() {
@@ -970,7 +978,7 @@ impl Destination {
 
     /// Snapshot everything needed to decrypt inbound packets for this Single
     /// destination WITHOUT holding a borrow of the node (leviculum#29 stages
-    /// 2-3): the identity and the retained ratchets. `None` for non-Single
+    /// 2-3): the identity and the newest ratchets. `None` for non-Single
     /// destinations or ones without an identity.
     ///
     /// The snapshot decrypt is self-authenticating (the token HMAC must
@@ -987,7 +995,8 @@ impl Destination {
         let identity = self.identity.as_ref()?.clone();
         Some(SingleDestDecryptor {
             identity,
-            ratchets: self.ratchets.clone(),
+            ratchets: self.newest_ratchets().to_vec(),
+            keys: self.newest_keys()?,
         })
     }
 
@@ -1404,10 +1413,11 @@ fn msgpack_parse_ratchet_array(data: &[u8]) -> Option<Vec<&[u8]>> {
 pub struct SingleDestDecryptor {
     identity: Identity,
     ratchets: Vec<Ratchet>,
+    keys: TriedKeys, // +ciris (leviculum#48)
 }
 
 impl SingleDestDecryptor {
-    /// Decrypt exactly as [`Destination::decrypt`] would for a Single
+    /// Decrypt exactly as the node would for a packet to a Single
     /// destination, against the snapshotted keys. Returns the plaintext and
     /// whether a ratchet key was used — the memo consume site needs the tag
     /// to apply the LIVE enforce-ratchets policy. `None` on any failure —
@@ -1419,6 +1429,87 @@ impl SingleDestDecryptor {
             .decrypt_with_ratchets(ciphertext, &self.ratchets, true)
             .ok()?;
         Some((plaintext, ratchet_id.is_some()))
+    }
+}
+
+/// +ciris (leviculum#48): the keys that a packet was tried with. The packet of
+/// a node that has them still need not be tried with them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriedKeys {
+    destination: DestinationHash,
+    identity: [u8; TRUNCATED_HASHBYTES],
+    ratchets: [Option<[u8; crate::ratchet::RATCHET_ID_SIZE]>; NEWEST_RATCHETS],
+}
+
+impl SingleDestDecryptor {
+    /// The keys that [`decrypt`](Self::decrypt) tries.
+    pub fn keys(&self) -> &TriedKeys {
+        &self.keys
+    }
+}
+
+/// +ciris (leviculum#48): with how many of its ratchets, the newest, a packet
+/// to a destination is tried as soon as it comes in. Whoever sends has the
+/// newest from the last announce it heard, and one is in use for half an hour
+/// and more.
+const NEWEST_RATCHETS: usize = 2;
+
+/// +ciris (leviculum#48): a few keys at a time. A packet does not say which of
+/// up to 512 ratchets it was sealed for, and to try one takes 50 µs.
+impl Destination {
+    fn newest_ratchets(&self) -> &[Ratchet] {
+        &self.ratchets[..self.ratchets.len().min(NEWEST_RATCHETS)]
+    }
+
+    /// What [`Self::decrypt_newest`] tries. `None` if that is nothing.
+    fn newest_keys(&self) -> Option<TriedKeys> {
+        let mut ratchets = self.newest_ratchets().iter().map(Ratchet::id);
+        Some(TriedKeys {
+            destination: self.hash,
+            identity: *self.identity.as_ref()?.hash(),
+            ratchets: [(); NEWEST_RATCHETS].map(|()| ratchets.next()),
+        })
+    }
+
+    /// [`Self::decrypt`] with the newest ratchets and the identity key, unless
+    /// that is what was `tried` before.
+    pub(crate) fn decrypt_newest(
+        &self,
+        ciphertext: &[u8],
+        tried: Option<TriedKeys>,
+    ) -> Result<Vec<u8>, DestinationError> {
+        if tried.is_some() && tried == self.newest_keys() {
+            return Err(DestinationError::DecryptionFailed);
+        }
+        self.decrypt_with(ciphertext, self.newest_ratchets())
+    }
+
+    /// Whether there are ratchets that [`Self::decrypt_newest`] leaves out.
+    pub(crate) fn has_older_ratchets(&self) -> bool {
+        self.ratchets.len() > NEWEST_RATCHETS
+    }
+
+    /// Decrypt with one of the next `count` ratchets, of those that
+    /// [`Self::decrypt_newest`] leaves out and after the first `tried` of them.
+    /// `None` if it was sealed for none of these.
+    ///
+    /// # Errors
+    /// `DecryptionFailed` if there are no more.
+    pub(crate) fn decrypt_older(
+        &self,
+        ciphertext: &[u8],
+        tried: usize,
+        count: usize,
+    ) -> Result<Option<Vec<u8>>, DestinationError> {
+        let identity = self.identity.as_ref().ok_or(DestinationError::NoIdentity)?;
+        let left = self.ratchets.get(NEWEST_RATCHETS.saturating_add(tried)..);
+        let left = left.unwrap_or_default();
+        let (now, later) = left.split_at(left.len().min(count));
+        match identity.decrypt_with_ratchets(ciphertext, now, false) {
+            Ok((plaintext, _)) => Ok(Some(plaintext)),
+            Err(_) if !later.is_empty() => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

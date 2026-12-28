@@ -112,10 +112,11 @@ pub enum NodeEvent {
 
     /// A packet addressed to one of our Single destinations that no
     /// retained ratchet and not the identity key could decrypt (or that
-    /// ratchet enforcement refused). It is dropped and NOT proven, as the
-    /// reference proves only what `Destination.receive` accepted
-    /// (`RNS/Transport.py:2159-2160`): a proof here would tell the sender
-    /// its message landed.
+    /// ratchet enforcement refused; or, +ciris, that was not tried with all
+    /// of them because far too many waited for that). It is dropped and NOT
+    /// proven, as the reference proves only what `Destination.receive`
+    /// accepted (`RNS/Transport.py:2159-2160`): a proof here would tell the
+    /// sender its message landed.
     ///
     /// Which ratchet the sender used cannot be told: the token carries
     /// only the sender's ephemeral key, and the reference learns the

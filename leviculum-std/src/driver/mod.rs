@@ -5705,6 +5705,7 @@ fn precompute_single_dest(
         .ok()
         .and_then(|p| decryptor.decrypt(p.data.as_slice()));
     let failed = decrypted.is_none();
+    let keys_tried = failed.then(|| decryptor.keys().clone()); // +ciris
     PreparedRx {
         iface,
         peer: None,
@@ -5718,6 +5719,7 @@ fn precompute_single_dest(
                     ratchet_used,
                 }
             }),
+            keys_tried,
             ..Default::default()
         },
         evict_decryptor_for: failed.then_some(dest),

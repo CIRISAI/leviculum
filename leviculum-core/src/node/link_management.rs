@@ -203,6 +203,8 @@ pub(super) struct ReceiptEntry {
     /// again while the message was still out then, or one sent soon after it
     /// over a path the link has left since: `Channel::may_show_the_queue`).
     pub(super) spent: bool,
+    /// +ciris (leviculum#48): how many proofs of it were wrong.
+    pub(super) wrong_proofs: u8,
 }
 
 /// +ciris (leviculum#113): what a verified proof confirmed.
@@ -354,6 +356,7 @@ impl ReceiptTracker {
             attempt,
             sent_ms: now_ms,
             spent: false,
+            wrong_proofs: 0,
         });
     }
 
@@ -376,6 +379,7 @@ impl ReceiptTracker {
             attempt: 0,
             sent_ms: 0,
             spent: false,
+            wrong_proofs: 0,
         });
         full_hash
     }
@@ -388,6 +392,12 @@ impl ReceiptTracker {
         self.by_hash
             .get(truncated)
             .map(|e| (e.link_id, e.full_hash))
+    }
+
+    /// +ciris (leviculum#48): how many proofs of a packet were wrong.
+    fn wrong_proofs(&mut self, truncated: &[u8; TRUNCATED_HASHBYTES]) -> Option<&mut u8> {
+        let entry = self.by_hash.get_mut(truncated)?;
+        Some(&mut entry.wrong_proofs)
     }
 
     /// Remove the entry matching `truncated_hash` and return its sequence
@@ -2017,6 +2027,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         }
 
+        // +ciris (leviculum#48): only so many wrong ones are looked at.
+        let now_ms = self.transport.clock().now_ms();
+        let wrong = self.receipt_tracker.wrong_proofs(&truncated).map(|n| *n);
+        if !self.takes_proof(wrong.unwrap_or(0), now_ms) {
+            crate::tracing::trace!("link_mgr: data proof — too many wrong ones came before it");
+            return;
+        }
+
         // Validate the proof using the link
         let is_valid = self
             .links
@@ -2087,6 +2105,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 });
             }
         } else {
+            if let Some(wrong) = self.receipt_tracker.wrong_proofs(&truncated) {
+                *wrong = wrong.saturating_add(1);
+            }
             crate::tracing::debug!("link_mgr: data proof — signature validation failed");
         }
     }

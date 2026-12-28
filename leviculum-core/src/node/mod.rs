@@ -372,6 +372,9 @@ pub struct PrecomputedRx {
     /// Plaintext from an off-lock Single-destination decrypt, tagged with the
     /// destination hash it was decrypted for.
     pub single_dest_plaintext: Option<SingleDestPlaintext>,
+    /// +ciris (leviculum#48): the keys that did not open it
+    /// ([`SingleDestDecryptor::keys`](crate::destination::SingleDestDecryptor::keys)).
+    pub keys_tried: Option<crate::destination::TriedKeys>,
 }
 
 /// An off-lock Single-destination decrypt result staged as a memo
@@ -622,6 +625,7 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     next_link_round_ms: u64,
     /// Tracks channel message receipts awaiting delivery proofs
     receipt_tracker: link_management::ReceiptTracker,
+    spare_checks: Option<Box<spare_checks::SpareChecks>>, // +ciris (leviculum#48)
     /// +ciris (leviculum#113, review 6 finding 6): how many times the
     /// timeout pass built the per-peer evidence map (test observability).
     #[cfg(test)]
@@ -851,6 +855,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             links: DueMap::new(),
             next_link_round_ms: 0,
             receipt_tracker: link_management::ReceiptTracker::new(),
+            spare_checks: None,
             #[cfg(test)]
             peer_evidence_scans: 0,
             rx_ring_full_count: 0,
@@ -3071,6 +3076,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // packet alone.
         debug_assert!(self.pending_single_dest_plaintext.is_none());
         self.pending_single_dest_plaintext = pre.single_dest_plaintext;
+        self.set_keys_tried(pre.keys_tried); // +ciris
         if let Err(e) = self.transport.process_incoming_precomputed(
             iface.0,
             peer,
@@ -3088,6 +3094,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // A memo that found no consumer (dropped packet, wrong class) must not
         // leak into a later call.
         self.pending_single_dest_plaintext = None;
+        self.set_keys_tried(None);
         out
     }
 
@@ -3260,6 +3267,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Send management announces (probe destination, etc.)
         self.check_mgmt_announces(now_ms);
+        self.try_older_keys(now_ms); // +ciris (leviculum#48)
 
         // Process all resulting events and actions
         self.process_events_and_actions()
@@ -3278,12 +3286,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let link_deadline = self.link_next_deadline(now_ms);
         let mgmt_deadline = self.next_mgmt_announce_ms;
         let direct_link_deadline = self.direct_link_next_deadline();
+        let older_keys_deadline = self.older_keys_deadline();
 
         [
             transport_deadline,
             link_deadline,
             mgmt_deadline,
             direct_link_deadline,
+            older_keys_deadline,
         ]
         .into_iter()
         .flatten()
@@ -5317,8 +5327,22 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                                     }
                                     m.plaintext
                                 } else {
-                                    match dest.decrypt(packet.data.as_slice()) {
+                                    let spare = self.spare_checks.as_deref_mut();
+                                    let tried = spare.and_then(|s| s.keys_tried.take());
+                                    match dest.decrypt_newest(packet.data.as_slice(), tried) {
                                         Ok(data) => data,
+                                        // +ciris (leviculum#48): the older ones
+                                        // are tried a few at a time.
+                                        Err(
+                                            crate::destination::DestinationError::DecryptionFailed,
+                                        ) if older_keys::may_open(dest, &packet) => {
+                                            self.wait_for_older_keys(
+                                                packet,
+                                                raw_hash,
+                                                interface_index,
+                                            );
+                                            return;
+                                        }
                                         Err(_) => {
                                             // A packet addressed to us that no
                                             // retained ratchet and not the identity
@@ -5429,6 +5453,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         dest = %HexShort(&destination_hash),
                         "No proof for a packet that did not decrypt"
                     );
+                    if let Some(spare) = self.spare_checks.as_deref_mut() {
+                        spare.older_keys.wants_proof(&packet_hash, peer); // +ciris
+                    }
                     return;
                 }
                 let proof_strategy = self
@@ -5478,6 +5505,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 expected_packet_hash,
                 proof_data,
             } => {
+                // +ciris (leviculum#48): only so many wrong ones are looked at.
+                if !self.takes_packet_proof(&packet_hash) {
+                    crate::tracing::trace!("Dropped proof, delivered or too many wrong ones");
+                    return;
+                }
                 let dest_hash = DestinationHash::new(destination_hash);
                 // Validate against the local serve destination if present, else
                 // fall back to the recalled remote identity from storage (the
@@ -5496,7 +5528,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     self.transport.mark_receipt_delivered(&packet_hash);
                     self.events
                         .push(NodeEvent::PacketDeliveryConfirmed { packet_hash });
-                } else {
+                } else if self.is_first_wrong_proof(&packet_hash) {
                     // The proof arrived and did not verify. Not `LinkFailed`:
                     // nothing broke on the way, the answer itself is bad, and
                     // the two ask opposite things of the caller (re-send vs
@@ -5567,8 +5599,21 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         });
                         return;
                     }
+                    // +ciris (leviculum#48): so many a second. Who has none asks again.
+                    let spare = self.spare_checks.get_or_insert_default();
+                    if !spare.takes_question(requesting_interface, now_ms) {
+                        crate::tracing::debug!(
+                            "Path request for <{}> not answered, too many in this second",
+                            HexShort(&destination_hash),
+                        );
+                        self.events.push(NodeEvent::PathRequestReceived {
+                            destination_hash: DestinationHash::new(destination_hash),
+                        });
+                        return;
+                    }
                     match dest.announce(None, &mut self.rng, now_ms, emission_secs) {
                         Ok(packet) => {
+                            self.keep_ratchets(&DestinationHash::new(destination_hash), now_ms);
                             let mut buf = [0u8; crate::constants::MTU];
                             if let Ok(len) = packet.pack(&mut buf) {
                                 let fresh_raw = buf[..len].to_vec();
@@ -5629,6 +5674,30 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 // Declared after the main impl so the line numbers the book cites in it
 // stay where they are.
 impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
+    /// +ciris: store the ratchets of `to` if there is a new one. An answer to a
+    /// path request can bring one as any other announce: whoever heard it goes on
+    /// using it after this node has started again.
+    fn keep_ratchets(&mut self, to: &DestinationHash, now_ms: u64) {
+        let Some(dest) = self.destinations.get_mut(to) else {
+            return;
+        };
+        if !dest.ratchets_dirty() {
+            return;
+        }
+        dest.clear_ratchets_dirty();
+        let (newest, all) = (
+            dest.current_ratchet_public(),
+            dest.serialize_ratchets_signed(),
+        );
+        let storage = self.transport.storage_mut();
+        if let Some(newest) = newest {
+            storage.remember_known_ratchet(to.into_bytes(), newest, now_ms);
+        }
+        if let Some(all) = all {
+            storage.store_dest_ratchet_keys(to.into_bytes(), all);
+        }
+    }
+
     /// [`send_resource`](Self::send_resource) with the payload STREAMED
     /// rather than owned (leviculum#388): no metadata, no compression, one
     /// segment. Identical on the wire to `send_resource(link, data, None,
@@ -15596,3 +15665,7 @@ mod mvr_channel_lap;
 // (+ciris, leviculum#113).
 #[cfg(test)]
 mod mvr_deep_queue;
+// How much of what anybody can ask for costs a signature (+ciris,
+// leviculum#48).
+mod older_keys;
+mod spare_checks;

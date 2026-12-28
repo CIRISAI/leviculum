@@ -239,6 +239,8 @@ pub struct PacketReceipt {
     pub status: ReceiptStatus,
     /// Timeout duration in milliseconds
     pub timeout_ms: u64,
+    /// +ciris (leviculum#48): how many proofs of it were wrong.
+    pub(crate) wrong_proofs: u8,
 }
 
 impl PacketReceipt {
@@ -257,6 +259,7 @@ impl PacketReceipt {
             sent_at_ms,
             status: ReceiptStatus::Sent,
             timeout_ms: RECEIPT_TIMEOUT_DEFAULT_MS,
+            wrong_proofs: 0,
         }
     }
 
@@ -276,6 +279,7 @@ impl PacketReceipt {
             sent_at_ms,
             status: ReceiptStatus::Sent,
             timeout_ms,
+            wrong_proofs: 0,
         }
     }
 

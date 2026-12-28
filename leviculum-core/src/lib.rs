@@ -176,7 +176,7 @@ pub use announce::{
 };
 pub use destination::{
     Destination, DestinationError, DestinationHash, DestinationType, Direction, ProofStrategy,
-    SingleDestDecryptor,
+    SingleDestDecryptor, TriedKeys,
 };
 pub use identity::Identity;
 pub use link::{LinkCloseReason, LinkError, LinkId, PeerKeys};
