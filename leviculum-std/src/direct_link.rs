@@ -69,11 +69,11 @@ pub struct DirectLinkSettings {
     /// Run a facilitator on this UDP port (all IPv4 addresses).
     pub facilitator_port: Option<u16>,
     /// +ciris (review item 6): a second observer (`host:port`), probed from
-    /// the same session socket to classify this node's NAT. Unset, no NAT is
-    /// classified: the node never advertises predicted ports ("q"), and
-    /// advertises "b" only on its own evidence (its allocation probes look
-    /// random, the fallback). No default: the node never asks a party it was
-    /// not told to.
+    /// the same session socket to classify this node's NAT. Where no observer
+    /// answers, this one or another, the node never advertises predicted ports
+    /// ("q"), and advertises "b" only on its own evidence (its allocation probes
+    /// look random). No default: the node never asks a party it was not told
+    /// to.
     pub facilitator2: Option<String>,
     /// How to probe `facilitator2`.
     pub protocol2: ProbeProtocol,
@@ -246,7 +246,7 @@ impl DirectLinkSettings {
 
     /// Whether the node can ever hold a session: it proposes (has a
     /// facilitator) or accepts (policy other than reject). When false the
-    /// event loop never looks for direct-link work.
+    /// event loop looks for no direct-link work until a host names one.
     pub fn active(&self) -> bool {
         self.facilitator.is_some()
             || !self.facilitators.is_empty()
@@ -276,15 +276,15 @@ pub struct DirectLinkKeys {
     /// STUN probes. `None` runs none.
     #[serde(default)]
     pub probe_port: Option<u16>,
-    /// The facilitator (`host:port`) this node probes when it proposes a
-    /// direct link. `None` means it cannot propose.
+    /// The facilitator (`host:port`) this node probes for its own direct
+    /// links. Without one the host has to name it, for a proposal or for all.
     #[serde(default)]
     pub probe_addr: Option<String>,
     /// How to probe: `rnsp` (default) or `stun`.
     #[serde(default)]
     pub probe_protocol: Option<String>,
     /// Which peers' direct-link requests to accept: `reject` (default),
-    /// `accept_all` or `identified_only`.
+    /// `accept_all`, `identified_only` or `ask_host`.
     #[serde(default)]
     pub direct_connect_policy: Option<String>,
     /// +ciris: a second observer, probed from the same session socket to
@@ -331,7 +331,7 @@ pub struct DirectLinkKeys {
     #[serde(skip)]
     pub invalid_probe_port: Option<String>,
     /// +ciris (leviculum#101): `port_mapping = yes|no`, whether this node
-    /// asks its router to open its listening ports. Default no. Read by
+    /// asks its router to open its listening ports. Default yes. Read by
     /// [`crate::port_mapping::PortMappingConfig::from_config`].
     #[serde(default)]
     pub port_mapping: Option<crate::port_mapping::ConfigSwitch>,
@@ -421,6 +421,8 @@ pub(crate) struct Facilitators {
     wanted: tokio::sync::watch::Sender<Vec<(String, ProbeProtocol)>>,
     /// What the names resolved to last, in the same order.
     resolved: std::sync::Mutex<Vec<(SocketAddr, ProbeProtocol)>>,
+    /// See [`in_use`](Self::in_use).
+    in_use: std::sync::atomic::AtomicBool,
 }
 
 impl Facilitators {
@@ -440,6 +442,7 @@ impl Facilitators {
             wanted: tokio::sync::watch::Sender::new(fixed.clone()),
             fixed,
             resolved: std::sync::Mutex::new(Vec::new()),
+            in_use: std::sync::atomic::AtomicBool::new(settings.active()),
         };
         this.replace(&settings.facilitators);
         Arc::new(this)
@@ -456,6 +459,8 @@ impl Facilitators {
         }
         if next.is_empty() {
             next.clone_from(&self.fixed);
+        } else {
+            self.put_to_use();
         }
         self.wanted.send_if_modified(|now| {
             let changed = *now != next;
@@ -464,6 +469,20 @@ impl Facilitators {
             }
             changed
         });
+    }
+
+    /// Whether the node can hold a session: by its settings
+    /// ([`DirectLinkSettings::active`]), or since its host named a facilitator
+    /// while it ran. Until then the event loop looks for no direct-link work.
+    /// It stays so, for a session may outlast the list.
+    pub(crate) fn in_use(&self) -> bool {
+        self.in_use.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The host named a facilitator, for all proposals or for one.
+    pub(crate) fn put_to_use(&self) {
+        self.in_use
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn configured(&self) -> bool {
@@ -5463,6 +5482,30 @@ mod tests {
         UdpSocket::bind("127.0.0.1:0").await.unwrap()
     }
 
+    /// Nothing `from` there arrives at `ear` in this time. Other tests of this
+    /// program spray ports of this machine meanwhile: theirs do not count.
+    async fn hears_nothing_from(from: SocketAddr, ear: &UdpSocket, time: Duration) -> bool {
+        let until = tokio::time::Instant::now() + time;
+        let mut buf = [0; 256];
+        while let Ok(heard) = tokio::time::timeout_at(until, ear.recv_from(&mut buf)).await {
+            if heard.is_ok_and(|(_, src)| src == from) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn only_what_the_sender_in_question_sent_is_heard() {
+        let (ear, sender, other) = (loopback().await, loopback().await, loopback().await);
+        let (to, from) = (ear.local_addr().unwrap(), sender.local_addr().unwrap());
+        other.send_to(b"stray", to).await.unwrap();
+        assert!(hears_nothing_from(from, &ear, Duration::from_millis(50)).await);
+        other.send_to(b"stray", to).await.unwrap();
+        sender.send_to(b"meant", to).await.unwrap();
+        assert!(!hears_nothing_from(from, &ear, Duration::from_secs(5)).await);
+    }
+
     /// leviculum#99: a host-set keepalive is the timing a fast-liveness
     /// interface gets; the default stays 5 s and 15 s.
     #[test]
@@ -5731,10 +5774,11 @@ mod tests {
         let socket = loopback().await;
         let (_, which, stats) = probe_first(&socket, &servers).await.unwrap();
         assert_eq!((which, stats.attempts), (0, 1));
-        let mut buf = [0u8; 64];
-        let heard =
-            tokio::time::timeout(NEXT_FACILITATOR_AFTER * 2, next.recv_from(&mut buf)).await;
-        assert!(heard.is_err(), "the stand-in was asked for nothing");
+        let from = socket.local_addr().unwrap();
+        assert!(
+            hears_nothing_from(from, &next, NEXT_FACILITATOR_AFTER * 2).await,
+            "the stand-in was asked for nothing"
+        );
     }
 
     /// All silent: the attempt ends when one facilitator's attempts would,
@@ -6108,13 +6152,11 @@ mod tests {
             (Some(b_addr), Some(a_addr))
         );
         // Past the escalation point, in case anything was still due.
-        let mut buf = [0u8; 256];
-        let heard = tokio::time::timeout(
-            ESCALATE_AFTER + Duration::from_millis(300),
-            bystander.recv_from(&mut buf),
-        )
-        .await;
-        assert!(heard.is_err(), "the bystander was punched");
+        let past = ESCALATE_AFTER + Duration::from_millis(300);
+        assert!(
+            hears_nothing_from(a_addr, &bystander, past).await,
+            "the bystander was punched"
+        );
     }
 
     /// +ciris: a hard side whose punch the peer's REJECT aborts (the session
@@ -9062,9 +9104,7 @@ mod tests {
             "the same network at once"
         );
         assert!(
-            tokio::time::timeout(ms(200), public.recv_from(&mut buf))
-                .await
-                .is_err(),
+            hears_nothing_from(a.local_addr().unwrap(), &public, ms(200)).await,
             "the public address not yet"
         );
         assert!(
@@ -9308,10 +9348,9 @@ mod tests {
             })
         };
         let mut buf = [0u8; 256];
-        let early =
-            tokio::time::timeout(Duration::from_millis(600), quiet.recv_from(&mut buf)).await;
+        let inside = Duration::from_millis(600);
         assert!(
-            early.is_err(),
+            hears_nothing_from(a.local_addr().unwrap(), &quiet, inside).await,
             "nothing reaches an unheard target inside the hold"
         );
         let late =

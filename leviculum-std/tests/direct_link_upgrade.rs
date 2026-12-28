@@ -201,8 +201,24 @@ async fn linked_through_relay_with(
     if a_settings.facilitator.is_none() {
         a_settings.facilitator = Some(format!("127.0.0.1:{facilitator_port}"));
     }
-    let mut a = leaf(tcp_port, a_settings).await;
-    let mut b = leaf_probing(tcp_port, proposer(facilitator_port), b_udp, b_nat_servers).await;
+    let a = leaf(tcp_port, a_settings).await;
+    let b = leaf_probing(tcp_port, proposer(facilitator_port), b_udp, b_nat_servers).await;
+    link_up(t, a, b).await
+}
+
+/// A's destination announced to B through the relay both dial, and linked to.
+async fn link_up(
+    t: Option<TestNode>,
+    mut a: TestNode,
+    mut b: TestNode,
+) -> (
+    Option<TestNode>,
+    TestNode,
+    TestNode,
+    leviculum_core::LinkId,
+    leviculum_std::driver::LinkHandle,
+    leviculum_core::DestinationHash,
+) {
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let identity = Identity::generate(&mut rand_core::OsRng);
@@ -1007,6 +1023,77 @@ async fn a_proposal_asks_the_facilitator_it_names() {
         );
     }
     t.node.stop().await.expect("stop relay");
+}
+
+/// +ciris: B has no word on direct links in its settings, and is up when its
+/// host names a facilitator: `name` does that, and proposes.
+async fn upgraded_from_no_settings(
+    name: impl AsyncFnOnce(&leviculum_std::driver::ReticulumNode, &leviculum_core::LinkId, String),
+) {
+    let (t, tcp_port, serving) = transport_node().await;
+    let serving = format!("127.0.0.1:{serving}");
+    let mut a_settings = accepter();
+    a_settings.facilitator = Some(serving.clone());
+    let a = leaf(tcp_port, a_settings).await;
+    let b = leaf(tcp_port, DirectLinkSettings::default()).await;
+    let (t, mut a, mut b, link_id, _handle, _hash) = link_up(Some(t), a, b).await;
+
+    name(&b.node, &link_id, serving).await;
+    for side in [&mut b, &mut a] {
+        let up = outcome(&mut side.rx).await;
+        assert!(
+            matches!(up, Some(NodeEvent::DirectLinkEstablished { .. })),
+            "{up:?}"
+        );
+    }
+    t.unwrap().node.stop().await.expect("stop relay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_that_names_a_facilitator_needs_no_settings() {
+    upgraded_from_no_settings(async |b, link_id, serving| {
+        b.propose_direct_link_via(link_id, &serving, None)
+            .await
+            .expect("propose");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_facilitator_can_be_named_while_the_node_runs() {
+    upgraded_from_no_settings(async |b, link_id, serving| {
+        b.set_direct_link_facilitators(&[serving]);
+        b.propose_direct_link(link_id).await.expect("propose");
+    })
+    .await;
+}
+
+/// The host's switch for the router's ports holds for a node that gets its
+/// facilitator only while it runs, whichever comes first.
+#[cfg(feature = "port-mapping")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_router_is_asked_once_there_is_a_facilitator() {
+    for switch_first in [true, false] {
+        // port-handoff: nobody is to listen there
+        let tcp_port = port_alloc::free_tcp_port();
+        let mut n = leaf(tcp_port, DirectLinkSettings::default()).await;
+        let maps = || n.node.punch_port_mapping_stats().enabled;
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let nobody = silent.local_addr().unwrap().to_string();
+        if switch_first {
+            n.node.set_punch_port_mapping(true).expect("switch");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!maps(), "a node without direct links has nothing to map");
+            n.node.set_direct_link_facilitators(&[nobody]);
+        } else {
+            n.node.set_direct_link_facilitators(&[nobody]);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!maps(), "the switch is off");
+            n.node.set_punch_port_mapping(true).expect("switch");
+        }
+        assert!(until(Duration::from_secs(8), maps).await, "{switch_first}");
+        n.node.stop().await.expect("stop");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

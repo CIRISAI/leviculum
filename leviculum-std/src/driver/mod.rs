@@ -2633,7 +2633,7 @@ impl ReticulumNode {
         // +ciris (gap 1): the gauge reads true from start(), not from when
         // the spawned loop gets to it (the loop builds the mapper).
         punch_port_map.enabled.store(
-            direct_link.active() && punch_switch.on() && cfg!(feature = "port-mapping"),
+            self.facilitators.in_use() && punch_switch.on() && cfg!(feature = "port-mapping"),
             std::sync::atomic::Ordering::Relaxed,
         );
         let facilitators = Arc::clone(&self.facilitators);
@@ -4683,6 +4683,7 @@ impl ReticulumNode {
                 Error::DirectLink(leviculum_core::node::DirectLinkError::NoFacilitator)
             })?;
         let named = Some((addr, leviculum_core::direct_link::ProbeProtocol::Rnsp));
+        self.facilitators.put_to_use();
         dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             let mut core = self.inner.lock_recover();
             Ok((
@@ -5918,8 +5919,9 @@ async fn run_event_loop(
         crate::telemetry::MirrorWatch::new(crate::telemetry::MIRROR_DIVERGENCE_GRACE);
     // Direct-link upgrades (+ciris, leviculum#70): the sockets and tasks
     // behind the node's sessions, and this node's facilitator if it runs one.
-    // Inert unless the settings let the node propose or accept.
-    let direct_link_active = direct_link.active();
+    // Inert until the node can propose or accept, by its settings or because
+    // its host named a facilitator since (Facilitators::in_use).
+    let mut direct_link_active = facilitators.in_use();
     let (direct_outcome_tx, mut direct_outcome_rx) =
         mpsc::channel::<crate::direct_link::Outcome>(64);
     let mut direct_links =
@@ -5976,29 +5978,34 @@ async fn run_event_loop(
     };
     // +ciris (CC 5.4.6, re-review A): this node's own facilitators, kept
     // resolved in the background (bounded), so a node that only ever answers
-    // has one to probe.
-    let _facilitator_resolver = direct_link_active.then(|| {
+    // has one to probe. A node without any has the task as well: its host can
+    // name some while it runs.
+    let _facilitator_resolver = {
         let inner = Arc::clone(&inner);
+        let facilitators = Arc::clone(&facilitators);
         crate::direct_link::AbortOnDrop(
             tokio::spawn(async move {
                 facilitators
                     .keep_resolved(|f| {
-                        let first = f.resolved().first().copied();
-                        if first.is_none() && f.configured() {
-                            tracing::info!("direct link: no facilitator resolved; trying again");
-                        }
                         let mut core = inner.lock_recover();
+                        // Read under the lock, which a proposal takes once it
+                        // has resolved them: what it told the core stays.
+                        let first = f.resolved().first().copied();
                         let mut config = core.direct_link_config();
                         config.facilitator = first.map(|(addr, _)| addr);
                         config.protocol = first.map_or(config.protocol, |(_, p)| p);
                         config.facilitator_configured = f.configured();
                         core.set_direct_link_config(config);
+                        drop(core);
+                        if first.is_none() && f.configured() {
+                            tracing::info!("direct link: no facilitator resolved; trying again");
+                        }
                     })
                     .await;
             })
             .abort_handle(),
         )
-    });
+    };
     let mut shutdown = channels.shutdown;
     let mut next_poll = tokio::time::Instant::now();
     let mut next_flush = tokio::time::Instant::now() + Duration::from_secs(flush_interval_secs);
@@ -6363,6 +6370,12 @@ async fn run_event_loop(
         // a punch, a release, an interface to close) starts now. Every core
         // call that can produce such work runs inside a branch below, or
         // arrives through branch 2, so the top of the loop sees it all.
+        if !direct_link_active && facilitators.in_use() {
+            // +ciris: the host named the first facilitator just now.
+            direct_link_active = true;
+            let identity_hash = *inner.lock_recover().identity().hash();
+            direct_links.switch_port_mapping(punch_switch.on(), &identity_hash);
+        }
         if direct_link_active {
             let jobs = crate::direct_link::take_jobs(&mut inner.lock_recover());
             for (job, link) in jobs {
