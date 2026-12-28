@@ -480,13 +480,23 @@ fn what_was_not_taken_renders_when_there_was_something() {
         ((0, 0, 7), "    Violatns. : 7 IFAC\n"),
         ((0, 3, 7), "    Violatns. : 3 protocol, 7 IFAC\n"),
     ];
-    for ((refused, protocol, ifac), lines) in cases {
-        let mut one = iface("TCPInterface[Client on Public]", 10_000_000, 0, 0);
+    // A connection is there with `-a` only, its server always.
+    let server = ("TCPServerInterface[Public/192.0.2.1:4242]", false);
+    let connection = ("TCPInterface[Client on Public]", true);
+    let places = [server, connection].into_iter();
+    for ((name, dispall), (counts, lines)) in places.flat_map(|p| cases.map(|c| (p, c))) {
+        let (refused, protocol, ifac) = counts;
+        let mut one = iface(name, 10_000_000, 0, 0);
         one["refused_packets"] = serde_json::json!(refused);
         one["protocol_violations"] = serde_json::json!(protocol);
         one["ifac_violations"] = serde_json::json!(ifac);
         stats["interfaces"] = serde_json::json!([one]);
-        let text = render_status(&stats, None, &StatusOptions::default());
+        let options = StatusOptions {
+            dispall,
+            ..StatusOptions::default()
+        };
+        let text = render_status(&stats, None, &options);
+        assert!(text.contains(name), "{text}");
         let ours = text
             .lines()
             .filter(|line| line.contains("Refused") || line.contains("Violatns."));

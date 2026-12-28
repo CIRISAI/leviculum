@@ -3160,7 +3160,8 @@ async fn a_path_request_burst_is_answered_alike_on_both_stacks() {
             stack.label(),
             after_spaced - before,
             after_packed - after_spaced,
-            asker.captured().len(),
+            // Without those, which come as the reference's job tick falls.
+            asker.captured().len() - (after_packed - after_spaced),
         );
         println!(
             "PR_BURST stack={} spaced_requests=3 spaced_responses={} \

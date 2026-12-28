@@ -1011,16 +1011,21 @@ mod tests {
         async fn what_waits_comes_when_there_is_room() {
             let mut net = net(0).await;
             let target = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+            let packet = sealed(0);
             let count = 3 * UDP_DEFAULT_BUFFER_SIZE;
             target.writable().await.unwrap();
-            for n in 0..count {
-                target.try_send_to(&sealed(0), net.to).unwrap();
-                if n % 50 == 0 {
-                    // However few the kernel keeps for a socket.
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
+            for n in 1..=count {
+                target.try_send_to(&packet, net.to).unwrap();
+                // No more at once than the kernel keeps for any socket.
+                let sent = (n * packet.len()) as u64;
+                let read = async {
+                    while n % 32 == 0 && net.read() < sent {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let read = tokio::time::timeout(SOON, read);
+                read.await.expect("a full channel stops no reading");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
             for n in 0..count {
                 let next = tokio::time::timeout(SOON, net.handle.incoming.recv());
                 assert!(next.await.is_ok(), "{n} of {count}");
