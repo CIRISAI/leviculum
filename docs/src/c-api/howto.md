@@ -57,6 +57,13 @@ Interfaces are added on the builder: `lev_builder_add_tcp_client`,
 identity (otherwise one is generated), and `lev_builder_enable_transport(b, 1)`
 to act as a relay.
 
+A node that listens on an address other than loopback asks the home router to open
+that port to the internet: this fork does so by default, by PCP, NAT-PMP or UPnP.
+No `lev_*` call turns it off. `port_mapping = no` in the `[reticulum]` section of a
+config file does (`lev_builder_config_file`), and so does the environment variable
+`LEVICULUM_PORT_MAPPING_DEFAULT=off`. See
+[Port mapping](../concepts/port-mapping.md).
+
 Full program: `leviculum-ffi/examples/c/phase_a.c`.
 
 ## Running the event loop

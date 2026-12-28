@@ -175,3 +175,7 @@ pub use leviculum_core::link_admission::{LinkAdmissionHook, LinkDecision, LinkRe
 /// Where `ReticulumNode::connect_toward` sends its link request (+ciris,
 /// leviculum#72). Last for the same reason.
 pub use leviculum_core::node::NextHop;
+/// The example in the README: it has to compile (+ciris).
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;

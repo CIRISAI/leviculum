@@ -49,8 +49,8 @@ pairs of our 9 classes: 45 rows.
 | EDMrand-EIF | EDMrand-EIF | SHP | plain (R4) | high | both traverse |
 | EDMrand-EIF | EDMrand-ADF | SHP | plain (R4) | high | both traverse |
 | EDMrand-EIF | EDMrand-APDF | X | plain (R4) | high | ours only |
-| EDMrand-ADF | EDMrand-ADF | X | none (R8): both random | negligible, 0.003% | both: no direct path |
-| EDMrand-ADF | EDMrand-APDF | X | none (R8): both random | negligible, 0.003% | both: no direct path |
-| EDMrand-APDF | EDMrand-APDF | X | none (R8): both random | negligible, 0.003% | both: no direct path |
+| EDMrand-ADF | EDMrand-ADF | X | none (R8): both random | negligible, 0.01% | both: no direct path |
+| EDMrand-ADF | EDMrand-APDF | X | none (R8): both random | negligible, 0.01% | both: no direct path |
+| EDMrand-APDF | EDMrand-APDF | X | none (R8): both random | negligible, 0.01% | both: no direct path |
 
 NATCracker only: 2, both traverse: 31, both: no direct path: 6, ours only: 6

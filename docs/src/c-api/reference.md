@@ -197,6 +197,12 @@ void lev_free(struct leviculum_t *node);
   `_event_capacity` sets the event-queue sizes (control and data planes; a 0
   keeps the current default). Each setter returns `LEV_ERR_INVALID_ARG` if the
   builder was already consumed.
+- `lev_builder_add_tcp_server` does one thing more in this fork. A node that listens on an address other than loopback asks the home router to open
+  that port to the internet: this fork does so by default, by PCP, NAT-PMP or UPnP.
+  No `lev_*` call turns it off. `port_mapping = no` in the `[reticulum]` section of a
+  config file does (`lev_builder_config_file`), and so does the environment variable
+  `LEVICULUM_PORT_MAPPING_DEFAULT=off`. See
+  [Port mapping](../concepts/port-mapping.md).
 - `lev_builder_link_keepalive` overrides the link keepalive interval, in
   seconds, for every link the node creates; the stale-link timeout scales with
   it (a link goes stale after twice the keepalive). The value is clamped to the
@@ -252,6 +258,7 @@ int  lev_destination_hash(const struct lev_destination_t *dest, uint8_t *buf, ui
 int  lev_destination_enable_ratchets(struct lev_destination_t *dest, uint64_t now_ms);
 int  lev_destination_ratchet_public(const struct leviculum_t *node, const uint8_t *dest_hash, uint8_t *buf, uintptr_t cap, uintptr_t *out_len);
 int  lev_destination_set_proof_strategy(struct lev_destination_t *dest, int strategy);
+int  lev_destination_set_accepts_links(struct lev_destination_t *dest, int accepts);
 int  lev_send_proof(const struct leviculum_t *node, const uint8_t *dest_hash, const uint8_t *packet_hash, int timeout_ms);
 int  lev_register_destination(const struct leviculum_t *node, struct lev_destination_t *dest);
 int  lev_announce(const struct leviculum_t *node, const uint8_t *dest_hash,
@@ -280,6 +287,9 @@ int  lev_send_datagram(const struct leviculum_t *node, const uint8_t *dest_hash,
   packet, Python's PROVE_ALL). `lev_send_proof` sends a delivery proof for the
   `packet_hash` from a proof-requested event; `LEV_ERR_SEND` if no return path
   exists.
+- `lev_destination_set_accepts_links` chooses, before registration, whether an
+  inbound destination accepts links (1, the default) or only announces itself and
+  takes packets (0). `LEV_ERR_INVALID_ARG` if already registered.
 - `lev_register_destination` registers the destination on the node so it can be
   announced and accept links and packets. It consumes the destination (the
   handle is emptied; still free it). `LEV_ERR_INVALID_ARG` if already
@@ -603,6 +613,15 @@ void lev_interface_stats_free(struct lev_interface_stats_t *table);
 
 int  lev_tcp_listen_addr(const struct leviculum_t *node, uintptr_t index,
                          uint8_t *buf, uintptr_t cap, uintptr_t *out_len);
+
+int  lev_link_stats(const struct leviculum_t *node, const uint8_t *link_id,
+                    uint64_t *out_bytes_delivered,
+                    double *out_srtt_ms, double *out_rttvar_ms,
+                    int64_t *out_min_rtt_ms, int64_t *out_rtt_ms,
+                    uint64_t *out_busy_rejections, uint64_t *out_pacing_rejections,
+                    uint64_t *out_iface_pacing_rejections,
+                    uint64_t *out_tx_ring_size, uint64_t *out_window,
+                    uint64_t *out_window_max, uint64_t *out_pacing_interval_ms);
 ```
 
 - `lev_transport_stats` reads the node's transport counters and the current
@@ -637,6 +656,15 @@ int  lev_tcp_listen_addr(const struct leviculum_t *node, uintptr_t index,
   `:0` and read the port back instead of probing a free port up front and
   racing other processes for the re-bind. `LEV_ERR_INVALID_ARG` if `index`
   is out of range, including before start.
+- `lev_link_stats` reads how a link delivers. Any out-pointer may be `NULL`.
+  `out_bytes_delivered` counts the bytes that the peer confirmed;
+  `out_srtt_ms`, `out_rttvar_ms` and `out_min_rtt_ms` are the round trips of
+  confirmed messages, and `out_rtt_ms` is that of the handshake: each is -1
+  where nothing was measured yet. The three `_rejections` count sends refused by
+  a full window, by the link's pacing and by the interface: when one of them
+  grows, the path is the limit and not the application. The last four are the
+  window and the pacing of the channel. The counters only grow: read them from time
+  to time and take the difference. `LEV_ERR_LINK` if there is no such link.
 
 ## Helpers
 

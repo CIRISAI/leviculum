@@ -1,13 +1,16 @@
 <!--
 SURVEY.md: the NAT traversal implementation survey, 2026-11-22.
 Author: the internal survey agent (nat-survey), working for the CIRIS team; imported by the
-strategy agent (nat-strategy). Unchanged from the agent's report except this header and one
-line in section 7: a local scratch path (it named a user's directory) is replaced by
-"(a session scratchpad, not durable)". Provenance tags ([code], [spec], [V], [V-meta], [NV])
+strategy agent (nat-strategy). Unchanged from the agent's report except this header, the note
+below the title, and two lines in sections 7 and 8 without the local paths they had. Provenance tags ([code], [spec], [V], [V-meta], [NV])
 are the survey's own. REFERENCES.md is built from its section 6.
 -->
 
 # NAT traversal survey: source code, specs, literature (2026-11-22)
+
+> **Since then, at 0.36.0+ciris.3:** ours has items 1, 3 and 6 of 3a. It maps the
+> punch's port (off by default), has the message `0xFE05`, and the keys n, k, v, e, w,
+> m and u. The module comment called "stale" in section 8 is corrected.
 
 Provenance tags: **[code]** read in source; **[spec]** read in RFC / I-D / paper; **[doc]** documentation or blog only; **[V]** verified from the primary document this session; **[V-meta]** title/status/date verified, body not opened; **[NV]** not verified.
 
@@ -292,7 +295,7 @@ Scratch copies of clones and documents: (a session scratchpad, not durable)
 
 ## 8. Addendum: leviculum direct_link wire vs rns-rs DirectLink
 
-Sources read: ours = `git -C /home/emoore/Leviculum-punchdiag2 show origin/diag/punch-telemetry:leviculum-core/src/direct_link/wire.rs` (read-only). Theirs = lelloman/rns-rs HEAD `f672d64b0f` (2026-11-22), clone unshallowed for history.
+Sources read: ours = `git show origin/diag/punch-telemetry:leviculum-core/src/direct_link/wire.rs` (read-only). Theirs = lelloman/rns-rs HEAD `f672d64b0f` (2026-11-22), clone unshallowed for history.
 
 **Verdict: a current rns-rs node (rns-net ≥ v0.14.0 / rns-core ≥ v0.9.0, 2026-11-18) and ours cannot upgrade a link between them.** Ours is byte-compatible with rns-net ≤ v0.13.0 / rns-core ≤ v0.8.0 (rns-net v0.13.0 = `9aa6de76`, 2026-11-13). The facilitator probe is still compatible, so the two can share a facilitator.
 

@@ -4,6 +4,13 @@ This page gets you from "I have the `.deb` file" to "my node is on the
 mesh and I know how to tell if it isn't", plus the one-liner you run when
 something is off so the bug report has everything we need.
 
+The package is upstream's, without what this fork adds. An `lnsd` with those parts
+is [built from source](guide/installation.md#build-from-source); from "Configure" on,
+this page is right for both. One difference: with a TCP or WebSocket server in its
+config, this fork's `lnsd` asks the home router to open that port to the internet.
+`port_mapping = no` in the `[reticulum]` section turns that off
+([Port mapping](concepts/port-mapping.md)).
+
 For the protocol itself, the upstream [Reticulum Manual](https://reticulum.network/manual/)
 is the reference. This page is about getting `lnsd` running on your
 machine.
@@ -56,7 +63,7 @@ sudo usermod -aG leviculum "$USER"
 The tools find the daemon's directory, `/etc/reticulum`, without flags
 because it comes first in the lookup order the installation guide
 states in its "Configuration directory" section
-(`docs/src/guide/installation.md:104-117`). If you also run a daemon of your own on
+(`docs/src/guide/installation.md#configuration-directory`). If you also run a daemon of your own on
 `~/.reticulum`, the tools still take `/etc/reticulum` while its
 `config` exists; a tool that then fails says so and prints the
 `--config` that selects the other directory.

@@ -105,7 +105,7 @@ def ours(A, B):
         if x[0] == "EDMrand" and eim(o[0]):
             return "bday (R7)", "high: 82% (64 sockets) to 99.9% (256)"
     if ma == mb == "EDMrand":
-        return "none (R8): both random", "negligible, 0.003%"
+        return "none (R8): both random", "negligible, 0.01%"
     return "none (R8)", "-"
 
 

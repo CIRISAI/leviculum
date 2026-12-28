@@ -150,7 +150,7 @@ Where we match, verified against the reference and the tools that
 read the answers:
 
 * **`interface_stats`** — the full per-interface dict
-  (`row_fields`, `leviculum-std/src/rpc/handlers.rs:492`, against
+  (`row_fields`, `leviculum-std/src/rpc/handlers.rs:496`, against
   `reference/Reticulum/RNS/Reticulum.py:1332-1490`), including the
   conditional keys Python gates on `hasattr` (parent pair, radio
   stats, battery) and the post-1.3.5 key set a 1.5.2 `rnstatus`
@@ -164,7 +164,7 @@ read the answers:
   `shared_instance_name`, `leviculum-std/src/interfaces/inventory.rs:103`;
   against `reference/Reticulum/RNS/Utilities/rnstatus.py:393-401` and
   `:429-438`). The live client count decrements on disconnect
-  (`retire_from_inventory`, `leviculum-std/src/driver/mod.rs:5562`),
+  (`retire_from_inventory`, `leviculum-std/src/driver/mod.rs:5592`),
   so the `Serving : N programs` line (clients − 1,
   `reference/Reticulum/RNS/Utilities/rnstatus.py:432`) reads the same
   against either daemon. Announce-rate defaults follow Python's
@@ -172,7 +172,7 @@ read the answers:
   pinned in `leviculum-std/src/rpc/mod.rs:1247-1293`).
 * **`path_table`** — six keys, units, the direct-path `via` spelled as
   the destination hash exactly as Python's `received_from` makes it
-  (`build_path_table`, `leviculum-std/src/rpc/handlers.rs:1220`,
+  (`build_path_table`, `leviculum-std/src/rpc/handlers.rs:1246`,
   against `reference/Reticulum/RNS/Reticulum.py:1516-1538` and
   `reference/Reticulum/RNS/Transport.py:1741`), `max_hops` honoured
   with None as no-limit, and our own client always sending the key
@@ -181,26 +181,26 @@ read the answers:
 * **`link_count` / `first_hop_timeout` / `next_hop`** — the transport
   link table's size (counted in place since 953, no table copy), the
   reference's bitrate-scaled timeout formula, and the direct-path
-  destination-hash answer (`leviculum-std/src/rpc/handlers.rs:51`, `first_hop_timeout_secs`,
-  `leviculum-std/src/rpc/handlers.rs:1851`, `get_next_hop`,
-  `leviculum-std/src/rpc/handlers.rs:1955`; against
+  destination-hash answer (`leviculum-std/src/rpc/handlers.rs:52`, `first_hop_timeout_secs`,
+  `leviculum-std/src/rpc/handlers.rs:1877`, `get_next_hop`,
+  `leviculum-std/src/rpc/handlers.rs:1981`; against
   `reference/Reticulum/RNS/Reticulum.py:1638-1646`,
   `reference/Reticulum/RNS/Transport.py:2700-2703`).
 * **`drop: path` / `drop: all_via`** — bool and dropped-count answers
-  (`drop_path`, `leviculum-std/src/rpc/handlers.rs:1993`, against
+  (`drop_path`, `leviculum-std/src/rpc/handlers.rs:2019`, against
   `reference/Reticulum/RNS/Reticulum.py:1561-1585`).
 * **The blackhole set** — insert/duplicate/lift/absent return values
   (`True`/`None`), the listing dict keyed by hash bytes with
   `source`/`until`/`reason`, and the membership bool
   (`build_blackholed_identities`,
-  `leviculum-std/src/rpc/handlers.rs:2014`, round-tripped in
+  `leviculum-std/src/rpc/handlers.rs:2040`, round-tripped in
   `test_rpc_blackhole_round_trip`, `leviculum-std/src/rpc/mod.rs:1373`;
   consumed by `rnpath -b/-B/-U`,
   `reference/Reticulum/RNS/Utilities/rnpath.py:185-199`).
 * **`destination_data` and `identity_data`** — all five ops parsed and
   served with Python's booleans
   (`leviculum-std/src/rpc/pickle.rs:379-408`,
-  `leviculum-std/src/rpc/handlers.rs:2094-2100`, against
+  `leviculum-std/src/rpc/handlers.rs:2120-2126`, against
   `reference/Reticulum/RNS/Reticulum.py:1248-1258`). The
   `identity_data` arm closes the gap the 2026-06-29 conformance pass
   recorded (the memory `project_identity_data_rpc_gap`, now stale):
@@ -219,7 +219,7 @@ carry up to 16 announce timestamps
 maintained at `:1841-1849`) and serves them per row
 (`reference/Reticulum/RNS/Reticulum.py:1540-1559`). Our export has no
 timestamps at all, and the handler hardcodes the empty list
-(`build_rate_table`, `leviculum-std/src/rpc/handlers.rs:1803-1812`;
+(`build_rate_table`, `leviculum-std/src/rpc/handlers.rs:1829-1838`;
 `RateTableExport`, `leviculum-core/src/transport.rs:1908`). What the
 tool sees: `rnpath -r` reads `entry["timestamps"][0]`
 (`reference/Reticulum/RNS/Utilities/rnpath.py:344`), the IndexError is
@@ -250,7 +250,7 @@ Python walks every interface's announce queue and empties it
 return is None either way, and `rnpath -D` prints "Dropping announce
 queues on all interfaces..." trusting the daemon did it
 (`reference/Reticulum/RNS/Utilities/rnpath.py:386-387`). Our dispatch
-arm (`leviculum-std/src/rpc/handlers.rs:118`) was a constant:
+arm (`leviculum-std/src/rpc/handlers.rs:119`) was a constant:
 `pickle_bool(true)` with no call into the core — while the core does hold
 per-interface announce-cap queues that the verb is about
 (`drain_announce_queues`, `leviculum-core/src/transport.rs:14613`).
@@ -264,7 +264,7 @@ empty and nothing transmits at the next drain.
 
 *Fixed in 2352c749.* The arm calls `drop_announce_queues`
 (`leviculum-core/src/transport.rs:10787`, reached through
-`NodeCore::drop_announce_queues`, `leviculum-core/src/node/mod.rs:3557`),
+`NodeCore::drop_announce_queues`, `leviculum-core/src/node/mod.rs:3567`),
 which empties every interface's cap queue, leaves the holdoff clocks as
 they are, and logs `ANN_QUEUE_DROPPED iface= count=` per interface that
 held any, as the reference logs "Dropped N announces on <interface>". The
@@ -285,9 +285,9 @@ so local clients can ask after the fact
 `:1458-1479`), and `rnprobe` decorates a delivered probe with them
 (`reference/Reticulum/RNS/Utilities/rnprobe.py:166-178`). Ours parses
 the three verbs and answers None unconditionally
-(`leviculum-std/src/rpc/handlers.rs:128-138`) even though the RNode
+(`leviculum-std/src/rpc/handlers.rs:129-139`) even though the RNode
 interface does track per-interface last RSSI/SNR
-(`radio_stat_fields`, `leviculum-std/src/rpc/handlers.rs:343`): the
+(`radio_stat_fields`, `leviculum-std/src/rpc/handlers.rs:344`): the
 per-PACKET keyed cache does not exist. What the tool sees: the same
 probe over the same radio prints `[RSSI -61 dBm] [SNR 5.5 dB]`
 against rnsd and nothing against lnsd. Class: **missing answer**.
@@ -319,7 +319,7 @@ RSSI/SNR to stamp from.
 renders "Queued : N announces"
 (`reference/Reticulum/RNS/Utilities/rnstatus.py:542-547`). Ours emitted
 the key as None unconditionally
-(`leviculum-std/src/rpc/handlers.rs:684`) while the core maintains
+(`leviculum-std/src/rpc/handlers.rs:703`) while the core maintains
 exactly that queue per interface (the announce-cap queue,
 `leviculum-core/src/transport.rs:14613`). Class: **missing answer**
 (None where a number exists). Bears on: observing a saturated LoRa
@@ -349,7 +349,7 @@ uses.** Python's `path_table` rows carry `str(interface)` —
 internal name — `tcp_client_0` for a configured TCP client (the format
 lives at `leviculum-std/src/driver/interface_build/tcp.rs:54`), `udp_5`,
 `rnode_channel_2` — because the handlers read `core.interface_name`
-(`build_path_table`, `leviculum-std/src/rpc/handlers.rs:1220`;
+(`build_path_table`, `leviculum-std/src/rpc/handlers.rs:1246`;
 same in `build_transport_tables` and `get_next_hop_if_name`), while
 the reference-style names live only in the reporting inventory that
 `interface_stats` reads. What the tool sees: `rnpath -t` prints "on
@@ -364,7 +364,7 @@ daemon's `interface_stats` reports for that interface.
 *Fixed in 81699f9f.* The path table, the transport tables,
 `next_hop_if_name`, and our own link and identity listings now name an
 interface through the same lookup `interface_stats` uses
-(`interface_display_name`, `leviculum-std/src/rpc/handlers.rs:855`): the
+(`interface_display_name`, `leviculum-std/src/rpc/handlers.rs:876`): the
 presentation identity a listener gave a spawned interface, otherwise the
 driver's registered name. The case that differed is the accepted
 connection, `tcp_server/<peer>` against `TCPInterface[Client on
@@ -373,7 +373,7 @@ connection, `tcp_server/<peer>` against `TCPInterface[Client on
 reference's client `__str__` spells it
 (`reference/Reticulum/RNS/Interfaces/TCPInterface.py:443-449`), while its
 tunnel hash still derives from the internal `tcp_client_<idx>`
-(`tcp_client_tunnel_hash`, `leviculum-std/src/driver/mod.rs:1062`). Pinned by
+(`tcp_client_tunnel_hash`, `leviculum-std/src/driver/mod.rs:1056`). Pinned by
 `test_rnpath_table_names_the_interface_rnstatus_reports`: the reference
 `rnpath -tj` against lnsd, joined to `rnstatus -j` by name, finds the
 row, and `rnpath -t` prints `on TCPInterface[Client on TCP
@@ -392,13 +392,13 @@ missing case to `"None"`
 tests for exactly that spelling before printing an `on <interface>`
 suffix (`reference/Reticulum/RNS/Utilities/rnprobe.py:127`). Ours
 answers `"unknown"` (`get_next_hop_if_name`,
-`leviculum-std/src/rpc/handlers.rs:1978`), so a verbose rnprobe
+`leviculum-std/src/rpc/handlers.rs:2004`), so a verbose rnprobe
 with no resolved path prints "on unknown" where rnsd prints nothing.
 Class: wrong answer, edge. Test: covered by the D6 drop-in run's
 verbose mode.
 
 *Fixed in 81699f9f.* The no-path answer is `"None"`
-(`NO_NEXT_HOP_INTERFACE`, `leviculum-std/src/rpc/handlers.rs:1976`), for
+(`NO_NEXT_HOP_INTERFACE`, `leviculum-std/src/rpc/handlers.rs:2002`), for
 an unknown destination and for a hash of the wrong length alike. Pinned
 by `test_rnprobe_verbose_prints_no_interface_without_a_path`: the
 reference `rnprobe -v` at lnsd's own probe responder, a destination the
@@ -415,7 +415,7 @@ sends either shape.
 
 *Both fixed in cc2b76a7.* `try_into_hash` takes exactly 16 bytes and logs the
 client guard's wording for any other length
-(`leviculum-std/src/rpc/handlers.rs:2247-2253`, the message at
+(`leviculum-std/src/rpc/handlers.rs:2273-2279`, the message at
 `:2133`, `rnpath.py:247`); a wrong length is answered as an unknown
 hash, which is what Python's server answers for it. The request parser
 returns one request per command key, in `rpc_loop`'s order
@@ -521,22 +521,22 @@ depths, invalid lines refuse the whole file exactly as `rnsd` panics
 on them (`parse_ini`, `leviculum-std/src/ini_config.rs:221-223`,
 against `reference/Reticulum/RNS/Reticulum.py:328-333`), inline
 comments and quote stripping to ConfigObj's own rules
-(`strip_value`, `leviculum-std/src/ini_config.rs:1215`); the config
+(`strip_value`, `leviculum-std/src/ini_config.rs:1223`); the config
 directory lookup order `/etc/reticulum` → `~/.config/reticulum` →
 `~/.reticulum` (`resolve_config_dir`,
-`leviculum-std/src/config.rs:1685`, against
+`leviculum-std/src/config.rs:1712`, against
 `reference/Reticulum/RNS/Reticulum.py:229-236`); `ifac_size` in bits
-with the ≥ 8 floor (`leviculum-std/src/ini_config.rs:988-998`,
+with the ≥ 8 floor (`leviculum-std/src/ini_config.rs:994-1004`,
 against `reference/Reticulum/RNS/Reticulum.py:747-750`) and the
 per-type default IFAC sizes pinned class by class
-(`default_ifac_size`, `leviculum-std/src/driver/mod.rs:789`);
+(`default_ifac_size`, `leviculum-std/src/driver/mod.rs:783`);
 `announce_cap` kept only in (0, 100]
-(`leviculum-std/src/ini_config.rs:964-966`, against
+(`leviculum-std/src/ini_config.rs:970-972`, against
 `reference/Reticulum/RNS/Reticulum.py:819-822`); `bitrate` gated on
-MINIMUM_BITRATE (`leviculum-std/src/ini_config.rs:859-863`);
+MINIMUM_BITRATE (`leviculum-std/src/ini_config.rs:865-869`);
 Backbone-to-TCP normalization including the `port`/`remote`/
 `listen_on` aliases (`normalize_backbone_interface`,
-`leviculum-std/src/ini_config.rs:1130`, against
+`leviculum-std/src/ini_config.rs:1138`, against
 `reference/Reticulum/RNS/Reticulum.py:960-972`); the three UDP config
 forms of leviculum#279 — single `port`, bind-only, forward-only, plus
 the `device` broadcast fill — each built and pinned end to end from
@@ -546,12 +546,12 @@ tests at `:327`, against
 `reference/Reticulum/RNS/Interfaces/UDPInterface.py:68-72` and
 `:82-110`); the UDP MTU 1064 of leviculum#357, matched with the
 receive-bound caveat documented where it lives
-(`leviculum-std/src/interfaces/udp.rs:21-26`); both `mode` spellings
+(`leviculum-std/src/interfaces/udp.rs:24-29`); both `mode` spellings
 including Python's `interface_mode = gateway` copy/paste bug handled
-as a strict superset (`leviculum-std/src/ini_config.rs:967-975`,
+as a strict superset (`leviculum-std/src/ini_config.rs:973-981`,
 against `reference/Reticulum/RNS/Reticulum.py:717-745`); and the rule
 that an unknown key never makes lnsd refuse a config rnsd loads
-(`leviculum-std/src/ini_config.rs:705-709`).
+(`leviculum-std/src/ini_config.rs:711-715`).
 
 **D12 — three defaults flip against a config that omits the key, and
 each flips a different layer of the daemon.** All three are
@@ -562,7 +562,7 @@ daemon:
 1. **`share_instance`** — Python defaults true
    (`reference/Reticulum/RNS/Reticulum.py:287`); ours defaults false
    (`leviculum-std/src/config.rs:94-105`, resolved unchanged by the
-   builder, `leviculum-std/src/driver/builder.rs:1157-1159`). A config
+   builder, `leviculum-std/src/driver/builder.rs:1160-1162`). A config
    that never names the key gives rnsd a shared instance and lnsd
    none: every Python tool answers "No shared RNS instance available"
    against lnsd. This is the central drop-in switch defaulting to the
@@ -576,7 +576,7 @@ daemon:
    when `enabled` or `interface_enabled` is explicitly true and skips
    the section otherwise
    (`reference/Reticulum/RNS/Reticulum.py:950` and `:1056`); ours
-   defaults the field true (`leviculum-std/src/config.rs:793-794`), so
+   defaults the field true (`leviculum-std/src/config.rs:814-815`), so
    a section with no `enabled` key is live under lnsd and dead under
    rnsd.
 
@@ -626,7 +626,7 @@ refuses like the invalid-line arm does.
 
 *Fixed in 2d3eec85.* `parse_bool` accepts ConfigObj's eight spellings
 in any case and refuses everything else, the empty value included
-(`leviculum-std/src/ini_config.rs:1193`); the refusal stops the parse
+(`leviculum-std/src/ini_config.rs:1201`); the refusal stops the parse
 with the line, the key and the value named, as the invalid-line arm
 does: `config line 2: enable_transport = 'maybe' is neither true nor
 false (yes/no, true/false, on/off, 1/0)`. The same holds in interface
@@ -647,7 +647,7 @@ parser had no arms for them (they fell to the debug-logged unknown-key
 arm), while our RECEIVING
 side faithfully serves exactly these fields out of foreign announces
 (`build_discovered_interfaces`,
-`leviculum-std/src/rpc/handlers.rs:221`). A configured position on an
+`leviculum-std/src/rpc/handlers.rs:222`). A configured position on an
 lnsd hub simply never goes on the air, and `rnstatus -d` elsewhere
 shows "Location: Unknown" for it. Class: **silently ignored config**.
 Bears on: discovery parity (Codeberg #32 family). Test: drop-in — one
@@ -655,7 +655,7 @@ discoverable interface with latitude/longitude on both daemons, read
 the announce on a third node.
 
 *Fixed in 2d3eec85.* The seven keys have arms
-(`leviculum-std/src/ini_config.rs:1038-1044`) and reach the descriptor:
+(`leviculum-std/src/ini_config.rs:1044-1050`) and reach the descriptor:
 the position and the stamp cost for every discoverable type, the three
 radio keys for a KISS interface, which becomes discoverable with them
 (`descriptor_from_config`, `leviculum-std/src/discovery.rs:64`, the
@@ -683,7 +683,7 @@ transport-enabled interface's announce-rate enforcement
 `:830-833`), and the `ic_*`/`ec_pr_freq`/`egress_control` family
 tunes the ingress/egress limiters globally
 (`reference/Reticulum/RNS/Reticulum.py:635-677`). We honour the
-per-interface spellings (`leviculum-std/src/ini_config.rs:950-960`)
+per-interface spellings (`leviculum-std/src/ini_config.rs:956-966`)
 but the global ones fall into the catch-all, so our
 transport-enabled defaults are the hardcoded 3600/0/5
 (`leviculum-std/src/rpc/mod.rs:1054-1060` pins them). A config that
@@ -696,7 +696,7 @@ the `(t:...)` suffix.
 *Fixed in a26157d1*, for the keys that have a seam, and named for the
 rest. The three `default_ar_*` keys are read with Python's validation
 and its `or` fallback, so 0 keeps the default for the target and the
-grace (`leviculum-std/src/ini_config.rs:660`), and become the core's
+grace (`leviculum-std/src/ini_config.rs:666`), and become the core's
 node-wide fill (`TransportConfig::default_announce_rate`,
 `leviculum-core/src/transport.rs:1292`, applied in
 `resolve_announce_rate`, `leviculum-core/src/transport.rs:321`); an
@@ -713,7 +713,7 @@ held-announce cap the boards already size. The remaining tunings,
 `ic_burst_penalty`, `ic_held_release_interval` and `ec_pr_freq`, run as
 constants in our limiter, globally and per interface alike; each is now
 named at WARN as read but not honoured
-(`leviculum-std/src/ini_config.rs:689`) instead of dropped in silence.
+(`leviculum-std/src/ini_config.rs:695`) instead of dropped in silence.
 Making them tunable is a change to the core limiter with its own tests,
 not a config seam. Measuring this with the reference `rnstatus -A`
 turned up a neighbour: the accepted IPC client's row rendered the fill
@@ -734,7 +734,7 @@ Deliberate, documented deviations, re-confirmed as stated: our
 being locally observable only (`leviculum-std/src/config.rs:261-276`);
 ingress control defaults off for dial-out point-to-point types where
 Python is flat-true (`ingress_control_default_for_type`,
-`leviculum-std/src/config.rs:1482`); the discoverable-mode promotion
+`leviculum-std/src/config.rs:1509`); the discoverable-mode promotion
 fills only an UNSET mode where Python overrides an explicit one
 (`promote_discoverable_modes`, `leviculum-std/src/ini_config.rs:396`).
 Also ignored without a current consumer: `link_mtu_discovery` (no
@@ -810,7 +810,7 @@ rather than misleading.
    refuted.** The arm exists with tests in both codecs
    (`leviculum-std/src/rpc/pickle.rs:397-408`, tests at `:1167-1242`)
    and real retain semantics behind it
-   (`identity_data_retain`, `leviculum-std/src/rpc/handlers.rs:2124`).
+   (`identity_data_retain`, `leviculum-std/src/rpc/handlers.rs:2150`).
    The memory is updated alongside this audit.
 4. **Claims that held, spot-checked.** The `lnstatus`/`rnstatus`
    byte-identical rendering claim
@@ -834,7 +834,7 @@ All three are fixed in e5f78966; see the *Fixed in* note under each.
    `reference/Reticulum/RNS/Transport.py:96`) on the core's rate
    entries beside the `last`/`violations` already kept
    (`leviculum-core/src/transport.rs:1908`), and serve it in
-   `build_rate_table` (`leviculum-std/src/rpc/handlers.rs:1803-1812`);
+   `build_rate_table` (`leviculum-std/src/rpc/handlers.rs:1829-1838`);
    the minimum honest interim is `[last]`, which already stops the
    per-row exception. Test: unit — a rate entry answers a non-empty
    float list; drop-in — `rnpath -r` prints a rate line, not an
@@ -845,8 +845,8 @@ All three are fixed in e5f78966; see the *Fixed in* note under each.
    `reference/Reticulum/RNS/Transport.py:168`) packet-hash → rssi/snr
    map filled where the RNode interface already stamps per-interface
    RSSI (`apply_radio_stat` feeds `radio_stat_fields`,
-   `leviculum-std/src/rpc/handlers.rs:343`), answered from the three
-   existing verbs (`leviculum-std/src/rpc/handlers.rs:128-138`).
+   `leviculum-std/src/rpc/handlers.rs:344`), answered from the three
+   existing verbs (`leviculum-std/src/rpc/handlers.rs:129-139`).
    Test: unit per verb; drop-in — `rnprobe` over the rig pair shows
    RSSI/SNR against both daemons. Directly serves the rig's A/B
    measurement discipline.

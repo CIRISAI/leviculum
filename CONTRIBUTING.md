@@ -1,7 +1,27 @@
 # Contributing
 
 For a contributor about to open a PR: the one rule, what a change must
-pass, and how commits are attributed. How code in this project is written and checked: see "About AI in this project" in the [README](README.md#about-ai-in-this-project).
+pass, and how commits are attributed. How code in this project is written and checked: see [Evidence and Honesty](docs/src/concepts/evidence-and-honesty.md).
+
+## In this fork
+
+This page is upstream's, and its first rule holds here too. Four things differ:
+
+* **Where.** Changes go to `main` of `CIRISAI/leviculum`. What upstream would want
+  as well goes there too, as its own commit on upstream's state.
+* **What runs.** `.github/workflows/ci.yml`, for `main`, for tags `v*`, for pull
+  requests, and by hand. Upstream's Woodpecker and its nightly do not run here.
+* **Versions.** `X.Y.Z+ciris.N`: upstream's version, and a number that counts the
+  fork's releases of it. A release is a commit of its own that moves the version in
+  `Cargo.toml` and in all lock files, with its section in
+  [CHANGELOG.md](CHANGELOG.md). Nothing moves at each landing.
+* **Attribution.** A commit here may say that a machine helped to write it. One for
+  upstream must not: `git config core.hooksPath .githooks/ciris` switches on a push
+  guard that keeps such lines off Codeberg.
+
+A change that only the fork has is marked `+ciris (leviculum#N)` in the code, with
+the number of an issue of the fork. A public call that takes the core's lock is
+listed in `scripts/core-lock-census.txt`.
 
 ## A check is not implemented until it has been observed failing
 

@@ -2,8 +2,10 @@
 
 ## Requirements
 
-- Rust stable toolchain
+- Rust, through rustup: `rust-toolchain.toml` names the version, and rustup
+  fetches it
 - Git
+- the musl tools (`sudo apt install musl-tools` on Debian and Ubuntu)
 
 Optional, depending on what you want to test:
 
@@ -11,7 +13,9 @@ Optional, depending on what you want to test:
 - Docker (for integration tests)
 - 2-4 RNode modems via USB (for LoRa integration tests)
 
-No system C libraries are required. All cryptography is compiled from Rust source.
+No system C libraries are required. All of Reticulum's cryptography is compiled from
+Rust source. Only the TLS of `wss://` (this fork) is `ring`, which has C and assembly
+of its own; cargo builds it.
 
 ### Debian/Ubuntu setup
 
@@ -19,6 +23,9 @@ No system C libraries are required. All cryptography is compiled from Rust sourc
 # Rust toolchain
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
+
+# The default build target is musl
+sudo apt install musl-tools
 
 # Interop tests
 sudo apt install python3
@@ -32,6 +39,10 @@ sudo usermod -aG dialout $USER
 ```
 
 ## Packages
+
+These packages are upstream's. They have nothing of what this fork adds (`+ciris`):
+no WebSocket interfaces, no port mapping, no direct links, no bulk streams, no
+blocking of who floods a server. For those, [build from source](#build-from-source).
 
 The nightly publishes six Debian packages, statically linked against musl,
 so they install on Debian 9 and Ubuntu 16.04 or newer regardless of the host
@@ -65,7 +76,7 @@ version and, in parentheses, the commit it was built from.
 ## Build from source
 
 ```sh
-git clone https://codeberg.org/Lew_Palm/leviculum.git
+git clone https://github.com/CIRISAI/leviculum.git
 cd leviculum
 cargo build --release --bin lnsd --bin lnstest --bin lncp
 ```
@@ -85,7 +96,7 @@ rustup target add aarch64-unknown-linux-musl
 export CARGO_BUILD_TARGET=aarch64-unknown-linux-musl
 ```
 
-The `.deb` packages are published for arm64 as well and need none of this.
+Upstream's `.deb` packages are published for arm64 as well and need none of this.
 
 Verify the build; the output carries the version and the build commit:
 
@@ -108,7 +119,7 @@ quickstart point here. Without `--config`, the daemon and every client
 tool (`lnstatus`, `lnpath`, `lnprobe`, `lncp`, `lnmgmt`, `lnstest`)
 take the first of these, in the same order as Python Reticulum
 (`configdir`, `RNS/Reticulum.py:231`), implemented in
-`default_config_dir` (`leviculum-std/src/config.rs:1656`):
+`default_config_dir` (`leviculum-std/src/config.rs#Config::default_config_dir`):
 
 1. `/etc/reticulum` — if `/etc/reticulum/config` exists. This is what
    the `.deb` package sets up.

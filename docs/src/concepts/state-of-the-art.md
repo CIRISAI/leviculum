@@ -1,20 +1,20 @@
 # Compared with the state of the art
 
 Where this fork stands next to other libraries that connect nodes directly, and
-next to what calls are made with. As of 28 December 2026 and `0.36.0+ciris.3`
+next to what calls are made with. As of 28 December 2026 and `0.36.0+ciris.4`
 (`+ciris`). What is said about the fork was measured or is tested, and the page
 that shows it is linked. What is said about others has its source.
 
 | | Here | Elsewhere | |
 | --- | --- | --- | --- |
-| A file over a WebSocket or TCP | 4.3 to 4.6 Gbit/s | QUIC: 5.3 on the same machine | close |
-| A file over UDP, directly | 2.6 to 2.7 Gbit/s | QUIC: 5.3 | half |
-| A picture of 160 kB beside such a file | 3 to 7 ms, the slowest 49 | QUIC: 1 to 2 ms, the slowest 34 | close |
+| A file over a WebSocket or TCP | 5.4 to 6.2 Gbit/s | QUIC: 4.9 to 5.0 on the same machine | level |
+| A file over UDP, directly | 3.5 to 3.7 Gbit/s | QUIC: 4.9 to 5.0 | three quarters |
+| A picture of 160 kB beside such a file | 1 to 7 ms, the slowest 27 | QUIC: 2 ms, the slowest 31 | close |
 | A file that begins on a long, fast TCP line | over 10 s until it is at full speed | plain TCP: 2 s | behind |
 | What goes first | is settled among all links of a node, with a time after which it is worthless | within one connection | ahead |
 | What the receiver needs first | is not asked | is asked | behind |
 | A call through a relay that strangers flood | loses nothing | no figures found | ahead |
-| Limits for a peer, and blocking it | for the next version | common | behind |
+| Limits for a peer, and blocking it | on by default | common | level |
 | A way through two NATs | also if one of them is hard | often a relay then | ahead, but only shown in a lab |
 | Keys that a quantum computer does not break | none in a link | in TLS and in Tailscale | behind |
 | A browser as a node | no | WebRTC, WebTransport | behind |
@@ -22,22 +22,31 @@ that shows it is linked. What is said about others has its source.
 ## Speed
 
 One link between two nodes over loopback, a virtual machine with four cores, three
-rounds in turns with quinn 0.11 and CUBIC on 28 December 2026. The pictures are those
-of a call: 30 a second each way, one of them 2 MB, for four seconds.
+rounds in turns with quinn 0.11 and CUBIC on 28 December 2026, all built for glibc.
+The pictures are those of a call: 30 a second each way, one of them 2 MB, for four
+seconds.
 
 | | One stream | One each way | Processor time | A picture | Beside a file at full speed |
 | --- | --- | --- | --- | --- | --- |
-| WebSocket | 4.3 to 4.5 Gbit/s | 5.8 to 6.3 | 0.6 s per Gbit | 2.0 to 2.7 ms, the slowest 20 | 4.5 to 5.1 ms, the slowest 27 |
-| TCP | 4.5 to 4.6 Gbit/s | 4.4 to 5.0 | 0.7 s | 2.1 to 2.4 ms, the slowest 23 | 5.4 to 5.8 ms, the slowest 29 |
-| Direct UDP | 2.6 to 2.7 Gbit/s | 3.1 to 3.4 | 1.0 s | 2.3 to 2.4 ms, the slowest 21 | 2.6 to 2.9 ms, the slowest 20 |
-| Through a relay | 2.5 to 2.8 Gbit/s | 2.4 to 2.6 | 1.1 s | 2.8 to 3.0 ms, the slowest 26 | 6.5 to 7.1 ms, the slowest 49 |
-| QUIC | 5.3 Gbit/s | 6.1 to 6.4 | 0.5 s | 0.7 ms, the slowest 38 | 1.0 to 1.5 ms, the slowest 34 |
+| WebSocket | 5.8 to 6.2 Gbit/s | 5.3 to 6.6 | 0.5 s per Gbit | 1.3 to 1.4 ms, the slowest 54 | 3.7 to 4.0 ms, the slowest 20 |
+| TCP | 5.4 to 6.1 Gbit/s | 6.1 to 6.2 | 0.5 s | 1.3 to 1.4 ms, the slowest 14 | 3.7 to 4.4 ms, the slowest 21 |
+| Direct UDP | 3.5 to 3.7 Gbit/s | 4.0 to 4.7 | 0.8 s | 1.3 ms, the slowest 13 | 1.3 to 1.6 ms, the slowest 20 |
+| Through a relay | 3.8 to 4.3 Gbit/s | 4.1 to 5.0 | 0.8 s | 1.6 to 1.9 ms, the slowest 20 | 5.3 to 6.5 ms, the slowest 27 |
+| QUIC | 4.9 to 5.0 Gbit/s | 5.6 to 5.9 | 0.5 s | 0.8 to 0.9 ms, the slowest 38 | 1.7 to 1.9 ms, the slowest 31 |
 
 A picture is given by its typical time. With BBR instead of CUBIC, quinn was a
-little slower and its slowest picture took 92 ms. On a line of 10 Gbit/s between two
+little slower and its slowest picture took 77 ms. On a line of 10 Gbit/s between two
 machines, four implementations of QUIC were measured at 2.4 to 8.2 Gbit/s (cited in
 [Networking 2025](https://networking.ifip.org/2025/images/Net25_papers/1571125566.pdf)).
-Reticulum's own file transfer carries 0.3 to 0.4 Gbit/s on the same machine.
+Reticulum's own file transfer carries 0.2 to 0.7 Gbit/s on the same machine.
+
+This page said before that over UDP the fork was half as fast as QUIC. The fork had
+been built for musl then, whose memory allocator is slow, and quinn for glibc. A host
+that is built for musl should bring another allocator: with mimalloc it is as fast as
+the table says.
+
+**Behind: UDP takes more processor time.** A quarter of it is HMAC-SHA256, which every
+packet of a Reticulum link has. QUIC seals with AES-GCM, which does both in one go.
 
 **Behind: long, fast TCP and WebSocket lines.** At 400 Mbit/s and 80 ms round trip
 a stream takes more than ten seconds until it uses the line. Over UDP it takes
@@ -72,12 +81,15 @@ that a queue grows (ECN).
 **Ahead: a call through a relay under a flood.** With up to a million packets a
 second from a stranger, the call through the relay loses nothing, and 19 in 20 of
 its packets are there after 3 ms ([What a relay does for others](relaying.md#a-relay-under-a-flood)).
-On a plain UDP interface, where everybody's packets come in on one socket, it does
-not hold: there a call loses between a tenth and four fifths.
+On a plain UDP interface, where everybody's packets come in on one socket, a call
+beside a stranger with half a million to a million packets a second loses at most 3 of
+600. In version 0.36.0+ciris.3 it lost 67 to 475.
 
-**Behind: limits for each peer.** There are limits for what a node keeps and for
-how many connect from one address, and strangers' work comes last. What one
-neighbour may send is not limited yet, and none is blocked. Others do:
+**Level: limits for each neighbour.** What one may send is limited by what it costs
+this node, and an address that floods a server is blocked for 10 minutes to an hour
+([Traffic rules](traffic-rules.md#what-one-neighbour-may-send)). Over UDP, where
+anybody can write any address, nobody is blocked and nobody can push out what somebody
+else sent. The others:
 
 | | |
 | --- | --- |
@@ -88,8 +100,9 @@ neighbour may send is not limited yet, and none is blocked. Others do:
 **What is decided by whom.** Whom a node trusts and what it consents to only its
 host knows, and it is asked: before a link is answered
 ([Refusing a link request](link-admission.md)), before a link is passed on
-(`set_forward_admission`), and before an address is shown for a direct path. What
-is missing is the reverse: a host cannot say that a neighbour is one it trusts.
+(`set_forward_admission`), and before an address is shown for a direct path. It can
+block an address or an identity itself. What is missing is the reverse: a host cannot
+let somebody in whose address is blocked or has its 16 connections already.
 
 ## Ways through NATs
 
@@ -135,8 +148,7 @@ No outside party has audited the code.
 ## What is missing, in one list
 
 - A file that is at full speed soon on a long TCP or WebSocket line.
-- Limits for each neighbour, blocking, and a way to say whom the node trusts. The
-  same on UDP.
+- A way for a host to let in somebody it knows where a stranger would be refused.
 - An uplink limit that a node finds by itself.
 - A receiver that says what it needs first, and how much its line takes.
 - A node that passes a picture on to many viewers, to each what its line takes.

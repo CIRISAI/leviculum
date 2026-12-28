@@ -1,5 +1,9 @@
 # The punch strategy: choosing the technique from evidence
 
+> **Status, 0.36.0+ciris.3.** Sections 1 to 11 are the design and the model. The
+> planner they describe is not built. What the program does is in
+> [CONFORMANCE.md](CONFORMANCE.md#what-the-code-does-today).
+
 This is a **formalization of established practice**:
 
 - the IETF's NAT behaviour requirements and traversal techniques: RFC 4787,
@@ -237,10 +241,10 @@ it has itself heard and been acked there. It confirms with
 echoes it; the follower moves on the echo. This is make-before-break, as in
 RFC 9000 §9 (migration keeps the old path until the new one is validated).
 
-Today each side settles on the first address it heard and acked
-(`std` :1313), and COMPLETE names no pair. That is DirectLinkPunch's
-`samenat-hairpin` SamePath counterexample, real in the code. The design
-removes it.
+Each side used to settle on the first address it heard and acked. That was
+DirectLinkPunch's `samenat-hairpin` SamePath counterexample. Since then the
+initiator names the pair and the responder takes it ([nomination.md](nomination.md)).
+COMPLETE still names none.
 
 ## 7. The plain-punch oracle
 
@@ -326,7 +330,8 @@ signals:
   in depth for later, not a requirement.
 
 **Frame authentication is a precondition, not only a security property.**
-We adopt rns-rs's wire (rns-net ≥ 0.14), negotiated per link by HELLO. It
+The design adopts rns-rs's wire (rns-net ≥ 0.14), negotiated per link by HELLO.
+**It is not built** (leviculum#112): our frames still carry the token in clear. It
 **implements** the rns-rs DirectLink protocol document and commits:
 
 - signals in link DATA context 0x80, preceded by HELLO;
@@ -423,7 +428,9 @@ DirectLinkPunch `acb936328`.
 
 ### Today's behaviour (108 runs): the counterexamples
 
-"Real" means confirmed against the code by reading it.
+"Real" means confirmed against the code by reading it, on 22 November 2026. Of
+these, 1, 4 and 5 are fixed since, and so is the order of arrival in 6. The others
+(2, 3, 7, 8) still hold, and a failed attempt is still made again in the same way.
 
 1. **Two pairs on one link (Agreement)**:
    - `samelan-hairpin`: LAN on one side, hairpin on the other. This is
@@ -500,7 +507,7 @@ team lead, acting for Eric, unless marked otherwise.
 
 | # | decision | by | in the model |
 |---|---|---|---|
-| D1 | **The controller is the INITIATOR**: one controller for the plan and the pair (RFC 8445 controlling agent; the LTS nomination fix being built in `punch3`). Epoch 1 is computed by both ends, so the round trip is not paid (section 1). | team lead | `Ctl == ini`; `SamePlan` |
+| D1 | **The controller is the INITIATOR**: one controller for the plan and the pair (RFC 8445 controlling agent; built: [nomination.md](nomination.md)). Epoch 1 is computed by both ends, so the round trip is not paid (section 1). | team lead | `Ctl == ini`; `SamePlan` |
 | D2 | **The hairpin is allowed in R3**, only with no LAN or carrier candidates, or after R1 failed | team lead | R3 |
 | D3 | **Both EDM, filtering unknown: one plain round, bounded by `Stop`, then R8** | team lead | R4 / R8 |
 | D4 | **Ambiguous own evidence: toward a TRUSTED peer only, one symmetric birthday within the budget, then Learning; never untrusted.** It is the costliest row, and the first to replace once a distinct-IP observer exists | team lead | R7b `bdaySym`; `ambiguous-trusted` / `ambiguous-untrusted` |
@@ -570,6 +577,15 @@ This section compares what SHIPS with what the design above calls for
 system offers. Literature and system facts are from the 2026-12-08 update
 of SURVEY.md (§9) and REFERENCES.md (§3). The ranked gaps are in
 GAP_REVIEW.md, "Ranked gaps, 2026-12-08".
+
+> **Since then, at 0.36.0+ciris.3:** the same network goes first, then IPv6, then
+> the public address (T1, T3). A silent facilitator ends no attempt where IPv6 or an
+> opened port is left (T4). An end that can be reached is dialled (T5). The router can
+> be asked for the punch's own port, off by default (T6). Observers at other IPs and
+> the NAT-type probe decide the class (T9, T18). A filtering test exists and serves
+> reversal only. Pooling is seen and reported, not acted on (T13). A probe that is
+> answered late still measures the allocation (T18). The host can set the keepalive
+> (T16). The rest of the tables still holds.
 
 ### 12.1 What "shipped" means here
 
@@ -678,10 +694,8 @@ Expected success uses the classes of section 3: certain ≥ 95%, high
   = 82.4% and 128 x 1,750 = 96.9% stand.
 - **Both hard: "0.003% at 256 x 1,750"** was wrong: 1−exp(−448,000/65,536²)
   = 0.0104%. 0.003% is 128 x 960. Still negligible, so the floor and R8
-  stand. Corrected above. `natcracker.md`, `natcracker_compare.py` :108 and
-  the comment at `Strategy.tla` :387 still say 0.003%; they are left to the
-  model's owner, since a model or generator change is outside this docs
-  branch.
+  stand. Corrected above, in `natcracker_compare.py`, in `natcracker.md` and in
+  the comment of `Strategy.tla`.
 - **R4 "82% (Ford 2005)"** is the share of NATs that support UDP punching
   (310 of 380), not a pair success rate. For pair rates, the IMC'26 study
   gives 70% ± 7.1%, but:

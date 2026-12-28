@@ -25,6 +25,11 @@ Code references:
   `leviculum-core/src/node/direct_link.rs`, and `udp` is
   `leviculum-std/src/interfaces/direct_udp.rs`.
 
+The "source today" columns are of those commits. At 0.36.0+ciris.3: P1 drives the
+punch, P3 has a test, P5 is reported, P7 covers the punch's own port (off by default),
+P15 is told to the peer and used, and S11 and S14 are fixed. In the list of gaps,
+items 3 and 5 are closed in this repository, and P3 (item 4) and P15 (item 14) as well.
+
 ## Validity classes
 
 A fact is never deleted. A fresher fact of the same kind supersedes it, and

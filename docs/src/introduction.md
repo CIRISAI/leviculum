@@ -4,13 +4,21 @@
 
 Leviculum is a Rust implementation of the [Reticulum](https://reticulum.network/) network stack. It is wire-compatible with the Python reference implementation and runs on Linux, macOS, and embedded devices.
 
+## This is the CIRIS fork's handbook
+
+The fork at <https://github.com/CIRISAI/leviculum> adds direct paths between nodes,
+bulk streams, WebSocket and more; [What is on, and what a host turns
+on](concepts/what-is-on.md) has all of it. Such a change is marked `+ciris`, with the
+number of an issue there. Everything else is upstream's, and so are the packages, the
+nightly builds and the site named in this book.
+
 ## Reading this handbook
 
-The current handbook is online at <https://leviculum.network/docs/>. Every
-nightly build renders it from the Markdown under `docs/src/` and replaces it
-there.
+Upstream's handbook is online at <https://leviculum.network/docs/>. Every nightly
+build renders it from the Markdown under `docs/src/` and replaces it there. The
+fork's is not online: read it on GitHub, or from a clone.
 
-To read it offline, download the same build as a tarball, unpack it and open
+To read upstream's offline, download the same build as a tarball, unpack it and open
 `docs/index.html` in a browser:
 
 ```sh

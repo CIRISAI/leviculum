@@ -14,11 +14,11 @@ has it. One that does not is reported as `BulkError::Unsupported`.
 | ordered | no | yes | whole only | within a stream |
 | many at once | yes | one queue | few | a thousand |
 | speaks to the reference | no | yes | yes | no |
-| loopback, one direct path | 0.3 Gbit/s | | 0.3 Gbit/s | 2.7 Gbit/s |
+| loopback, one direct path | 0.4 Gbit/s | | 0.2 Gbit/s | 3.6 Gbit/s |
 
 The last row is `leviculum-std/tests/high_rate_bench.rs` on four cores, both
-ends in one process. Over TCP or a WebSocket a stream carries about 4.5 Gbit/s,
-through a relay 2.7. QUIC carries 5.3 there
+ends in one process. Over TCP or a WebSocket a stream carries about 6 Gbit/s,
+through a relay 4. QUIC carries 5 there
 ([Compared with the state of the art](state-of-the-art.md)).
 
 One stream per message is the intended use. Opening one costs no round trip

@@ -62,9 +62,11 @@ context, `build_sync()` is the non-async equivalent of `build()`.
 
 Other interfaces are added the same way:
 `add_tcp_server(addr)`, `add_udp_interface(listen, forward)`,
-`add_auto_interface()` (IPv6 multicast LAN discovery), and
-`add_rnode_interface(...)` for LoRa. A relay node adds `enable_transport(true)`,
-as in `relay_daemon.rs`:
+`add_auto_interface()` (IPv6 multicast LAN discovery),
+`add_rnode_interface(...)` for LoRa, and in this fork `add_websocket_server(addr)`
+and `add_websocket_interface(url)`. A node passes packets on for others unless it
+is told not to: `enable_transport(false)` is for a program that only wants to talk.
+`relay_daemon.rs` says what it wants:
 
 ```rust
 // Adapted from relay_daemon.rs
@@ -104,7 +106,7 @@ use leviculum_std::NodeEvent;
 loop {
     tokio::select! {
         Some(event) = events.recv() => match event {
-            NodeEvent::LinkEstablished { link_id, is_initiator } => {
+            NodeEvent::LinkEstablished { link_id, is_initiator, .. } => {
                 println!("link up: {:02x?} (we initiated: {})",
                     &link_id.as_bytes()[..4], is_initiator);
             }
@@ -216,6 +218,8 @@ send on that.
 - `chat.rs` — both receive variants, node status (`active_link_count`,
   `pending_link_count`).
 - `relay_daemon.rs` — a transport node and `transport_stats()`.
+- `bulk_websocket.rs` — a file over a WebSocket, as a
+  [bulk stream](../concepts/bulk-streams.md) (this fork).
 - `link_test.rs` / `link_integration_test.rs` — these drop down to
   `leviculum-core`'s `Link` directly against a Python `rnsd`, useful if you want
   to see the wire-level handshake rather than the high-level handle API.

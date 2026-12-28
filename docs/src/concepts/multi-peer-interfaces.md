@@ -25,12 +25,12 @@ on the interface's side of the boundary.
 
 The listener binds and accepts; every accepted connection becomes its
 own `InterfaceHandle` with its own id, drawn from the shared counter
-(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:697`). The
+(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:742`). The
 child is built from the already-connected stream
 (`leviculum-std/src/interfaces/tcp.rs#spawn_tcp_interface_from_stream`),
 inherits IFAC, mode and ingress control from the listener, and is handed
 to the event loop, which registers it in the routing map like any other
-interface (`registry`, `leviculum-std/src/driver/mod.rs:7195`).
+interface (`registry`, `leviculum-std/src/driver/mod.rs:7258`).
 
 The listener itself is deliberately **not** in that map. It carries no
 packets, so it would be a send target that cannot send; it is recorded
@@ -42,21 +42,21 @@ between the routing map and the reporting inventory is the point of that module
 
 Teardown runs through the ordinary disconnect path: the event loop
 notices the channel closed, calls `handle_interface_down`
-(`leviculum-std/src/driver/mod.rs:6639-6640`) to cull the routing entries,
+(`leviculum-std/src/driver/mod.rs:6707-6710`) to cull the routing entries,
 and the child's byte counters are folded into its parent's departed
 totals so the listener's reported traffic does not shrink when a client
-leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5584`).
+leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:5614`).
 
 ### AutoInterface, I2P, shared instance: the same shape
 
 - Every discovered AutoInterface peer becomes a separate handle
   (`spawn_auto_interface`,
-  `leviculum-std/src/interfaces/auto_interface/orchestrator.rs:284`;
+  `leviculum-std/src/interfaces/auto_interface/orchestrator.rs:290`;
   the per-peer handle at
   `InterfaceHandle`,
-  `leviculum-std/src/interfaces/auto_interface/orchestrator.rs:953`).
+  `leviculum-std/src/interfaces/auto_interface/orchestrator.rs:999`).
 - Every accepted I2P stream becomes a handle
-  (`new_interface_tx`, `leviculum-std/src/interfaces/i2p/mod.rs:603`).
+  (`new_interface_tx`, `leviculum-std/src/interfaces/i2p/mod.rs#run_server_session`).
 - Every accepted shared-instance IPC client becomes a handle
   (`add_spawned`, `leviculum-std/src/interfaces/local.rs:276`).
 

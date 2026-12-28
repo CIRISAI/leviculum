@@ -149,6 +149,12 @@ so the per-source cap counts all clients together. On such a server, set
 `max_connections_per_source = 0` or a high value, and limit per client in
 the proxy. The server does not read `X-Forwarded-For` yet.
 
+A connection has the limits of [Traffic rules](traffic-rules.md#what-one-neighbour-may-send)
+(+ciris, leviculum#48), and an address that sends far more is blocked, at the
+TCP servers of the node too. A proxy inside the network never is. For one with a
+public address say `block_peers = no`; without a cap for each address nobody is
+blocked anyway.
+
 ## TLS
 
 The **client** speaks `wss://` through rustls on ring, with the webpki root

@@ -13,7 +13,7 @@ who sees one frame can replay or forge frames for that session. Since the
 review fixes, a tokened frame goes only to an address the peer advertised over
 the encrypted link, or to a source that has already sent one: strangers on a
 sprayed or predicted port only ever receive a knock (`wire::knock_frame`:
-magic and random bytes, no session, no token). That closes the hijack the
+16 random bytes, no magic, no session, no token). That closes the hijack the
 review found. It does not stop an on-path observer of a real punch from
 replaying it.
 

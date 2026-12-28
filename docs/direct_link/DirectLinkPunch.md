@@ -138,18 +138,7 @@ through `TearDown`.
 
 ## Timeline of an escalated attempt (the code's numbers)
 
-| when (from the responder's READY; the initiator starts on its arrival) | what happens |
-|---|---|
-| before: the proposal | each side probes ITS OWN facilitator: one round trip when it answers, at most 6 s (3 attempts of 2 s); the second observer and the allocation probes add at most 1.5 s and are skipped once the main probe took over 3 s |
-| 0 to 1.5 s | the responder starts punching RTT/2 after its READY (at most 1.5 s), so both ends start together |
-| +1.0 s (two-observer evidence) or +1.5 s (own evidence) | the random side, if none of its punches is acked yet: the first 64 birthday sockets |
-| +1.5 s | if nothing is heard: knocks to predicted ports, and the spray (320 knocks a second); the random side's second tranche (128 sockets) |
-| +2.0 s, +2.5 s | third and fourth tranches (192, then all 256), while nothing is acked |
-| about +7.0 s | the spray's 1,750 knocks are spent |
-| +13 s | the escalated window ends (a plain punch: +10 s, as rns-rs) |
-| +15 s | the nomination grace ends: the responder stops waiting for a nomination, the settled initiator stops nominating (plain with nomination: +12 s) |
-| +18 s after the session began punching | the core's punch and commit waits: no verdict means `DirectLinkFailed` (plain: 12 s, 14 s with nomination; an older peer without `"n"` sees exactly the 10 s window and 12 s waits it always did) |
-| after both COMPLETEs | the link moves, one relay trip later |
+In [Direct links](../src/concepts/direct-links.md), which follows the code.
 
 ## Actions and the code they follow
 
@@ -208,8 +197,8 @@ through `TearDown`.
 - **G1, start skew:** the code bounds the skew between the two punch
   windows only through RESPONDER_START_DELAY (RTT/2, at most 1.5 s). The
   model bounds it by `MaxSkew` ticks. With a larger skew a pair the design
-  handles can fail (scenario `skew-2`). This is follow-up 3 (synchronised
-  start).
+  handles can fail (scenario `skew-2`). Both ends now start together: the
+  responder waits half a round trip, at most `RESPONDER_START_DELAY_MAX_MS`.
 - **G2, the relay is assumed reliable and ordered:** with `RelayLossy`, a
   lost COMPLETE leaves one side `direct` and the other `relayed` (`NoLoneMove`
   violated). The code relies on the Channel never losing a signal while the
@@ -229,8 +218,9 @@ through `TearDown`.
   code includes IPv4 host candidates only when both report the same public
   IP; dual-stack is not modelled.
 - **G7, the spray budget across attempts:** the model's `SprayBudget` is
-  per attempt. The code's per-IP cooldown spans attempts, which the live
-  re-proof showed refusing the 2nd and 3rd attempts.
+  per attempt. The code's span attempts: three escalations for a link and for an
+  identity in five minutes, and a volume for each target. (The cooldown per IP
+  that was there first refused the 2nd and 3rd attempts in the live re-proof.)
 
 - **G8, path choice is per side (found by the 2cf992a run, `samenat-hairpin`;
   FIXED by nomination in the fourth review, see the results):**
@@ -307,7 +297,8 @@ rows on EDM–ADF pairs (M8) and `NotStuck` on EDMrand↔EDMrand (M7).
   birthday sockets never get in. `gate-b-initiated-link-a-allowed` (the host
   says yes) restores the hard pair's outcomes. A node that proposes chose
   its peer as much as one that opened the link: candidate change, `Role::
-  Initiator` counts as trusted under ask_host.
+  Initiator` counts as trusted under ask_host. Not adopted: the host can allow it
+  for a link (`set_direct_link_escalation`).
 - `gate-host-deny-a` and `gate-host-deny-both`: relayed only (by design).
   `gate-host-deny-b`, `hard-accept-all`, `gate-identified-only-anonymous`:
   fewer closing draws (B's birthday sockets off). `gate-identified-only` and
@@ -317,7 +308,9 @@ rows on EDM–ADF pairs (M8) and `NotStuck` on EDMrand↔EDMrand (M7).
 close in every draw; `sockets-fallback-KF1` (fewer sockets on own evidence)
 is the only one of the three with relayed outcomes. The live arms say the
 same at full scale: fallback at 32 sockets closed 3/12, two-observer at 128
-closed 9/12 (the odds 1 − exp(−K·S/R), S = 960, R ≈ 64.5k: 38% and 85%).
+closed 9/12 (the odds 1 − exp(−K·S/R), S = 960, R ≈ 64.5k: 38% and 85%). Those
+were the caps of that time: both kinds of evidence now have 256 sockets and 1,750
+knocks.
 
 `classes-*.md` are from the d4ff59e model and were not regenerated.
 

@@ -1,11 +1,16 @@
 <!--
 GAP_REVIEW.md: the gap review of the direct-link punch against the RFCs and the literature,
 2026-11-22. Author: the internal literature-review agent (nat-litreview), working for the
-CIRIS team; imported by the strategy agent (nat-strategy). Unchanged except this header.
+CIRIS team; imported by the strategy agent (nat-strategy). Unchanged except this header and the note below
+the title.
 Its file:line references are to the heads it names (LTS = 2cf992a8a, main = v0.35.0+ciris.2).
 -->
 
 # NAT traversal literature review: leviculum direct links + CIRISEdge embedder
+
+> **Since then, at 0.36.0+ciris.3:** G1 is built (off by default) but for the guess of
+> the local port, and G2 is built. G5 is built, its filtering test for reversal only.
+> Of G3 only pooling is noticed. G4 and G6 to G12 are open.
 
 Read-only, from git objects. "LTS" = leviculum `2cf992a8a` (diag/punch-telemetry; head 5316b05 adds only punch-probe CLI/CI). "main" = leviculum origin/main v0.35.0+ciris.2. Edge = CIRISEdge origin/main.
 

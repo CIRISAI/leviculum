@@ -40,12 +40,14 @@ probes already gather:
 | R6 one sequential | after 1.5 s of silence, beside R7: since ciris.5 a side that predicts its ports also opens its sockets | the model starts it at once on the class, and R7 only after it failed |
 | R7 one random | after 1 s (two observers) or 1.5 s, 64 sockets every 500 ms up to 256 | the model runs one tranche per attempt; two sequential NATs both open sockets and spray, as two random ones do (R8) |
 | R8 nothing above the floor | not decided: a pair with two random NATs spends the whole window | both ends would have to know both classes (step 4) |
-| learning | the host's: CIRISEdge tries again only where the evidence says another try can go otherwise | per-technique history (step 8) |
+| learning | the node proposes again after 1, 2, 5, 10, 15 and 15 minutes, unless the host turns that off; it learns nothing from a failure. CIRISEdge tries again only where the evidence says another try can go otherwise | per-technique history (step 8) |
 
 The gain left in the planner is mostly cost (no sprays that cannot work, no
 silence to wait out), as GAP_REVIEW.md ranks it (G9).
 
 ## The single planner function
+
+Not built yet: neither `strategy.rs` nor `plan()` exists. This is what it is to be.
 
 ```rust
 // leviculum-core/src/direct_link/strategy.rs: no_std, no I/O, no clock, no RNG
@@ -122,10 +124,23 @@ row is chosen.
 ## Code changes, in order: leviculum main (0.35) first
 
 **Delivery target: leviculum main, the 0.35 line, first.** The mechanism
-(prediction, birthday, the trust gate, the budgets) is being ported there
-by `lev-port35` (branch `feat/punch-on-035`, which so far carries the
-one-line punch and probe diagnostics, `9a036df5e`). That port is the
-prerequisite (step 0); it is not part of this list.
+(prediction, birthday, the trust gate, the budgets) came to main on
+8 December 2026 (`8a69b9f93`), so step 0 is done.
+
+Where the steps are at 0.36.0+ciris.3:
+
+| Step | State |
+|---|---|
+| 0, 7, 12 | done. 12 serves reversal only; 7 is a flagged punch, not a kind of frame of its own |
+| 1 | partly: said when the probe or the punch ends, not as it happens |
+| 3 | no profile; P1 is used, P5 only reported |
+| 6 | only the order of the addresses |
+| 8 | the rule for a retry is right; no history |
+| 9 | done, off by default; no PCP PEER |
+| 10 | reversal done; no guess of the local port |
+| 16 | the host can set the interval; nothing is measured |
+| 17 | the ramp only stops at the first bind or send that fails |
+| 2, 4, 5, 11, 13, 14, 15 | not built |
 
 Main already has three things the order relies on:
 
@@ -163,11 +178,11 @@ after 4; R6b waits for it.
 
 ### The LTS line (diag/punch-telemetry, for calls)
 
-**Only step 7, nomination,** is needed there. It is being built now in
-`punch3`: initiator nomination in the two-sided commit, which fixes the
-samenat-hairpin split (`std` :1313, `udp` :220) and the dual-stack split.
+**Only step 7, nomination,** was needed there, and it is built: initiator
+nomination in the two-sided commit, which fixes the samenat-hairpin split and the
+dual-stack split.
 
-The model also shows three LTS bugs that do not block calls:
+The model also showed three LTS bugs that do not block calls:
 
 - the retry depends on arrival order (`node` :1417-1421);
 - a heard-but-not-acked random side suppresses its own birthday phase
@@ -175,8 +190,9 @@ The model also shows three LTS bugs that do not block calls:
 - a facilitator's silence aborts the session even when v6 would work
   (`core probe_failed`).
 
-They are fixed on 0.35 by steps 5, 6 and 8; backporting them is a separate
-decision.
+On main all three are fixed: the retry no longer depends on what arrives first, a
+side that is heard but not acked opens its sockets, and a silent facilitator does not
+end an attempt that IPv6 could still make. Backporting them is a separate decision.
 
 ## What the conformance does not cover
 

@@ -21,6 +21,7 @@ relay for others without reading what it carries.
 | [Datagrams](docs/src/concepts/datagrams.md) | For audio and other media that is worthless when late: unordered, and never sent twice. They go ahead of files. |
 | [Order on the uplink](docs/egress-scheduler.md) | What is urgent goes first, whichever peer it is for, once the node is told what its uplink takes. |
 | [Relays under load](docs/src/concepts/relaying.md) | A stranger who floods a relay ends no call that goes through it. |
+| [Limits for neighbours](docs/src/concepts/traffic-rules.md) | What one neighbour may send has a limit, over TCP, WebSocket and UDP. An address that floods a node is blocked for a while. The host can block an address or an identity itself. |
 | Admission and privacy | [Refuse a link request](docs/src/concepts/link-admission.md) before answering it, by where it comes from; [destinations that are never announced](docs/src/concepts/private-destinations.md); dialling through one named neighbour. |
 
 [What is on, and what a host turns on](docs/src/concepts/what-is-on.md) lists each
@@ -37,29 +38,34 @@ implementations.
 ## Speed
 
 One link between two nodes on one machine, over loopback, four cores, release
-build. QUIC is quinn 0.11 with CUBIC, on the same machine and in turns with it
-(`0.36.0+ciris.3`, 2026-12-28, three rounds):
+build. QUIC is quinn 0.11 with CUBIC, on the same machine, built alike and in turns
+with it (`0.36.0+ciris.4`, 2026-12-28, three rounds):
 
 | Path | One stream | One each way | A picture of 160 kB, 30 a second each way | The same beside a file at full speed |
 |---|---|---|---|---|
-| WebSocket | 4.3 to 4.5 Gbit/s | 5.8 to 6.3 Gbit/s | 2 to 3 ms, slowest 20 ms | 5 ms, slowest 27 ms |
-| TCP | 4.5 to 4.6 Gbit/s | 4.4 to 5.0 Gbit/s | 2 ms, slowest 23 ms | 6 ms, slowest 29 ms |
-| Direct UDP | 2.6 to 2.7 Gbit/s | 3.1 to 3.4 Gbit/s | 2 ms, slowest 21 ms | 3 ms, slowest 20 ms |
-| Through a relay | 2.5 to 2.8 Gbit/s | 2.4 to 2.6 Gbit/s | 3 ms, slowest 26 ms | 7 ms, slowest 49 ms |
-| QUIC, to compare | 5.3 Gbit/s | 6.1 to 6.4 Gbit/s | 1 ms, slowest 38 ms | 1 to 2 ms, slowest 34 ms |
+| WebSocket | 5.8 to 6.2 Gbit/s | 5.3 to 6.6 Gbit/s | 1 ms, slowest 54 ms | 4 ms, slowest 20 ms |
+| TCP | 5.4 to 6.1 Gbit/s | 6.1 to 6.2 Gbit/s | 1 ms, slowest 14 ms | 4 ms, slowest 21 ms |
+| Direct UDP | 3.5 to 3.7 Gbit/s | 4.0 to 4.7 Gbit/s | 1 ms, slowest 13 ms | 1 to 2 ms, slowest 20 ms |
+| Through a relay | 3.8 to 4.3 Gbit/s | 4.1 to 5.0 Gbit/s | 2 ms, slowest 20 ms | 5 to 7 ms, slowest 27 ms |
+| QUIC, to compare | 4.9 to 5.0 Gbit/s | 5.6 to 5.9 Gbit/s | 1 ms, slowest 38 ms | 2 ms, slowest 31 ms |
 
 The first figure of a pair is the typical time to deliver one picture. None came
 too late. Real networks add their own delay and loss, which loopback has not. On a
 long, fast TCP or WebSocket line a stream takes ten seconds until it is at full
 speed.
 
-A Reticulum resource, the protocol's own file transfer, carries 0.3 to 0.4
+A Reticulum resource, the protocol's own file transfer, carries 0.2 to 0.7
 Gbit/s on the same machine. To measure yours:
 
 ```sh
-cargo test --release -p leviculum-std --test high_rate_bench one_link -- --ignored --nocapture
-ONLY=ws cargo test --release -p leviculum-std --test high_rate_bench one_link -- --ignored --nocapture
+T="--release --target x86_64-unknown-linux-gnu -p leviculum-std"
+cargo test $T --test high_rate_bench one_link -- --ignored --nocapture
+ONLY=ws cargo test $T --test high_rate_bench one_link -- --ignored --nocapture
 ```
+
+Without `--target` this repository builds for musl, whose memory allocator makes a
+stream a third slower or more. A program that brings mimalloc, as those here do, is as
+fast there as the table says.
 
 ## Use it
 

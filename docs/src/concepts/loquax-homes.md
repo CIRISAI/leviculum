@@ -244,7 +244,7 @@ interface the request came in on
 path response needs the filter too.
 
 The core can already announce on one interface,
-`announce_destination_on_interface` (`leviculum-core/src/node/mod.rs:1200`).
+`announce_destination_on_interface` (`leviculum-core/src/node/mod.rs:1205`).
 The path response filter and the one-hour fallback are new. Planned
 (slice H3).
 

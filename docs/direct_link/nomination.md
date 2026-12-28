@@ -21,14 +21,17 @@ settles on its own, as rns-rs does.
 2. The initiator (controlling) counts an ack only if it echoes the index of
    the address it came from: the reply came back over the very pair the
    punch went out on (the symmetric check, RFC 8445 7.2.5.2.1).
-3. Once it has an address both heard and acked, the initiator sends only
-   nominate-flagged punches to it, one every punch tick, until one is acked.
-   Then its punch succeeds on that address.
+3. Among the addresses both heard and acked, the initiator takes the best: the
+   same network, then IPv6, then the public one. A pair on the public address
+   waits until IPv6 has had its turn, and at least 250 ms. It then sends only
+   nominate-flagged punches to that address, one every punch tick, until one is
+   acked. Then its punch succeeds on that address.
 4. The responder (controlled) never settles on its own. It settles on the
    source address a nominate-flagged punch arrived from, on the socket it
    arrived on, and acks it, but only a nomination that proves the
    nomination secret, and only from a source it had already heard and acked
-   on that socket.
+   on that socket. Both direct interfaces then start on one 5-tuple; nothing is
+   re-pointed after the move.
 5. The nomination secret: 16 random bytes the initiator draws for the
    session and sends only in REQUEST (`"k"`, beside `"n"`), inside the
    encrypted link. A nomination is the 56-byte punch frame (its clear
@@ -81,8 +84,7 @@ the path's datagrams has it.
 - What remains: an ACTIVE attacker on the path that drops the genuine
   nomination and replays it from its own (already acked) address. It ends
   up relaying the link's end-to-end-encrypted traffic, which it could
-  already black-hole or delay; it learns nothing it could not see before. Both direct interfaces then start on one 5-tuple;
-   nothing is re-pointed after the move.
+  already black-hole or delay; it learns nothing it could not see before.
 
 ## A lost nomination
 

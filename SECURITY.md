@@ -6,6 +6,22 @@ program: it is a flaw in the privacy of everyone whose packets cross a
 node running this code. So there is a private way to tell us about one,
 and it is described here rather than assumed.
 
+## This is the CIRIS fork
+
+What the fork added is marked `+ciris` in the code: direct links, bulk streams,
+WebSocket, port mapping, datagrams, admission and blocking, and more
+([the changelog](CHANGELOG.md) has it all). Upstream does not maintain that part, so
+the address below is not for it. The fork has no private address of its own yet. For
+a flaw in it, open [an issue](https://github.com/CIRISAI/leviculum/issues) that says
+only that you have found something, with no detail, and you will be told where to
+send it.
+
+A flaw in what upstream has too goes to the address below. The fork takes the fix
+over with the next merge, or sooner. Its own fixes land on `main` and come with its
+next tag, `vX.Y.Z+ciris.N`. Older tags get nothing.
+
+The rest of this page is upstream's, and speaks for upstream.
+
 ## Reporting a vulnerability
 
 Send it by e-mail to lp@lew-palm.de. One person reads that address and it

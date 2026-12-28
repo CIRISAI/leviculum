@@ -209,6 +209,21 @@ explicitly to configure logging before the first node. Logging is silent by
 default; raise it with `lev_log_set_level(LEV_LOG_INFO)` and route records with
 `lev_log_set_callback`, or leave the default which writes to stderr.
 
+## What the C interface does not reach
+
+This fork adds features that only a program in Rust can call: bulk streams,
+datagrams on a link, direct links, a link through a chosen relay, rules for link
+requests, blocking, the uplink's rate and classes, and what the router said about the
+ports. There is no `lev_*` call for them, and what they report comes as
+`LEV_EVENT_OTHER`. (`lev_send_datagram` is something else: one packet to a
+destination, not on a link.)
+
+A config file (`lev_builder_config_file`) reaches some of it: the WebSocket
+interfaces, [what one neighbour may send](../concepts/traffic-rules.md), and with
+`probe_addr` and `direct_connect_policy = accept_all` or `identified_only` a peer can
+move a link onto a direct path. A program in C cannot propose one itself, and under
+`ask_host` each proposal is refused after five seconds, because nobody answers it.
+
 With these conventions in hand, the [Tutorial](tutorial.md) builds a complete,
 useful program (`levcat`, a pipe over the mesh) step by step, the
 [How-To](howto.md) is the recipe book for every flow, and the

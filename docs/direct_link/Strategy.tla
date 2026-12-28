@@ -402,7 +402,7 @@ Likely(kn, F, n, t) ==
       [] t = "bdaySym" -> "high"       \* tranche 1 from both sides: 82% for the true hard side
       [] t \in {"bdayA", "bdayB"} ->
             IF m(Other(Side(t))) \in EDMs THEN "negligible"
-                \* both hard: 1-exp(-N*M/65536^2) = 0.003% at 256 x 1,750 (survey 4)
+                \* both hard: 1-exp(-N*M/65536^2) = 0.01% at 256 x 1,750 (survey 4)
             ELSE IF PortBlock THEN "certain"   \* inside a 1K CGN chunk: ~100% (survey 4)
             ELSE IF Tranche(t, F, n) = 1 THEN "high"
                 \* 64 sockets x 1,750 knocks over 64,512 ports: 82%

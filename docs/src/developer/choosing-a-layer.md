@@ -51,8 +51,9 @@ executor, a simulator, or a host program that wants byte-level control. See
 
 `leviculum-std` is what most Rust applications use. It supplies the platform
 pieces `leviculum-core` abstracts: a `SystemClock`, file-backed storage with
-Python-compatible on-disk formats, and concrete interfaces (TCP client and
-server, UDP, AutoInterface for LAN discovery, RNode/LoRa, raw serial). On top of
+Python-compatible on-disk formats, and concrete interfaces (TCP and WebSocket
+client and server, UDP, AutoInterface for LAN discovery, I2P, RNode/LoRa, raw
+serial, Bluetooth on Linux). On top of
 those it runs the sans-IO core inside a tokio event loop and exposes an async,
 handle-based API: build a node with [`ReticulumNodeBuilder`](rust-api-spec.md#reticulumnodebuilder),
 `start()` it, take an [`EventReceiver`](rust-api-spec.md#eventreceiver-and-nodeevent),
@@ -115,8 +116,8 @@ workspace checkout) or by git. For a `leviculum-std` application:
 leviculum-std = { path = "../leviculum/leviculum-std" }
 tokio = { version = "1", features = ["full"] }
 
-# Or by git
-# leviculum-std = { git = "https://codeberg.org/Lew_Palm/leviculum" }
+# Or by git: this fork, at one of its tags
+# leviculum-std = { git = "https://github.com/CIRISAI/leviculum", tag = "vX.Y.Z+ciris.N" }
 ```
 
 For embedded work depend on `leviculum-core` instead, with default features off:
@@ -128,16 +129,19 @@ leviculum-core = { path = "../leviculum/leviculum-core", default-features = fals
 
 ## Cargo features
 
-`leviculum-std` builds two interface families behind features, so that a node
-with no Bluetooth and no serial hardware (a router, a TCP-only transit host)
-does not carry them (Codeberg #463). Both are default, so a dependency written
-as above gets everything:
+`leviculum-std` builds its interface families and port mapping behind features, so
+that a node that needs none of them (a router, a TCP-only transit host) does not
+carry them (Codeberg #463). All are default, so a dependency written as above gets
+everything:
 
 | Feature | Default | What it carries | Without it |
 |---------|---------|-----------------|------------|
 | `compression` | on | the bz2 codec (`leviculum-core/compression`) for compressed resources | a Python peer's compressed resource cannot be read; keep it |
 | `ble` | on | the Columba `BLEInterface`, with `bluer` and `dbus` (Linux only) | a `BLEInterface` section is a configuration error naming the feature |
 | `serial` | on | `SerialInterface` (the LNode), `RNodeInterface`, `RNodeMultiInterface`, `KISSInterface`/`AX25KISSInterface`, `PipeInterface`, with `tokio-serial`; the API for channel-backed RNodes (`ReticulumNodeBuilder::add_rnode_channel_interface`, `ReticulumNode::spawn_rnode_channel_interface`, `interfaces::RNodeChannel*`), `ReticulumNode::spawn_pipe_client` and the LNode radio bring-up (`interfaces::radio_bring_up`) | a section of any of those kinds is a configuration error naming the feature |
+| `i2p` | on | `I2PInterface` | such a section is a configuration error naming the feature |
+| `websocket` | on | `WebSocketServerInterface` and `WebSocketClientInterface`, with `tokio-tungstenite` and `rustls` (this fork) | such a section is a configuration error naming the feature |
+| `port-mapping` | on | asking the router for the listening ports: PCP, NAT-PMP, UPnP (this fork) | nothing is mapped, and `port_mapping = yes` is a configuration error |
 | `heap-accounting` | off | the counting allocator's measured live bytes in the census | the census reports the modelled total |
 
 An interface kind whose feature is off is never skipped in silence: the daemon
@@ -146,8 +150,9 @@ and the out-of-band firmware requests (`interfaces::request_firmware*`, and
 lnsd's signals 40 to 42 and SIGUSR2) exist in every build; without `serial`
 they reach 0 interfaces and say so.
 
-The daemon's crate, `leviculum-cli`, forwards the same three
-(`compression`, `ble`, `serial`) and adds `alloc-mimalloc`, all on by default.
+The daemon's crate, `leviculum-cli`, forwards the same six, all on by default, and
+`heap-accounting`, which is off. (Up to 0.36.0+ciris.3 `lnsd` had neither WebSocket
+nor port mapping.) Every program uses mimalloc.
 The minimal daemon is
 
 ```sh

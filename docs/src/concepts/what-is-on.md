@@ -22,6 +22,7 @@ host takes it back.
 | --- | --- | --- |
 | **Who gets in?** | | |
 | Is a link request answered? | `set_link_admission()`, asked before a key is made | `close_link()` for a link that is up |
+| Is anything taken from this address, or from this identity? | `block_address()`, `block_identity()` | `unblock_address()`, `unblock_identity()` |
 | **What may they use?** | | |
 | A direct path, which shows them the node's address | `accept_direct_link()`, `reject_direct_link()`; with `confirm_address` also `show_direct_link_address()` | `retire_direct_link()`, and the link goes back to its relay |
 | This node, to reach others | `set_forward_admission()`, with a limit for each link | not for a link that is passed on already |
@@ -36,10 +37,9 @@ A relay learns nothing of this. It sees that a packet belongs to a stream or is 
 datagram, and how long it is; the priority and what it is for are inside the link's
 encryption.
 
-Four handles are missing: to say that a neighbour is one the node trusts, so that it is
-not limited like a stranger; to end a link that is passed on; for the receiver to say
-what it needs first, and what its line takes; and a limit for the uplink that the node
-finds by itself.
+Four handles are missing: to let in somebody the host knows where a stranger would be
+refused; to end a link that is passed on; for the receiver to say what it needs first,
+and what its line takes; and a limit for the uplink that the node finds by itself.
 
 ## Connections
 
@@ -93,6 +93,8 @@ finds by itself.
 | An interface that takes no part in it | none | `transit = no`, `add_tcp_server_no_transit()` |
 | [A rule for link requests](link-admission.md) | none, a destination that takes links takes all | `set_link_admission()` |
 | The most links at once | no limit | `max_links`, `max_links()` |
+| [What one neighbour may send](traffic-rules.md#what-one-neighbour-may-send) | **on**: 1,000 packets a second that cost a key | `peer_key_work`, `peer_limits()`, `set_peer_limits()` |
+| Blocking an address that floods a server | **on**, 10 minutes to an hour; not for private addresses | `peer_block_secs`, `peer_block_max_secs`, `peer_block_private`, `block_peers` for a server |
 | Relays remembered for each destination | four, for 1,024 destinations | `set_relay_route_bounds()`; `connect_via()` uses one |
 | [A destination that is never announced](private-destinations.md) | off | `Destination::never_announced()` |
 | Dialling toward one neighbour alone | by call | `connect_toward()` |
