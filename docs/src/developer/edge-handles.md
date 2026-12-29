@@ -24,7 +24,7 @@ All of it is there now.
 
 | Asked for | There is | What Edge can do with it |
 |---|---|---|
-| 1. A key of the host's for stream packets | `set_bulk_key(&link, &BulkKey::new(key))`, and `bulk_needs_key()` for the builder. [What it covers and what not](../concepts/bulk-streams.md#a-key-of-the-hosts) | Derive 32 bytes for it from the exchange that Edge makes on each link and set them at both ends where Edge changes its own keys, so after the handshake and again at a promotion. The first one goes before the first stream: until both ends have it neither hears the other's. Then ids, lengths, priorities and codes are under the hybrid key as well, and a refusal is the peer's word: rule S6 is no longer needed. Whether the contents still need Edge's own seal is for Edge to say. The key is the same exchange's; the cipher is AES-256-CBC with HMAC-SHA256, not AES-256-GCM |
+| 1. A key of the host's for stream packets | `set_bulk_key(&link, &BulkKey::new(key))`, and `bulk_needs_key()` for the builder. [What it covers and what not](../concepts/bulk-streams.md#a-key-of-the-hosts) | Rather use `set_host_key()`, [which covers all of the link](#quantum-safe-links). For the streams alone: derive 32 bytes for it from the exchange that Edge makes on each link and set them at both ends where Edge changes its own keys, so after the handshake and again at a promotion. The first one goes before the first stream: until both ends have it neither hears the other's. Then ids, lengths, priorities and codes are under the hybrid key as well, and a refusal is the peer's word: rule S6 is no longer needed. Whether the contents still need Edge's own seal is for Edge to say. The key is the same exchange's; the cipher is AES-256-CBC with HMAC-SHA256, not AES-256-GCM |
 | 2. A stream's number at both ends | `id()` of `BulkWriter` and `BulkReader`, and `open_bulk_numbered()`, which says it before the metadata is sealed | Bind a stream's key to it. It never comes twice on a link, so the window of numbers can go, and with it the refusal of a stream that waited too long |
 | 3. A rate that can be taken away | `set_egress_rate(None)`, since `0.36.0+ciris.4` | `None` instead of 10 Gbit/s |
 | 4. Who dialled, in a link request | `LinkRequest::dialled` | A budget of its own for a relay that this node dialled itself. Or say `vouch_for_link()` once it is known who is there |
@@ -39,6 +39,31 @@ New besides, without a word from Edge:
   also with a file on the link of the pictures, as Edge sends them, with priority 0 or 1.
 - A stream over a long TCP or WebSocket line is at full speed after two seconds
   instead of ten.
+
+### Quantum-safe links
+
+New after `0.36.0+ciris.5`. Edge's seal (CC 5.3.3.10, E1) covers what Edge sends. Under
+X25519 alone stays what leviculum sends by itself on the same link: the addresses for a
+direct path, the numbers and lengths of messages and streams, the end of the link, and
+every proof that a packet came in. The key that Edge's handshake makes can cover all of
+that too ([how it works](../concepts/quantum-safe-links.md)), and nothing in the handshake
+changes for it.
+
+- **Derive 32 bytes from the session keys**, as Edge does for its hop seal, with a label
+  of their own and the link id as the salt.
+- **Give them to the node where the session keys are there**: `ResponderStep::Answer` at
+  the end that was dialled, `InitiatorStep::Keyed` at the other. After a promotion give
+  the next one from phase 1. `node.set_host_key(&link_id, &HostKey::new(bytes)).await`
+- **Build the node with `links_need_host_key()`**, so that no stream and no address for a
+  direct path is ever under X25519 alone. A direct path is then asked for after
+  `NodeEvent::LinkKeyed` has said `seals()`; before that it is refused with `NoHostKey`.
+- **Close the link if the event says `Unanswered`**, once all peers have this. CC allows
+  no way back to X25519 alone (rule 11). While older versions are about, that is what
+  they look like.
+
+What this does not cover is what Edge says before it has the keys. The first frame on a
+link, `CLNK`, has the destination of whoever dialled in it, so that somebody who breaks
+X25519 later learns who talked to whom.
 
 And handles that Edge has not asked for: `set_forwarded_link()`, `vouch_for_link()`
 and `vouch_for_address()`, `find_egress_rate()`, `tcp_congestion_control()`. They are in
@@ -81,7 +106,8 @@ the node. On a real one that half stood in the router's queue, and a sound behin
 | What the uplink takes | `set_egress_rate()`, nine tenths of it; or `find_egress_rate(true)`, and the node looks for it. That is off by default, because it costs a call more than it gains where somebody else uses the same line (`docs/egress-scheduler.md` has how it works) | in effect never set, so nothing below has an order: packets wait in the kernel or the router as they came |
 | How the system's TCP sends, under a call | `tcp_congestion_control("cubic")` of the builder, or in one interface's config. For a server whose system uses BBR, [which is bad for calls](../guide/configuration.md#calls-and-the-systems-tcp-ciris) | new |
 | **Under which key** | | |
-| What seals a link's streams besides the link's own key | `set_bulk_key()`, `bulk_needs_key()` | new |
+| What seals all of a link besides its own key, against a quantum computer | [`set_host_key()`, `links_need_host_key()`](#quantum-safe-links) | new |
+| The same for its streams alone | `set_bulk_key()`, `bulk_needs_key()` | new |
 | **What it sees** | | |
 | What a path takes, and how long its queue is | `bulk_stats()` | not used. The call measures by its own reports |
 | That a peer takes nothing more | `NodeEvent::PeerCongested` | not heard |

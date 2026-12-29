@@ -56,11 +56,13 @@ the link (`src/mesh/seal.rs`), which is what holds against a quantum computer. W
 goes into a stream has only Reticulum's own encryption, X25519 and AES-256, and that
 is not enough by the constitution (CC 5.3.3.10, E1, rule 3).
 
-Since `0.36.0+ciris.5` there is a part of it below Edge: a key of the host's for all
-packets of a link's streams (`set_bulk_key`), so that also ids, lengths, priorities and
-codes are under more than X25519
-([what it covers](../concepts/bulk-streams.md#a-key-of-the-hosts)). Whether the
-contents then still need a seal of Edge's own is for Edge to say. If they do:
+There is a part of it below Edge: a key of the host's for all of a link
+(`set_host_key`), so that also ids, lengths, priorities and codes are under more than
+X25519, and what leviculum says there itself
+([what it covers](../concepts/quantum-safe-links.md), and
+[what Edge does for it](edge-handles.md#quantum-safe-links)). In `0.36.0+ciris.5` it is
+for the streams alone (`set_bulk_key`). Whether the contents then still need a seal of
+Edge's own is for Edge to say. If they do:
 
 The seal as it is does not fit streams. It counts the frames of a lane and refuses
 one that is more than 128 behind. Streams overtake each other: that is what ranks

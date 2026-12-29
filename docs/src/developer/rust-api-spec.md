@@ -161,6 +161,7 @@ about needs no arm for them:
 | `ChannelMessageExpired` | a message sent with `try_send_timed` was not delivered in its time |
 | `PeerCongested` | an interface takes no more for now |
 | `PortMappingChanged`, `NatTypeChanged` | what the router and the NAT do |
+| `LinkKeyed` | a link got further with [the key that its host gave it](../concepts/quantum-safe-links.md), or the peer does not answer |
 | `PeerBlocked` | an address flooded a server of the node and is [blocked](../concepts/traffic-rules.md#what-one-neighbour-may-send) |
 
 `PathFound` also comes when a link's direct path ended and it is back on its relay.
@@ -175,7 +176,8 @@ without a word from the host.
 |------|-----|------|
 | builder `add_websocket_server(addr)`, `add_websocket_interface(url)` | listen for WebSocket and dial it | [WebSocket](../concepts/websocket-interface.md) |
 | `async open_bulk(&LinkId, meta: &[u8]) -> Result<BulkWriter, BulkError>`, `open_bulk_with(…, BulkOptions)`, `open_bulk_numbered(…, BulkOptions, impl FnOnce(u64) -> Vec<u8>)`, `bulk_incoming() -> BulkIncoming`, `bulk_stats(&LinkId)`, `set_bulk_memory(bytes)`; `BulkWriter::id()`, `priority_handle() -> BulkPriority`, `BulkReader::id()` | files and pictures as streams | [Bulk streams](../concepts/bulk-streams.md) |
-| `set_bulk_key(&LinkId, &BulkKey) -> Result<(), BulkError>`; builder `bulk_needs_key()` | a key of the host's for them, besides the link's | [Bulk streams](../concepts/bulk-streams.md#a-key-of-the-hosts) |
+| `set_bulk_key(&LinkId, &BulkKey) -> Result<(), BulkError>`; builder `bulk_needs_key()` | a key of the host's for them alone, besides the link's | [Bulk streams](../concepts/bulk-streams.md#a-key-of-the-hosts) |
+| `async set_host_key(&LinkId, &HostKey) -> Result<u32, Error>`, `host_key_state(&LinkId) -> Option<HostKeyState>`; builder `links_need_host_key()` | a key of the host's for all of a link | [Quantum-safe links](../concepts/quantum-safe-links.md) |
 | `LinkHandle`: `async send_unordered(&[u8]) -> Result<u32, Error>`, `try_send_unordered`, and with a `MediaKind` `send_unordered_as`, `try_send_unordered_as`; node: `link_datagram_mdu(&LinkId)`, `link_datagram_stats(&LinkId)` | one packet that is sent once and not put in order | [Datagrams](../concepts/datagrams.md) |
 | `LinkHandle`: `async try_send_timed(&[u8], ttl)` | a message that is worthless after `ttl` | |
 | `async propose_direct_link(&LinkId)`, `propose_direct_link_with(…, host_payload)`, `propose_direct_link_via(…, facilitator, host_payload)`; `accept_direct_link`, `reject_direct_link`, `reject_direct_link_as`, `show_direct_link_address`, `end_direct_link_attempt`, `retire_direct_link` | move a link onto a direct path, answer who proposes one, and go back | [Direct links](../concepts/direct-links.md) |

@@ -10,6 +10,33 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [Unreleased] — CIRIS fork
+
+### Added
+
+- **Quantum-safe links**: `set_host_key(&link, &key)`, 32 bytes that the hosts at both
+  ends have agreed on, for example with ML-KEM-768 and X25519 together. From then on
+  everything on the link is sealed under a key made of the link's and this one: messages,
+  datagrams, requests, resources and streams, and what the nodes say to each other, the
+  addresses for a direct path among it. The proof that a packet has arrived is an HMAC
+  under it and no longer an Ed25519 signature.
+  - Nothing stops and nothing is lost while the ends go over. They tell each other when
+    they have the key, in a new kind of link packet (context `0xF2`). A host can give
+    another at any time.
+  - `NodeEvent::LinkKeyed` and `host_key_state()` say how far a link has got.
+  - `links_need_host_key()` of the builder: no streams and no addresses for a direct path
+    on a link without one (`DirectLinkError::NoHostKey`).
+  - Peers that know nothing of it, Python's Reticulum among them, notice nothing
+    ([Quantum-safe links](docs/src/concepts/quantum-safe-links.md)).
+
+### Changed
+
+- `BulkKey` is another name for the new `HostKey`. `set_bulk_key()` works as before and
+  is for a link's streams alone.
+- More than three new keys for streams within a second no longer push out the one that
+  the peer still uses.
+
+
 ## [0.36.0+ciris.5] — CIRIS fork
 
 What Edge asked for is all here

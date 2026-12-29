@@ -27,7 +27,7 @@ host takes it back.
 | **What may they use?** | | |
 | A direct path, which shows them the node's address | `accept_direct_link()`, `reject_direct_link()`; with `confirm_address` also `show_direct_link_address()` | `retire_direct_link()`, and the link goes back to its relay |
 | This node, to reach others | `set_forward_admission()`, with a limit for each link | `set_forwarded_link()`: another limit, or nothing more of it |
-| Sending us streams | `bulk_incoming()`, for all links at once; with `bulk_needs_key()` only on a link that the host gave a key of its own (`set_bulk_key()`) | `BulkReader::stop()` for one stream |
+| Sending us streams | `bulk_incoming()`, for all links at once; with `links_need_host_key()` or `bulk_needs_key()` only on a link that the host gave a key of its own | `BulkReader::stop()` for one stream |
 | The ports of the user's router | `set_port_mapping()`, `set_punch_port_mapping()` | the same with `false`, which deletes them |
 | **What goes first?** | | |
 | Which stream, and until when it is worth sending | `BulkOptions::priority()`, `group()`, `within()` | `set_priority()` while it runs, or a `priority_handle()` also while a write waits |
@@ -75,7 +75,8 @@ takes.
 | --- | --- | --- |
 | [Streams](bulk-streams.md): sending | by call | `open_bulk()`, `open_bulk_with()` |
 | Streams: taking them | off, until the host asks for them | `bulk_incoming()` |
-| [A key of the host's for streams](bulk-streams.md#a-key-of-the-hosts), besides the link's | none | `set_bulk_key()`; `bulk_needs_key()` for no streams without |
+| [A key of the host's for all of a link](quantum-safe-links.md), besides its own, against a quantum computer | none | `set_host_key()`; `links_need_host_key()` for no streams and no direct path without |
+| The same for [its streams alone](bulk-streams.md#a-key-of-the-hosts) | none | `set_bulk_key()`; `bulk_needs_key()` for no streams without |
 | Memory for streams under way | 256 MiB | `set_bulk_memory()` |
 | [Datagrams](datagrams.md) | by call | `send_unordered()`, `send_unordered_as()` |
 | What the uplink takes | not known, and **without it the queue puts nothing in order** | `set_egress_rate()`, nine tenths of it |
