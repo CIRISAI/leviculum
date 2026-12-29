@@ -14,6 +14,15 @@ git tag, not the version string. -->
 
 ### Fixed
 
+- **A call beside somebody else's upload stays in time for as long as that lasts.**
+  After ten seconds or more the streams no longer knew what the way takes without the
+  upload's queue, and held back again for a while. Of the pictures 1 to 5 % were given up
+  with `0.36.0+ciris.5`, and now 0 to 1.5 %. Over TCP and WebSocket 14 to 28 % still are
+  ([with figures](docs/src/concepts/bulk-streams.md#beside-somebody-elses-upload)).
+- **A way that becomes longer for good is no longer taken for a queue.** When the
+  route changes and takes 100 ms more, a call at 60 % of the line had 9 % of its
+  pictures given up over the next 40 s, or 2 % at 80 %, and a file beside one at 40 %
+  got 4.5 Mbit/s of the 12 left. Now no picture is late, and the file gets 7.
 - **A link that had only lost two messages could be given up** (#113, since
   `0.34.0+ciris.4`). Where an uplink had queued before, the last two messages of a
   conversation, each lost once, ended their link within two seconds although neither

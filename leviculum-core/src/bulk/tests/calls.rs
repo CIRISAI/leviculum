@@ -327,6 +327,55 @@ fn a_call_goes_on_beside_somebody_elses_upload() {
     }
 }
 
+/// Nor does that end while the upload goes on, though no packet shows any more
+/// what the way takes without a queue.
+#[test]
+fn a_call_goes_on_beside_an_upload_that_does_not_end() {
+    let (way, ends) = (Way::new(20.0, 15.0, 200.0), 40 * SEC);
+    let late = [3, 4, 5, 6].map(|seed| {
+        let calls = Calls::until(ends, way, 4, 0.6, true, false, seed);
+        let mut calls = calls.with_file().gives_up_what_is_late();
+        calls.w.cubic = true;
+        calls.w.run_until_us(LOOKED_AT);
+        calls.w.others_until_us(1, ends);
+        calls.w.run_until_us(ends + SEC);
+        calls.late(&calls.pictures)
+    });
+    assert!(late.iter().sum::<f64>() < 4.0 * 0.3, "{late:.1?} %");
+}
+
+/// The way becomes longer for good, as when the internet takes another. That
+/// is no queue. A call goes on, and the file beside it has the rest of the line
+/// again.
+#[test]
+fn a_way_that_becomes_longer_is_not_taken_for_a_queue() {
+    let (way, ends, last) = (Way::new(20.0, 15.0, 200.0), 40 * SEC, 10 * SEC);
+    for (load, least) in [(0.4, 6.0), (0.6, 3.0)] {
+        let fared = [3, 4, 5, 6].map(|seed| {
+            let calls = Calls::until(ends, way, 4, load, true, false, seed);
+            let mut calls = calls.with_file().gives_up_what_is_late();
+            calls.w.run_until_us(8 * SEC);
+            calls.w.ways[0].delay_us += 100_000.0;
+            calls.w.run_until_us(ends - last);
+            let there = calls.there();
+            calls.w.run_until_us(ends);
+            let file = (calls.there() - there) as f64 / last as f64 * 8.0;
+            let (host, _) = calls.file.unwrap();
+            let knows = calls.w.hosts[host].session.stats().min_rtt_us;
+            assert!(knows > 130_000, "{knows} us there and back at the least");
+            calls.w.run_until_us(ends + SEC);
+            (calls.late(&calls.pictures), file)
+        });
+        let late = fared.iter().map(|(late, _)| late).sum::<f64>() / 4.0;
+        let file = fared.iter().map(|(_, file)| file).sum::<f64>() / 4.0;
+        let case = std::format!("{load}: {fared:.1?}");
+        assert!(
+            late < 0.5 && file > least,
+            "{case}, {late:.1} and {file:.1}"
+        );
+    }
+}
+
 /// A file for one of the viewers, on the link of its pictures, does not hold
 /// those back either. It has what is left while the upload lasts, and the rest of
 /// the line soon after.

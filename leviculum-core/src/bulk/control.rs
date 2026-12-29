@@ -219,6 +219,13 @@ impl Round {
     fn loss(&self) -> f64 {
         self.lost as f64 / ((self.acked + self.lost) as f64).max(1.0)
     }
+
+    /// Whether it was measured while there was more to send. If not, the rate
+    /// may say how much there was, and the path carry any amount more. One that
+    /// measured nothing does not say that nothing grew.
+    fn is_full(&self) -> bool {
+        !self.held_back && self.rate > 0.0
+    }
 }
 
 /// How much came through lately: bytes delivered in all, the newest first, at
@@ -320,15 +327,13 @@ pub(super) struct Control {
     /// What the packets of one go show.
     speed: Speed,
     round: Round,
+    /// The one before.
+    last: Round,
     round_end: u64,
     /// The first one begins with the first packet.
     round_at: Option<u64>,
     rounds_here: u32,
     hold_rounds: u32,
-    /// Whether the last round was measured while there was more to send. If
-    /// not, the rate may say how much there was, and the path carry any amount
-    /// more.
-    filled: bool,
     /// The best rate before the running round, and how many rounds it stood.
     best: f64,
     flat: u32,
@@ -381,11 +386,11 @@ impl Control {
             rest_us: 0.0,
             speed: Speed::default(),
             round: Round::default(),
+            last: Round::default(),
             round_end: 0,
             round_at: None,
             rounds_here: 0,
             hold_rounds: 6,
-            filled: false,
             best: 0.0,
             flat: 0,
             insist: Insist::default(),
@@ -435,7 +440,8 @@ impl Control {
             // found again. One that does not fill the path may have less than
             // that anyway, and has if not even its trains show how much it is.
             let shown = self.speed.rate();
-            if let Some(rate) = self.rate().filter(|_| self.filled || shown > 0.0) {
+            let full = self.last.is_full();
+            if let Some(rate) = self.rate().filter(|_| full || shown > 0.0) {
                 let half = rate.max(shown) * YIELD;
                 if half < rate {
                     self.cut(half, under_way);
@@ -776,6 +782,7 @@ impl Control {
         if ack.delivered_before >= self.round_end {
             self.round_end = ack.delivered;
             let done = core::mem::take(&mut self.round);
+            self.last = done;
             if self.gives_way() && shows && self.mode != Mode::Insist {
                 // More than our own share stands in the queue: somebody more
                 // important fills the path, or would if there was room.
@@ -909,9 +916,11 @@ impl Control {
             Mode::Empty => {
                 self.empty_window = self.on_the_path().unwrap_or(0.0) / 2.0;
                 // What the way is without a queue is not known any more: start
-                // over from what the last round showed.
-                self.min_rtt_us = self.round.rtt_us.or(self.min_rtt_us);
-                self.least_us = self.round.there_us.or(self.least_us);
+                // over from what this round showed, or the last one if this has
+                // only just begun.
+                let [this, last] = [self.round, self.last];
+                self.min_rtt_us = this.rtt_us.or(last.rtt_us).or(self.min_rtt_us);
+                self.least_us = this.there_us.or(last.there_us).or(self.least_us);
                 self.least_small_us = None;
                 self.least_at = now;
                 self.least_age = (2 * self.least_age).min(LEAST_AGE_MAX_US);
@@ -944,9 +953,7 @@ impl Control {
         self.rounds_here += 1;
         let queued = self.queued_us(round);
         let overloaded = self.overloaded(round);
-        // A round that measured nothing does not say that nothing grew.
-        self.filled = !round.held_back && round.rate > 0.0;
-        if self.filled {
+        if round.is_full() {
             let now = self.rates[0].max(self.rates[1]);
             let growth = match self.mode {
                 Mode::Startup => STARTUP_GROWTH,
@@ -1083,7 +1090,7 @@ impl Control {
             Mode::Startup => {
                 // As long as it sends only what there is, the queue is somebody
                 // else's, and what it found is no rate to go on with.
-                let waits = self.filled && self.queued_us > self.startup_queue_us();
+                let waits = self.last.is_full() && self.queued_us > self.startup_queue_us();
                 // In a stream it may wait for the window of that, which a
                 // round trip as a whole shows (`end_round`).
                 self.shut |= waits && self.is_stream();
@@ -1112,9 +1119,11 @@ impl Control {
                 };
                 if enough {
                     // What a session that has little to send keeps in flight
-                    // is not what stands in the way.
+                    // is not what stands in the way. If its call is late all
+                    // the same, what it goes by may be wrong.
+                    let late = self.room.needs.is_some_and(|needs| needs.late);
                     let old = now.saturating_sub(self.least_at) > self.least_age;
-                    if old && self.filled {
+                    if old && (self.last.is_full() || late) {
                         self.enter(Mode::Empty, now);
                     } else {
                         self.enter(Mode::Probe, now);

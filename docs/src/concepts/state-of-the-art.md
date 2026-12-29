@@ -11,7 +11,7 @@ that shows it is linked. What is said about others has its source.
 | A file over UDP, directly | 3.5 to 3.7 Gbit/s | QUIC: 4.9 to 5.0 | three quarters |
 | A picture of 160 kB beside such a file | 1 to 7 ms, the slowest 27 | QUIC: 2 ms, the slowest 31 | close |
 | A file that begins on a long, fast TCP line | 2 s until it is at full speed | plain TCP: 2 s | level |
-| A call beside somebody else's upload | goes on with what it needs; over TCP a quarter of the pictures is late | no figures found | ahead over UDP |
+| A call beside somebody else's upload | goes on with what it needs; over TCP a seventh to a quarter of the pictures is late | no figures found | ahead over UDP |
 | What goes first | is settled among all links of a node, with a time after which it is worthless | within one connection | ahead |
 | What the receiver needs first | is not asked | is asked | behind |
 | A call through a relay that strangers flood | loses nothing | no figures found | ahead |

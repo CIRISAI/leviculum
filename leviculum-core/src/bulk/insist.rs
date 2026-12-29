@@ -41,6 +41,9 @@ const NONE_US: f64 = 12_000.0;
 /// The shortest way there and the most that came through are remembered for so
 /// long at least, and for twice that at most.
 const KNOWN_US: u64 = 10_000_000;
+/// The first for so many times that, as long as a queue stands: ten minutes.
+/// Then the clocks may have drifted apart by more than a queue is long.
+const STOOD_MOST: u32 = 60;
 
 /// Somebody else has what a call lacks if the node gets less than this part of
 /// what the path is known to carry.
@@ -152,8 +155,13 @@ impl Low {
 /// The queue on a session's way, and whose it is.
 #[derive(Debug, Clone, Default)]
 struct Queue {
-    /// The shortest way there in the running while, and in the one before.
+    /// The shortest way there in the running while, and in those before that
+    /// still count.
     least: [Option<i64>; 2],
+    /// For how many of those one has stood all the time, and between what the
+    /// packets of a round that waited the least did in the running one.
+    stood: u32,
+    lows: Option<[f64; 2]>,
     /// Of the running round, and of the one before.
     low: Option<Low>,
     before: Option<Low>,
@@ -170,6 +178,18 @@ impl Queue {
         there_us.saturating_sub(least) as f64
     }
 
+    /// A while is over. What the way took in those before still counts if a
+    /// queue stood for all of it, as it did not show without one. A queue's length
+    /// changes. What took as much longer all the time is the way.
+    fn forgets(&mut self) {
+        let lows = self.lows.take();
+        let stood = lows.is_some_and(|[least, most]| least > NONE_US && most - least > NONE_US);
+        self.stood = if stood { self.stood + 1 } else { 0 };
+        let [now, before] = self.least;
+        let before = before.filter(|_| (1..=STOOD_MOST).contains(&self.stood));
+        self.least = [None, now.into_iter().chain(before).min()];
+    }
+
     /// `tells`: the session did not make one of its own to find its rate.
     /// `long_us`: from what length on it counts. `rate`: what came through of
     /// all that the node sent.
@@ -177,6 +197,8 @@ impl Queue {
         let Some(low) = self.low.take() else {
             return;
         };
+        let [least, most] = self.lows.unwrap_or([low.waited_us; 2]);
+        self.lows = Some([least.min(low.waited_us), most.max(low.waited_us)]);
         let before = self.before.replace(low);
         if low.waited_us <= long_us {
             self.theirs = 0;
@@ -201,8 +223,8 @@ impl Queue {
 #[derive(Debug, Clone)]
 pub(super) struct Insist {
     queue: Queue,
-    /// The most that came through of all that the node sends, as
-    /// [`Queue::least`], and since when the running while is.
+    /// The most that came through of all that the node sends, in the running
+    /// while and in the one before, and since when that is.
     carried: [f64; 2],
     known_at: u64,
     /// What came through until the last round ended.
@@ -317,8 +339,7 @@ impl Insist {
         all.min(most).min(grows)
     }
 
-    /// A round is over. `needs`: `None` if the session is no call, or something
-    /// more important is about.
+    /// A round is over. `needs`: `None` if the session is no call.
     pub(super) fn end_round(
         &mut self,
         round: &Brought,
@@ -333,7 +354,7 @@ impl Insist {
         if now.saturating_sub(self.known_at) > KNOWN_US {
             self.known_at = now;
             self.carried = [0.0, self.carried[0]];
-            self.queue.least = [None, self.queue.least[0]];
+            self.queue.forgets();
         }
         let before = core::mem::replace(&mut self.all, (calls.through as f64).max(self.came));
         self.carried[0] = self.carried[0].max(self.all);
@@ -729,6 +750,38 @@ mod tests {
             queue.end_round(true, 30_000.0, LINE as f64);
             assert_eq!(queue.theirs, 0);
         }
+    }
+
+    /// While a queue stands the way without one does not show. It is not
+    /// forgotten for that, for ten minutes. But a way that takes as much longer
+    /// all the time has become longer.
+    #[test]
+    fn a_queue_that_stands_for_minutes_is_not_taken_for_the_way() {
+        // Each packet waits so long, for so many seconds. How much shorter than it
+        // is that seems in the last one, milliseconds.
+        let missed = |trial: &mut Trial, secs: u64, waited_ms: &dyn Fn(u64) -> u64| {
+            let (from, mut missed) = (trial.now, 0);
+            while trial.now < from + secs * SEC {
+                let waited_ms = waited_ms((trial.now - from) / MS);
+                trial.goes(LINE, LINE / 2, waited_ms);
+                missed = waited_ms - (trial.insist.queue.stands_us() / 1e3) as u64;
+            }
+            missed
+        };
+        // Up to 160 ms and back to 60, every four seconds.
+        let tcp = |at: u64| 60 + (at % 4_000) / 40;
+        let mut trial = Trial::new();
+        assert_eq!(missed(&mut trial, 400, &tcp), 0);
+        // It is gone for a moment, and stands for as long again and longer.
+        assert_eq!(missed(&mut trial, 1, &|_| 0), 0);
+        assert_eq!(missed(&mut trial, 590, &tcp), 0);
+        // Now the clocks may have drifted apart.
+        assert_eq!(missed(&mut trial, 40, &tcp), 60);
+
+        // The way is longer, and a little shaky.
+        let mut trial = Trial::new();
+        missed(&mut trial, 30, &tcp);
+        assert_eq!(missed(&mut trial, 25, &|at| 100 + at % 11), 100);
     }
 
     /// How fast it sends: what it is given and a part of what waits, but not much

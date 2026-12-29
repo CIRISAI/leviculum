@@ -217,21 +217,22 @@ the mean of 24 runs of 30 s:
 
 | the call takes | the upload goes by | given up without the rule | with it | in the worst run |
 |---|---|---|---|---|
-| 40 % | CUBIC | 18 % | 1 % | 6 % |
-| 60 % | CUBIC | 40 % | 3 % | 9 % |
-| 60 % | CUBIC, four at a time | 51 % | 4 % | 12 % |
-| 60 % | Reno | 57 % | 4 % | 11 % |
-| 75 % | CUBIC | 51 % | 2 % | 5 % |
-| 90 % | CUBIC | 60 % | 5 % | 18 % |
-| 60 %, on links over TCP | CUBIC | 80 % | 36 % | 58 % |
-| 60 %, on links over TCP | Reno | 97 % | 23 % | 40 % |
+| 40 % | CUBIC | 13 % | none | none |
+| 60 % | CUBIC | 36 % | none | none |
+| 60 % | CUBIC, four at a time | 47 % | 0.4 % | 4 % |
+| 60 % | Reno | 50 % | 0.4 % | 3 % |
+| 75 % | CUBIC | 44 % | 0.5 % | 4 % |
+| 75 % | Reno | 77 % | 1.5 % | 5 % |
+| 90 % | CUBIC | 61 % | 0.7 % | 9 % |
+| 60 %, on links over TCP | CUBIC | 73 % | 28 % | 71 % |
+| 60 %, on links over TCP | Reno | 85 % | 14 % | 62 % |
 
-Of the sound 19 in 20 pieces are there within 200 ms (over TCP within 280), and without
-the rule within 1.7 to 8.5 s. That is as long as the router's queue is: somebody else
+Of the sound 19 in 20 pieces are there within 200 ms (over TCP within 310), and without
+the rule within 0.2 to 1.4 s. That is as long as the router's queue is: somebody else
 fills it, and nobody on this line can empty it.
 
 A file may go on the link of a viewer's pictures as well. Of that viewer's pictures 0 to
-3 % are given up then, and over TCP 4 and 5 %, instead of 95 to 99 % without the rule.
+4 % are given up then, and over TCP 7 and 8 %, instead of 94 to 99 % without the rule.
 The file has 0.5 to 1 Mbit/s while the upload lasts, and what the call leaves of the line
 within three seconds of its end.
 
