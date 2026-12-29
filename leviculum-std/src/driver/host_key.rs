@@ -28,14 +28,14 @@ impl std::fmt::Debug for HostKey {
     }
 }
 
-/// What does without a key of the hosts' not go over a link.
+/// What waits for a key of the hosts' before it goes over a link.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Needed {
     #[default]
-    ForNothing,
-    ForStreams,
-    /// Nor the addresses for a direct path.
-    ForLinks,
+    Nothing,
+    Streams,
+    /// The addresses for a direct path as well.
+    Links,
 }
 
 impl ReticulumNode {
@@ -111,10 +111,10 @@ impl ReticulumNode {
 
     /// For the builder.
     pub(super) fn need_host_key(&self, needed: Needed) {
-        if needed >= Needed::ForStreams {
+        if needed >= Needed::Streams {
             self.bulk.needs_keys();
         }
-        let for_links = needed >= Needed::ForLinks;
+        let for_links = needed >= Needed::Links;
         self.inner.lock_recover().set_links_need_host_key(for_links);
     }
 }
@@ -139,7 +139,7 @@ impl ReticulumNodeBuilder {
     ///
     /// [`DirectLinkError::NoHostKey`]: leviculum_core::node::DirectLinkError::NoHostKey
     pub fn links_need_host_key(mut self) -> Self {
-        self.needs_host_key = Needed::ForLinks;
+        self.needs_host_key = Needed::Links;
         self
     }
 }

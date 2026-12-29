@@ -719,11 +719,13 @@ impl Link {
     pub(crate) fn resource_proof_asked_for(&self, request: &[u8]) -> Option<&[u8]> {
         let mut said = alloc::vec![0; request.len()];
         let in_the_clear = request.len() == 32;
-        let asked = if in_the_clear {
-            Some(request).filter(|_| self.takes_its_own_key())?
-        } else {
+        let asked = if !in_the_clear {
             let len = self.decrypt(request, &mut said).ok()?;
             &said[..len]
+        } else if self.takes_its_own_key() {
+            request
+        } else {
+            return None;
         };
         let mut concluded = self.concluded_resources.iter();
         concluded.find_map(|c| {
@@ -741,6 +743,8 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DestinationHash;
+    use rand_core::OsRng;
 
     /// Both ends have to make the same of the two halves, whichever version of
     /// this each of them has. The sign and the proof are not from here: keys by
@@ -776,5 +780,63 @@ mod tests {
         assert_ne!(key.proves(false, &packet_hash), Some(proof));
         let other = Key::of(6, &[7; HOST_KEY_LEN], &link_key, &wire_id);
         assert!(decrypt_token(&other.token, &sign, &mut said).is_err());
+    }
+
+    /// An end of a link that is up.
+    fn end(initiator: bool) -> Link {
+        let mut link = Link::new_outgoing(DestinationHash::new([7; 16]), &mut OsRng);
+        link.initiator = initiator;
+        link.state = LinkState::Active;
+        link.set_link_key_for_test([9; TOKEN_KEY_SIZE]);
+        link
+    }
+
+    fn give(link: &mut Link) -> KeyNews {
+        let given = link.give_host_key(1, &[1; HOST_KEY_LEN], 0, false, &mut OsRng);
+        given.unwrap().unwrap()
+    }
+
+    /// Only the peer's own sign says anything of the peer, also one that came
+    /// before its key.
+    #[test]
+    fn an_early_sign_is_looked_at_like_any_other() {
+        for (sealed_by, says) in [(true, None), (false, Some((1, HostKeyState::Sealing)))] {
+            let sign = give(&mut end(sealed_by)).signs.remove(0);
+            let sign = &sign[sign.len() - SIGN_LEN..];
+            let mut link = end(true);
+            assert_eq!(link.take_sign(sign, 0, &mut OsRng).state, None);
+            assert_eq!(give(&mut link).state, says, "sealed by {sealed_by}");
+        }
+    }
+
+    /// A message that has to wait may come again before its turn. It is proven
+    /// once then, and its number is free for the one that has it a lap later.
+    #[test]
+    fn a_message_that_waits_is_noted_once() {
+        let message = [0, 1, 0, 5, 0, 0];
+        for came in [&[true, true][..], &[true, false]] {
+            let mut link = end(true);
+            for unproven in came {
+                link.takes(&message, *unproven);
+            }
+            assert_eq!([(); 2].map(|()| link.hands_on(5)), [came[1], false]);
+        }
+    }
+
+    /// A datagram's number is looked up among those that were sealed as it is,
+    /// also when there is no other key left.
+    #[test]
+    fn the_hosts_keys_have_their_own_numbers() {
+        let mut link = end(true);
+        give(&mut link);
+        let (hosts, links) = (Under::Key(0), Under::Key(1));
+        for (under, is_new) in [
+            (links, true),
+            (hosts, true),
+            (links, false),
+            (Under::TheOnly, false),
+        ] {
+            assert_eq!(link.datagrams_seen(under).accept(7), is_new);
+        }
     }
 }

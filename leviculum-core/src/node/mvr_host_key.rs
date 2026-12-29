@@ -675,6 +675,26 @@ fn a_key_that_the_peer_may_have_is_not_given_up() {
     }
 }
 
+/// Each host has a newer key than the one that both have. An end asks for all
+/// that it has heard nothing of, so they meet at that one even if none of the
+/// first signs arrives.
+#[test]
+fn two_ends_meet_at_the_newest_key_that_both_have() {
+    let mut net = Net::new();
+    for (end, number) in [(0, 1), (1, 1), (0, 3), (1, 2)] {
+        net.give(end, number);
+    }
+    net.way.clear();
+    net.go_on(5_000);
+    let common = net.key(Some(1));
+    for end in [0, 1] {
+        net.datagram(end, b"under which?");
+        let (_, raw) = net.way.last().unwrap();
+        assert!(opened(raw, &common).is_some(), "end {end}");
+        net.settle();
+    }
+}
+
 /// Any of the signs can get lost, and all of the first few.
 #[test]
 fn a_lost_sign_is_said_again() {
@@ -998,9 +1018,18 @@ fn what_waits_under_the_links_own_key_is_proven_once_it_is_handed_on() {
             net.give(end, 7);
         }
         net.settle();
-        net.say(0, b"ten");
+        // And what waits under the hosts' key is proven when it comes.
+        for message in [b"ten", b"non"] {
+            net.wait(50);
+            assert!(net.say(0, message));
+        }
+        for at in [1, 0] {
+            let (_, raw) = net.way.remove(at);
+            let out = net.hand(1, &raw);
+            assert_eq!(proven(&mut net, out), 1);
+        }
         net.settle();
-        assert_eq!(net.messages(1).len(), 4);
+        assert_eq!(net.messages(1).len(), 5);
         assert_eq!(
             net.rig.ends[1].link(&link).unwrap().state(),
             LinkState::Active

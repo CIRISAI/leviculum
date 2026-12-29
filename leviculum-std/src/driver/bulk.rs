@@ -132,7 +132,7 @@ impl ReticulumNodeBuilder {
     /// node took none. So nothing of a stream is ever under the link's key
     /// alone.
     pub fn bulk_needs_key(mut self) -> Self {
-        self.needs_host_key = self.needs_host_key.max(Needed::ForStreams);
+        self.needs_host_key = self.needs_host_key.max(Needed::Streams);
         self
     }
 }
