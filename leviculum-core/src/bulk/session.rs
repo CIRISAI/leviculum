@@ -850,9 +850,7 @@ impl Session {
             in_vain_at: self.control.in_vain_at(),
             ..Calls::default()
         };
-        if own.sends.is_call() {
-            (own.calls.own, own.calls.needs) = (own.calls.through, given);
-        }
+        (own.calls.own, own.calls.needs) = (own.sends.call_of(own.calls.through), given);
         own
     }
 
@@ -931,20 +929,25 @@ impl Session {
         self.control.make_room(room, self.under_way(), now);
     }
 
-    /// What it needs if it is a call: it sends sound and pictures only. A host
-    /// may also send a file as such. That has more than the path takes all the
-    /// time, and does not give up what is late.
+    /// What its sound and pictures need if they are a call. A host may also send a
+    /// file as such. That has more than the path takes all the time, and does not
+    /// give up what is late.
     fn needs(&mut self, own: Flows, now: u64) -> Option<Needs> {
-        let waits = self.buffered.iter().sum();
-        if waits <= self.in_flight + self.home.bytes && waits > 0 {
+        let waits = self.buffered[..=PICTURES].iter().sum();
+        let mut queues = self.queues[..=PICTURES].iter();
+        // All of it is under way: nothing waits for its turn, or behind a gap.
+        let is_out = waits > 0 && waits <= self.in_flight + self.home.bytes;
+        if is_out && queues.all(|queue| queue.since().is_none()) {
             self.fits_until = Some(now + BEHIND_US);
         }
         let fits = self.fits_until.is_some_and(|until| now < until);
-        let is_call = own.is_call() && (fits || !self.deadlines.is_empty());
-        is_call.then(|| Needs {
+        let call = own.of_call();
+        let last = call.last()?;
+        (fits || !self.deadlines.is_empty()).then(|| Needs {
             rate: self.given.rates(now)[0],
             waits,
-            late: own.first_short().is_some(),
+            late: call.first_short().is_some(),
+            beside: own.last() > Some(last),
         })
     }
 
@@ -1159,7 +1162,9 @@ impl Session {
             let at = stream.written;
             stream.written += data.len() as u64;
             self.buffered[stream.priority] += data.len() as u64;
-            self.given_since += data.len() as u64;
+            if stream.priority <= PICTURES {
+                self.given_since += data.len() as u64;
+            }
             stream.data.push_back((at, data));
             self.schedule(id);
         }
@@ -2810,5 +2815,46 @@ impl Session {
                 self.item_lost(item);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    const SEC: u64 = 1_000_000;
+
+    /// Pictures are a call when all of them were on the way lately, or are given
+    /// up when they are late. What it needs is theirs alone, however much of a
+    /// file waits behind them.
+    #[test]
+    fn a_call_is_known_apart_from_the_file_beside_it() {
+        let mut a = Session::new(true, Config::default(), 1_200, 1);
+        let [picture, file] = [1, 3].map(|priority| a.open(priority, 0).unwrap());
+        let needs = |a: &mut Session, now| a.needs(a.flows(now), now);
+        a.write(file, vec![5; 90_000]);
+        assert_eq!(needs(&mut a, 0), None, "a file alone");
+        a.write(picture, vec![5; 3_000]);
+        assert_eq!(needs(&mut a, 0), None, "that may be one as well");
+        for step in 0..100 {
+            while a.poll(step * 100, &mut [0; 1_200]).is_some() {}
+        }
+        let call = Needs {
+            waits: 3_000,
+            beside: true,
+            ..Needs::default()
+        };
+        assert_eq!(needs(&mut a, SEC), Some(call), "all of it is under way");
+        a.write(picture, vec![5; 2_000]);
+        assert_eq!(needs(&mut a, SEC + BEHIND_US), None, "not all for long");
+        a.set_deadline(picture, Some(60 * SEC));
+        let late = Needs {
+            waits: 5_000,
+            late: true,
+            ..call
+        };
+        assert_eq!(needs(&mut a, SEC + BEHIND_US), Some(late));
     }
 }

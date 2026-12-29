@@ -2091,6 +2091,23 @@ fn poll_all(a: &mut Session, now: u64) -> (Vec<u64>, usize) {
     (numbers, bytes)
 }
 
+/// A session tells what its sound and pictures are given and how much of them
+/// came through. The file beside them counts for neither.
+#[test]
+fn a_call_is_counted_without_the_file_beside_it() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let [picture, file] = [1, 3].map(|priority| a.open(priority, 0).unwrap());
+    a.write(file, vec![5; 90_000]);
+    a.write(picture, vec![5; 10_000]);
+    assert_eq!(a.traffic(0).calls.needs, 10_000);
+    let (numbers, bytes) = poll_all(&mut a, 0);
+    a.traffic(100_000);
+    acknowledge(&mut a, 0, numbers[numbers.len() - 1], 100_000);
+    let calls = a.traffic(100_000).calls;
+    assert_eq!((calls.needs, calls.through), (0, bytes as u64));
+    assert!((9_500..11_500).contains(&calls.own), "{calls:?}");
+}
+
 fn acknowledge(a: &mut Session, number: u64, upto: u64, now: u64) {
     let p = packet(1, number, |w| assert!(w.ack(0, [(0, upto)].into_iter())));
     assert_eq!(a.handle(p, now), Taken::Fresh);

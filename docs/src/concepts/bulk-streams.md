@@ -217,18 +217,25 @@ the mean of 24 runs of 30 s:
 
 | the call takes | the upload goes by | given up without the rule | with it | in the worst run |
 |---|---|---|---|---|
-| 40 % | CUBIC | 16 % | 1 % | 6 % |
+| 40 % | CUBIC | 18 % | 1 % | 6 % |
 | 60 % | CUBIC | 40 % | 3 % | 9 % |
-| 60 % | CUBIC, four at a time | 52 % | 4 % | 12 % |
-| 60 % | Reno | 58 % | 4 % | 11 % |
-| 75 % | CUBIC | 49 % | 2 % | 5 % |
-| 90 % | CUBIC | 59 % | 5 % | 18 % |
+| 60 % | CUBIC, four at a time | 51 % | 4 % | 12 % |
+| 60 % | Reno | 57 % | 4 % | 11 % |
+| 75 % | CUBIC | 51 % | 2 % | 5 % |
+| 90 % | CUBIC | 60 % | 5 % | 18 % |
 | 60 %, on links over TCP | CUBIC | 80 % | 36 % | 58 % |
 | 60 %, on links over TCP | Reno | 97 % | 23 % | 40 % |
 
 Of the sound 19 in 20 pieces are there within 200 ms (over TCP within 280), and without
-the rule within 1.4 to 8.6 s. That is as long as the router's queue is: somebody else
-fills it, and nobody on this line can empty it. Weak spots:
+the rule within 1.7 to 8.5 s. That is as long as the router's queue is: somebody else
+fills it, and nobody on this line can empty it.
+
+A file may go on the link of a viewer's pictures as well. Of that viewer's pictures 0 to
+3 % are given up then, and over TCP 4 and 5 %, instead of 95 to 99 % without the rule.
+The file has 0.5 to 1 Mbit/s while the upload lasts, and what the call leaves of the line
+within three seconds of its end.
+
+Weak spots:
 
 - **Over TCP and WebSocket** the call's own connection gives way too, whatever its
   sessions do. Between two real kernels with CUBIC none to a seventh of the pictures
@@ -238,7 +245,8 @@ fills it, and nobody on this line can empty it. Weak spots:
   carries: both think that the other one has to make room.
 - **A line that suddenly carries a third** of what it did: it takes the call some
   seconds to believe that.
-- **A call and a file on one link** are no call for this rule.
+- **Sound in streams, without pictures, and a file on the same link**: the sound falls
+  seconds behind. Send it in datagrams, or the file on another link.
 
 Where the host can choose, less picture is the better answer: `rate` in
 `bulk_stats` falls when somebody else takes part of the line.

@@ -164,9 +164,25 @@ impl Flows {
             .map(|last| last as usize)
     }
 
-    /// Whether there is nothing but sound and pictures.
-    pub(super) fn is_call(self) -> bool {
-        self.last().is_some_and(|last| last <= PICTURES)
+    /// The sound and the pictures of these.
+    pub(super) fn of_call(self) -> Flows {
+        let call = (1 << (PICTURES + 1)) - 1;
+        let mut flows = Flows::of(self.kinds & (call | call << PRIORITIES));
+        let rates = flows.rates.iter_mut().zip(self.rates);
+        for (rate, all) in rates.take(PICTURES + 1) {
+            *rate = all;
+        }
+        flows
+    }
+
+    /// The part of `bytes` that they are, if as much of each went as lately.
+    pub(super) fn call_of(self, bytes: u64) -> u64 {
+        let [call, all] = [self.of_call(), self].map(|flows| flows.known() as f64);
+        match self.last() {
+            Some(last) if last > PICTURES => (bytes as f64 * call / all.max(1.0)) as u64,
+            Some(_) => bytes,
+            None => 0,
+        }
     }
 
     /// The most important priority that is short.
@@ -432,6 +448,21 @@ mod tests {
         assert_eq!(all.first_short(), Some(2));
         assert_eq!(all.with(flows(&[(1, true)])).first_short(), Some(1));
         assert!(all.is_mixed() && !flows(&[(1, true)]).is_mixed());
+    }
+
+    #[test]
+    fn a_call_is_the_sound_and_the_pictures() {
+        let mut all = flows(&[(0, false), (1, true), (3, true)]);
+        all.rates = [1_000, 3_000, 0, 4_000];
+        let call = all.of_call();
+        assert_eq!((call.last(), call.first_short()), (Some(1), Some(1)));
+        assert_eq!(call.rates, [1_000, 3_000, 0, 0]);
+        // Half of what came through was a file's.
+        assert_eq!((all.call_of(600), call.call_of(600)), (300, 600));
+        let mut file = flows(&[(2, true)]);
+        file.rates[2] = 4_000;
+        assert_eq!((file.of_call(), file.call_of(600)), (Flows::default(), 0));
+        assert_eq!(Flows::default().call_of(600), 0);
     }
 
     #[test]

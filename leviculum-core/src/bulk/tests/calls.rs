@@ -13,18 +13,35 @@ struct Calls {
     viewers: usize,
     sound: Sent,
     pictures: Sent,
+    /// Who sends a file, and which of its streams that is.
+    file: Option<(usize, usize)>,
 }
 
 /// What they do and see from here on is looked at, when all have found their
 /// place.
 const LOOKED_AT: u64 = 3 * SEC;
 const ENDS: u64 = 9 * SEC;
+/// A picture is of no use after so long.
+const LATE_US: u64 = 500_000;
 
 impl Calls {
     /// From one second on so many see pictures that take the part `load` of
     /// `way`. Each hears sound besides, on a link of its own or on that of the
     /// pictures (`joined`). `down`: one sees many.
     fn new(way: Way, viewers: usize, load: f64, joined: bool, down: bool, seed: u64) -> Self {
+        Self::until(ENDS, way, viewers, load, joined, down, seed)
+    }
+
+    /// The same with another end.
+    fn until(
+        ends: u64,
+        way: Way,
+        viewers: usize,
+        load: f64,
+        joined: bool,
+        down: bool,
+        seed: u64,
+    ) -> Self {
         let pairs = 2 * viewers + 1;
         let mut w = World::new(both(way), pairs, Config::default(), seed);
         w.clocks_differ();
@@ -45,13 +62,13 @@ impl Calls {
         for v in 0..viewers {
             // One camera for all, or each its own.
             let from = f64::from(u8::from(down)) * w.random() * 33_000.0;
-            let sent = super::pictures(&mut w, 2 * v, SEC + from as u64, ENDS, bytes);
+            let sent = super::pictures(&mut w, 2 * v, SEC + from as u64, ends, bytes);
             for n in &sent {
                 w.hosts[2 * v].jobs[*n].group = Some(1);
             }
             pictures.push((2 * v, sent));
             let host = if joined { 2 * v } else { 2 * (viewers + v) };
-            let words = (0..450).map(|n| w.send(host, n * 20_000 + 7_000, 160, 0));
+            let words = (0..ends / 20_000).map(|n| w.send(host, n * 20_000 + 7_000, 160, 0));
             sound.push((host, words.collect()));
         }
         Calls {
@@ -59,12 +76,47 @@ impl Calls {
             viewers,
             sound,
             pictures,
+            file: None,
         }
     }
 
-    fn with_file(mut self) -> Self {
-        self.w.send(4 * self.viewers, 0, FILE, 3);
+    /// A file for one more peer.
+    fn with_file(self) -> Self {
+        let one_more = 4 * self.viewers;
+        self.with_file_from(one_more)
+    }
+
+    /// A file on the link of this host.
+    fn with_file_from(mut self, host: usize) -> Self {
+        self.file = Some((host, self.w.send(host, 0, FILE, 3)));
         self
+    }
+
+    /// Pictures that take longer than [`LATE_US`] are given up.
+    fn gives_up_what_is_late(mut self) -> Self {
+        for (h, sent) in &self.pictures {
+            for n in sent {
+                self.w.hosts[*h].jobs[*n].within_us = Some(LATE_US);
+            }
+        }
+        self
+    }
+
+    /// How many of these did not come within that, in a hundred.
+    fn late(&self, sent: &Sent) -> f64 {
+        let took = self.all(sent);
+        let late = took.iter().filter(|ms| **ms > LATE_US as f64 / 1e3);
+        100.0 * late.count() as f64 / took.len() as f64
+    }
+
+    /// How many bytes of it are there.
+    fn there(&self) -> u64 {
+        let Some((host, n)) = self.file else {
+            return 0;
+        };
+        let id = self.w.hosts[host].jobs[n].id;
+        let got = id.and_then(|id| self.w.hosts[host ^ 1].got.get(&id));
+        got.map_or(0, |got| got.bytes)
     }
 
     fn finds(mut self, finds: bool) -> Self {
@@ -74,14 +126,13 @@ impl Calls {
 
     /// Runs to the end. Says how fast the file went, Mbit/s.
     fn run(&mut self, mut meanwhile: impl FnMut(&mut World)) -> f64 {
-        let reader = 4 * self.viewers + 1;
         self.w.run_until_us(LOOKED_AT);
-        let read = self.w.hosts[reader].read;
+        let there = self.there();
         meanwhile(&mut self.w);
         self.w.run_until_us(ENDS);
-        let read = self.w.hosts[reader].read - read;
+        let there = self.there() - there;
         self.w.run_until_us(ENDS + 2 * SEC);
-        read as f64 / (ENDS - LOOKED_AT) as f64 * 8.0
+        there as f64 / (ENDS - LOOKED_AT) as f64 * 8.0
     }
 
     /// How much longer than on an empty line half of these took, 19 in 20 and
@@ -206,17 +257,12 @@ struct Beside {
 /// hundred, and the time in which 19 of 20 packets of sound came, milliseconds.
 fn beside_uploads(case: &Beside, seed: u64) -> (f64, f64) {
     let way = Way::new(20.0, 15.0, 200.0);
-    let mut calls = Calls::new(way, 4, case.load, true, false, seed).with_file();
+    let calls = Calls::new(way, 4, case.load, true, false, seed);
+    let mut calls = calls.with_file().gives_up_what_is_late();
     if case.tcp {
         calls.w.over_tcp(10.0, true);
     }
     calls.w.cubic = case.cubic;
-    let late = 500_000;
-    for (h, sent) in &calls.pictures {
-        for n in sent {
-            calls.w.hosts[*h].jobs[*n].within_us = Some(late);
-        }
-    }
     calls.run(|w| {
         w.others_until_us(case.uploads, ENDS);
         if case.hiccup {
@@ -225,10 +271,8 @@ fn beside_uploads(case: &Beside, seed: u64) -> (f64, f64) {
             w.ways[0].rate = way.rate;
         }
     });
-    let took = calls.all(&calls.pictures);
-    let given_up = took.iter().filter(|ms| **ms > 500.0).count();
     let [_, sound, _] = calls.took(&calls.sound);
-    (100.0 * given_up as f64 / took.len() as f64, sound)
+    (calls.late(&calls.pictures), sound)
 }
 
 /// Somebody else's TCP upload fills the queue at the uplink as far as that
@@ -281,6 +325,30 @@ fn a_call_goes_on_beside_somebody_elses_upload() {
         let sound = fared.iter().map(|(_, ms)| ms).sum::<f64>() / 4.0;
         assert!(late < *most && sound < 260.0, "case {n}: {fared:?}");
     }
+}
+
+/// A file for one of the viewers, on the link of its pictures, does not hold
+/// those back either. It has what is left while the upload lasts, and the rest of
+/// the line soon after.
+#[test]
+fn a_call_with_a_file_on_its_link_goes_on_beside_an_upload() {
+    let (way, ends, last) = (Way::new(20.0, 15.0, 200.0), 26 * SEC, SEC / 2);
+    let fared = [3, 9, 10].map(|seed| {
+        let calls = Calls::until(ends, way, 4, 0.6, true, false, seed);
+        let mut calls = calls.with_file_from(0).gives_up_what_is_late();
+        calls.w.cubic = true;
+        calls.w.run_until_us(LOOKED_AT);
+        calls.w.others_until_us(1, ends - 3 * SEC);
+        calls.w.run_until_us(ends - last);
+        let there = calls.there();
+        calls.w.run_until_us(ends);
+        let file = (calls.there() - there) as f64 / last as f64 * 8.0;
+        calls.w.run_until_us(ends + SEC);
+        (calls.late(&vec![calls.pictures[0].clone()]), file)
+    });
+    let late = fared.iter().map(|(late, _)| late).sum::<f64>() / 3.0;
+    let file = fared.iter().map(|(_, file)| file).sum::<f64>() / 3.0;
+    assert!(late < 2.0 && file > 3.0, "{fared:?}");
 }
 
 /// A call that wants more than there is, on a line that nobody else uses, finds

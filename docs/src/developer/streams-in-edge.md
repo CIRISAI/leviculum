@@ -217,7 +217,6 @@ said so, and as today to the others. A tree can hold both.
 
 | | until then |
 |---|---|
-| **A call beside somebody else's upload, with a file on the same link.** A call goes on with what it needs when somebody else's TCP fills the line, but only on a link that carries nothing else ([how it does](../concepts/bulk-streams.md#beside-somebody-elses-upload)). | Files on a link of their own while there is a call. |
 | **The viewer's say.** The receiving end can't tell its senders how to share its downlink: they make room for what is more important, and share evenly what is not. | The parent decides, by the child's policy. |
 | **Who gets how much.** Ranks say who goes first, not that the camera of somebody nobody looks at should be smaller. | Edge chooses the layers, from `rate` and `queue_us`. |
 | **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 7 ms, the slowest 49. | A rate at the sender, below what the relay passes on. |

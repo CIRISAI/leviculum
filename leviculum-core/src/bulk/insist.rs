@@ -7,12 +7,12 @@
 //! is little; sent into the same queue it is as late as that is long.
 //!
 //! So a call that falls behind goes on with what it is given if somebody else
-//! seems to have what it lacks, and all calls of its node with it. (A session is
-//! a call that has nothing but sound and pictures to send, and either had all of
-//! it on the way now and then or gives up what is late.) It looks whether that
-//! helps. If not, the queue was its own, or the line has become
-//! too narrow for it: nobody is there who would give way. Then it makes room
-//! again, and each time waits twice as long before the next try.
+//! seems to have what it lacks, and all calls of its node with it. (A session's
+//! sound and pictures are a call if all of them were on the way now and then, or
+//! if it gives up what is late. A file that it sends as well has what they
+//! leave.) It looks whether that helps. If not, the queue was its own, or the
+//! line has become too narrow for it: nobody is there who would give way. Then
+//! it makes room again, and each time waits twice as long before the next try.
 //!
 //! Whose a queue is shows neither in its length nor in how it grows: as much
 //! comes through as was sent, less what it grew by, whoever made it. It shows
@@ -93,6 +93,8 @@ pub(super) struct Needs {
     pub(super) waits: u64,
     /// Some of them have waited for longer than a round trip.
     pub(super) late: bool,
+    /// The session sends a file as well, which would take whatever there is.
+    pub(super) beside: bool,
 }
 
 /// What one round of a session brought.
@@ -105,8 +107,10 @@ pub(super) struct Brought {
     pub(super) held_back: bool,
     /// How fast it would go on, if that is known.
     pub(super) rate: f64,
-    /// How long a queue the session would keep.
+    /// How long a queue the session would keep, and how long the one is that
+    /// makes the round trip longer.
     pub(super) queue_us: f64,
+    pub(super) stands_us: f64,
     /// It is looking for the rate of its path, or insists.
     pub(super) starts: bool,
     pub(super) insists: bool,
@@ -333,7 +337,13 @@ impl Insist {
         }
         let before = core::mem::replace(&mut self.all, (calls.through as f64).max(self.came));
         self.carried[0] = self.carried[0].max(self.all);
-        let long_us = (THEIRS_TIMES * round.queue_us).max(THEIRS_US);
+        // A file would fill the path. If the node gets less than that is known
+        // to carry, somebody else has the rest, however short the queue is.
+        let little = self.all < LITTLE * self.carried();
+        let long_us = match little && needs.is_some_and(|needs| needs.beside) {
+            true => NONE_US,
+            false => (THEIRS_TIMES * round.queue_us).max(THEIRS_US),
+        };
         // One that insists makes its own queue longer, which is no sign.
         let tells = match round.insists {
             true => self.queue.theirs > 0,
@@ -398,7 +408,11 @@ impl Insist {
         let helps = HELPS * (needs.rate as f64).max(self.before);
         let gains = self.all >= self.together.before as f64 + helps;
         let tried = now >= self.since + TRIES_US;
-        if !needs.late && round.held_back && self.queue.theirs == 0 && (enough || gains) {
+        // One with a file as well always has something to send, and is done when
+        // the queue is gone.
+        let gone = needs.beside && round.stands_us <= NONE_US;
+        let has_all = !needs.late && (round.held_back || gone);
+        if has_all && self.queue.theirs == 0 && (enough || gains) {
             if tried {
                 self.sure_until = now + SURE_US;
             }
@@ -482,6 +496,7 @@ mod tests {
                     held_back: false,
                     rate: LINE as f64 / 2.0,
                     queue_us: 8_000.0,
+                    stands_us: 0.0,
                     starts: false,
                     insists: false,
                 },
@@ -537,6 +552,44 @@ mod tests {
         trial.round.held_back = true;
         let turns: Vec<_> = (0..6).map(|_| trial.goes(LINE / 2, LINE / 2, 5)).collect();
         assert_eq!(turns[0], Turn::Starts, "{turns:?}");
+    }
+
+    /// With a file to send it is never held back. It is done when nothing is late
+    /// any more and no queue stands.
+    #[test]
+    fn one_with_a_file_goes_on_until_the_queue_is_gone() {
+        let mut trial = Trial::new();
+        trial.needs.beside = true;
+        while trial.is_squeezed() != Turn::Insists {}
+        trial.needs.late = false;
+        trial.round.stands_us = 100_000.0;
+        for _ in 0..40 {
+            assert_eq!(trial.goes(LINE / 2, LINE / 2, 5), Turn::Insists);
+        }
+        trial.round.stands_us = 5_000.0;
+        let before = trial.insist.clone();
+        assert_eq!(trial.goes(LINE / 2, LINE / 2, 5), Turn::Starts);
+        // Not while something is late, nor is one without a file done then.
+        for (late, beside) in [(true, true), (false, false)] {
+            trial.insist = before.clone();
+            trial.round.insists = true;
+            (trial.needs.late, trial.needs.beside) = (late, beside);
+            assert_eq!(trial.goes(LINE / 2, LINE / 2, 5), Turn::Insists);
+        }
+    }
+
+    /// Who has a file to send would fill the line. If the node gets less, a short
+    /// queue is somebody else's as well.
+    #[test]
+    fn a_file_shows_sooner_that_somebody_else_is_there() {
+        let half = LINE / 2;
+        for (beside, all, theirs) in [(true, half, 3), (true, LINE, 0), (false, half, 0)] {
+            let mut trial = Trial::new();
+            trial.needs.beside = beside;
+            (0..3).for_each(|_| _ = trial.goes(all, LINE / 10, 20));
+            let found = trial.insist.queue.theirs;
+            assert_eq!(found, theirs, "a file: {beside}, {all} bytes a second");
+        }
     }
 
     /// Nor does it as long as nothing is late, or nobody could have what it
@@ -688,6 +741,7 @@ mod tests {
             rate,
             waits,
             late: true,
+            beside: false,
         };
         let calls = |needs: u64| Calls {
             needs,

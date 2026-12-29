@@ -148,7 +148,7 @@ pub(super) struct Room {
     pub(super) large: bool,
     /// And that one is short.
     pub(super) urgent: bool,
-    /// What this session needs if it sends sound and pictures only.
+    /// What the sound and the pictures of this session need.
     pub(super) needs: Option<Needs>,
     /// How all calls of the node fare.
     pub(super) calls: Calls,
@@ -1044,10 +1044,11 @@ impl Control {
             held_back: round.held_back,
             rate: self.rate().unwrap_or(0.0),
             queue_us: self.queue_us,
+            stands_us: self.queued_us,
             starts: self.mode == Mode::Startup,
             insists: self.mode == Mode::Insist,
         };
-        let needs = self.room.needs.filter(|_| !self.room.large);
+        let needs = self.room.needs;
         match self.insist.end_round(&brought, needs, self.room.calls, now) {
             Turn::MakesRoom => return false,
             Turn::Insists if brought.insists => {}

@@ -35,9 +35,8 @@ All of it is there now.
 New besides, without a word from Edge:
 
 - A call goes on beside somebody else's upload on the same line
-  ([what that comes to](../concepts/bulk-streams.md#beside-somebody-elses-upload)).
-  That is for sessions with nothing but sound and pictures, so files are better on a
-  link of their own while there is a call.
+  ([what that comes to](../concepts/bulk-streams.md#beside-somebody-elses-upload)),
+  also with a file on the link of the pictures, as Edge sends them, with priority 0 or 1.
 - A stream over a long TCP or WebSocket line is at full speed after two seconds
   instead of ten.
 
@@ -147,7 +146,6 @@ The first three stay for as long as a peer has none of this.
 | "This one is a contact", of somebody who asks for a link through a relay that a flood comes through as well | nothing: it gets through by chance. A link that is up meets no limit |
 | "This I need first", from the end that receives, and "my line takes so much" | Edge's own messages to the senders |
 | "Find out what the uplink takes", on a line that others use as well | `set_egress_rate()` with what Edge measured or was told |
-| "A session with a call and a file is a call as well" | the file on another link |
 
 `NodeEvent` gets new kinds without a new major version, so a `match` on it needs its
 arm for the rest.

@@ -59,11 +59,12 @@ What Edge asked for is all here
   is there after 20 ms instead of 41, and after 24 instead of 51 at the longest; its
   bytes alone take 17.
 - **A call goes on beside somebody else's upload.** A TCP upload on the same line leaves
-  a stream less and less. A session with nothing but sound and pictures now goes on with
-  what it needs when it falls behind, and the upload gives way. Of the pictures for four
-  viewers on a line of 20 Mbit/s 1 to 5 % come more than half a second late, instead of
-  16 to 59 %; on links over TCP it is 23 to 36 %, instead of 80 to 97 (simulated). A file
-  still makes room, and so does a session with a call and a file
+  a stream less and less. Sound and pictures now go on with what they need when they
+  fall behind, and the upload gives way. Of the pictures for four viewers on a line of
+  20 Mbit/s 1 to 5 % come more than half a second late, instead of 18 to 60 %; on links
+  over TCP it is 23 to 36 %, instead of 80 to 97 (simulated). A file makes room as
+  before. On the link of a viewer's pictures it takes what they leave: 0 to 3 % of them
+  are late, instead of 95 to 99
   ([Bulk streams](docs/src/concepts/bulk-streams.md#beside-somebody-elses-upload)).
 - **A stream over a long TCP or WebSocket line is soon at full speed.** At 400 Mbit/s and
   80 ms round trip it has more than half of the line in its second second, and had it in
