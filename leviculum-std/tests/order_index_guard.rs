@@ -74,6 +74,26 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the test network's own record of what arrived",
     ),
     (
+        "leviculum-core/src/bulk/sim.rs",
+        "waiting",
+        "what a connection of the test network has not sent yet, in order",
+    ),
+    (
+        "leviculum-core/src/bulk/sim.rs",
+        "own_line",
+        "the lines of the test network's peers by their number",
+    ),
+    (
+        "leviculum-core/src/bulk/sim.rs",
+        "?",
+        "packets of the test network, which leave in the order they came",
+    ),
+    (
+        "leviculum-core/src/bulk/sim.rs",
+        "peers",
+        "the peers of the test network in the order of their turns",
+    ),
+    (
         "leviculum-core/src/due.rs",
         "order",
         "whose turn it is to be looked after; the entries are in the map beside it",
@@ -87,6 +107,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "leviculum-core/src/node/link_management.rs",
         "by_deadline",
         "each receipt has a time of its own, so they do not end in the order they came",
+    ),
+    (
+        "leviculum-std/src/egress/room.rs",
+        "streams",
+        "a test's record of what each session has to send",
     ),
     (
         "leviculum-std/src/file_propagation_store.rs",

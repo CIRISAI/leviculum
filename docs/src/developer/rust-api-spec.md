@@ -62,7 +62,7 @@ returns `self`.
 
 ### `ReticulumNode`
 
-The running node. Defined at `leviculum-std/src/driver/mod.rs:1783`; re-exported
+The running node. Defined at `leviculum-std/src/driver/mod.rs:1784`; re-exported
 as `leviculum_std::ReticulumNode`. Selected methods:
 
 | Signature | Purpose |
