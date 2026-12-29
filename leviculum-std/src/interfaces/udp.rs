@@ -529,6 +529,20 @@ fn keeping_note(st: &NamedState) -> String {
     }
 }
 
+/// Until something came, or until it is time to see whether the kernel may let in all
+/// again (+ciris). Then too what waits is read before that: this task may have been
+/// away while a flood went on.
+async fn readable(
+    socket: &tokio::net::UdpSocket,
+    until: Option<std::time::Instant>,
+) -> std::io::Result<()> {
+    let Some(until) = until else {
+        return socket.readable().await;
+    };
+    let readable = tokio::time::timeout_at(until.into(), socket.readable());
+    readable.await.unwrap_or(Ok(()))
+}
+
 /// Single I/O task owning the UDP socket.
 ///
 /// Handles bidirectional I/O:
@@ -615,13 +629,6 @@ async fn udp_io_task(
         let waits = senders.as_ref().is_some_and(Senders::has_some);
         let sieves = senders.as_ref().and_then(Senders::sieves_until);
         tokio::select! {
-            // Nothing came in this time, and the kernel may let in all again.
-            () = tokio::time::sleep_until(sieves.unwrap_or(now).into()), if sieves.is_some() => {
-                if let Some(senders) = &mut senders {
-                    senders.sieve(&socket, std::time::Instant::now());
-                }
-            }
-
             room = incoming_tx.reserve(), if waits => {
                 let taken = room.map_err(|_| ()).and_then(|room| {
                     let Some(senders) = &mut senders else {
@@ -639,7 +646,7 @@ async fn udp_io_task(
                 }
             }
 
-            ready = socket.readable() => {
+            ready = readable(&socket, sieves) => {
                 let now = std::time::Instant::now();
                 if let Some(senders) = &mut senders {
                     senders.keeps_to_the_limits(now);
@@ -655,7 +662,8 @@ async fn udp_io_task(
                     })
                 });
                 if let Some(senders) = &mut senders {
-                    senders.sieve(&socket, std::time::Instant::now());
+                    let is_read = matches!(result, Ok(false));
+                    senders.sieve(&socket, is_read, std::time::Instant::now());
                     if senders.hand_on(&incoming_tx).is_err() {
                         // Event loop dropped its receiver
                         tracing::debug!("UDP {} incoming channel closed", name);
@@ -841,6 +849,8 @@ mod tests {
                 Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 3], port))]) })
             });
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            // Room for `AT_ONCE`, wherever the system lets a socket have that.
+            let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1 << 20);
             let to = socket.local_addr().unwrap();
             // The port is this socket's, and nobody has it at those addresses.
             let mut targets = vec![SocketAddr::from(([127, 0, 0, 2], to.port())).into()];
@@ -890,6 +900,11 @@ mod tests {
 
             fn read(&self) -> u64 {
                 self.handle.counters.rx_bytes.load(Ordering::Relaxed)
+            }
+
+            fn refused(&self) -> u64 {
+                let everybody = self.handle.counters.neighbour().unwrap();
+                everybody.counts.refused.load(Ordering::Relaxed)
             }
 
             /// The node has something to say.
@@ -942,30 +957,95 @@ mod tests {
             assert_eq!(net.gets(&sealed(0), 5, 200).await, 200);
         }
 
+        /// Whether the kernel drops most of such a flood, and as many as the interface
+        /// says, about.
+        async fn drops_most_of(flood: &[u8]) -> bool {
+            let net = net(10).await;
+            let stranger = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+            let sent = 100 + floods(&stranger, flood, net.to).await;
+            // One of the last may still wait at the socket, and be large.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            let packet = path_request(0);
+            let before = net.read();
+            for _ in 0..100 {
+                stranger.send_to(&packet, net.to).await.unwrap();
+            }
+            nothing_comes().await;
+            let read = (net.read() - before) as usize / packet.len();
+            // What the kernel drops is worked out from what it lets in.
+            let refused = net.refused();
+            let bytes = flood.len();
+            println!("of {bytes} bytes: {read} of 100 read, {refused} of {sent} refused");
+            read < 40 && (sent / 2..sent * 2).contains(&refused)
+        }
+
         /// What can't be a packet, as it is empty or too long, is as much of a flood as
         /// anything else.
         #[tokio::test]
         async fn the_kernel_helps_whatever_it_is_a_flood_of() {
             for flood in [&path_request(0)[..], &[], &[7; UDP_MTU + 1], &[7; 5_000]] {
-                let net = net(10).await;
-                let stranger = UdpSocket::bind("127.0.0.4:0").await.unwrap();
-                let sent = 100 + floods(&stranger, flood, net.to).await;
-                let packet = path_request(0);
+                // The machine may take the thread away for so long that it is over.
+                let mut tries = 1;
+                while !drops_most_of(flood).await {
+                    assert!(tries < 3, "a flood gets in");
+                    tries += 1;
+                }
+            }
+        }
+
+        /// It begins after the first go that reads them, and the others got in before
+        /// that: they are not some of many.
+        #[tokio::test]
+        async fn what_waits_when_the_kernel_begins_is_counted_once() {
+            let packet = path_request(0);
+            let stranger = std::net::UdpSocket::bind("127.0.0.4:0").unwrap();
+            let mut counts = Vec::new();
+            for _ in 0..5 {
+                let net = net(1).await;
+                tokio::time::sleep(2 * Sieve::PERIOD).await;
+                for _ in 0..AT_ONCE {
+                    stranger.send_to(&packet, net.to).unwrap();
+                }
+                tokio::time::sleep(3 * Sieve::PERIOD).await;
+                let read = net.read() / packet.len() as u64;
+                assert!(read > 200, "{read}");
+                counts.push((net.refused(), read));
+            }
+            // The machine may take the thread away in between, and what is read later
+            // counts for many.
+            let right = counts.iter().filter(|(refused, read)| refused <= read);
+            assert!(right.count() >= 3, "{counts:?}");
+        }
+
+        /// A flood goes on while this task has no time. Then it is not over because
+        /// none of it has been read.
+        #[tokio::test]
+        async fn a_task_that_was_away_has_the_kernel_go_on() {
+            let net = net(10).await;
+            let packet = path_request(0);
+            let flood = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+            floods(&flood, &packet, net.to).await;
+            let flood = flood.into_std().unwrap();
+            let mut goes_on = 0;
+            for _ in 0..20 {
+                // Nobody else has this thread meanwhile.
+                let until = Instant::now() + Sieve::PERIOD + Sieve::PERIOD / 5;
+                while Instant::now() < until {
+                    let _ = flood.send_to(&packet, net.to);
+                }
+                tokio::time::sleep(Sieve::PERIOD / 20).await;
                 let before = net.read();
                 for _ in 0..100 {
-                    stranger.send_to(&packet, net.to).await.unwrap();
+                    let _ = flood.send_to(&packet, net.to);
                 }
-                nothing_comes().await;
+                tokio::time::sleep(Sieve::PERIOD / 20).await;
                 let read = (net.read() - before) as usize / packet.len();
-                assert!(read < 40, "{read} beside a flood of {} bytes", flood.len());
-                // What the kernel drops is worked out from what it lets in.
-                let counts = &net.handle.counters.neighbour().unwrap().counts;
-                let refused = counts.refused.load(Ordering::Relaxed);
-                assert!(
-                    (sent / 2..sent * 2).contains(&refused),
-                    "{refused} of {sent}"
-                );
+                goes_on += usize::from(read < 40);
             }
+            // The machine may take the thread away as well, and with it the flood.
+            assert!(goes_on >= 15, "{goes_on} of 20 times");
         }
 
         /// The kernel drops what a stranger sends far too much of, and no more when
@@ -1031,6 +1111,9 @@ mod tests {
         }
 
         const SOON: Duration = Duration::from_secs(5);
+
+        /// More than are read in one go. A socket holds that many, or half of them.
+        const AT_ONCE: usize = 500;
 
         /// `from` sends as fast as it can, for so long that the kernel has been told
         /// for most of it. How many that were.

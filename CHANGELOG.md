@@ -29,6 +29,11 @@ git tag, not the version string. -->
   had been sent again. A timeout at which nothing is sent again no longer counts as a
   try. A peer that is gone is noticed as fast as before, or about a second later behind
   a queue of seconds.
+- **In a flood over UDP a busy node keeps the kernel's help** (#48, since
+  `0.36.0+ciris.4`). A node that had no time for 50 ms took it that the flood was over,
+  and had the kernel let in all of it for the next 50 ms. And what waited at the socket
+  when the kernel began to drop counted for many: the number of refused packets could be
+  ten times too high after a short flood.
 
 ## [0.36.0+ciris.5] — CIRIS fork
 

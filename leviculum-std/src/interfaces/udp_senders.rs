@@ -416,8 +416,11 @@ impl Senders {
     }
 
     /// Have the kernel drop what is far too much of everybody else's, and no more
-    /// when it is not.
-    pub(super) fn sieve(&mut self, socket: &UdpSocket, now: Instant) {
+    /// when it is not. `is_read`: nothing is left at the socket.
+    pub(super) fn sieve(&mut self, socket: &UdpSocket, is_read: bool, now: Instant) {
+        if is_read {
+            self.sieve.is_read(now);
+        }
         let Some((turns, dropped)) = self.sieve.turns(now) else {
             return;
         };
@@ -556,7 +559,7 @@ mod tests {
         fn is_sieved(&mut self, bound: &UdpSocket) {
             self.now += Sieve::PERIOD;
             let now = self.now;
-            self.senders.sieve(bound, now);
+            self.senders.sieve(bound, true, now);
         }
 
         fn counted(&self) -> [u64; 3] {

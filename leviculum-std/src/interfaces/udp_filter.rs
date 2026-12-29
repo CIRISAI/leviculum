@@ -45,9 +45,19 @@ pub(super) struct Sieve {
     enough: f64,
     /// What share is let in now.
     share: f64,
+    /// What it was before `since`, if that was more, until the socket has been empty
+    /// once: many may wait there that got in by that one.
+    before: Option<f64>,
     since: Instant,
     /// How many got in since then.
     came: u32,
+    /// How many were dropped, as far as that has been worked out already.
+    dropped: f64,
+}
+
+/// Of so many the kernel let in this share. How many it dropped.
+fn dropped(came: u32, share: f64) -> f64 {
+    f64::from(came) / share - f64::from(came)
 }
 
 impl Sieve {
@@ -58,8 +68,10 @@ impl Sieve {
         Self {
             enough,
             share: 1.0,
+            before: None,
             since: now,
             came: 0,
+            dropped: 0.0,
         }
     }
 
@@ -81,6 +93,15 @@ impl Sieve {
         self.since + Self::PERIOD
     }
 
+    /// All that got in has been read.
+    pub(super) fn is_read(&mut self, now: Instant) {
+        let before = self.before.take();
+        // Who reads later than that may have been away, and more has come by then.
+        if let Some(share) = before.filter(|_| now < self.since + Self::PERIOD / 10) {
+            self.dropped += dropped(std::mem::take(&mut self.came), share);
+        }
+    }
+
     /// Whether the share is another one from now on, and how many the kernel has
     /// dropped since the last time, about.
     pub(super) fn turns(&mut self, now: Instant) -> Option<(bool, u64)> {
@@ -88,10 +109,9 @@ impl Sieve {
         if time < Self::PERIOD {
             return None;
         }
-        let sent = f64::from(self.came) / self.share;
-        let dropped = (sent - f64::from(self.came)).round() as u64;
-        let a_second = sent / time.as_secs_f64();
-        (self.since, self.came) = (now, 0);
+        let dropped = self.dropped + dropped(self.came, self.share);
+        let a_second = f64::from(self.came) / self.share / time.as_secs_f64();
+        (self.since, self.came, self.dropped) = (now, 0, 0.0);
         let sieves = self.share < 1.0;
         let share = if self.enough == 0.0 || a_second <= self.enough {
             1.0
@@ -103,10 +123,12 @@ impl Sieve {
         // What it counted is not exact, and a new program is some work.
         let other = share == 1.0 || !(0.75..=1.5).contains(&(share / self.share));
         let turns = share != self.share && other;
+        self.before = None;
         if turns {
-            self.share = share;
+            let before = std::mem::replace(&mut self.share, share);
+            self.before = (before > share).then_some(before);
         }
-        Some((turns, dropped))
+        Some((turns, dropped.round() as u64))
     }
 
     /// The kernel takes no program: all is let in for good.
@@ -398,6 +420,44 @@ mod sieve_tests {
         now += Duration::from_secs(60);
         assert_eq!(sieve.turns(now), Some((true, 19)));
         assert_eq!(sieve.share(), 1.0);
+    }
+
+    /// Each of those that waited while the share went down was one of a few, and not
+    /// one of many. How many come is worked out without them: they are from before.
+    #[test]
+    fn what_waited_is_counted_by_the_share_it_got_in_by() {
+        let mut now = Instant::now();
+        let mut sieve = Sieve::new(ENOUGH, now);
+        // So many are read by then, thousandths of a second into a period, and none is
+        // left. 0: some are.
+        let mut period = |reads: &[(u64, u32)]| {
+            for &(at_ms, came) in reads {
+                (0..came).for_each(|_| sieve.came());
+                if at_ms > 0 {
+                    sieve.is_read(now + Duration::from_millis(at_ms));
+                }
+            }
+            now += Sieve::PERIOD;
+            let (_, dropped) = sieve.turns(now).expect("time for it");
+            (sieve.share(), dropped)
+        };
+        assert_eq!(period(&[(49, 20_000)]), (0.05, 0));
+        assert_eq!(period(&[(1, 300), (4, 600), (49, 400)]), (0.05, 19_000));
+        assert_eq!(period(&[(1, 0), (49, 2_000)]), (0.025, 38_000));
+        // These got in by one of twenty, and then one of forty did.
+        assert_eq!(period(&[(4, 10), (49, 1_000)]), (0.025, 39_190));
+        // When it goes up again, nothing that comes is one of many.
+        assert_eq!(period(&[(49, 0)]), (1.0, 0));
+        assert_eq!(period(&[(1, 500), (49, 400)]), (1.0, 0));
+
+        // Read later, or never all of it, they can't be told from those that came
+        // since. Then rather too many than too few: the flood goes on.
+        for reads in [[(5, 300), (49, 1_000)], [(0, 300), (0, 1_000)]] {
+            assert_eq!(period(&[(49, 20_000)]), (0.05, 0));
+            assert_eq!(period(&reads), (0.05, 24_700));
+            assert_eq!(period(&[(1, 1_000)]), (0.05, 19_000));
+            assert_eq!(period(&[(49, 0)]), (1.0, 0));
+        }
     }
 
     #[test]
