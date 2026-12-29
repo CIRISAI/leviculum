@@ -129,7 +129,7 @@ plane and a droppable data plane (Codeberg #71), draining control first.
 | `fn try_recv(&mut self) -> Result<NodeEvent, TryRecvError>` — `leviculum-std/src/driver/mod.rs#EventReceiver::try_recv` | Non-blocking receive |
 
 `NodeEvent` is the event enum, defined in core at
-`leviculum-core/src/node/event.rs:46` and re-exported as
+`leviculum-core/src/node/event.rs:47` and re-exported as
 `leviculum_std::NodeEvent`. It is `#[non_exhaustive]`, so always include a
 catch-all arm. The variants most applications match (field names verbatim from
 source):
@@ -224,16 +224,16 @@ caller must dispatch.
 
 | Signature | Purpose |
 |-----------|---------|
-| `fn new(identity: Identity, config: TransportConfig, proof_strategy: ProofStrategy, max_incoming_resource_size: usize, resource_window_policy: WindowPolicy, rng: R, clock: C, storage: S) -> Self` — `node/mod.rs:835` | Construct directly |
-| `fn register_destination(&mut self, dest: Destination)` — `node/mod.rs:930` | Register a local destination |
-| `fn announce_destination(&mut self, dest_hash: &DestinationHash, app_data: Option<&[u8]>) -> Result<TickOutput, AnnounceError>` — `node/mod.rs:1189` | Build and queue an announce |
-| `fn send_single_packet(&mut self, dest_hash: &DestinationHash, data: &[u8]) -> Result<([u8; TRUNCATED_HASHBYTES], TickOutput), SendError>` — `node/mod.rs:1406` | Build an unreliable data packet |
-| `fn connect(&mut self, dest_hash: DestinationHash, dest_signing_key: &[u8; 32]) -> Result<(LinkId, bool, TickOutput), LinkError>` — `node/link_management.rs:534` | Build a link request |
+| `fn new(identity: Identity, config: TransportConfig, proof_strategy: ProofStrategy, max_incoming_resource_size: usize, resource_window_policy: WindowPolicy, rng: R, clock: C, storage: S) -> Self` — `node/mod.rs:837` | Construct directly |
+| `fn register_destination(&mut self, dest: Destination)` — `node/mod.rs:933` | Register a local destination |
+| `fn announce_destination(&mut self, dest_hash: &DestinationHash, app_data: Option<&[u8]>) -> Result<TickOutput, AnnounceError>` — `node/mod.rs:1192` | Build and queue an announce |
+| `fn send_single_packet(&mut self, dest_hash: &DestinationHash, data: &[u8]) -> Result<([u8; TRUNCATED_HASHBYTES], TickOutput), SendError>` — `node/mod.rs:1409` | Build an unreliable data packet |
+| `fn connect(&mut self, dest_hash: DestinationHash, dest_signing_key: &[u8; 32]) -> Result<(LinkId, bool, TickOutput), LinkError>` — `node/link_management.rs:535` | Build a link request |
 | `fn send_on_link(&mut self, link_id: &LinkId, data: &[u8]) -> Result<TickOutput, SendError>` — `leviculum-core/src/node/link_management.rs#NodeCore::send_on_link` | Send on an established link |
 | `fn close_link(&mut self, link_id: &LinkId) -> TickOutput` — `leviculum-core/src/node/link_management.rs#NodeCore::close_link` | Close a link |
-| `fn handle_packet(&mut self, iface: InterfaceId, data: &[u8]) -> TickOutput` — `node/mod.rs:2975` | Feed received bytes from an interface |
-| `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:3250` | Run periodic maintenance (call at the next deadline) |
-| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:3283` | Earliest timer deadline (ms); when to call `handle_timeout` |
+| `fn handle_packet(&mut self, iface: InterfaceId, data: &[u8]) -> TickOutput` — `node/mod.rs:2980` | Feed received bytes from an interface |
+| `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:3255` | Run periodic maintenance (call at the next deadline) |
+| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:3289` | Earliest timer deadline (ms); when to call `handle_timeout` |
 
 A node is more often built with `NodeCoreBuilder` (`node/builder.rs:40`), whose
 `fn build<R, Clk, S>(self, rng: R, clock: Clk, storage: S) -> NodeCore<R, Clk, S>`
