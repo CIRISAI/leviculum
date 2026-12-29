@@ -3,14 +3,17 @@
 //! The event loop asks them, so a panic in one would end it. `link_admission.rs`
 //! shows it for the links others open to the node. Here are the two other
 //! rules: which links it passes on, and which of its destinations it announces.
+//! And what the host decides about a link that is passed on already.
 
 use std::future::Future;
 use std::time::Duration;
 
+use leviculum_core::forward_meter::ForwardDecision;
 use leviculum_core::{
     AnnounceControl, Destination, DestinationHash, DestinationType, Direction, Identity,
 };
-use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
+use leviculum_std::driver::{EventReceiver, ReticulumNode, ReticulumNodeBuilder};
+use leviculum_std::NodeEvent;
 use rand_core::OsRng;
 use tokio::time::sleep;
 
@@ -55,20 +58,51 @@ async fn heard_of(listener: &ReticulumNode, speaker: &ReticulumNode, dest: &Dest
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rule_on_what_is_passed_on_that_panics_refuses() {
+/// A relay between two nodes, one of which can be called.
+struct Between {
+    relay: ReticulumNode,
+    host: ReticulumNode,
+    caller: ReticulumNode,
+    dest: DestinationHash,
+    key: [u8; 32],
+    /// The relay as the caller names it.
+    by: [u8; 16],
+    _storage: [tempfile::TempDir; 3],
+}
+
+async fn between() -> Between {
     let server = ReticulumNodeBuilder::new().enable_transport(true);
-    let (relay, _relay) = started(server.add_tcp_server(ports::LOOPBACK_ANY_PORT)).await;
+    let (relay, one) = started(server.add_tcp_server(ports::LOOPBACK_ANY_PORT)).await;
     let to = ports::bound_tcp_addr(&relay.tcp_listen_addrs());
-    let (host, _host) = started(ReticulumNodeBuilder::new().add_tcp_client(to)).await;
-    let (caller, _caller) = started(ReticulumNodeBuilder::new().add_tcp_client(to)).await;
+    let (host, two) = started(ReticulumNodeBuilder::new().add_tcp_client(to)).await;
+    let (caller, three) = started(ReticulumNodeBuilder::new().add_tcp_client(to)).await;
     let identity = Identity::generate(&mut OsRng);
-    let key = identity.ed25519_verifying().to_bytes();
     let open = destination(&identity);
     let dest = *open.hash();
     host.register_destination(open);
     heard_of(&caller, &host, &dest).await;
-    let by = caller.relay_routes(&dest)[0].relay;
+    Between {
+        by: caller.relay_routes(&dest)[0].relay,
+        key: identity.ed25519_verifying().to_bytes(),
+        relay,
+        host,
+        caller,
+        dest,
+        _storage: [one, two, three],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_on_what_is_passed_on_that_panics_refuses() {
+    let Between {
+        relay,
+        caller,
+        dest,
+        key,
+        by,
+        host: _host,
+        _storage,
+    } = between().await;
     // One request, one second.
     let budget = Some(Duration::from_secs(1));
 
@@ -83,6 +117,45 @@ async fn a_rule_on_what_is_passed_on_that_panics_refuses() {
     in_time("the link", caller.await_link_established(link.link_id()))
         .await
         .expect("the relay goes on");
+}
+
+/// The relay's host ends a link that goes through, and lets it go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_is_passed_on_can_be_ended() {
+    let mut nodes = between().await;
+    let mut events = nodes.host.take_event_receiver().expect("events");
+    let (dest, key, by) = (nodes.dest, nodes.key, nodes.by);
+    let link = nodes.caller.connect_via(&dest, &key, by, None).await;
+    let link = link.expect("a link");
+    let id = *link.link_id();
+    in_time("the link", nodes.caller.await_link_established(&id))
+        .await
+        .expect("the link");
+    in_time("the other end has it too", async {
+        while !matches!(events.recv().await, Some(NodeEvent::LinkEstablished { .. })) {}
+    })
+    .await;
+    let arrives = async |text: &'static [u8], events: &mut EventReceiver| {
+        link.send_unordered(text).await.expect("sent");
+        let comes = async {
+            loop {
+                match events.recv().await.expect("the node lives") {
+                    NodeEvent::LinkDatagramReceived { data, .. } if data == text => break,
+                    _ => {}
+                }
+            }
+        };
+        let while_we_look = Duration::from_millis(500);
+        tokio::time::timeout(while_we_look, comes).await.is_ok()
+    };
+    assert!(arrives(b"before", &mut events).await);
+    let no = ForwardDecision::Refuse;
+    assert!(nodes.relay.set_forwarded_link(&id, no));
+    assert!(!arrives(b"while it is ended", &mut events).await);
+    assert_eq!(nodes.relay.forwarded_links()[0].decision, no);
+    assert!(nodes.relay.set_forwarded_link(&id, ForwardDecision::ADMIT));
+    assert!(arrives(b"after", &mut events).await);
+    assert!(!nodes.host.set_forwarded_link(&id, no), "it ends there");
 }
 
 struct Broken;

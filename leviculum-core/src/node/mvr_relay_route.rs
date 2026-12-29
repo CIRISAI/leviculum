@@ -14,8 +14,9 @@ use std::vec::Vec;
 use rand_core::OsRng;
 
 use crate::destination::{Destination, DestinationType, Direction};
+use crate::forward_meter::ForwardDecision;
 use crate::identity::Identity;
-use crate::link::LinkId;
+use crate::link::{Link, LinkId};
 use crate::memory_storage::MemoryStorage;
 use crate::node::{ConnectViaError, NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
@@ -432,6 +433,168 @@ fn forwarded_links_are_metered_and_a_cap_drops_above_it() {
     assert!(after.toward_destination.bytes > before.toward_destination.bytes);
     assert_eq!(after.link_id, *link.as_bytes());
     assert_eq!(after.destination_hash, *dest.as_bytes());
+}
+
+/// A link that is passed on already can be ended, and let go on: while it is
+/// ended nothing of it passes, its proofs no more than its packets.
+#[test]
+fn a_link_that_is_passed_on_can_be_ended() {
+    let mut mesh = Mesh::new();
+    let relay = mesh.relay_id(1);
+    let (key, dest) = (mesh.key, mesh.dest);
+    let (link, out) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+    assert!(mesh.establish_over(1, &packets(&out)[0]));
+    let (from_a, from_b) = (InterfaceId(mesh.c_a[1]), InterfaceId(mesh.c_b[1]));
+    let said = packets(&mesh.a.send_on_link(&link, b"there").unwrap());
+    let there = packets(&mesh.c[1].handle_packet(from_a, &said[0]));
+    let proof = packets(&mesh.b.handle_packet(InterfaceId(mesh.b_to[1]), &there[0]));
+    let back = packets(&mesh.b.send_on_link(&link, b"back").unwrap());
+    let more = packets(&mesh.a.send_on_link(&link, b"more").unwrap());
+    let to_come = [(from_b, &proof[0]), (from_b, &back[0]), (from_a, &more[0])];
+
+    let relay = &mut mesh.c[1];
+    let mut that_pass = |decision| {
+        assert!(relay.set_forwarded_link(&link, decision));
+        assert_eq!(relay.forwarded_links()[0].decision, decision);
+        to_come.map(|(from, packet)| packets(&relay.handle_packet(from, packet)).len())
+    };
+    assert_eq!(that_pass(ForwardDecision::Refuse), [0; 3]);
+    assert_eq!(that_pass(ForwardDecision::ADMIT), [1; 3]);
+    let another = LinkId::new([7; 16]);
+    assert!(!relay.set_forwarded_link(&another, ForwardDecision::Refuse));
+}
+
+/// Its request, said again with other signalling bytes, is the same link: it
+/// does not come back by that.
+#[test]
+fn a_link_that_was_ended_does_not_come_back_by_its_request() {
+    let mut mesh = Mesh::new();
+    let relay = mesh.relay_id(1);
+    let (key, dest) = (mesh.key, mesh.dest);
+    let (link, out) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+    let mut request = packets(&out).remove(0);
+    assert!(mesh.establish_over(1, &request));
+    let said = packets(&mesh.a.send_on_link(&link, b"there").unwrap());
+    let relay = &mut mesh.c[1];
+    let from_a = InterfaceId(mesh.c_a[1]);
+    assert!(relay.set_forwarded_link(&link, ForwardDecision::Refuse));
+    let before = relay.forwarded_links();
+    *request.last_mut().unwrap() ^= 1;
+    let again = Link::calculate_link_id(&request);
+    assert_eq!(again, link, "the signalling bytes are no part of it");
+    assert!(packets(&relay.handle_packet(from_a, &request)).is_empty());
+    assert_eq!(relay.forwarded_links(), before);
+    assert!(packets(&relay.handle_packet(from_a, &said[0])).is_empty());
+}
+
+/// Nor does it move: what is known of it goes on naming the way that its packets
+/// take, when a request that is said again would now go another one.
+#[test]
+fn a_link_keeps_its_way_when_its_request_comes_again() {
+    let mut mesh = Mesh::new();
+    let relay = mesh.relay_id(1);
+    let (key, dest) = (mesh.key, mesh.dest);
+    let (link, out) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+    let mut request = packets(&out).remove(0);
+    assert!(mesh.establish_over(1, &request));
+    let said = packets(&mesh.a.send_on_link(&link, b"there").unwrap());
+    let relay = &mut mesh.c[1];
+    let (from_a, to_b) = (InterfaceId(mesh.c_a[1]), mesh.c_b[1]);
+    let before = relay.forwarded_links();
+    assert_eq!(before[0].destination_interface, to_b);
+
+    let another = add_iface(relay, "C2_D");
+    let storage = relay.transport.storage_mut();
+    let mut path = storage.get_path(dest.as_bytes()).unwrap().clone();
+    path.interface_index = another;
+    storage.set_path(dest.into_bytes(), path);
+    *request.last_mut().unwrap() ^= 1;
+    let goes = sent(&relay.handle_packet(from_a, &request));
+    assert_eq!(goes[0].0, Some(another), "that is where it would go");
+    assert_eq!(relay.forwarded_links(), before);
+    let goes = sent(&relay.handle_packet(from_a, &said[0]));
+    assert_eq!(goes[0].0, Some(to_b));
+}
+
+/// The proof that a link begins with is no traffic of it yet. Said again, it is.
+#[test]
+fn the_proof_of_a_link_counts_from_the_second_on() {
+    let mut mesh = Mesh::new();
+    let relay = mesh.relay_id(1);
+    let (key, dest) = (mesh.key, mesh.dest);
+    let (_, out) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+    let relay = &mut mesh.c[1];
+    let (from_a, from_b) = (InterfaceId(mesh.c_a[1]), InterfaceId(mesh.c_b[1]));
+    let request = packets(&relay.handle_packet(from_a, &packets(&out)[0]));
+    let proof = packets(&mesh.b.handle_packet(InterfaceId(mesh.b_to[1]), &request[0]));
+    for counted in 0..3 {
+        assert_eq!(packets(&relay.handle_packet(from_b, &proof[0])).len(), 1);
+        let back = relay.forwarded_links()[0].toward_initiator;
+        assert_eq!(back.packets, counted);
+    }
+}
+
+/// Proofs are metered as packets are: what two ends move as proofs that prove
+/// nothing counts for the cap too.
+#[test]
+fn proofs_count_for_the_cap() {
+    let mut mesh = Mesh::new();
+    let relay = mesh.relay_id(1);
+    let (key, dest) = (mesh.key, mesh.dest);
+    let (link, out) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+    assert!(mesh.establish_over(1, &packets(&out)[0]));
+    let said = packets(&mesh.a.send_on_link(&link, b"there").unwrap());
+    let there = mesh.c[1].handle_packet(InterfaceId(mesh.c_a[1]), &said[0]);
+    let to_b = InterfaceId(mesh.b_to[1]);
+    let proof = packets(&mesh.b.handle_packet(to_b, &packets(&there)[0])).remove(0);
+
+    let relay = &mut mesh.c[1];
+    let back = |relay: &Relay| relay.forwarded_links()[0].toward_initiator;
+    let before = back(relay);
+    let cap = ForwardDecision::Admit {
+        max_bytes_per_s: Some(1_000),
+        max_packets_per_s: None,
+    };
+    assert!(relay.set_forwarded_link(&link, cap));
+    let passed = (0..50u8)
+        .filter(|n| {
+            // Nobody on the way can tell what it proves.
+            let mut proof = proof.clone();
+            *proof.last_mut().unwrap() ^= n;
+            !packets(&relay.handle_packet(InterfaceId(mesh.c_b[1]), &proof)).is_empty()
+        })
+        .count() as u64;
+    let after = back(relay);
+    assert!((5..15).contains(&passed), "{passed} of 50 proofs");
+    assert_eq!(after.packets - before.packets, passed);
+    assert_eq!(after.dropped_over_cap, 50 - passed);
+}
+
+/// One that is ended before its proof came never comes up. That nobody proved
+/// it says nothing about the way, so the relay does not ask for another.
+#[test]
+fn a_link_ended_before_its_proof_does_not_come_up_nor_cost_a_question() {
+    let asked = [ForwardDecision::ADMIT, ForwardDecision::Refuse].map(|decision| {
+        let mut mesh = Mesh::new();
+        let relay = mesh.relay_id(0);
+        let (key, dest) = (mesh.key, mesh.dest);
+        let (link, out) = mesh.a.connect_via(dest, &key, relay, None).unwrap();
+        let c = &mut mesh.c[0];
+        let request = packets(&c.handle_packet(InterfaceId(mesh.c_a[0]), &packets(&out)[0]));
+        assert!(c.set_forwarded_link(&link, decision));
+        if decision == ForwardDecision::Refuse {
+            let proof = packets(&mesh.b.handle_packet(InterfaceId(mesh.b_to[0]), &request[0]));
+            let back = c.handle_packet(InterfaceId(mesh.c_b[0]), &proof[0]);
+            assert!(packets(&back).is_empty(), "the proof passed");
+        }
+        let now = c.transport().clock().now_ms();
+        c.transport().clock().set(now + 60_000);
+        let _ = c.handle_timeout();
+        let storage = c.transport().storage();
+        assert!(!storage.has_link_entry(link.as_bytes()));
+        storage.get_path_request_time(dest.as_bytes()).is_some()
+    });
+    assert_eq!(asked, [true, false], "nobody answered, so it asks");
 }
 
 /// leviculum#97: closing everything takes a link still establishing too, the

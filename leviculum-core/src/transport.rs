@@ -8699,7 +8699,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // is. Anyone who heard the request can say it again with other
             // signalling bytes, and an entry begun anew ran out for want of a
             // second proof, with the link in use.
-            let is_live = known.is_some_and(|e| e.validated);
+            let live = known.filter(|e| e.validated);
+            let is_live = live.is_some();
+            let goes_to = live.map_or(target_iface, |e| e.next_hop_interface_index);
             if known.is_some_and(|e| e.received_interface_index != interface_index) {
                 crate::tracing::debug!(
                     link = %HexShort(link_id.as_bytes()),
@@ -8746,7 +8748,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     &link_id,
                     dest_hash,
                     interface_index,
-                    target_iface,
+                    goes_to,
                     packet.hops,
                     path_hops,
                 )
@@ -9000,6 +9002,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let for_local_link = self.is_for_local_client_link(&dest_hash);
         if self.config.enable_transport || from_local || for_local_link {
             if let Some(link_entry) = self.storage.get_link_entry(&dest_hash).cloned() {
+                if self.forward_meters.has_ended(&dest_hash) {
+                    return Ok(()); // +ciris (leviculum#93): by the host
+                }
                 if packet.context == PacketContext::Lrproof {
                     crate::tracing::debug!(
                         "LRPROOF link_table hit dest=<{}> iface={} hops={} entry(next_hop={} remaining={} recv={} hops={})",
@@ -9435,6 +9440,21 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                         dir = "next_hop",
                         "LRPROOF hop asymmetry: rebalanced link and path to the validated proof's hop count (#330)"
                     );
+                }
+
+                // +ciris (leviculum#93): a proof is metered as a packet is. Only
+                // the one that a link begins with is not: there is nothing to
+                // cap yet.
+                let begins = packet.context == PacketContext::Lrproof && !link_entry.validated;
+                if !begins
+                    && !self.forward_meters.forward(
+                        &dest_hash,
+                        target_iface == link_entry.next_hop_interface_index,
+                        packet.data.len(),
+                        self.clock.now_ms(),
+                    )
+                {
+                    return Ok(());
                 }
 
                 // Mark link as validated on first proof
@@ -15092,7 +15112,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             );
             // Path rediscovery only for unvalidated links (proof never arrived).
             // Matches Python Transport.py:692-764.
-            if entry.validated {
+            // +ciris: nor when the host ended it before the proof came.
+            if entry.validated || self.forward_meters.has_ended(&link_hash) {
                 continue;
             }
 

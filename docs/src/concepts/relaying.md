@@ -125,7 +125,13 @@ recorder installed. Their names are in `leviculum_std::telemetry::METRIC_CATALOG
 - A `networkname` and `passphrase` on an interface: whoever does not know them is
   not heard. The node checks a signature for each packet of such an interface.
 - `set_forward_admission` asks the host about each link that would go through, and
-  can limit its bytes and packets per second.
+  can limit its bytes and packets per second. Proofs count too. A request that comes
+  again is part of the same link, whose limit goes on.
+- `set_forwarded_link` changes that for a link that is up: another limit, none, or
+  nothing more of it. The relay has no key of the link and cannot close it, so the two
+  ends notice only when nothing comes any more, after 10 s to 12 minutes. A host that
+  can reach them says it to them before. The request of an ended link is refused when
+  it comes again; the next new one goes to the host's rule.
 
 ## Choosing a relay
 

@@ -102,8 +102,22 @@ impl ReticulumNode {
         self.inner.lock_recover().set_forward_admission(hook);
     }
 
+    /// Decide anew about a link this node forwards: `Refuse` ends it, `Admit`
+    /// gives it other caps or lets it go on. False if it forwards no such link,
+    /// and links of programs that share this instance are not among them.
+    ///
+    /// Its two ends are not told, for a relay has no key of the link. They find
+    /// out when nothing comes any more, after 10 s to 12 minutes; a host that
+    /// can reach them tells them itself. The request that began the link is
+    /// refused if it comes again, and a new one goes to the admission rule.
+    /// Takes the core lock.
+    pub fn set_forwarded_link(&self, link: &LinkId, decision: ForwardDecision) -> bool {
+        self.inner.lock_recover().set_forwarded_link(link, decision)
+    }
+
     /// Every link this node forwards: bytes and packets each way, drops over
-    /// a cap, when admitted and last used. Takes the core lock.
+    /// a cap, when admitted and last used. An ended one is listed until nothing
+    /// has come through for 15 minutes. Takes the core lock.
     pub fn forwarded_links(&self) -> Vec<ForwardedLink> {
         self.inner.lock_recover().forwarded_links()
     }

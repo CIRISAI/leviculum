@@ -172,6 +172,33 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.forward_meters_mut().set_hook(hook);
     }
 
+    /// Decide anew about a link this node forwards: `Refuse` ends it, `Admit`
+    /// changes its caps or lets it go on. False if it forwards no such link.
+    ///
+    /// Nobody but its two ends can close a link, so they are not told that it
+    /// ended here. They find out when nothing comes any more, after 10 s to 12
+    /// minutes, the longer the slower the link is. The request that began the
+    /// link is refused if it comes again, and a new one goes to the admission
+    /// rule. An ended link stays in
+    /// [`forwarded_links`](Self::forwarded_links) until nothing has come
+    /// through for 15 minutes.
+    pub fn set_forwarded_link(
+        &mut self,
+        link: &LinkId,
+        decision: crate::forward_meter::ForwardDecision,
+    ) -> bool {
+        let now_ms = self.transport.clock().now_ms();
+        let meters = self.transport.forward_meters_mut();
+        let known = meters.decide(link.as_bytes(), decision, now_ms);
+        crate::tracing::debug!(
+            link = %HexShort(link.as_bytes()),
+            ?decision,
+            known,
+            "the host decided anew about a forwarded link"
+        );
+        known
+    }
+
     /// Every link this node forwards, with bytes and packets each way and
     /// what its caps dropped.
     pub fn forwarded_links(&self) -> Vec<crate::forward_meter::ForwardedLink> {
