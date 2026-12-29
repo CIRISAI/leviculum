@@ -174,7 +174,7 @@ let mut node = builder.build_boxed(rng, EmbassyClock, EmbeddedStorage::new());
 
 `build` consumes the builder and the platform triple and returns the
 `NodeCore<R, C, S>`. A driver with an inline-storage `S` must not call it:
-use `build_boxed` (`leviculum-core/src/node/builder.rs:437`), which
+use `build_boxed` (`leviculum-core/src/node/builder.rs:454`), which
 configures through the box. `Box::new(builder.build(..))` holds a full-size
 `NodeCore` as a by-value local on the way into the box, and with
 `EmbeddedStorage` that was upwards of 40 KB twice over — it gave the T114 a
