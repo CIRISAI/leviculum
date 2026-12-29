@@ -257,9 +257,8 @@ pub enum LinkError {
     /// The link has another key of the hosts' under that number
     /// ([`crate::node::NodeCore::set_host_key`], +ciris).
     HostKeyNumberTaken,
-    /// The link has several keys of the hosts' of which the peer has not shown
-    /// one yet. It may seal under any of them, so none can go for a new one
-    /// (+ciris).
+    /// The link has no room for another key of the hosts': the peer may still seal
+    /// under any that it has (+ciris).
     TooManyHostKeys,
 }
 
@@ -302,7 +301,7 @@ impl core::fmt::Display for LinkError {
             ),
             LinkError::HostKeyNumberTaken => f.write_str("the link has another key of that number"),
             LinkError::TooManyHostKeys => {
-                f.write_str("the peer has not shown any of the last keys yet")
+                f.write_str("the peer may still seal under any of the keys that the link has")
             }
         }
     }

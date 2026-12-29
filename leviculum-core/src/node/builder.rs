@@ -50,6 +50,8 @@ pub struct NodeCoreBuilder {
     decompresses: bool,
     resource_window_policy: WindowPolicy,
     peer_up_pull_names: Option<Vec<alloc::string::String>>,
+    /// +ciris
+    links_need_host_key: bool,
 }
 
 impl Default for NodeCoreBuilder {
@@ -74,6 +76,7 @@ impl NodeCoreBuilder {
             decompresses: cfg!(feature = "compression"),
             resource_window_policy: WindowPolicy::default(),
             peer_up_pull_names: None,
+            links_need_host_key: false,
         }
     }
 
@@ -333,6 +336,19 @@ impl NodeCoreBuilder {
         self
     }
 
+    /// Whether a link does without a key of its hosts' (`false`, the default) or
+    /// not (+ciris, [`NodeCore::set_host_key`]).
+    ///
+    /// If not, no address goes to a peer for a direct path and none of a peer's
+    /// is taken before the link's own key is out of use, and that is so as soon
+    /// as the peer seals under a key of the hosts', without the second in which
+    /// a late packet is taken otherwise. What the host itself sends before it has
+    /// given the key is its own business: its handshake goes there.
+    pub fn links_need_host_key(mut self, needed: bool) -> Self {
+        self.links_need_host_key = needed;
+        self
+    }
+
     /// Set the full transport configuration
     pub fn transport_config(mut self, config: TransportConfig) -> Self {
         self.transport_config = config;
@@ -387,6 +403,7 @@ impl NodeCoreBuilder {
         node.max_incoming_resources_per_link =
             u16::try_from(self.max_incoming_resources_per_link).unwrap_or(u16::MAX);
         node.decompresses = self.decompresses;
+        node.links_need_host_key = self.links_need_host_key;
 
         if self.respond_to_probes {
             node.enable_probe_responder();
@@ -463,6 +480,7 @@ impl NodeCoreBuilder {
         node.max_incoming_resources_per_link =
             u16::try_from(self.max_incoming_resources_per_link).unwrap_or(u16::MAX);
         node.decompresses = self.decompresses;
+        node.links_need_host_key = self.links_need_host_key;
 
         if self.respond_to_probes {
             node.enable_probe_responder();

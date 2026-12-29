@@ -484,7 +484,7 @@ fn what_was_on_its_way_is_taken_for_a_second() {
             let link = node.links.get_mut(&net.rig.link).unwrap();
             link.set_rtt_ms(rtt_ms);
         }
-        net.rig.ends[1].set_links_need_host_key(alone);
+        net.rig.ends[1].links_need_host_key = alone;
         net.datagram(0, b"late");
         net.say(0, b"late too");
         let held: Vec<_> = net.way.drain(..).collect();
@@ -695,6 +695,51 @@ fn two_ends_meet_at_the_newest_key_that_both_have() {
     }
 }
 
+/// A link knows few keys at once, and what goes first is the oldest, the link's
+/// own before any. A key that is older than all that are left has no effect
+/// then, as when its place was still to be seen. The peer refuses what is under
+/// it.
+#[test]
+fn a_key_older_than_all_that_are_left_does_not_come_back() {
+    let mut net = Net::new();
+    for number in 1..=6 {
+        for end in [0, 1] {
+            assert!(net.give(end, number));
+        }
+        net.go_on(1_500);
+        for old in 1..number {
+            for end in [0, 1] {
+                assert!(!net.give(end, old), "{old} after {number}");
+            }
+        }
+        net.go_on(1_500);
+        for end in [0, 1] {
+            assert_eq!(net.under(end), Some((number.into(), Holds)));
+        }
+    }
+}
+
+/// Of the keys that one end has asked for in vain the peer gets an older one
+/// late, and both words about that get lost. The pause until the next is as short
+/// as after any new key, not what it had grown to.
+#[test]
+fn a_late_common_key_is_asked_for_as_soon_as_a_new_one() {
+    let mut net = Net::new();
+    for (end, number) in [(0, 3), (1, 2)] {
+        net.give(end, number);
+    }
+    net.go_on(600_000);
+    assert_eq!(net.states(), [Some(Unanswered); 2]);
+    for end in [0, 1] {
+        net.give(end, 1);
+    }
+    net.way.clear();
+    net.go_on(2_000);
+    for end in [0, 1] {
+        assert_eq!(net.under(end), Some((1, Holds)));
+    }
+}
+
 /// Any of the signs can get lost, and all of the first few.
 #[test]
 fn a_lost_sign_is_said_again() {
@@ -867,11 +912,13 @@ fn a_key_given_again_is_asked_for_again() {
     net.give(1, 7);
     net.settle();
     assert_eq!(net.states(), HOLDS);
-    let sent = net.sent.len();
+    let (sent, told) = (net.sent.len(), net.told(0));
     for number in [7, 6] {
         assert!(!net.give(0, number));
     }
     assert_eq!((net.sent.len(), net.under(0)), (sent, Some((7, Holds))));
+    net.go_on(100_000);
+    assert_eq!((net.signs(), net.told(0)), (signs + 7, told));
     let taken = net.try_give(0, 7, 6);
     assert_eq!(taken, Err(LinkError::HostKeyNumberTaken));
     let out = net.rig.ends[0].close_link(&net.rig.link);
@@ -949,7 +996,7 @@ fn an_end_hears_that_the_peer_does_not_go_over() {
 fn nothing_waits_under_the_links_own_key_for_the_hosts() {
     for alone in [false, true] {
         let mut net = Net::new();
-        net.rig.ends[1].set_links_need_host_key(alone);
+        net.rig.ends[1].links_need_host_key = alone;
         let own = net.key(None);
         let true_ones = [b"one", b"two", b"six"];
         for message in true_ones {
@@ -975,13 +1022,13 @@ fn nothing_waits_under_the_links_own_key_for_the_hosts() {
 }
 
 /// As long as the hosts have not given their key, all that comes late or out of
-/// order at such a node is handed on once, in order, and proven then: also what
-/// waited for its host to have room.
+/// order at such a node is handed on once and in order. It is proven once nothing
+/// is missing before it, whether its host has room for it or not.
 #[test]
-fn what_waits_under_the_links_own_key_is_proven_once_it_is_handed_on() {
+fn what_waits_under_the_links_own_key_is_proven_once_it_is_its_turn() {
     for full in [false, true] {
         let mut net = Net::new();
-        net.rig.ends[1].set_links_need_host_key(true);
+        net.rig.ends[1].links_need_host_key = true;
         let link = net.rig.link;
         let said = [b"one", b"two", b"six"];
         for message in said {
@@ -995,19 +1042,17 @@ fn what_waits_under_the_links_own_key_is_proven_once_it_is_handed_on() {
         };
         if full {
             net.rig.ends[1].set_channel_delivery_budget(Some(0));
-            for raw in &sent {
-                let out = net.hand(1, raw);
-                assert_eq!(proven(&mut net, out), 0);
-            }
+        }
+        // Each comes twice, but for the last.
+        for (at, proofs) in [(2, 0), (2, 0), (1, 0), (0, 3), (1, 1), (0, 1)] {
+            let out = net.hand(1, &sent[at]);
+            assert_eq!(proven(&mut net, out), proofs, "{at} {full}");
+        }
+        if full {
             assert!(net.messages(1).is_empty());
             net.rig.ends[1].set_channel_delivery_budget(None);
             let out = net.rig.ends[1].handle_timeout();
-            assert_eq!(proven(&mut net, out), 3);
-        } else {
-            for (at, proofs) in [(2, 0), (1, 0), (0, 3)] {
-                let out = net.hand(1, &sent[at]);
-                assert_eq!(proven(&mut net, out), proofs);
-            }
+            assert_eq!(proven(&mut net, out), 0);
         }
         net.settle();
         assert_eq!(net.messages(1), said);
@@ -1035,6 +1080,33 @@ fn what_waits_under_the_links_own_key_is_proven_once_it_is_handed_on() {
             LinkState::Active
         );
     }
+}
+
+/// A host that is slow for a while does not cost it the link either (748). What
+/// it has yet to take is proven as soon as nothing is missing before it, however
+/// long the host takes: the peer gives up after a few tries.
+#[test]
+fn a_slow_host_does_not_cost_the_link_that_has_no_key_yet() {
+    let mut net = Net::new();
+    net.rig.ends[1].links_need_host_key = true;
+    net.rig.ends[1].set_channel_delivery_budget(Some(0));
+    let said = [b"one", b"two", b"six"];
+    for message in said {
+        assert!(net.say(0, message));
+    }
+    // The first gets lost at first.
+    net.way.remove(0);
+    net.go_on(60_000);
+    assert_eq!(net.link(0).state(), LinkState::Active);
+    assert_eq!(net.link(0).channel().unwrap().outstanding(), 0);
+    assert!(net.messages(1).is_empty());
+    for end in [0, 1] {
+        net.give(end, 7);
+    }
+    net.go_on(2_000);
+    net.rig.ends[1].set_channel_delivery_budget(None);
+    net.go_on(2_000);
+    assert_eq!(net.messages(1), said);
 }
 
 /// Or a datagram with a number so high that all of the peer's look late from then
@@ -1186,12 +1258,12 @@ fn signs_shown_again_and_made_up_ones_say_nothing_new() {
 /// A file that is on its way arrives, however long it takes: it was sealed all
 /// at once, and its hash came in an advertisement that was taken in time. Not so
 /// at a node that does without the link's own key: whoever has that could have
-/// begun it. One that has not gone out yet is sealed anew.
+/// begun it. Its sender hears that, and can send it again at once.
 #[test]
 fn a_file_arrives_across_the_change() {
     for alone in [false, true] {
         let mut net = Net::new();
-        net.rig.ends[1].set_links_need_host_key(alone);
+        net.rig.ends[1].links_need_host_key = alone;
         let link = net.rig.link;
         let file = file(2_500_000);
         let send = |net: &mut Net| {
@@ -1227,7 +1299,14 @@ fn a_file_arrives_across_the_change() {
         assert!(late);
         let before = if alone { Vec::new() } else { file.clone() };
         assert!(came(&net) == before);
-        let _ = net.rig.ends[0].cancel_outgoing_resource(&link);
+        let refused = net.events[0].iter().any(|event| {
+            let NodeEvent::ResourceFailed { error, .. } = event else {
+                return false;
+            };
+            assert_eq!(*error, ResourceError::RejectedByRemote);
+            true
+        });
+        assert_eq!(refused, alone);
         send(&mut net);
         net.go_on(5_000);
         assert!(came(&net) == [before, file.clone()].concat());
@@ -1347,9 +1426,10 @@ fn how_dear_a_proof_is() {
 }
 
 /// Every order in which a few hundred things can happen, by chance: messages,
-/// datagrams and files both ways, keys, time, losses and packets that overtake
-/// others. What the Channel carries comes once and in order, and in the end both
-/// hold the last key that both have.
+/// datagrams both ways, up to six keys, some of them given again, time, a host that
+/// is slow, losses, packets that overtake others and some that come again. What the
+/// Channel carries comes once and in order, and in the end both hold the last key
+/// that both have.
 #[test]
 fn whatever_happens_on_the_way_no_message_is_lost() {
     let mut most = 0;
@@ -1365,27 +1445,29 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
         let alone = dice(3) == 0;
         let lossy = dice(3);
         let mut said = [0u32; 2];
-        // Both hosts give the same keys, each in its own time and order, and either
-        // may have a newer one that the other never gets.
-        let keys = 1 + dice(3) as u8;
+        // Both hosts give the same keys, each in its own time. Up to three come in
+        // any order, and either end may have a newer one that the other never gets.
+        // More than a link knows at once come nearly in order.
+        let keys = 1 + dice(6) as u8;
         let has_more = dice(4) as u8;
         let mut left = [1, 2].map(|end| {
-            let mut left: Vec<u8> = (1..=keys).collect();
+            let mut left: Vec<u8> = (1..=keys).rev().collect();
             if keys < 3 && has_more & end != 0 {
                 left.push(keys + end);
             }
             for n in (1..left.len()).rev() {
-                left.swap(n, dice(n as u64 + 1) as usize);
+                let far = if keys > 3 { 1 } else { n as u64 };
+                left.swap(n, n - dice(far + 1) as usize);
             }
             left
         });
+        let mut had = [vec![], vec![]];
         for node in &mut net.rig.ends {
-            node.set_links_need_host_key(alone);
+            node.links_need_host_key = alone;
         }
-        let mut last = None;
         for _ in 0..300 {
             let end = dice(2) as usize;
-            match dice(21) {
+            match dice(24) {
                 0..=2 if said[end] < 60 => {
                     let message = said[end].to_be_bytes();
                     said[end] += u32::from(net.say(end, &message));
@@ -1393,8 +1475,15 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
                 3 => net.datagram(end, b"by the way"),
                 4 => {
                     if let Some(number) = left[end].pop() {
-                        assert!(net.give(end, number) || net.under(end).unwrap().0 > number.into());
-                        last = Some((end, number));
+                        match net.try_give(end, number.into(), number) {
+                            // The peer has to show one of the others first.
+                            Err(LinkError::TooManyHostKeys) => left[end].push(number),
+                            is_new => {
+                                let is_old = net.under(end).unwrap().0 > number.into();
+                                assert!(is_new.unwrap() || is_old, "seed {seed}");
+                                had[end].push(number);
+                            }
+                        }
                     }
                 }
                 5..=6 => {
@@ -1404,9 +1493,17 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
                     }
                     net.wait(1 + dice(400));
                 }
-                20 if last.is_some() => {
-                    let (end, number) = last.unwrap();
+                20 if !had[end].is_empty() => {
+                    let number = had[end][dice(had[end].len() as u64) as usize];
                     assert!(!net.give(end, number), "seed {seed}");
+                }
+                21 if !net.sent.is_empty() => {
+                    let (from, raw) = &net.sent[dice(net.sent.len() as u64) as usize];
+                    net.way.push((*from, raw.clone()));
+                }
+                22..=23 => {
+                    let room = (dice(2) == 0).then_some(0);
+                    net.rig.ends[end].set_channel_delivery_budget(room);
                 }
                 _ if net.way.is_empty() => {}
                 7 if lossy > 0 => {
@@ -1417,10 +1514,18 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
                 _ => net.arrive(0),
             }
         }
-        for end in [0, 1] {
-            while let Some(number) = left[end].pop() {
-                net.give(end, number);
+        for node in &mut net.rig.ends {
+            node.set_channel_delivery_budget(None);
+        }
+        while left != [vec![], vec![]] {
+            for end in [0, 1] {
+                if let Some(number) = left[end].pop() {
+                    if net.try_give(end, number.into(), number).is_err() {
+                        left[end].push(number);
+                    }
+                }
             }
+            net.go_on(2_000);
         }
         net.go_on(120_000);
         for end in [0, 1] {

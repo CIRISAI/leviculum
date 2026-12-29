@@ -55,13 +55,16 @@ changes for it.
   the end that was dialled, `InitiatorStep::Keyed` at the other. After a promotion give
   the next one from phase 1. The phase is the number that the node wants to have, the
   same at both ends:
-  `node.set_host_key(&link_id, phase.into(), &HostKey::new(bytes)).await`
+  `node.set_host_key(&link_id, phase.into(), &HostKey::new(bytes)).await`.
+  That works because Edge runs its handshake once on a link. Were it ever run again
+  there, the keys of the second would need numbers of their own.
 - **Build the node with `links_need_host_key()`**, so that no stream and no address for a
   direct path is ever under X25519 alone. A direct path is then asked for after
   `NodeEvent::LinkKeyed` has said `seals()`; before that it is refused with `NoHostKey`.
-- **Close the link if the event says `Unanswered`**, once all peers have this. CC allows
-  no way back to X25519 alone (rule 11). While older versions are about, that is what
-  they look like.
+- **Close the link if the event says `Unanswered` for phase 0**, once all peers have
+  this. CC allows no way back to X25519 alone (rule 11). While older versions are about,
+  that is what they look like. For phase 1 there is no need to: the link stays under the
+  key from phase 0, which is as safe (`host_key_state()` says which one it is under).
 - **Leave out `set_bulk_key()`**. Streams are under this key too.
 - **Edge's own seal stays** for what Edge sends. It numbers its frames, so that one that
   somebody has taken away is missed, and it is what CC asks for.

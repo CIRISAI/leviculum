@@ -528,7 +528,7 @@ fn give_host_key(pair: &mut Pair, ends: [bool; 2]) {
 fn addresses_wait_for_the_hosts_key() {
     let mut pair = Pair::new();
     pair.configure(DirectLinkPolicy::AcceptAll);
-    pair.a.set_links_need_host_key(true);
+    pair.a.links_need_host_key = true;
     let refused = |pair: &mut Pair| {
         let e = pair.a.propose_direct_link(&pair.link).unwrap_err();
         e == DirectLinkError::NoHostKey && pair.a.take_direct_link_jobs().is_empty()
@@ -540,8 +540,8 @@ fn addresses_wait_for_the_hosts_key() {
     to_punch(&mut pair);
     // A second key takes nothing back.
     let mut pair = Pair::new();
-    pair.a.set_links_need_host_key(true);
-    pair.b.set_links_need_host_key(true);
+    pair.a.links_need_host_key = true;
+    pair.b.links_need_host_key = true;
     give_host_key(&mut pair, [true, true]);
     let _ = pair.a.set_host_key(&pair.link, 1, &[8; 32]).unwrap();
     to_punch(&mut pair);
@@ -553,7 +553,7 @@ fn addresses_wait_for_the_hosts_key() {
 fn a_request_from_before_the_hosts_key_is_answered_with_not_yet() {
     let mut pair = Pair::new();
     pair.configure(DirectLinkPolicy::AcceptAll);
-    pair.b.set_links_need_host_key(true);
+    pair.b.links_need_host_key = true;
     pair.propose();
     let session = only_probe(&pair.a.take_direct_link_jobs());
     let out = pair.a.direct_link_probed(&session, Some(a_public()));

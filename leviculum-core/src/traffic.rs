@@ -121,7 +121,6 @@ impl Traffic {
                     | Context::ResourceAdv
                     | Context::ResourceReq
                     | Context::ResourceHmu
-                    | Context::ResourcePrf
                     | Context::ResourceIcl
                     | Context::ResourceRcl => Traffic::Resource,
                     Context::Keepalive
@@ -131,6 +130,8 @@ impl Traffic {
                     | Context::Lrrtt => Traffic::LinkUpkeep,
                     Context::Datagram => Traffic::Datagram,
                     Context::Bulk => Traffic::Stream,
+                    // Says that a resource is here, as a proof does in the clear.
+                    Context::ResourcePrf => Traffic::Message,
                     Context::None
                     | Context::CacheRequest
                     | Context::Request
@@ -232,7 +233,7 @@ mod tests {
             assert_eq!(data(To::Plain), Traffic::Broadcast, "{context:#04x}");
             assert_eq!(data(To::Group), Traffic::Broadcast, "{context:#04x}");
             let expected = match context {
-                0x01..=0x07 => Traffic::Resource,
+                0x01..=0x04 | 0x06..=0x07 => Traffic::Resource,
                 0xf0 => Traffic::Datagram,
                 0xf1 => Traffic::Stream,
                 0xf2 | 0xfa..=0xfc | 0xfe => Traffic::LinkUpkeep,

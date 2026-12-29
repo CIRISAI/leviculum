@@ -28,8 +28,9 @@ git tag, not the version string. -->
   - `NodeEvent::LinkKeyed` and `host_key_state()` say how far a link has got, also that
     the peer does not go over (`Unanswered`).
   - `links_need_host_key()` of the builder: no streams and no addresses for a direct path
-    on a link without one (`DirectLinkError::NoHostKey`), and nothing that came under the
-    link's own key is handed on after the change.
+    on a link without one (`DirectLinkError::NoHostKey`), and the link's own key is out of
+    use as soon as the peer goes over. What came under it out of order is dropped then
+    and comes again, and a file that was on its way has to.
   - Peers that know nothing of it, Python's Reticulum among them, notice nothing
     ([Quantum-safe links](docs/src/concepts/quantum-safe-links.md)).
 
@@ -40,6 +41,8 @@ git tag, not the version string. -->
   which its documentation did not say: they have no number.
 - More than three new keys for streams within a second no longer push out the one that
   the peer still uses.
+- The sender of a file that cannot be put together at the other end hears that at once
+  (`ResourceFailed`). Up to now it waited for its proof until its time was over.
 
 
 ## [0.36.0+ciris.5] — CIRIS fork

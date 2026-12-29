@@ -20,7 +20,10 @@ node.set_host_key(&link_id, 0, &HostKey::new(secret)).await?;
 // Later, from the event stream:
 NodeEvent::LinkKeyed { link_id, key, state } => match state {
     state if state.seals() => { /* whatever is secret can go now */ }
-    HostKeyState::Unanswered => { /* close the link, or go on without */ }
+    HostKeyState::Unanswered => match node.host_key_state(&link_id) {
+        Some((_, state)) if state.seals() => { /* safe under the one before */ }
+        _ => { /* close the link, or go on without */ }
+    },
     _ => {}
 }
 ```
@@ -38,17 +41,20 @@ is either: the hosts' handshake says that.
    round trip before the other, which does not matter.
 3. **Wait for `state.seals()`** with whatever must never be under X25519 alone. If
    nothing gets lost it comes half a round trip after the second host gave its key,
-   or before. On `Unanswered` decide whether the link may go on without.
+   or before. On `Unanswered` look which key the link is under, and if it is none,
+   decide whether it may go on so.
 4. **Give another** the same way whenever there is one, for example once the
    handshake has shown who the peer is, **with a higher number**. Both hosts give a
    key the same number. It says which of two is the newer one, so it does not matter
    in which order they come. A handshake has such a number of its own, the phase or
-   the round.
+   the round. If one is run again, it needs a new one: maybe one end was through
+   with it, and refuses another key of the same number (`HostKeyNumberTaken`).
 
 The link goes to the highest number that both hosts have given, and never back to
-a lower one. It keeps three keys that the peer has not shown yet and refuses a
-fourth (`TooManyHostKeys`), and a second key of the same number
-(`HostKeyNumberTaken`).
+a lower one. A node has room for three of these keys. An old one makes room a while
+after the peer has gone past it, a second, or up to ten on a slow link. Until then a
+fourth is refused (`TooManyHostKeys`). So three that the other host never gives take
+all there is, and then only a new link helps.
 
 | `HostKeyState` | |
 |---|---|
@@ -66,11 +72,14 @@ it has got with that, or with the newest if it is under none.
   address for a [direct path](direct-links.md) onto one: proposing one fails with
   `NoHostKey`, and a peer that proposes one hears "not yet".
 - What comes under the link's own key is refused from the moment on that the peer
-  seals under the hosts', and nothing that came before is kept to be handed on
-  later. The Channel repeats what it needs. A datagram that is overtaken just then
-  is lost, and a file that was on its way is not finished: its sender has to start
-  it again.
-- The host's own messages go out all the same, because its handshake has to.
+  seals under the hosts'. A datagram that is overtaken just then is lost.
+- A Channel message that came before and still waits for one that is missing is
+  dropped then. The peer sends it again, for it was not told that it is here. What
+  nothing is missing for goes to the host as ever, even if that reads it later.
+- A file that was on its way cannot be put together any more. Its sender hears so
+  when the last part is in (`ResourceFailed`), and has to start it again.
+- The host's own messages go out before that all the same, because its handshake
+  has to.
 
 ## What is covered
 
@@ -88,7 +97,7 @@ it has got with that, or with the newest if it is under none.
 | Announces, path requests, the link's own request and proof, the hosts' handshake | They come before the key. Who dialled whom can be read from them, if the handshake says it before its keys are there |
 | A packet's header and length, and when it goes | Every relay has to see them: which link, how many hops, what kind of packet |
 | Keepalives | One byte, the same for everybody |
-| A resource that was on its way when the key came | It is finished as it was begun, under the key before. The next one is under the new one |
+| A resource that was on its way when the key came | It is finished as it was begun, under the key before, or not at all with `links_need_host_key()`. The next one is under the new one |
 | The first packets that open a way through a NAT | They carry a token that anybody on that way sees. The way is chosen with the secret from the link |
 
 Without such a key the proof that a whole resource has arrived goes in the clear, as
@@ -102,13 +111,14 @@ for one that was lost. Going over takes three to six packets of 83 bytes.
 
 ## How safe it is
 
-- **Who knows only one of the two keys opens nothing and forges nothing.** If the
-  hosts' handshake should turn out to be weak, X25519 still holds against everybody
-  without a quantum computer, and the other way round.
+- **Who knows only one of the two keys opens nothing** that goes out from `seals()`
+  on, **and forges nothing** once the link `holds()`. If the hosts' handshake should
+  turn out to be weak, X25519 still holds against everybody without a quantum
+  computer, and the other way round.
 - **AES-256 and SHA-256 hold against a quantum computer** as far as anybody knows.
   It halves the bits that a search has to go through, and 128 are left.
 - **A relay learns nothing new** but that one more kind of packet passes a few times
-  when a link gets a key.
+  when a link gets a key, and every six minutes as long as the peer does not answer.
 - **Keys are not wiped** from the memory when a link ends, neither these nor the
   link's own.
 
@@ -118,25 +128,27 @@ All this protects what is recorded today. It is harder against somebody who has 
 link's own key while the link begins, and who can hold packets back:
 
 - **They can put the key off, but not unseen.** The link stays under its own key, and
-  both hosts hear `Unanswered`. As soon as the nodes' words get through again the
-  link goes over by itself.
+  both hosts hear `Unanswered`. Once the nodes' words get through again the link goes
+  over by itself, at the next one that is due. That can be six minutes, or no time if
+  the host gives the key again.
 - **What this end sends is safe from `seals()` on**, for only the peer's host could
   answer.
-- **What this end gets is the peer's from `Holds` on**, and in the default mode only
+- **What this end takes is the peer's from `Holds` on**, and in the default mode only
   after another second, or a round trip if that is longer, but no more than ten
   seconds: so long a packet under the key before is taken, because packets overtake
   each other. With `links_need_host_key()` it is so at once.
-- **What came before that is only as safe as X25519**, and it can have consequences.
-  Whoever sent messages in the peer's name has used up their numbers. The peer's own
-  messages of those numbers then look like repeats: the node proves them and does not
-  hand them on.
+- **What it took before is only as safe as X25519, and part of that is handed on
+  later.** `LinkKeyed` comes to the host before messages that wait for it. And in the
+  default mode a Channel message that came early waits in the node until none is
+  missing before it, however long that takes.
+- **It can have consequences.** Whoever sent messages in the peer's name has used up
+  their numbers. The peer's own messages of those numbers then look like repeats: the
+  node proves them and does not hand them on.
 
-So a host that has to be safe from that believes nothing of what it got before, and
-makes sure under the new key that nothing is missing. It numbers its messages itself,
-as CIRISEdge does under its own seal, or the first thing that both say under the key
-is how many messages they have sent. That is also how it finds the border: the node
-hands out `LinkKeyed` before messages that wait, so one that the host reads after
-`Holds` can have come before it.
+So a host that has to be safe from that goes by nothing that a message says by coming
+after `Holds`. It seals and numbers its messages itself, as CIRISEdge does. Or both say
+how many they have sent, with an HMAC over it that is made with another key from the same
+handshake: without one, that count can be made up as well.
 
 ## Peers that know nothing of it
 

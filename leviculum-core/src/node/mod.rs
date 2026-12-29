@@ -763,7 +763,7 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     /// advertisement is refused with an RCL at once
     /// ([`NodeCoreBuilder::decompresses`]).
     decompresses: bool,
-    /// +ciris: [`NodeCore::set_links_need_host_key`].
+    /// +ciris: [`NodeCoreBuilder::links_need_host_key`].
     links_need_host_key: bool,
     /// Receive-window adaptation policy for incoming resources (Codeberg
     /// #85). Passed into every `IncomingResource` this node creates.

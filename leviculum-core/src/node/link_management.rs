@@ -2559,8 +2559,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         plaintext.truncate(decrypted_len);
 
         // +ciris: a node that does without the link's own key may have to keep
-        // for later what came under that, but does not say so (`Link::takes`).
-        let under_its_own = self.links_need_host_key && link.is_its_own(rx.under);
+        // for later what came under that, but does not say so (`Link::may_prove`).
+        let is_exposed = self.links_need_host_key && link.is_its_own(rx.under);
 
         // 2. Channel receive + proof, link borrow scoped in this block so that
         // route_link_packet (which needs &mut self) can run afterward.
@@ -2598,10 +2598,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             } else {
                 channel.receive(&plaintext, full_packet_hash)
             };
-            use ReceiveOutcome::{Buffered, DuplicateBuffered};
-            let kept = matches!(received, Ok(Buffered | DuplicateBuffered));
-            let unproven = kept && under_its_own;
-            link.takes(&plaintext, unproven);
+            // +ciris
+            let is_exposed = is_exposed && matches!(received, Ok(ReceiveOutcome::Buffered));
+            let may_prove = link.may_prove(&plaintext, is_exposed);
             match received {
                 Ok(ReceiveOutcome::Delivered(envelope)) => {
                     advanced = true;
@@ -2671,8 +2670,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 }
             };
 
-            if unproven {
+            // +ciris
+            if !may_prove {
                 proofs.clear();
+            }
+            for hash in link.proves_now() {
+                proofs.extend(Self::build_channel_proof_from_hash(link, &link_id, &hash));
             }
             proofs
         };
@@ -2720,8 +2723,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Hand the host the buffered channel messages that are now in order,
     /// as many as it can still take (#280).
     ///
-    /// They were proven when they arrived, so no proof goes out here (+ciris:
-    /// but for those that the link has without one, `Link::takes`). What
+    /// They were proven when they arrived, so no proof goes out here. What
     /// stays buffered for want of room is drained by the next channel
     /// packet on the link or by the next `handle_timeout`: the sender has no
     /// retransmit left to wake it, because it was told the packet arrived.
@@ -2746,13 +2748,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .count();
             *budget = budget.saturating_sub(to_host);
         }
-        // +ciris: the peer has yet to hear of these.
-        let mut proofs = Vec::new();
-        for (envelope, hash) in &drained {
-            if link.hands_on(envelope.sequence) {
-                proofs.extend(Self::build_channel_proof_from_hash(link, &link_id, hash));
-            }
-        }
         let mut direct_link_signals = Vec::new();
         for (envelope, _proven_on_arrival) in drained {
             // Direct-link signals (leviculum#70) are the node's, not the
@@ -2771,9 +2766,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 sequence: envelope.sequence,
                 data: envelope.data,
             });
-        }
-        for proof in proofs {
-            self.answer_link_packet(&link_id, &proof);
         }
         if !direct_link_signals.is_empty() {
             let now_ms = self.transport.clock().now_ms();
@@ -3968,6 +3960,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             reason = reason,
             held = link.incoming_resource_count(),
         );
+        self.tell_resource_ended(link_id, resource_hash, now_ms);
+    }
+
+    /// Tell the sender of a resource that this end does not take it (RCL).
+    fn tell_resource_ended(&mut self, link_id: &LinkId, resource_hash: &[u8; 32], now_ms: u64) {
+        let Some(link) = self.links.get_mut(link_id) else {
+            return;
+        };
         match link.build_data_packet_with_context(
             resource_hash,
             PacketContext::ResourceRcl,
@@ -4429,6 +4429,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
             Err(e) => {
                 crate::tracing::debug!("Resource assembly failed: {e}");
+                // +ciris: its sender would wait for the proof until it gives up.
+                self.tell_resource_ended(&link_id, &resource_hash, now_ms);
                 self.events.push(NodeEvent::ResourceFailed {
                     link_id,
                     resource_hash,

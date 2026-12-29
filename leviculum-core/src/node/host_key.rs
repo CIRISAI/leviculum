@@ -26,9 +26,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// counts. It is part of the key: with different numbers the two ends have
     /// different keys. Where the first one gets which number does not matter.
     ///
-    /// Nothing is lost on the way, and nothing has to stop: the nodes tell each
-    /// other that they have it ([`HostKeyState`], [`NodeEvent::LinkKeyed`]).
-    /// Until the peer has said so, all goes on as before.
+    /// Nothing has to stop on the way: the nodes tell each other that they have it
+    /// ([`HostKeyState`], [`NodeEvent::LinkKeyed`]). Until the peer has said so, all
+    /// goes on as before. Nothing is lost either, unless this node does without the
+    /// link's own key ([`NodeCoreBuilder::links_need_host_key`]).
     ///
     /// Given again, a key that the peer has not shown yet is asked for anew at
     /// once. One that is older than what the link is under by now has no effect.
@@ -40,8 +41,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// # Errors
     /// [`LinkError::NotFound`] and [`LinkError::InvalidState`] for a link that
     /// is not up, [`LinkError::HostKeyNumberTaken`] if it has another key of that
-    /// number, and [`LinkError::TooManyHostKeys`] if the peer has not shown any of
-    /// the last three.
+    /// number, and [`LinkError::TooManyHostKeys`] if there is no room: a link has
+    /// three of them, and an old one goes a while after the peer has gone past it.
+    ///
+    /// [`NodeCoreBuilder::links_need_host_key`]: crate::node::NodeCoreBuilder::links_need_host_key
     pub fn set_host_key(
         &mut self,
         link_id: &LinkId,
@@ -64,18 +67,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     pub fn host_key_state(&self, link_id: &LinkId) -> Option<(u32, HostKeyState)> {
         let link = self.links.get(&self.resolve_link_id(link_id))?;
         link.host_key_state()
-    }
-
-    /// Whether a link does without a key of its hosts' (`false`, the default) or
-    /// not.
-    ///
-    /// If not, no address goes to a peer for a direct path and none of a peer's
-    /// is taken before the link's own key is out of use, and that is so as soon
-    /// as the peer seals under a key of the hosts', without the second in which
-    /// a late packet is taken otherwise. What the host itself sends before it has
-    /// given the key is its own business: its handshake goes there.
-    pub fn set_links_need_host_key(&mut self, needed: bool) {
-        self.links_need_host_key = needed;
     }
 
     /// Whether the addresses for a direct path are not to go over that link yet.

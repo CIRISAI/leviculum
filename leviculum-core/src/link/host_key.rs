@@ -160,8 +160,8 @@ pub(crate) struct HostKeys {
     /// The peer's last sign that no key opened.
     early: Option<[u8; SIGN_LEN]>,
     /// The Channel messages that came under the link's own key at a node that
-    /// does without that, and wait for one before them. The peer does not know
-    /// that they are here.
+    /// does without that, and wait for one before them that is missing. The peer
+    /// does not know that they are here.
     unproven: Vec<u16>,
     /// Which of the peer's datagrams have come under any of the hosts' keys.
     /// Whoever has the link's own could have made one with a number so high that
@@ -268,8 +268,11 @@ impl HostKeys {
         if self.keys.is_empty() {
             self.keys.push(Key::the_links(*links_own));
         }
+        // The link's own is not there any more once there were enough others. One
+        // that is older than all that are left still belongs behind them.
         let is_older = |other: &Key| other.number <= key.number;
-        let at = self.keys.iter().position(is_older).unwrap_or(0);
+        let at = self.keys.iter().position(is_older);
+        let at = at.unwrap_or(self.keys.len());
         if at > self.sealing {
             return Ok(None);
         }
@@ -439,29 +442,44 @@ impl Link {
         }
     }
 
-    /// The Channel has taken the message in that packed envelope. If it is
-    /// `unproven` it had to keep it for later, and the peer does not hear of it
-    /// before it is handed on ([`Self::hands_on`]). Once the link's own key is out
-    /// of use the Channel does not have it any more: whoever has that key may have
-    /// made it, and the peer says again what it has no proof of.
-    pub(crate) fn takes(&mut self, envelope: &[u8], unproven: bool) {
+    /// The Channel has the message in that packed envelope. Whether the peer may
+    /// hear that it is here.
+    ///
+    /// One `is_exposed` that is new and has to be kept for later, and came under the
+    /// link's own key at a node that does without that. As long as another is
+    /// missing before it the peer does not hear of it ([`Self::proves_now`]). If the
+    /// link's own key is out of use by then the Channel does not have it any more:
+    /// whoever has that key may have made it, and the peer says again what it has no
+    /// proof of.
+    pub(crate) fn may_prove(&mut self, envelope: &[u8], is_exposed: bool) -> bool {
         let Some(sequence) = super::channel::sequence_of(envelope) else {
-            return;
-        };
-        if unproven || self.host_keys.is_some() {
-            let kept = &mut self.host_keys.get_or_insert_default().unproven;
-            kept.retain(|other| *other != sequence);
-            kept.extend(unproven.then_some(sequence));
-        }
-    }
-
-    /// The Channel hands on one that it had kept. Whether to tell the peer now.
-    pub(crate) fn hands_on(&mut self, sequence: u16) -> bool {
-        let Some(keys) = self.host_keys.as_mut() else {
             return false;
         };
-        let at = keys.unproven.iter().position(|other| *other == sequence);
-        at.map(|at| keys.unproven.swap_remove(at)).is_some()
+        if is_exposed {
+            let keys = self.host_keys.get_or_insert_default();
+            keys.unproven.push(sequence);
+        }
+        let keys = self.host_keys.as_deref();
+        !keys.is_some_and(|keys| keys.unproven.contains(&sequence))
+    }
+
+    /// The hashes of the packets that brought those of them for which nothing is
+    /// missing any more. They are as good as handed on, only that the host may have
+    /// no room yet.
+    pub(crate) fn proves_now(&mut self) -> Vec<[u8; 32]> {
+        let mut due = Vec::new();
+        let keys = self.host_keys.as_mut().filter(|k| !k.unproven.is_empty());
+        let (Some(keys), Some(channel)) = (keys, &self.channel) else {
+            return due;
+        };
+        for (sequence, hash) in channel.in_order() {
+            let waits = |other: &u16| *other == sequence;
+            if let Some(at) = keys.unproven.iter().position(waits) {
+                keys.unproven.swap_remove(at);
+                due.push(hash);
+            }
+        }
+        due
     }
 
     fn drop_unproven(&mut self) {
@@ -569,7 +587,7 @@ impl Link {
         let Some((at, is_new)) = keys.add(key, &own)? else {
             return Ok(None);
         };
-        if at == 0 && keys.theirs > 0 {
+        if keys.theirs > at {
             keys.signs = 1;
             keys.again_ms = Some(now_ms.saturating_add(pause_ms));
         }
@@ -806,20 +824,6 @@ mod tests {
             let mut link = end(true);
             assert_eq!(link.take_sign(sign, 0, &mut OsRng).state, None);
             assert_eq!(give(&mut link).state, says, "sealed by {sealed_by}");
-        }
-    }
-
-    /// A message that has to wait may come again before its turn. It is proven
-    /// once then, and its number is free for the one that has it a lap later.
-    #[test]
-    fn a_message_that_waits_is_noted_once() {
-        let message = [0, 1, 0, 5, 0, 0];
-        for came in [&[true, true][..], &[true, false]] {
-            let mut link = end(true);
-            for unproven in came {
-                link.takes(&message, *unproven);
-            }
-            assert_eq!([(); 2].map(|()| link.hands_on(5)), [came[1], false]);
         }
     }
 

@@ -268,8 +268,10 @@ pub enum DirectLinkError {
     /// the host's word.
     NoAttempt,
     /// +ciris: the node does without the links' own keys
-    /// ([`NodeCore::set_links_need_host_key`]), and this link has none of the
+    /// ([`NodeCoreBuilder::links_need_host_key`]), and this link has none of the
     /// hosts' yet that both ends seal under.
+    ///
+    /// [`NodeCoreBuilder::links_need_host_key`]: super::NodeCoreBuilder::links_need_host_key
     NoHostKey,
 }
 

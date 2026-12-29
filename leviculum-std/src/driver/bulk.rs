@@ -2,7 +2,6 @@
 
 use leviculum_core::LinkId;
 
-use super::host_key::Needed;
 use super::{ReticulumNode, ReticulumNodeBuilder};
 use crate::bulk::BULK_META_MAX;
 use crate::bulk::{BulkError, BulkIncoming, BulkKey, BulkOptions, BulkStats, BulkWriter};
@@ -132,7 +131,7 @@ impl ReticulumNodeBuilder {
     /// node took none. So nothing of a stream is ever under the link's key
     /// alone.
     pub fn bulk_needs_key(mut self) -> Self {
-        self.needs_host_key = self.needs_host_key.max(Needed::Streams);
+        self.bulk_needs_key = true;
         self
     }
 }

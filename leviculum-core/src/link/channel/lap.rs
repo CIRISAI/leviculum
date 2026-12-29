@@ -47,6 +47,13 @@ impl Channel {
         self.rx_number
     }
 
+    /// The messages that wait and for which nothing is missing any more, by the
+    /// 16 bits and the hash of the packet that brought each.
+    pub(in crate::link) fn in_order(&self) -> impl Iterator<Item = (u16, [u8; 32])> + '_ {
+        let waiting = self.rx_ring.iter().map_while(Option::as_ref);
+        waiting.map(|(envelope, hash)| (envelope.sequence, *hash))
+    }
+
     /// Give up messages that wait for one before them, as if they had not come.
     pub(in crate::link) fn forget_kept(&mut self, sequences: &[u16]) {
         for sequence in sequences {
