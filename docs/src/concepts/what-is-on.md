@@ -23,23 +23,23 @@ host takes it back.
 | **Who gets in?** | | |
 | Is a link request answered? | `set_link_admission()`, asked before a key is made | `close_link()` for a link that is up |
 | Is anything taken from this address, or from this identity? | `block_address()`, `block_identity()` | `unblock_address()`, `unblock_identity()` |
+| Does the host know who is there, so that they get in where a stranger does not? | `vouch_for_link()`, `vouch_for_address()` | `unvouch_for_address()` |
 | **What may they use?** | | |
 | A direct path, which shows them the node's address | `accept_direct_link()`, `reject_direct_link()`; with `confirm_address` also `show_direct_link_address()` | `retire_direct_link()`, and the link goes back to its relay |
-| This node, to reach others | `set_forward_admission()`, with a limit for each link | not for a link that is passed on already |
-| Sending us streams | `bulk_incoming()`, for all links at once | `BulkReader::stop()` for one stream |
+| This node, to reach others | `set_forward_admission()`, with a limit for each link | `set_forwarded_link()`: another limit, or nothing more of it |
+| Sending us streams | `bulk_incoming()`, for all links at once; with `bulk_needs_key()` only on a link that the host gave a key of its own (`set_bulk_key()`) | `BulkReader::stop()` for one stream |
 | The ports of the user's router | `set_port_mapping()`, `set_punch_port_mapping()` | the same with `false`, which deletes them |
 | **What goes first?** | | |
-| Which stream, and until when it is worth sending | `BulkOptions::priority()`, `group()`, `within()` | `set_priority()` while it runs |
+| Which stream, and until when it is worth sending | `BulkOptions::priority()`, `group()`, `within()` | `set_priority()` while it runs, or a `priority_handle()` also while a write waits |
 | Sound before pictures | `MediaKind`, `set_link_egress_class()` | the same call |
-| How much the uplink takes | `set_egress_rate()` | the same call |
+| How much the uplink takes | `set_egress_rate()`, or `find_egress_rate()` and the node looks for it | the same call |
 
 A relay learns nothing of this. It sees that a packet belongs to a stream or is a
 datagram, and how long it is; the priority and what it is for are inside the link's
 encryption.
 
-Four handles are missing: to let in somebody the host knows where a stranger would be
-refused; to end a link that is passed on; for the receiver to say what it needs first,
-and what its line takes; and a limit for the uplink that the node finds by itself.
+One handle is missing: for the receiver to say what it needs first, and what its line
+takes.
 
 ## Connections
 
@@ -75,9 +75,12 @@ and what its line takes; and a limit for the uplink that the node finds by itsel
 | --- | --- | --- |
 | [Streams](bulk-streams.md): sending | by call | `open_bulk()`, `open_bulk_with()` |
 | Streams: taking them | off, until the host asks for them | `bulk_incoming()` |
+| [A key of the host's for streams](bulk-streams.md#a-key-of-the-hosts), besides the link's | none | `set_bulk_key()`; `bulk_needs_key()` for no streams without |
 | Memory for streams under way | 256 MiB | `set_bulk_memory()` |
 | [Datagrams](datagrams.md) | by call | `send_unordered()`, `send_unordered_as()` |
-| What the uplink takes | not known, and **without it the queue puts nothing in order** | `set_egress_rate()` |
+| What the uplink takes | not known, and **without it the queue puts nothing in order** | `set_egress_rate()`, nine tenths of it |
+| Looking for what the uplink takes (`docs/egress-scheduler.md`) | off: where somebody else uses the same line, a call loses more by it than it gains | `find_egress_rate(true)` |
+| How TCP finds out how fast it may send | as the system does; `bbr` is [bad for calls](../guide/configuration.md#calls-and-the-systems-tcp-ciris) | `tcp_congestion_control("cubic")` of the builder |
 | How long a datagram waits in that queue | 800 ms | `set_egress_media_age_bound()` |
 | A message with a time after which it is worthless | by call | `try_send_timed()` |
 | Resources unpacked without holding up the node | **on** | `assemble_resources_off_lock(false)` |
@@ -93,6 +96,7 @@ and what its line takes; and a limit for the uplink that the node finds by itsel
 | An interface that takes no part in it | none | `transit = no`, `add_tcp_server_no_transit()` |
 | [A rule for link requests](link-admission.md) | none, a destination that takes links takes all | `set_link_admission()` |
 | The most links at once | no limit | `max_links`, `max_links()` |
+| Connections from one address to a server | 16 | `max_connections_per_source` for a server, `max_connections_per_source()` for all |
 | [What one neighbour may send](traffic-rules.md#what-one-neighbour-may-send) | **on**: 1,000 packets a second that cost a key | `peer_key_work`, `peer_limits()`, `set_peer_limits()` |
 | Blocking an address that floods a server | **on**, 10 minutes to an hour; not for private addresses | `peer_block_secs`, `peer_block_max_secs`, `peer_block_private`, `block_peers` for a server |
 | Relays remembered for each destination | four, for 1,024 destinations | `set_relay_route_bounds()`; `connect_via()` uses one |

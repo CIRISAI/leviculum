@@ -1,7 +1,7 @@
 # Compared with the state of the art
 
 Where this fork stands next to other libraries that connect nodes directly, and
-next to what calls are made with. As of 28 December 2026 and `0.36.0+ciris.4`
+next to what calls are made with. As of 29 December 2026 and `0.36.0+ciris.5`
 (`+ciris`). What is said about the fork was measured or is tested, and the page
 that shows it is linked. What is said about others has its source.
 
@@ -10,13 +10,14 @@ that shows it is linked. What is said about others has its source.
 | A file over a WebSocket or TCP | 5.4 to 6.2 Gbit/s | QUIC: 4.9 to 5.0 on the same machine | level |
 | A file over UDP, directly | 3.5 to 3.7 Gbit/s | QUIC: 4.9 to 5.0 | three quarters |
 | A picture of 160 kB beside such a file | 1 to 7 ms, the slowest 27 | QUIC: 2 ms, the slowest 31 | close |
-| A file that begins on a long, fast TCP line | over 10 s until it is at full speed | plain TCP: 2 s | behind |
+| A file that begins on a long, fast TCP line | 2 s until it is at full speed | plain TCP: 2 s | level |
+| A call beside somebody else's upload | goes on with what it needs; over TCP a quarter of the pictures is late | no figures found | ahead over UDP |
 | What goes first | is settled among all links of a node, with a time after which it is worthless | within one connection | ahead |
 | What the receiver needs first | is not asked | is asked | behind |
 | A call through a relay that strangers flood | loses nothing | no figures found | ahead |
 | Limits for a peer, and blocking it | on by default | common | level |
 | A way through two NATs | also if one of them is hard | often a relay then | ahead, but only shown in a lab |
-| Keys that a quantum computer does not break | none in a link | in TLS and in Tailscale | behind |
+| Keys that a quantum computer does not break | none in a link; for streams a host can give one | in TLS and in Tailscale | behind |
 | A browser as a node | no | WebRTC, WebTransport | behind |
 
 ## Speed
@@ -48,9 +49,10 @@ the table says.
 **Behind: UDP takes more processor time.** A quarter of it is HMAC-SHA256, which every
 packet of a Reticulum link has. QUIC seals with AES-GCM, which does both in one go.
 
-**Behind: long, fast TCP and WebSocket lines.** At 400 Mbit/s and 80 ms round trip
-a stream takes more than ten seconds until it uses the line. Over UDP it takes
-three, and plain TCP takes two.
+**Level: long, fast TCP and WebSocket lines.** At 400 Mbit/s and 80 ms round trip
+a stream carries 240 to 270 Mbit/s in its second second and 300 to 350 after that,
+beside a call. Until `0.36.0+ciris.4` it took more than ten seconds to get there.
+Plain TCP takes two.
 
 ## Calls
 
@@ -60,8 +62,14 @@ important it is. The more important goes first, and a picture that is too late i
 given up on both sides ([Bulk streams](bulk-streams.md#who-goes-first)). In
 WebTransport a group of streams belongs to one connection
 ([W3C](https://www.w3.org/TR/webtransport)). The order is exact only when the node
-is told what its uplink takes (`set_egress_rate`). It does not find that out by
-itself, and then the streams share by rules that take a round trip or two.
+is told what its uplink takes (`set_egress_rate`). Without that the streams share by
+rules that take a round trip or two. A node can look for the rate itself
+(`docs/egress-scheduler.md` has how). That works on a line which nobody
+else uses, costs a call pictures on one that somebody does, and is off for that.
+
+**Ahead: a call beside somebody else's upload.** A TCP upload on the same line fills
+the router's queue and takes what others leave. A call here does not leave it what it
+needs itself ([with figures](bulk-streams.md#beside-somebody-elses-upload)).
 
 **Behind: the receiver has no say.** The sender alone decides what goes first. In
 Media over QUIC, still a draft, a subscriber can say in which order it wants what
@@ -101,8 +109,10 @@ else sent. The others:
 host knows, and it is asked: before a link is answered
 ([Refusing a link request](link-admission.md)), before a link is passed on
 (`set_forward_admission`), and before an address is shown for a direct path. It can
-block an address or an identity itself. What is missing is the reverse: a host cannot
-let somebody in whose address is blocked or has its 16 connections already.
+block an address or an identity itself. And it can vouch for whoever is at the other
+end of a link, who then gets in where a stranger does not: when somebody else had the
+address blocked, or when strangers hold all the places. libp2p has a list of trusted
+addresses for that.
 
 ## Ways through NATs
 
@@ -141,15 +151,16 @@ in it holds against a quantum computer, while TLS has a way since August 2026
 ([RFC 10024](https://datatracker.ietf.org/doc/rfc10024/)), and Tailscale has it on
 by default since December
 ([blog](https://tailscale.com/blog/pqc-key-exchange)). A host can put its own
-encryption above the link, as CIRISEdge does.
+encryption above the link, as CIRISEdge does, and give the streams of a link a key
+that it has agreed on in its own way
+([how](bulk-streams.md#a-key-of-the-hosts)). Datagrams and messages stay under the
+link's key.
 
 No outside party has audited the code.
 
 ## What is missing, in one list
 
-- A file that is at full speed soon on a long TCP or WebSocket line.
-- A way for a host to let in somebody it knows where a stranger would be refused.
-- An uplink limit that a node finds by itself.
+- An uplink limit that a node finds by itself also where somebody else uses the line.
 - A receiver that says what it needs first, and how much its line takes.
 - A node that passes a picture on to many viewers, to each what its line takes.
 - A browser. The core builds for WebAssembly, and the server speaks WebSocket. The

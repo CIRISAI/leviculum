@@ -3,15 +3,63 @@
 For whoever reworks CIRISEdge on leviculum. Edge decides whom it trusts, what its
 user has agreed to and what is needed first. leviculum moves the packets, and this
 is where it asks Edge or takes its word. Edge's files are named as in Edge 47.10.0.
+The rebuilt Edge does much of this already. What it asked for on top is
+[answered next](#edges-list-answered).
 
-**Pin** `tag = "v0.36.0+ciris.4", version = "0.36"` for `leviculum-core` and
-`leviculum-std`; everything on this page is in it. No line of Edge has to change for
-the pin itself. What comes later comes as additions.
+**Pin** `tag = "v0.36.0+ciris.5", version = "0.36"` for `leviculum-core` and
+`leviculum-std`; everything on this page is in it. No line of Edge 47.10.0 has to
+change for the pin itself. In the rebuilt Edge a test makes a `LinkRequest` of its own
+(`src/mesh/rns/strangers.rs`), which now needs `dialled`. What comes later comes as
+additions.
 
 **Then read**
 - [Edge: pictures and files on streams](streams-in-edge.md), for calls and files;
 - [What is on, and what a host turns on](../concepts/what-is-on.md), for every switch
   and what it is without a word from the host.
+
+## Edge's list, answered
+
+`docs/LEVICULUM_NEEDS.md` of the rebuilt Edge was written against `0.36.0+ciris.3`.
+All of it is there now.
+
+| Asked for | There is | What Edge can do with it |
+|---|---|---|
+| 1. A key of the host's for stream packets | `set_bulk_key(&link, &BulkKey::new(key))`, and `bulk_needs_key()` for the builder. [What it covers and what not](../concepts/bulk-streams.md#a-key-of-the-hosts) | Derive 32 bytes for it from the exchange that Edge makes on each link and set them at both ends where Edge changes its own keys, so after the handshake and again at a promotion. The first one goes before the first stream: until both ends have it neither hears the other's. Then ids, lengths, priorities and codes are under the hybrid key as well, and a refusal is the peer's word: rule S6 is no longer needed. Whether the contents still need Edge's own seal is for Edge to say. The key is the same exchange's; the cipher is AES-256-CBC with HMAC-SHA256, not AES-256-GCM |
+| 2. A stream's number at both ends | `id()` of `BulkWriter` and `BulkReader`, and `open_bulk_numbered()`, which says it before the metadata is sealed | Bind a stream's key to it. It never comes twice on a link, so the window of numbers can go, and with it the refusal of a stream that waited too long |
+| 3. A rate that can be taken away | `set_egress_rate(None)`, since `0.36.0+ciris.4` | `None` instead of 10 Gbit/s |
+| 4. Who dialled, in a link request | `LinkRequest::dialled` | A budget of its own for a relay that this node dialled itself. Or say `vouch_for_link()` once it is known who is there |
+| 5. Connections per source, in the builder | `max_connections_per_source(256)`, for every TCP and WebSocket server that was not told a number of its own | `add_tcp_server` and the other two instead of a whole `InterfaceConfig` |
+| 6. The priority while a write waits | `priority_handle()` of a `BulkWriter`: a handle to keep apart from it | One call instead of three |
+| 7. A file on the pictures' link, under a rate | All sessions share one short queue, and a file on the same link holds nothing up that is written after it. The bench has the case (`a_call_over_a_slow_uplink`, "a file for a viewer") | Nothing. [What it comes to](#a-file-on-the-pictures-link) |
+
+New besides, without a word from Edge:
+
+- A call goes on beside somebody else's upload on the same line
+  ([what that comes to](../concepts/bulk-streams.md#beside-somebody-elses-upload)).
+  That is for sessions with nothing but sound and pictures, so files are better on a
+  link of their own while there is a call.
+- A stream over a long TCP or WebSocket line is at full speed after two seconds
+  instead of ten.
+
+And handles that Edge has not asked for: `set_forwarded_link()`, `vouch_for_link()`
+and `vouch_for_address()`, `find_egress_rate()`, `tcp_congestion_control()`. They are in
+the table below.
+
+### A file on the pictures' link
+
+Edge's own case: 8 Mbit/s told, a picture 30 times a second whose bytes take 17 ms at
+that rate, and a file. From the write to its last byte read, a picture takes this many
+milliseconds in the middle, and at the longest:
+
+| the file is | `0.36.0+ciris.4` | now |
+|---|---|---|
+| for the viewer, on the same link | 41, 51 | 20, 24 |
+| for somebody else | 23, 29 | 19, 22 |
+| not there | 8, 10 | 16, 17 |
+
+The last row is no loss. Up to now a node that had been silent sent 10 ms of its rate at
+once, so half of a picture was gone before its time. In the bench no line comes after
+the node. On a real one that half stood in the router's queue, and a sound behind it.
 
 ## The handles
 
@@ -19,18 +67,22 @@ the pin itself. What comes later comes as additions.
 |---|---|---|
 | **Who gets in** | | |
 | Whose link request is answered | `set_link_admission()`: a rule that sees the address, the interface, the hops and the destination, before a key is made. It cannot see who it is: that comes with the handshake | not used. Its limits (`src/mesh/admit.rs`) start when a link is up, and by then the node has made the keys |
-| How many may come from one address | `max_connections_per_source` in the server's `InterfaceConfig` | WebSocket has it. TCP has not: the 17th connection from one address is refused, so an office behind one address is full at 16 |
+| How many may come from one address | `max_connections_per_source()` of the builder for all servers, or in one server's `InterfaceConfig` | WebSocket has it. TCP has not: the 17th connection from one address is refused, so an office behind one address is full at 16 |
 | From whom nothing is taken any more | `block_address()`, `block_identity()`, for a time or until Edge says otherwise | new |
-| How much one neighbour may send | `set_peer_limits()`, and `block_peers = no` for a server behind a proxy | new, and on without a word from Edge: see [what is new](#what-0360ciris4-changes-for-edge) |
+| Who is let in where a stranger is not | `vouch_for_link()` as soon as Edge knows who is at the other end, `vouch_for_address()` for a seat whose address it knows; each for a time or until Edge says otherwise. The address is not blocked, has 64 places instead of 16, and gets into a server that is full. Behind a proxy, and for a private address, `vouch_for_link()` says `false` and does nothing: many may have that | new |
+| How much one neighbour may send | `set_peer_limits()`, and `block_peers = no` for a server behind a proxy | new, and on without a word from Edge: see [what is new](#what-changed-for-edge-with-0360ciris4) |
 | **What they may use** | | |
-| The way through this node | `enable_transport`, and `set_forward_admission()` with a limit for each link | the first only |
+| The way through this node | `enable_transport`, and `set_forward_admission()` with a limit for each link; `set_forwarded_link()` changes it for one that is up | the first only |
 | The node's address | `accept_direct_link()`, `show_direct_link_address()`, `retire_direct_link()` | used |
 | The router's ports | `set_port_mapping()`, `set_punch_port_mapping()` | used |
 | Whether anybody hears that a destination exists | `Destination::never_announced()`, dialled with `connect_toward()` | not used |
 | **What goes first** | | |
-| Which picture, before what, until when | `open_bulk_with()` with `priority`, `group` and `within`; `set_priority()` later | `LinkLayer::open_stream` is there, nothing calls it |
+| Which picture, before what, until when | `open_bulk_with()` with `priority`, `group` and `within`; `set_priority()` or a `priority_handle()` later | `LinkLayer::open_stream` is there, nothing calls it |
 | Sound before pictures | `try_send_unordered_as(…, MediaKind::Audio)` | not used: a datagram has no rank |
-| What the uplink takes | `set_egress_rate()` | in effect never set, so nothing below has an order: packets wait in the kernel or the router as they came |
+| What the uplink takes | `set_egress_rate()`, nine tenths of it; or `find_egress_rate(true)`, and the node looks for it. That is off by default, because it costs a call more than it gains where somebody else uses the same line (`docs/egress-scheduler.md` has how it works) | in effect never set, so nothing below has an order: packets wait in the kernel or the router as they came |
+| How the system's TCP sends, under a call | `tcp_congestion_control("cubic")` of the builder, or in one interface's config. For a server whose system uses BBR, [which is bad for calls](../guide/configuration.md#calls-and-the-systems-tcp-ciris) | new |
+| **Under which key** | | |
+| What seals a link's streams besides the link's own key | `set_bulk_key()`, `bulk_needs_key()` | new |
 | **What it sees** | | |
 | What a path takes, and how long its queue is | `bulk_stats()` | not used. The call measures by its own reports |
 | That a peer takes nothing more | `NodeEvent::PeerCongested` | not heard |
@@ -55,7 +107,7 @@ the pin itself. What comes later comes as additions.
 7. **Strangers**: the rule for link requests, and how many connections TCP takes from
    one address.
 
-## What 0.36.0+ciris.4 changes for Edge
+## What changed for Edge with 0.36.0+ciris.4
 
 Nothing has to be changed for it. This happens by itself:
 
@@ -92,10 +144,10 @@ The first three stay for as long as a peer has none of this.
 
 | Edge cannot say yet | Until then |
 |---|---|
-| "This one is a contact", of somebody whose address is blocked or has its 16 connections already, or who asks for a link in the middle of a flood | a higher `max_connections_per_source`. Who is connected and has a link meets no limit |
-| "End this link that I pass on" | no more than a limit when it begins |
+| "This one is a contact", of somebody who asks for a link through a relay that a flood comes through as well | nothing: it gets through by chance. A link that is up meets no limit |
 | "This I need first", from the end that receives, and "my line takes so much" | Edge's own messages to the senders |
-| "Find out what the uplink takes" | `set_egress_rate()` with what Edge measured or was told |
+| "Find out what the uplink takes", on a line that others use as well | `set_egress_rate()` with what Edge measured or was told |
+| "A session with a call and a file is a call as well" | the file on another link |
 
 `NodeEvent` gets new kinds without a new major version, so a `match` on it needs its
 arm for the rest.

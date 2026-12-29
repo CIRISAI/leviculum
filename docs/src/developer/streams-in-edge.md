@@ -2,8 +2,9 @@
 
 For whoever works on CIRISEdge: what leviculum offers a call since
 `0.35.0+ciris.8`, where it goes in Edge's code, and what is still missing for a
-call with many people. Edge's files are named as they are in Edge 47.10.0. All
-the other handles are in [Edge: which handle for what](edge-handles.md).
+call with many people. Edge's files are named as they are in Edge 47.10.0. The
+rebuilt Edge has done most of it. What it asked for besides, and all the other
+handles, are in [Edge: which handle for what](edge-handles.md).
 
 ## What gets better
 
@@ -32,7 +33,7 @@ Signatures stay as they are. The seal does not: see 2.
 ## 1. Move the pin
 
 For both `leviculum-core` and `leviculum-std`, write
-`tag = "v0.36.0+ciris.4", version = "0.36"` and run
+`tag = "v0.36.0+ciris.5", version = "0.36"` and run
 `cargo update leviculum-core leviculum-std`. Edge builds with it as it is: no
 source line has to change. The other end may still have an older one, from
 `0.35.0+ciris.8` on. The two exchange streams as they are, and pictures come
@@ -43,8 +44,8 @@ only after the same `cargo update` with the same patch. Until then `Cargo.lock`
 still names the old commit, and Cargo leaves the patch unused with no more than
 a warning.
 
-What else comes with it is in the changelog under `0.36.0+ciris.4`,
-`0.36.0+ciris.3`, `0.36.0+ciris.2`, `0.36.0+ciris.1` and `0.35.0+ciris.8`.
+What else comes with it is in the changelog under `0.36.0+ciris.5` and the versions
+before it, down to `0.35.0+ciris.8`.
 
 ## 2. The seal comes first
 
@@ -55,15 +56,22 @@ the link (`src/mesh/seal.rs`), which is what holds against a quantum computer. W
 goes into a stream has only Reticulum's own encryption, X25519 and AES-256, and that
 is not enough by the constitution (CC 5.3.3.10, E1, rule 3).
 
+Since `0.36.0+ciris.5` there is a part of it below Edge: a key of the host's for all
+packets of a link's streams (`set_bulk_key`), so that also ids, lengths, priorities and
+codes are under more than X25519
+([what it covers](../concepts/bulk-streams.md#a-key-of-the-hosts)). Whether the
+contents then still need a seal of Edge's own is for Edge to say. If they do:
+
 The seal as it is does not fit streams. It counts the frames of a lane and refuses
 one that is more than 128 behind. Streams overtake each other: that is what ranks
 are for, and then a frame of the lower rank is easily that far behind.
 
 - **Give each stream a key and a count of its own.** The bytes of a stream come in
   order, without a gap and without a repeat, so its count needs no window. The key
-  comes from the link's keys and a number that the sender counts up for each stream
-  and puts in front of the `meta`. The receiver refuses a number it has had. The last frame says that it is the last, so that a stream that
-  was cut off is told from one that ended.
+  comes from the link's keys and the stream's number, which both ends know (`id()`,
+  and `open_bulk_numbered` before the `meta` is sealed) and which never comes twice.
+  The last frame says that it is the last, so that a stream that was cut off is told
+  from one that ended.
 - **That is a new construction**, and the lanes are not Edge's to define: it belongs
   in CIRISVerify and in the constitution. Decide it before anything else here.
 - **For files alone there is a way without it**: the lane `Resource`, which nothing
@@ -137,7 +145,9 @@ one child gives way to the picture for another, and so does what two senders sen
 to one viewer. An upper layer that finds no room takes it from the files, not from
 the base layers of the others. Streams of one rank take turns, those of one group
 the oldest first. When somebody else begins to speak, `set_rank` moves what is
-still waiting, and the next pictures are opened with their new rank.
+still waiting, and the next pictures are opened with their new rank. A write that
+waits does not have to be broken off for that: `priority_handle()` changes the rank
+beside it.
 
 A relay knows from each child's `LayerPolicy` what it wants to see; who the
 child looks at belongs in there too, and gives the rank.
@@ -155,9 +165,9 @@ more:
 
 | uplink | a picture in the middle | the longest | the file has of the rest |
 |---|---|---|---|
-| 20 Mbit/s | 13 ms | 27 ms | 92 % |
-| 100 Mbit/s | 12 ms | 25 ms | 98 % |
-| 500 Mbit/s | 13 ms | 25 ms | 99 % |
+| 20 Mbit/s | 12 ms | 31 ms | 92 % |
+| 100 Mbit/s | 13 ms | 26 ms | 98 % |
+| 500 Mbit/s | 13 ms | 26 ms | 98 % |
 
 `ReticulumNode::set_egress_rate(Some(bits per second))` does it. **Edge 47.10.0 sets
 none**, on TCP, UDP, WebSocket or direct paths: `LayerEgress::set_egress`
@@ -170,9 +180,10 @@ do not. To use it:
 - **Move the files first.** Edge sends them as messages of the Channel, and those go
   ahead of everything, sound and pictures too. As streams of rank 3 they go last.
   Until then `LinkHandle::send_as(…, EgressClass::Bulk)` ranks them there.
-- **The rate holds for everything**, streams and files too. Set what the uplink
-  takes, less five in a hundred: a server is told that number, elsewhere the
-  pacer's budget is the best there is.
+- **The rate holds for everything**, streams and files too. Set nine tenths of what
+  the uplink takes, because it counts neither TCP's headers nor IP's: a server is
+  told that number, elsewhere the pacer's budget is the best there is.
+- `None` takes it back.
 - **Do not charge streams against `R`**, and leave them out of the pacer. Each
   link's session measures its path and paces itself.
 - `egress_age_ms` does not count streams. They wait with their session, not in the
@@ -206,6 +217,7 @@ said so, and as today to the others. A tree can hold both.
 
 | | until then |
 |---|---|
+| **A call beside somebody else's upload, with a file on the same link.** A call goes on with what it needs when somebody else's TCP fills the line, but only on a link that carries nothing else ([how it does](../concepts/bulk-streams.md#beside-somebody-elses-upload)). | Files on a link of their own while there is a call. |
 | **The viewer's say.** The receiving end can't tell its senders how to share its downlink: they make room for what is more important, and share evenly what is not. | The parent decides, by the child's policy. |
 | **Who gets how much.** Ranks say who goes first, not that the camera of somebody nobody looks at should be smaller. | Edge chooses the layers, from `rate` and `queue_us`. |
 | **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 7 ms, the slowest 49. | A rate at the sender, below what the relay passes on. |

@@ -10,6 +10,85 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [0.36.0+ciris.5] — CIRIS fork
+
+What Edge asked for is all here
+([its list, answered](docs/src/developer/edge-handles.md#edges-list-answered)).
+
+### Added
+
+- **A key of the host's for streams**: `set_bulk_key(&link, &key)`, 32 bytes that the
+  hosts at both ends have agreed on. From then on every packet of the link's streams is
+  sealed under a key made of the link's and this one. So names, lengths, priorities and
+  codes are as safe as the host's own key exchange, also from a quantum computer if that
+  is. A key can be changed while streams run. With `bulk_needs_key()` a node has no
+  streams on a link without one
+  ([Bulk streams](docs/src/concepts/bulk-streams.md#a-key-of-the-hosts)).
+- **A stream's number at both ends**: `id()` of `BulkWriter` and `BulkReader`.
+  `open_bulk_numbered()` says it before the metadata is made.
+- **`priority_handle()`** of a `BulkWriter` changes its priority also while a `write`
+  waits.
+- **A rule for link requests sees who dialled** (#79): `LinkRequest::dialled` says
+  whether this node opened the connection on which one came. A host's test that makes
+  a `LinkRequest` has to name it, or takes what it does not name from
+  `LinkRequest::default()`, which is new too.
+- **`max_connections_per_source()`** of the builder is for every TCP and WebSocket
+  server that was not told a number of its own (#48).
+- **How TCP sends, for a node or for one interface**: `tcp_congestion_control()` of the
+  builder and `tcp_congestion_control` in an interface's section. Where the system uses
+  `bbr`, as some servers do, calls over TCP and WebSocket are better with `cubic`
+  ([why](docs/src/guide/configuration.md#calls-and-the-systems-tcp-ciris)).
+- **A node can look for what its uplink takes**: `find_egress_rate(true)`. It is off
+  unless a host asks for it. Where somebody else's upload is on the same line, a call
+  loses more by it than it gains ([Finding the rate](docs/egress-scheduler.md#finding-the-rate)).
+- **A host can end a link that its node passes on, or give it another limit**
+  (#93): `set_forwarded_link(&link, decision)`. Up to now it could decide only when
+  the link was asked for.
+- **A host can let in somebody it knows** (#48): `vouch_for_link(&link, time)` for
+  whoever is at the other end of a link, or `vouch_for_address(address, time)`. The
+  node no longer blocks that address by itself, whatever else comes from there. It
+  may hold 64 connections to a server instead of 16, and it gets into a server that
+  strangers have filled. `vouched_addresses()` lists them, `unvouch_for_address()`
+  takes it back.
+
+### Changed
+
+- **With a rate set, a file holds up nothing that is more important, on the same link
+  either.** All sessions of a node share one short queue, and what does not fit waits
+  where streams still go by their priority. At 8 Mbit/s with a file beside it, a picture
+  is there after 20 ms instead of 41, and after 24 instead of 51 at the longest; its
+  bytes alone take 17.
+- **A call goes on beside somebody else's upload.** A TCP upload on the same line leaves
+  a stream less and less. A session with nothing but sound and pictures now goes on with
+  what it needs when it falls behind, and the upload gives way. Of the pictures for four
+  viewers on a line of 20 Mbit/s 1 to 5 % come more than half a second late, instead of
+  16 to 59 %; on links over TCP it is 23 to 36 %, instead of 80 to 97 (simulated). A file
+  still makes room, and so does a session with a call and a file
+  ([Bulk streams](docs/src/concepts/bulk-streams.md#beside-somebody-elses-upload)).
+- **A stream over a long TCP or WebSocket line is soon at full speed.** At 400 Mbit/s and
+  80 ms round trip it has more than half of the line in its second second, and had it in
+  the eighth. Packets are no larger than what the path carries in 2 ms, or a set uplink
+  in 2.5, so that a sound does not wait behind a large one.
+- Sound on a link whose window is full waits no more until something comes back.
+- While nothing waits, a paced node sends 1 ms of its rate at once and no more, instead
+  of 10. What goes at once stands at the line in the way of what comes next.
+
+### Fixed
+
+- **A small message now and then does not slow down a file on another link.** What was
+  written to a stream after a pause counted as held up at once, so that all that is less
+  important made room for a quarter of a second. Beside a message every 200 ms a file
+  had 80 % of a line, and now has 96 (simulated).
+- **A limit for a link that a node passes on is one** (#93). When the link's request came
+  again, the link had its whole measure again, and a link that a host had ended would
+  have gone on. A limit below the size of a packet let none through. Proofs did not
+  count.
+- **A stream goes on when its node stops and starts again**, where the link does: over
+  UDP, not over TCP. With a rate set it waited for ever to hear of what had lain in the
+  node's queue.
+- A `MediaKind` that was given for a datagram again could be forgotten with those given
+  long before (#124).
+
 ## [0.36.0+ciris.4] — CIRIS fork
 
 ### Added
@@ -5576,6 +5655,7 @@ Initial release with cryptography, identity, packets, announce, link state machi
 <!-- 0.6.1 and 0.6.3 were released without a tag, so their ranges name the
      release commits instead. Every other end here is a tag. -->
 [Unreleased]: https://codeberg.org/Lew_Palm/leviculum/compare/v0.9.0...master
+[0.36.0+ciris.5]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.4...v0.36.0+ciris.5
 [0.36.0+ciris.4]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.3...v0.36.0+ciris.4
 [0.36.0+ciris.3]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.2...v0.36.0+ciris.3
 [0.36.0+ciris.2]: https://github.com/CIRISAI/leviculum/compare/v0.36.0+ciris.1...v0.36.0+ciris.2

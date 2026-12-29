@@ -25,7 +25,7 @@ on the interface's side of the boundary.
 
 The listener binds and accepts; every accepted connection becomes its
 own `InterfaceHandle` with its own id, drawn from the shared counter
-(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:742`). The
+(`spawn_tcp_server`, `leviculum-std/src/interfaces/tcp.rs:813`). The
 child is built from the already-connected stream
 (`leviculum-std/src/interfaces/tcp.rs#spawn_tcp_interface_from_stream`),
 inherits IFAC, mode and ingress control from the listener, and is handed

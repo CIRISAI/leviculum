@@ -174,7 +174,8 @@ without a word from the host.
 | Call | For | Page |
 |------|-----|------|
 | builder `add_websocket_server(addr)`, `add_websocket_interface(url)` | listen for WebSocket and dial it | [WebSocket](../concepts/websocket-interface.md) |
-| `async open_bulk(&LinkId, meta: &[u8]) -> Result<BulkWriter, BulkError>`, `open_bulk_with(…, BulkOptions)`, `bulk_incoming() -> BulkIncoming`, `bulk_stats(&LinkId)`, `set_bulk_memory(bytes)` | files and pictures as streams | [Bulk streams](../concepts/bulk-streams.md) |
+| `async open_bulk(&LinkId, meta: &[u8]) -> Result<BulkWriter, BulkError>`, `open_bulk_with(…, BulkOptions)`, `open_bulk_numbered(…, BulkOptions, impl FnOnce(u64) -> Vec<u8>)`, `bulk_incoming() -> BulkIncoming`, `bulk_stats(&LinkId)`, `set_bulk_memory(bytes)`; `BulkWriter::id()`, `priority_handle() -> BulkPriority`, `BulkReader::id()` | files and pictures as streams | [Bulk streams](../concepts/bulk-streams.md) |
+| `set_bulk_key(&LinkId, &BulkKey) -> Result<(), BulkError>`; builder `bulk_needs_key()` | a key of the host's for them, besides the link's | [Bulk streams](../concepts/bulk-streams.md#a-key-of-the-hosts) |
 | `LinkHandle`: `async send_unordered(&[u8]) -> Result<u32, Error>`, `try_send_unordered`, and with a `MediaKind` `send_unordered_as`, `try_send_unordered_as`; node: `link_datagram_mdu(&LinkId)`, `link_datagram_stats(&LinkId)` | one packet that is sent once and not put in order | [Datagrams](../concepts/datagrams.md) |
 | `LinkHandle`: `async try_send_timed(&[u8], ttl)` | a message that is worthless after `ttl` | |
 | `async propose_direct_link(&LinkId)`, `propose_direct_link_with(…, host_payload)`, `propose_direct_link_via(…, facilitator, host_payload)`; `accept_direct_link`, `reject_direct_link`, `reject_direct_link_as`, `show_direct_link_address`, `end_direct_link_attempt`, `retire_direct_link` | move a link onto a direct path, answer who proposes one, and go back | [Direct links](../concepts/direct-links.md) |
@@ -182,11 +183,12 @@ without a word from the host.
 | `nat_report()`, `async probe_nat()`, `direct_link_outcomes()` | what kind of NAT the node is behind, and how attempts ended | |
 | `async set_port_mapping(bool)`, `port_mappings()`, `reachability()`, `set_punch_port_mapping(bool)`; builder `enable_port_mapping(bool)` | the router's ports | [Port mapping](../concepts/port-mapping.md), [for a direct path](../concepts/punch-port-mapping.md) |
 | `set_link_admission(Option<LinkAdmissionHook>)`, `link_refusals()` | a rule for link requests, before a key is made | [Refusing a link request](../concepts/link-admission.md) |
-| `set_peer_limits(PeerLimits)`, `block_address(ip, Option<Duration>)`, `unblock_address`, `blocked_addresses()`, `block_identity(hash, Option<Duration>)`, `unblock_identity`, `blocked_identities()`; builder `peer_limits(PeerLimits)` | what one neighbour may send, and whom the host wants nothing from | [Traffic rules](../concepts/traffic-rules.md) |
-| `set_forward_admission(Option<AdmissionHook>)`, `forwarded_links()`, `forward_refusals()` | what the node passes on for others | [What a relay does for others](../concepts/relaying.md) |
+| `set_peer_limits(PeerLimits)`, `block_address(ip, Option<Duration>)`, `unblock_address`, `blocked_addresses()`, `block_identity(hash, Option<Duration>)`, `unblock_identity`, `blocked_identities()`; builder `peer_limits(PeerLimits)`, `max_connections_per_source(usize)` | what one neighbour may send, and whom the host wants nothing from | [Traffic rules](../concepts/traffic-rules.md) |
+| `set_forward_admission(Option<AdmissionHook>)`, `set_forwarded_link(&LinkId, ForwardDecision) -> bool`, `forwarded_links()`, `forward_refusals()` | what the node passes on for others | [What a relay does for others](../concepts/relaying.md) |
 | `async connect_via(&dest, &key, relay, timeout)`, `relay_routes(&dest)`, `request_path_on(&dest, interface)`, `set_relay_route_bounds(…)` | a link through a chosen relay | |
 | `async connect_toward(&dest, &key, NextHop, timeout)`; `Destination::never_announced()` | a destination that nobody hears of | [Private destinations](../concepts/private-destinations.md) |
-| `set_egress_rate(Option<u64>)` in bits a second, `set_link_egress_class(&LinkId, Option<EgressClass>)`, `egress_depth()`, `egress_stats()`; `LinkHandle::send_as(data, EgressClass)` | what the uplink takes, and what goes first | |
+| `set_egress_rate(Option<u64>)` in bits a second, `find_egress_rate(bool)`, `egress_rate()`, `set_link_egress_class(&LinkId, Option<EgressClass>)`, `egress_depth()`, `egress_stats()`; `LinkHandle::send_as(data, EgressClass)` | what the uplink takes, and what goes first | |
+| builder `tcp_congestion_control(name)` | how the system's TCP sends on the node's connections | [Calls and the system's TCP](../guide/configuration.md#calls-and-the-systems-tcp-ciris) |
 | `publish_metrics()`, `plane_stats()`, `link_lifecycle()`, `wire_totals()` | counters; `telemetry::METRIC_CATALOG` has the metrics | |
 | `reconnect_interface(InterfaceId) -> bool`, `reconnect_all_clients() -> usize` | dial again at once, after a change of network | |
 

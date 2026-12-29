@@ -50,9 +50,7 @@ with it (`0.36.0+ciris.4`, 2026-12-28, three rounds):
 | QUIC, to compare | 4.9 to 5.0 Gbit/s | 5.6 to 5.9 Gbit/s | 1 ms, slowest 38 ms | 2 ms, slowest 31 ms |
 
 The first figure of a pair is the typical time to deliver one picture. None came
-too late. Real networks add their own delay and loss, which loopback has not. On a
-long, fast TCP or WebSocket line a stream takes ten seconds until it is at full
-speed.
+too late. Real networks add their own delay and loss, which loopback has not.
 
 A Reticulum resource, the protocol's own file transfer, carries 0.2 to 0.7
 Gbit/s on the same machine. To measure yours:
