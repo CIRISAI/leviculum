@@ -359,6 +359,7 @@ impl InterfaceCounters {
     /// Called once by a reconnecting TCP client as its loop starts.
     pub(crate) fn enable_reconnect(&self) {
         self.reconnectable.store(true, Ordering::Release);
+        self.remote.set_dialled();
     }
 
     /// Ask the owning task to drop its connection and dial again now,

@@ -245,6 +245,8 @@ pub(crate) fn spawn_i2p_client(config: I2pClientConfig) -> InterfaceHandle {
     let (incoming_tx, incoming_rx) = mpsc::channel(config.buffer_size);
     let (outgoing_tx, outgoing_rx) = mpsc::channel(config.buffer_size);
     let counters = Arc::new(InterfaceCounters::new());
+    // +ciris (leviculum#79)
+    counters.remote.set_dialled();
     // Offline until the reconnect loop establishes the I2P stream (L-0020).
     counters.set_online(false);
     let ready = ReadySignal::new();

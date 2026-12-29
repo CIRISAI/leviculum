@@ -94,6 +94,7 @@ fn known(
     link: [u8; 16],
     interface: usize,
     from: SocketAddr,
+    dialled: bool,
 ) -> LinkRequest {
     LinkRequest {
         link_id: link,
@@ -102,6 +103,7 @@ fn known(
         hops: 1,
         direct: false,
         remote_addr: Some(from),
+        dialled,
     }
 }
 
@@ -130,14 +132,17 @@ async fn the_rule_is_told_the_address_a_request_comes_from() {
     line.write_all(&on_the_line(&packet)).await.expect("write");
     let request = in_time("asked, TCP server", asked.recv()).await.unwrap();
     let from = line.local_addr().unwrap();
-    assert_eq!(request, known(&dest, link, request.interface, from));
+    assert_eq!(request, known(&dest, link, request.interface, from, false));
 
     // Somebody the node has connected to.
     let (mut line, _) = in_time("the node dials", listener.accept()).await.unwrap();
     let (packet, link) = request_for(&dest);
     line.write_all(&on_the_line(&packet)).await.expect("write");
     let request = in_time("asked, TCP client", asked.recv()).await.unwrap();
-    assert_eq!(request, known(&dest, link, request.interface, far_server));
+    assert_eq!(
+        request,
+        known(&dest, link, request.interface, far_server, true)
+    );
 }
 
 /// The same over WebSocket.
@@ -181,7 +186,7 @@ async fn the_rule_is_told_the_address_behind_a_websocket() {
     let request = in_time("asked, WebSocket server", asked.recv())
         .await
         .unwrap();
-    assert_eq!(request, known(&dest, link, request.interface, from));
+    assert_eq!(request, known(&dest, link, request.interface, from, false));
 
     let (line, _) = in_time("the node dials", listener.accept()).await.unwrap();
     // The framing the node asks for is the one it gets.
@@ -201,7 +206,10 @@ async fn the_rule_is_told_the_address_behind_a_websocket() {
     let request = in_time("asked, WebSocket client", asked.recv())
         .await
         .unwrap();
-    assert_eq!(request, known(&dest, link, request.interface, far_server));
+    assert_eq!(
+        request,
+        known(&dest, link, request.interface, far_server, true)
+    );
 }
 
 /// A caller that has hung up by the time its connection is taken is named too.
@@ -238,7 +246,7 @@ async fn a_caller_that_has_hung_up_is_named_too() {
     drop(line);
 
     let request = in_time("asked", asked.recv()).await.unwrap();
-    assert_eq!(request, known(&dest, link, request.interface, from));
+    assert_eq!(request, known(&dest, link, request.interface, from, false));
 }
 
 /// A rule that panics, and one that calls its own node, refuse what they were

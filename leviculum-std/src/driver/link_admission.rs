@@ -7,12 +7,12 @@
 
 use std::sync::{Arc, Weak};
 
-use leviculum_core::link_admission::{LinkAdmissionHook, LinkDecision, LinkRequest};
+use leviculum_core::link_admission::{LinkAdmissionHook, LinkDecision};
 use leviculum_core::LinkId;
 
 use super::host_rule::ask_host;
 use super::ReticulumNode;
-use crate::interfaces::InterfaceStatsMap;
+use crate::interfaces::{InterfaceCounters, InterfaceStatsMap};
 use crate::sync_ext::MutexRecover;
 
 impl ReticulumNode {
@@ -60,20 +60,19 @@ type Interfaces = Weak<<InterfaceStatsMap as std::ops::Deref>::Target>;
 /// The host's rule, as the core may call it.
 fn on_the_event_loop(mut hook: LinkAdmissionHook, interfaces: Interfaces) -> LinkAdmissionHook {
     Box::new(move |request| {
-        let request = LinkRequest {
-            remote_addr: remote_addr(&interfaces, request.interface),
-            ..*request
-        };
+        let mut request = *request;
+        if let Some(counters) = counters(&interfaces, request.interface) {
+            request.remote_addr = counters.remote.get();
+            request.dialled = counters.remote.is_dialled();
+        }
         let link = LinkId::new(request.link_id);
         let no = LinkDecision::Refuse { reason: "panic" };
         ask_host("link_admission", &link, no, || hook(&request))
     })
 }
 
-fn remote_addr(interfaces: &Interfaces, index: usize) -> Option<std::net::SocketAddr> {
-    let interfaces = interfaces.upgrade()?;
-    let counters = interfaces.lock_recover().get(&index).cloned()?;
-    counters.remote.get()
+fn counters(interfaces: &Interfaces, index: usize) -> Option<Arc<InterfaceCounters>> {
+    interfaces.upgrade()?.lock_recover().get(&index).cloned()
 }
 
 #[cfg(test)]
@@ -81,8 +80,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
+    use leviculum_core::link_admission::LinkRequest;
+
     use super::*;
-    use crate::interfaces::InterfaceCounters;
 
     fn request(interface: usize) -> LinkRequest {
         LinkRequest {
@@ -92,6 +92,7 @@ mod tests {
             hops: 1,
             direct: false,
             remote_addr: None,
+            dialled: false,
         }
     }
 
@@ -104,13 +105,15 @@ mod tests {
     }
 
     /// The address is the interface's, and there is none for one that has not
-    /// said any, is gone, or outlived its node.
+    /// said any, is gone, or outlived its node. So is whether this node opened
+    /// the connection, which it also knows of one through a proxy.
     #[test]
     fn the_address_is_the_one_of_the_interface() {
         let peer = "192.0.2.79:4242".parse().unwrap();
         let named = Arc::new(InterfaceCounters::new());
         named.remote.set(peer);
         let nameless = Arc::new(InterfaceCounters::new());
+        nameless.enable_reconnect();
         let interfaces: InterfaceStatsMap =
             Arc::new(Mutex::new(BTreeMap::from([(4, named), (5, nameless)])));
         let (told, asked) = std::sync::mpsc::channel();
@@ -121,10 +124,12 @@ mod tests {
             }),
             Arc::downgrade(&interfaces),
         );
-        for (interface, remote_addr) in [(4, Some(peer)), (5, None), (6, None)] {
+        let all = [(4, Some(peer), false), (5, None, true), (6, None, false)];
+        for (interface, remote_addr, dialled) in all {
             rule(&request(interface));
             let expected = LinkRequest {
                 remote_addr,
+                dialled,
                 ..request(interface)
             };
             assert_eq!(asked.try_recv(), Ok(expected));

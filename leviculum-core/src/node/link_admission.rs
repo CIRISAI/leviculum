@@ -65,6 +65,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             hops: packet.hops,
             direct: self.direct_links.has_interface(interface_index),
             remote_addr: None,
+            dialled: false,
         });
         #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
         let LinkDecision::Refuse { reason } = decision

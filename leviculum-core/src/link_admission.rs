@@ -22,7 +22,11 @@ type Hash = [u8; TRUNCATED_HASHBYTES];
 
 /// A link request for one of this node's destinations, and all that is known of
 /// it before it is answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A host that tries its rule with requests of its own names what the rule goes
+/// by and takes the rest from `LinkRequest::default()`. Then a field more here
+/// does not break its tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LinkRequest {
     /// The link it opens. Every event of the link names the same id.
     pub link_id: Hash,
@@ -42,6 +46,13 @@ pub struct LinkRequest {
     /// connection to a single address. Filled in by the driver, which has the
     /// sockets. `None` if there is no such address or the driver does not say.
     pub remote_addr: Option<SocketAddr>,
+    /// This node opened that connection itself, as a TCP or WebSocket client
+    /// does: whoever is at its other end is one that it was told to go to, or
+    /// that discovery found for it, and with more than one hop the relay that
+    /// passed the request on. Filled in by the driver as well. `false` for a
+    /// connection that came to a server of this node, and where there is none
+    /// ([`direct`](Self::direct) paths, a shared medium).
+    pub dialled: bool,
 }
 
 /// The host's answer to a [`LinkRequest`].

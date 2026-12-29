@@ -33,12 +33,21 @@ limit by identity still needs the link: the peer names itself on it.
 | `hops` | 1 from the node at the other end of that interface, more if a relay passed it on, 0 from a program on the shared instance |
 | `direct` | whether it came over a direct path, the line to one peer that a direct-link upgrade made |
 | `remote_addr` | the address at the other end of the interface |
+| `dialled` | whether this node opened the connection it came over: TCP and WebSocket clients, also through a proxy, and I2P |
 
 `remote_addr` is known for TCP and WebSocket connections, whoever opened them,
 and for direct paths. It is `None` for everything else: `UDPInterface` and
 `AutoInterface`, I2P, radio, a program on the shared instance, and a TCP client
 that goes through a SOCKS proxy. It is the address of a connection, so it is the
 relay's if a relay passed the request on, and the proxy's behind a reverse proxy.
+
+A relay that this node dialled itself, from its own configuration, is no stranger, and
+all that its other peers send has its address. `dialled` tells it from the others, so
+that a rule can count it apart.
+
+A host's own test of its rule makes such requests. It names the fields that the rule
+goes by and takes the rest from `LinkRequest::default()`, so that a new field does not
+break it.
 
 Two things to mind when limiting by it:
 

@@ -285,6 +285,7 @@ fn the_rule_is_told_what_is_known_of_a_request() {
         hops,
         direct: false,
         remote_addr: None,
+        dialled: false,
     };
     let expected = [
         told(&next_door, LINE, 1),
