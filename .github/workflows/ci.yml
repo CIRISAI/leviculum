@@ -174,6 +174,82 @@ jobs:
       - name: cargo test -p leviculum-std --test rnsd_interop
         run: cargo test -p leviculum-std --test rnsd_interop
 
+  # ─── tree: what reads this tree's own files ─────────────────────────
+  # A census that is out, an ordered map without a reason, a page that names what
+  # is gone. Upstream runs these with `just` on machines of its own; here nothing
+  # did, and a candidate was pushed with some of them red.
+  tree:
+    name: the tree's own rules
+    runs-on: ubuntu-latest
+    steps:
+      # All of the history: which line a page cites is judged by what the fork
+      # changed since the commit of upstream's that it stands on.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: init reference submodules
+        run: git submodule update --init reference/Reticulum reference/LXMF
+      - name: guards that need no build
+        run: |
+          red=
+          for guard in scripts/check-*.py; do
+            args=()
+            case $guard in
+              # They ask `just`, or count the tests of a whole build.
+              *just-docs.py|*guards-subset.py|*standard-integ.py|*ignored-counts.py) continue ;;
+              *citations-by-name.py) args=(--base "$(git merge-base HEAD origin/upstream/master)") ;;
+            esac
+            echo "::group::$guard"
+            python3 -I "$guard" "${args[@]}" || red="$red $guard"
+            echo "::endgroup::"
+          done
+          if [ -n "$red" ]; then echo "red:$red"; exit 1; fi
+      - name: install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: the tests that read files (scripts/source-invariant-targets.txt)
+        run: python3 scripts/run-source-invariant-tests.py
+
+  # ─── programs: the integration tests of core, driver and command line ─
+  # All but `rnsd_interop`, which has the job above. Without debug information,
+  # or the programs do not fit on the machine.
+  programs:
+    name: integration programs
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      LEVICULUM_PORT_MAPPING_DEFAULT: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: init reference submodules (Reticulum peer + LXMF 1.1.0)
+        run: git submodule update --init reference/Reticulum reference/LXMF
+      - name: install musl-tools + python3
+        run: sudo apt-get update && sudo apt-get install -y musl-tools python3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      # One of these reads the line tables of its own program.
+      - name: cargo test -p leviculum-core --tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
+        run: cargo test -p leviculum-core --no-fail-fast --test '*'
+      - name: cargo test -p leviculum-cli --tests
+        run: cargo test -p leviculum-cli --no-fail-fast --test '*'
+      - name: cargo test -p leviculum-std, all but rnsd_interop
+        run: |
+          mapfile -t tests < <(cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
+            | select(.name == "leviculum-std") | .targets[] | select(.kind == ["test"])
+            | .name | select(. != "rnsd_interop")')
+          echo "${#tests[@]} programs"
+          cargo test -p leviculum-std --no-fail-fast "${tests[@]/#/--test=}"
+
   # ─── macos: exercise the non-Linux filesystem-socket path ───────────
   # Leviculum falls back to filesystem sockets on non-Linux. CARGO_BUILD_TARGET
   # overrides the musl default for the machine's own target.
