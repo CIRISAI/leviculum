@@ -157,7 +157,8 @@ push out what somebody else sent.
   When far too much comes from everybody else, the kernel drops most of it on Linux and
   Android. It still lets in all from the addresses that the interface sends to, and
   from where its links have their other ends: the last two addresses of a link, 64 in
-  all, and none that a flood comes from as well.
+  all, and none that a flood comes from as well. A machine that cannot read as many as
+  the limit allows lets in fewer.
 - **A facilitator** answers each address so many times, as before.
 
 ### What a host can say
@@ -213,3 +214,5 @@ In a config: `peer_key_work`, `peer_block_secs`, `peer_block_max_secs` and
   other until the flood is over, and the link's packets get in only by chance.
 - In a flood from more than ten addresses a stranger's new link comes about only by
   chance. An existing one goes on.
+- A flood over plain UDP beside a transfer that already takes all the machine can read.
+  The kernel drops less of it then, and a call loses some of its packets.

@@ -283,9 +283,7 @@ impl Senders {
         let from = SourceKey::from(from);
         let known = self.known.contains_key(&from);
         let is_end = !known && self.ends.get(&from).is_some();
-        if !known && !is_end {
-            self.sieve.came();
-        }
+        self.sieve.came(known || is_end);
         let gone = match self.whose(packet, from, known, now) {
             Ok(whose) => {
                 let packet = IncomingPacket {
@@ -418,10 +416,7 @@ impl Senders {
     /// Have the kernel drop what is far too much of everybody else's, and no more
     /// when it is not. `is_read`: nothing is left at the socket.
     pub(super) fn sieve(&mut self, socket: &UdpSocket, is_read: bool, now: Instant) {
-        if is_read {
-            self.sieve.is_read(now);
-        }
-        let Some((turns, dropped)) = self.sieve.turns(now) else {
+        let Some((turns, dropped)) = self.sieve.turns(is_read, now) else {
             return;
         };
         count(&self.everybody.counts.refused, dropped);
@@ -559,6 +554,8 @@ mod tests {
         fn is_sieved(&mut self, bound: &UdpSocket) {
             self.now += Sieve::PERIOD;
             let now = self.now;
+            self.senders.sieve(bound, true, now);
+            // Nothing of what comes next has waited there.
             self.senders.sieve(bound, true, now);
         }
 
@@ -920,12 +917,21 @@ mod tests {
         let dropped = socket.counted()[0] - before;
         assert!((195_000..205_000).contains(&dropped), "{dropped}");
 
-        goes_on(&mut socket, 0);
-        assert!(!socket.senders.sieves());
+        // It is over, and it takes the sieve a while to be sure of that.
+        for sieves in [true, false] {
+            goes_on(&mut socket, 0);
+            assert_eq!(socket.senders.sieves(), sieves);
+        }
         assert_eq!(get_in(&bound, "127.0.0.4", 100).await, 100);
 
-        // A call is no flood, however much it brings.
+        // A call is no flood, however much it brings, and whom this node sends to is
+        // none that the kernel can help with.
         assert_eq!(socket.comes(&of(datagram(), link), ip(3), 100_000), 100_000);
+        goes_on(&mut socket, 0);
+        assert!(!socket.senders.sieves());
+        let now = socket.now;
+        socket.senders.sends_to([ip(2)].into_iter(), now);
+        socket.comes(&sealed(0), ip(2), 100_000);
         goes_on(&mut socket, 0);
         assert!(!socket.senders.sieves());
         // What one is depends on the limits.
