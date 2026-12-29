@@ -231,6 +231,9 @@ Of the sound 19 in 20 pieces are there within 200 ms (over TCP within 310), and 
 the rule within 0.2 to 1.4 s. That is as long as the router's queue is: somebody else
 fills it, and nobody on this line can empty it.
 
+All of that holds for as long as the upload goes on. In nine calls of five minutes, at
+60 % beside CUBIC, 0.2 % of the pictures at the most were given up.
+
 A file may go on the link of a viewer's pictures as well. Of that viewer's pictures 0 to
 4 % are given up then, and over TCP 7 and 8 %, instead of 94 to 99 % without the rule.
 The file has 0.5 to 1 Mbit/s while the upload lasts, and what the call leaves of the line
