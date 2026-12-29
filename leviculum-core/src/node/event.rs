@@ -600,8 +600,8 @@ pub enum NodeEvent {
         ///
         /// # This is not necessarily the whole payload (leviculum#61)
         ///
-        /// A transfer larger than [`RESOURCE_MAX_EFFICIENT_SIZE`]
-        /// (`crate::resource::RESOURCE_MAX_EFFICIENT_SIZE`, 1 MiB − 1) is
+        /// A transfer larger than
+        /// [`crate::resource::RESOURCE_MAX_EFFICIENT_SIZE`] (1 MiB − 1) is
         /// split into segments, and **one of these events is delivered per
         /// segment**, each carrying only that segment's slice. A consumer
         /// that decodes the first event's `data` as a complete message sees a

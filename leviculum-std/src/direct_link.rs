@@ -3,7 +3,7 @@
 //! The node decides (see `leviculum_core::node` and
 //! [`leviculum_core::direct_link`]); this module owns the sockets: it probes
 //! the facilitator, punches, hands a punched socket to the event loop as a
-//! [`crate::interfaces::direct_udp`] interface, and runs this node's own
+//! `crate::interfaces::direct_udp` interface, and runs this node's own
 //! facilitator when one is configured.
 //!
 //! Config, in the `[reticulum]` section (key names shared with rns-rs):
@@ -20,7 +20,7 @@
 //!
 //! +ciris (leviculum#100): a node tells its NAT type
 //! ([`leviculum_core::direct_link::NatMapping`]) by probing two servers at
-//! distinct addresses from one socket; see [`nat`]. The servers are its
+//! distinct addresses from one socket; see `nat`. The servers are its
 //! facilitators, its live direct-link peers (every node answers their
 //! probes unless `answer_probes = no`), and the optional `nat_probe_addrs`
 //! (comma-separated `host:port`, `stun:` for a STUN server).

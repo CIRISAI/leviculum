@@ -11,7 +11,7 @@
 //! node's snapshots at that moment.
 //!
 //! Counters are process totals. Each node remembers what it last published
-//! ([`CounterBaseline`]) and adds only its new growth to one process-wide
+//! (`CounterBaseline`) and adds only its new growth to one process-wide
 //! sum per series, which is what `absolute` records. Two nodes in one
 //! process therefore sum, a node that replaces another carries on instead
 //! of sitting under the old total (`absolute` keeps the largest value it

@@ -114,7 +114,7 @@ pub mod embedded_storage;
 pub mod envelope;
 pub mod event_scalar;
 pub mod fixed_position_store;
-/// +ciris (leviculum#93).
+// +ciris (leviculum#93).
 pub mod forward_meter;
 pub mod framing;
 /// Fuzzing-only entry points exposing crate-internal parsers to the detached
@@ -151,7 +151,7 @@ pub mod radio_config_store;
 pub(crate) mod ratchet;
 pub mod ratchet_store;
 pub(crate) mod receipt;
-/// +ciris (leviculum#91).
+// +ciris (leviculum#91).
 pub mod relay_routes;
 pub mod resource;
 pub mod rnode;
@@ -197,12 +197,12 @@ pub use traits::{
     StorageError,
 };
 
-/// Direct-link upgrade (+ciris, leviculum#70). Declared last so the fork
-/// moves no line an upstream citation points at.
+// Direct-link upgrade (+ciris, leviculum#70). Declared last so the fork
+// moves no line an upstream citation points at.
 pub mod direct_link;
 
-/// Frame classes for an egress scheduler (+ciris). Declared after
-/// `direct_link` for the same reason.
+// Frame classes for an egress scheduler (+ciris). Declared after
+// `direct_link` for the same reason.
 pub mod egress;
 
 /// +ciris (leviculum#91, #72), last for the same reason.
@@ -212,6 +212,6 @@ pub(crate) mod link_route;
 /// same reason.
 pub mod link_admission;
 
-/// The kinds of packets there are, and how this node treats each (+ciris,
-/// leviculum#48), last for the same reason.
+// The kinds of packets there are, and how this node treats each (+ciris,
+// leviculum#48), last for the same reason.
 pub mod traffic;

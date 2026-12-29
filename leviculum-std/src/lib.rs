@@ -136,8 +136,8 @@ pub use storage::{
     atomic_write_secret, create_secret_dir_all, create_secret_file, narrow_secret_mode,
 };
 
-/// Metrics through the `metrics` facade (+ciris, leviculum#77). Declared
-/// last so the fork moves no line an upstream citation points at.
+// Metrics through the `metrics` facade (+ciris, leviculum#77). Declared
+// last so the fork moves no line an upstream citation points at.
 pub mod telemetry;
 pub use telemetry::LinkCountCheck;
 
@@ -150,16 +150,16 @@ pub use leviculum_core::node::{
     link_close_reason_name, DestinationLinks, LinkCensus, LinkInfo, LinkLifecycle, LinkRole,
     LINK_CLOSE_REASONS,
 };
-/// Direct-link upgrade (+ciris, leviculum#70). Declared last so the fork
-/// moves no line an upstream citation points at.
+// Direct-link upgrade (+ciris, leviculum#70). Declared last so the fork
+// moves no line an upstream citation points at.
 pub mod direct_link;
-/// The per-node egress scheduler (+ciris). Declared last so the fork moves
-/// no line an upstream citation points at.
+// The per-node egress scheduler (+ciris). Declared last so the fork moves
+// no line an upstream citation points at.
 pub mod egress;
-
-pub mod bulk; // +ciris
-/// Router port mapping: PCP, NAT-PMP and UPnP-IGD (+ciris, leviculum#101).
-/// Declared last so the fork moves no line an upstream citation points at.
+// Streams (+ciris).
+pub mod bulk;
+// Router port mapping: PCP, NAT-PMP and UPnP-IGD (+ciris, leviculum#101).
+// Declared last so the fork moves no line an upstream citation points at.
 pub mod port_mapping;
 pub use egress::{
     EgressClass, EgressClassCounters, EgressClassDepth, EgressDepth, EgressFloor, EgressStats,

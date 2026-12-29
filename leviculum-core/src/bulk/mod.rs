@@ -13,7 +13,7 @@
 //! and a small message does not wait for a big file. The receiver says how
 //! much it is ready to hold, for each stream and in all, so a reader that is
 //! slow or absent costs a bounded amount of memory. What is in flight is
-//! bounded by a model of the path ([`control`]) that keeps the queue it
+//! bounded by a model of the path (`control`) that keeps the queue it
 //! builds short, whoever else shares the path.
 //!
 //! On the wire it is link DATA packets with context

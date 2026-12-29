@@ -58,7 +58,7 @@ pub const MAX_NOT_YET_LIFTS: u8 = 3;
 /// waits, one per attempt, then stops. Any other rejection, a host's retire
 /// or the host proposing itself ends or resets the schedule. The first wait
 /// is the proposal cooldown. Each wait is a floor:
-/// up to a quarter of it is added at random ([`jittered`]), so two nodes that
+/// up to a quarter of it is added at random (`jittered`), so two nodes that
 /// failed together do not try again together (leviculum#96).
 pub const RETRY_BACKOFF_MS: [u64; 6] = [60_000, 120_000, 300_000, 600_000, 900_000, 900_000];
 
@@ -3618,7 +3618,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Links that are dialled over the interface from now on signal it. The
     /// link that moved there gets it too, if the peer's COMPLETE said that it
     /// takes a path MTU later: the peer is told
-    /// ([`Signal::PathMtu`](wire::Signal::PathMtu)), and each end raises its
+    /// ([`Signal::PathMtu`]), and each end raises its
     /// link to the smaller of the two paths, as far as the link's MTU on the
     /// relay went.
     ///

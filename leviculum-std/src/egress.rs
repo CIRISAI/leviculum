@@ -8,10 +8,10 @@
 //!
 //! * **priority**: strict, by [`EgressClass`] (Control and Proof, then
 //!   LinkSetup, Audio, Video, Announce, Bulk), and for the packets of bulk
-//!   sessions by that of their streams ([`lanes`]), with a floor that
+//!   sessions by that of their streams (`lanes`), with a floor that
 //!   guarantees Announce and Bulk together a minimum share so they never
 //!   starve;
-//! * **pacing** at a rate the owner sets ([`EgressScheduler::set_rate`]);
+//! * **pacing** at a rate the owner sets (`EgressScheduler::set_rate`);
 //!   with none set nothing is paced and packets leave as fast as the
 //!   interfaces take them;
 //! * **head-drop by age**: a media packet older than its class's bound when

@@ -317,7 +317,7 @@ impl Deframer {
     /// Process incoming bytes
     ///
     /// Takes the runs between FLAG and ESCAPE whole; what it returns, and the
-    /// state it leaves, is what [`Self::process_byte`] gives for the same
+    /// state it leaves, is what `process_byte` gives for the same
     /// bytes one at a time (`process_equals_the_byte_machine`).
     pub fn process(&mut self, data: &[u8]) -> Vec<DeframeResult> {
         let mut results = Vec::new();

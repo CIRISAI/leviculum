@@ -8,7 +8,7 @@ use crate::bulk::{BulkError, BulkIncoming, BulkKey, BulkOptions, BulkStats, Bulk
 
 impl ReticulumNode {
     /// Open a stream to the peer of `link_id` and tell it `meta` (at most
-    /// [`BULK_META_MAX`](crate::bulk::BULK_META_MAX) bytes): how to send a
+    /// [`BULK_META_MAX`] bytes): how to send a
     /// file, or anything else that is big, as fast as the path goes.
     ///
     /// The first stream of a link waits for the peer's answer, one round

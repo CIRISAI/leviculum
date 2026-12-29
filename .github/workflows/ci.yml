@@ -212,6 +212,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: the tests that read files (scripts/source-invariant-targets.txt)
         run: python3 scripts/run-source-invariant-tests.py
+      - name: links in the code's documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps -p leviculum-core -p leviculum-std
 
   # ─── programs: the integration tests of core, driver and command line ─
   # All but `rnsd_interop`, which has the job above. Without debug information,

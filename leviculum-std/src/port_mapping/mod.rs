@@ -31,7 +31,7 @@
 //! feature still reads the config key and refuses `port_mapping = yes`.
 //!
 //! +ciris (gap 1): the punch's session sockets are mapped on the same
-//! clients and timing rules ([`session`]), one short-lived mapping per
+//! clients and timing rules (`session`), one short-lived mapping per
 //! direct-link session, opt-in and off by default (`[reticulum]
 //! punch_port_mapping = yes`, or
 //! [`crate::direct_link::DirectLinkSettings::punch_port_mapping`]). A
