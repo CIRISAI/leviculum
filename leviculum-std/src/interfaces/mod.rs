@@ -1161,7 +1161,8 @@ impl InterfaceHandle {
         // scheduler, which hands it straight on when nothing is queued.
         if let Some(scheduler) = &self.egress.scheduler {
             if !crate::egress::exempt(self.info.kind) {
-                return scheduler.submit(self.info.id, &self.outgoing, hint, packet);
+                let near = self.counters.remote.is_near();
+                return scheduler.submit(self.info.id, &self.outgoing, hint, near, packet);
             }
         }
         match self.outgoing.try_send(packet) {

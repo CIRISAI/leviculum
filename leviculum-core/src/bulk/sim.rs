@@ -37,6 +37,12 @@ pub(super) struct Way {
     /// What came in so many microseconds is handed over in one moment, as
     /// radios do. 0: each packet when it is there.
     pub(super) clump_us: f64,
+    /// How long it takes at the most until a socket sends what it was given.
+    /// Each host has its own, so that two packets may change places.
+    pub(super) socket_us: f64,
+    /// The peers take turns in the narrow place, as they do in a router with
+    /// fair queueing. Otherwise all goes in the order in which it came.
+    pub(super) turns: bool,
 }
 
 impl Way {
@@ -51,7 +57,120 @@ impl Way {
             late: 0.0,
             late_us: 0.0,
             clump_us: 0.0,
+            socket_us: 0.0,
+            turns: false,
         }
+    }
+}
+
+/// A segment of a TCP connection.
+const SEGMENT: f64 = 1_400.0;
+
+/// A TCP connection, one way of it, as the sender's kernel has it: bytes in
+/// their order, and no more on their way than its window. That doubles in a
+/// round trip while it is what holds things up, until a buffer was full, and
+/// then grows by a segment in one or as CUBIC has it.
+#[derive(Debug, Clone)]
+struct Tcp {
+    window: f64,
+    doubles_to: f64,
+    under_way: f64,
+    /// What it was given and has not sent, and what is left of the first.
+    waiting: VecDeque<(usize, Vec<u8>)>,
+    rest: f64,
+    /// When all is there that it has sent, and until when a full buffer is no
+    /// news.
+    there_at: f64,
+    heeded_until: f64,
+    cubic: Option<Cubic>,
+}
+
+/// How the window of nearly every kernel's TCP grows today (RFC 9438 and
+/// 9406). Times are nanoseconds.
+#[derive(Debug, Clone, Default)]
+struct Cubic {
+    /// The window at which a buffer was full, and since when it grows again.
+    lost_at: f64,
+    since: Option<f64>,
+    /// While it doubles: what is acknowledged of a round trip and how much that
+    /// will be, in how many segments, and how long the quickest waited.
+    acked: f64,
+    round: f64,
+    segments: u32,
+    waited: f64,
+}
+
+impl Cubic {
+    /// It need not wait for a loss if the first segments of a round trip all
+    /// stood in a queue.
+    fn fills(&mut self, bytes: f64, waited: f64, under_way: f64) -> bool {
+        if self.acked >= self.round {
+            (self.acked, self.segments, self.round) = (0.0, 0, under_way);
+        }
+        self.acked += bytes;
+        self.segments += 1;
+        if self.segments == 1 || self.segments <= 8 && waited < self.waited {
+            self.waited = waited;
+        }
+        self.segments == 8 && self.waited > 4e6
+    }
+
+    /// The window that it grows to, when it was `from` after the last loss.
+    fn grows_to(&mut self, from: f64, now: f64, waited: f64) -> f64 {
+        let t = (now - *self.since.get_or_insert(now)) / 1e9;
+        let (most, from) = (self.lost_at / SEGMENT, from / SEGMENT);
+        let back = ((most - from) / 0.4).max(0.0).cbrt();
+        let by_time = 0.4 * (t - back).powi(3) + most;
+        let like_others = from + 0.53 * t / (0.03 + waited / 1e9);
+        by_time.max(like_others) * SEGMENT
+    }
+}
+
+impl Tcp {
+    fn new(window: f64, cubic: bool) -> Self {
+        Tcp {
+            window,
+            doubles_to: f64::INFINITY,
+            under_way: 0.0,
+            waiting: VecDeque::new(),
+            rest: 0.0,
+            there_at: 0.0,
+            heeded_until: 0.0,
+            cubic: cubic.then(Cubic::default),
+        }
+    }
+
+    /// `waited`: how long these bytes stood in a queue.
+    fn on_acked(&mut self, bytes: f64, waited: f64, now: f64) {
+        let used = 2.0 * self.under_way >= self.window;
+        self.under_way -= bytes;
+        let doubles = self.window < self.doubles_to;
+        if let Some(cubic) = self.cubic.as_mut().filter(|_| doubles) {
+            if cubic.fills(bytes, waited, self.under_way) {
+                (self.doubles_to, cubic.lost_at) = (self.window, self.window);
+            }
+        }
+        if self.window < self.doubles_to {
+            self.window += if used { bytes } else { 0.0 };
+        } else if !self.waiting.is_empty() {
+            let more = match &mut self.cubic {
+                Some(cubic) => {
+                    let to = cubic.grows_to(self.doubles_to, now, waited);
+                    (to - self.window).max(SEGMENT / 100.0)
+                }
+                None => SEGMENT,
+            };
+            self.window += more * bytes / self.window;
+        }
+    }
+
+    /// A buffer was full.
+    fn on_lost(&mut self) {
+        if let Some(cubic) = &mut self.cubic {
+            (cubic.lost_at, cubic.since) = (self.window, None);
+        }
+        self.window = (self.window * 0.7).max(2.0 * SEGMENT);
+        self.doubles_to = self.window;
     }
 }
 
@@ -112,11 +231,15 @@ pub(super) struct Host {
     wake_at: Option<u64>,
     /// Bytes of its own that wait for the node's uplink ([`World::ranked`]),
     /// how long that had sent when the first of them became the first, and
-    /// what left since the host last looked: which packet, when, and for how
-    /// long others had gone before it.
+    /// what left since the host last looked: which packet, when, for how long
+    /// others had gone before it, and what the node had sent before it.
     at_home: usize,
     first_since: u64,
-    left: Vec<(u64, u64, u64)>,
+    left: Vec<(u64, u64, u64, u64)>,
+    /// It waits for room there, and since the node had sent so long.
+    wants_since: Option<u64>,
+    /// When its socket has sent all it was given.
+    socket_at: u64,
 }
 
 enum What {
@@ -128,9 +251,25 @@ enum What {
         since: u64,
         number: u64,
     },
+    /// A host has done what it could, and would send this if there were room in
+    /// its node's own queue.
+    Looked {
+        host: usize,
+        wants: Option<(u8, Option<u64>)>,
+    },
     /// The narrow place of a node's own uplink has sent a packet.
     Free {
         way: usize,
+    },
+    /// Where the peers take turns the next is due.
+    Next {
+        way: usize,
+    },
+    /// A socket sends it.
+    Sent {
+        way: usize,
+        to: usize,
+        packet: Vec<u8>,
     },
     /// It arrives.
     Arrive {
@@ -139,6 +278,17 @@ enum What {
     },
     Wake {
         host: usize,
+    },
+    /// The other end's kernel has so much more of a TCP connection.
+    Acked {
+        of: (usize, u64),
+        bytes: f64,
+        waited: f64,
+    },
+    /// The one of somebody else's with this number has.
+    OtherAcked {
+        n: usize,
+        waited: f64,
     },
     Sample,
 }
@@ -172,6 +322,11 @@ pub(super) struct World {
     pub(super) now: u64,
     pub(super) ways: [Way; 2],
     free_at: [f64; 2],
+    /// Everything goes through TCP connections: the window each begins with, and
+    /// whether every peer has its own ([`World::over_tcp`]).
+    tcp: Option<(f64, bool)>,
+    /// By the way and the peer.
+    tcps: BTreeMap<(usize, u64), Tcp>,
     pub(super) dropped: [u64; 2],
     pub(super) entered: [u64; 2],
     /// Two for each session: the end that opened the link and the other.
@@ -188,7 +343,25 @@ pub(super) struct World {
     /// matters: the session with the most important packet goes first, and
     /// what only acknowledges before all.
     pub(super) ranked: bool,
+    /// How much of the way's rate the hosts there think their uplink has.
+    pub(super) told: f64,
+    /// The same for the first node, which has to find out what its uplink
+    /// takes; until it knows, all goes on at once.
+    pub(super) finds: Option<Uplink>,
     lines: [Line; 2],
+    /// Who is at each host: who has two sessions with the first node is still
+    /// one peer to it.
+    pub(super) peer: Vec<u64>,
+    /// What each peer's own line takes behind the narrow place, bytes a second,
+    /// and when it is free.
+    pub(super) own_line: BTreeMap<u64, (f64, f64)>,
+    turns: [Turns; 2],
+    /// TCP connections of somebody else's that share the way of the first node,
+    /// and until when they have something to send.
+    others: Vec<Tcp>,
+    others_until: u64,
+    /// TCP connections grow as CUBIC has it, unless a test says otherwise.
+    pub(super) cubic: bool,
     pub(super) timer_ns: u64,
     events: BinaryHeap<Entry>,
     order: u64,
@@ -202,8 +375,43 @@ struct Line {
     waiting: Vec<Waiting>,
     bytes: f64,
     busy: bool,
-    /// How long it has sent, nanoseconds.
+    /// How long it has sent, nanoseconds, and how much.
     sent: u64,
+    bytes_sent: u64,
+    /// The hosts that wait for room.
+    waiters: Vec<Waiter>,
+    /// What those may still put in that are looking at it at the moment, and
+    /// whether that is of files.
+    promised: BTreeMap<usize, (bool, usize)>,
+}
+
+/// Packets, and for which host each is.
+type Packets = VecDeque<(usize, Vec<u8>)>;
+
+/// What waits in a narrow place in which the peers take turns
+/// ([`Way::turns`]).
+#[derive(Default)]
+struct Turns {
+    /// The peers in the order of their turns, what waits for each, and how many
+    /// bytes of its turn are left.
+    peers: VecDeque<(u64, Packets, f64)>,
+    /// So many at the front have not had one yet.
+    new: usize,
+    bytes: f64,
+    busy: bool,
+}
+
+/// What a peer may send in its turn.
+const TURN: f64 = 1_514.0;
+
+#[derive(Clone, Copy)]
+struct Waiter {
+    host: usize,
+    /// How important what it has is, and since when it is there or, if that
+    /// does not matter, since when it waits.
+    rank: (u8, u64),
+    /// It was told that there is some.
+    called: bool,
 }
 
 struct Waiting {
@@ -218,9 +426,12 @@ struct Waiting {
 /// The rank of what only acknowledges; the streams' are higher by one.
 const QUIET: u8 = 0;
 
-/// What one session may have waiting for its node's uplink: as much as leaves
-/// in this many milliseconds, and one packet in any case.
+/// How much may wait for a node's uplink, of what goes before a packet: as much
+/// as leaves in this many milliseconds, and nothing in any case.
 const HOME_MS: f64 = 2.5;
+
+/// How much one is thought to bring that was told there is room.
+const CALLED_FOR: usize = 32_768;
 
 /// Prime, so that no packet size lines up with it.
 const PATTERN: usize = 65_521;
@@ -231,6 +442,8 @@ impl World {
             now: 0,
             ways,
             free_at: [0.0; 2],
+            tcp: None,
+            tcps: BTreeMap::new(),
             dropped: [0; 2],
             entered: [0; 2],
             hosts: Vec::new(),
@@ -239,7 +452,15 @@ impl World {
             queue_us: Default::default(),
             headers: 0,
             ranked: false,
+            told: 1.0,
+            finds: None,
             lines: Default::default(),
+            peer: (0..2 * pairs as u64).collect(),
+            own_line: BTreeMap::new(),
+            turns: Default::default(),
+            others: Vec::new(),
+            others_until: 0,
+            cubic: true,
             timer_ns: MS,
             events: BinaryHeap::new(),
             order: 0,
@@ -279,6 +500,8 @@ impl World {
                 at_home: 0,
                 first_since: 0,
                 left: Vec::new(),
+                wants_since: None,
+                socket_at: 0,
             });
         }
         world.at(MS, What::Sample);
@@ -292,6 +515,14 @@ impl World {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+
+    /// No two sessions count from the same moment, which is how it is in a
+    /// node: each begins to when its link gets one.
+    pub(super) fn clocks_differ(&mut self) {
+        for h in 0..self.hosts.len() {
+            self.hosts[h].ahead_us = self.random_u64() % 1_000_000_000;
+        }
     }
 
     pub(super) fn random(&mut self) -> f64 {
@@ -369,10 +600,34 @@ impl World {
                     since,
                     number,
                 } => self.enter(to, packet, (rank, since), number),
+                What::Looked { host, wants } => {
+                    let way = host % 2;
+                    let line = &mut self.lines[way];
+                    line.promised.remove(&host);
+                    let old = line.waiters.iter().position(|w| w.host == host);
+                    let old = old.map(|at| line.waiters.remove(at));
+                    let old = old.filter(|w| !w.called).map(|w| w.rank);
+                    let rank = wants.map(|wants| Self::rank(wants, old, self.now));
+                    line.waiters.extend(rank.map(|rank| Waiter {
+                        host,
+                        rank,
+                        called: false,
+                    }));
+                    let sent = line.sent;
+                    let host = &mut self.hosts[host];
+                    let since = host.wants_since.unwrap_or(sent);
+                    host.wants_since = wants.filter(|_| host.at_home == 0).map(|_| since);
+                    self.call(way);
+                }
                 What::Free { way } => {
                     self.lines[way].busy = false;
                     self.leave(way);
                 }
+                What::Next { way } => {
+                    self.turns[way].busy = false;
+                    self.next_turn(way);
+                }
+                What::Sent { way, to, packet } => self.pass(way, to, packet),
                 What::Arrive { to, packet } => {
                     let host = &mut self.hosts[to];
                     if host.inbox_bytes + packet.len() > host.socket {
@@ -392,9 +647,20 @@ impl World {
                         }
                     }
                 }
+                What::Acked { of, bytes, waited } => {
+                    if let Some(tcp) = self.tcps.get_mut(&of) {
+                        tcp.on_acked(bytes, waited, self.now as f64);
+                    }
+                    self.tcp_sends(of);
+                }
+                What::OtherAcked { n, waited } => {
+                    self.others[n].on_acked(SEGMENT, waited, self.now as f64);
+                    self.other_sends(n);
+                }
                 What::Sample => {
                     for way in 0..2 {
-                        let line = self.lines[way].bytes * 1e9 / self.ways[way].rate;
+                        let line = self.lines[way].bytes + self.turns[way].bytes;
+                        let line = line * 1e9 / self.ways[way].rate;
                         let wait = (self.free_at[way] - self.now as f64).max(0.0) + line;
                         let wait = wait / 1e3;
                         self.queue_us[way].push(wait as f32);
@@ -410,10 +676,11 @@ impl World {
     fn enter(&mut self, to: usize, packet: Vec<u8>, (rank, since): (u8, u64), number: u64) {
         let way = 1 - to % 2;
         self.entered[way] += 1;
-        if self.ranked {
+        if self.is_ranked(way) {
             let line = &mut self.lines[way];
             if !line.waiting.iter().any(|w| w.to == to && w.rank != QUIET) {
-                self.hosts[to ^ 1].first_since = line.sent;
+                let host = &mut self.hosts[to ^ 1];
+                host.first_since = host.wants_since.take().unwrap_or(line.sent);
             }
             line.bytes += (packet.len() + self.headers) as f64;
             line.waiting.push(Waiting {
@@ -429,66 +696,374 @@ impl World {
         self.pass(way, to, packet);
     }
 
+    /// Whether what goes that way waits in the node, by its rank.
+    fn is_ranked(&self, way: usize) -> bool {
+        self.ranked || way == 0 && self.finds.is_some()
+    }
+
+    /// How fast a node's own queue empties that way. `None`: at once.
+    fn uplink(&mut self, way: usize) -> Option<f64> {
+        let now = self.now_us();
+        match &mut self.finds {
+            Some(uplink) if way == 0 => uplink.limit(now),
+            _ => Some(self.ways[way].rate * self.told),
+        }
+    }
+
     /// How much more `host` may put in its node's own queue.
-    fn room_at_home(&self, host: usize) -> Option<usize> {
-        let most = (self.ways[host % 2].rate * HOME_MS / 1e3) as usize;
-        let room = most.max(1).saturating_sub(self.hosts[host].at_home);
-        self.ranked.then_some(room)
+    fn room_at_home(&mut self, host: usize) -> Option<HomeRoom> {
+        if !self.is_ranked(host % 2) {
+            return None;
+        }
+        let Some(most) = self.most_at_home(host % 2) else {
+            return (self.hosts[host].at_home > 0).then_some([0; 4]);
+        };
+        // What waits, as important as what comes behind it in its session.
+        let mut before = [0; 4];
+        let mut ranks = BTreeMap::new();
+        let waiting = &self.lines[host % 2].waiting;
+        for w in waiting.iter().rev().filter(|w| w.rank != QUIET) {
+            if self.node[w.to ^ 1] == self.node[host] {
+                let rank = ranks.entry(w.to).or_insert(w.rank);
+                *rank = w.rank.min(*rank);
+                before[usize::from(*rank) - 1] += w.packet.len();
+            }
+        }
+        // Files have a share of the uplink whatever else there is, so that some
+        // of them always waits.
+        let mut promised = [0; 2];
+        for (files, bytes) in self.lines[host % 2].promised.values() {
+            promised[usize::from(*files)] += bytes;
+        }
+        before[1] += before[0] + promised[0];
+        before[2] += promised[1];
+        before[3] += before[2];
+        Some(before.map(|before| most.saturating_sub(before)))
+    }
+
+    /// `None`: whatever comes goes at once.
+    fn most_at_home(&mut self, way: usize) -> Option<usize> {
+        let rate = self.uplink(way)?;
+        Some(((rate * HOME_MS / 1e3) as usize).max(1))
+    }
+
+    /// Where a host is in line whose next stream is this. `old`: where it was.
+    fn rank(next: (u8, Option<u64>), old: Option<(u8, u64)>, now: u64) -> (u8, u64) {
+        match next {
+            (priority, Some(since)) => (priority, since),
+            (priority, None) => old
+                .filter(|old| old.0 == priority)
+                .unwrap_or((priority, now)),
+        }
+    }
+
+    /// What `host`, whose next stream is this, may put in its node's own queue
+    /// now: nothing if somebody waits who goes first.
+    fn look(&mut self, host: usize, next: Option<(u8, Option<u64>)>) -> Option<HomeRoom> {
+        let room = self.room_at_home(host)?;
+        let (Some(next), Some(_)) = (next, self.most_at_home(host % 2)) else {
+            return Some(room);
+        };
+        let line = &mut self.lines[host % 2];
+        let old = line.waiters.iter().find(|w| w.host == host);
+        let rank = Self::rank(next, old.map(|w| w.rank), self.now);
+        let mut room = room;
+        for w in line.waiters.iter().filter(|w| w.host != host) {
+            // What this one has goes behind it, if not by its rank.
+            for priority in next.0..4 {
+                let first = priority > next.0 || (w.rank, w.host) < (rank, host);
+                if first && w.rank.0 <= priority && w.rank.0 / 2 == priority / 2 {
+                    room[usize::from(priority)] = 0;
+                }
+            }
+        }
+        let most = BATCH * self.hosts[host].packet;
+        let promised = room[usize::from(next.0)].min(most);
+        line.promised.insert(host, (next.0 >= 2, promised));
+        Some(room)
+    }
+
+    /// Have those come that wait for room, in the order of what they have, as
+    /// long as there is some for them.
+    fn call(&mut self, way: usize) {
+        let half = self.most_at_home(way).map(|most| most.div_ceil(2));
+        let mut expected = [0; 2];
+        self.lines[way].waiters.sort_by_key(|w| (w.rank, w.host));
+        for n in 0..self.lines[way].waiters.len() {
+            let Waiter { host, rank, called } = self.lines[way].waiters[n];
+            let expected = &mut expected[usize::from(rank.0 / 2)];
+            let room = self.room_at_home(host).zip(half);
+            if room.is_some_and(|(room, half)| room[usize::from(rank.0)] < half + *expected) {
+                // Nor for those behind it.
+                *expected = usize::MAX / 2;
+                continue;
+            }
+            if !called {
+                self.lines[way].waiters[n].called = true;
+                self.wake(host, self.now + 50_000);
+            }
+            if !self.lines[way].promised.contains_key(&host) {
+                *expected += CALLED_FOR;
+            }
+        }
     }
 
     /// Send the next of those that wait for a node's own uplink, if that is
     /// free. Those of one session keep their order: the first of them goes
     /// when the most important is due.
     fn leave(&mut self, way: usize) {
-        let line = &mut self.lines[way];
-        if line.busy || line.waiting.is_empty() {
-            return;
-        }
-        let due = line.waiting.iter().min_by_key(|w| (w.rank, w.since, w.to));
-        let Some((best, to)) = due.map(|w| (w.rank, w.to)) else {
-            return;
-        };
-        let first = |w: &Waiting| w.to == to && (best == QUIET) == (w.rank == QUIET);
-        let Some(at) = line.waiting.iter().position(first) else {
-            return;
-        };
-        let next = line.waiting.remove(at);
-        let size = (next.packet.len() + self.headers) as f64;
-        line.bytes -= size;
-        line.busy = true;
-        let before = line.sent;
-        line.sent += (size * 1e9 / self.ways[way].rate) as u64;
-        if next.rank != QUIET {
-            let from = next.to ^ 1;
-            let now = self.now;
-            let host = &mut self.hosts[from];
-            let yielded = before - host.first_since;
-            host.first_since = line.sent;
-            host.left.push((next.number, now, yielded));
-            host.at_home -= next.packet.len();
-            if self.room_at_home(from) >= Some(self.hosts[from].at_home) {
-                self.wake(from, now + 50_000);
+        loop {
+            let rate = self.uplink(way);
+            let line = &mut self.lines[way];
+            if line.busy || line.waiting.is_empty() {
+                return;
+            }
+            let due = line.waiting.iter().min_by_key(|w| (w.rank, w.since, w.to));
+            let Some((best, to)) = due.map(|w| (w.rank, w.to)) else {
+                return;
+            };
+            let first = |w: &Waiting| w.to == to && (best == QUIET) == (w.rank == QUIET);
+            let Some(at) = line.waiting.iter().position(first) else {
+                return;
+            };
+            let next = line.waiting.remove(at);
+            let size = (next.packet.len() + self.headers) as f64;
+            line.bytes -= size;
+            line.busy = rate.is_some();
+            let before = line.sent;
+            let takes = rate.map_or(0.0, |rate| size * 1e9 / rate);
+            line.sent += takes as u64;
+            line.bytes_sent += size as u64;
+            let (sent, now) = (line.bytes_sent - size as u64, self.now);
+            if let Some(uplink) = self.finds.as_mut().filter(|_| way == 0) {
+                let waits = !line.waiting.is_empty() || !line.waiters.is_empty();
+                uplink.on_sent(sent, size as usize, waits, now / 1000);
+            }
+            if next.rank != QUIET {
+                let from = next.to ^ 1;
+                let host = &mut self.hosts[from];
+                let yielded = before - host.first_since;
+                host.first_since = self.lines[way].sent;
+                host.left.push((next.number, now, yielded, sent));
+                host.at_home -= next.packet.len();
+                if host.at_home == 0 {
+                    // Now it waits for answers.
+                    self.wake(from, now + 50_000);
+                }
+                self.call(way);
+            }
+            if self.ways[way].socket_us > 0.0 {
+                let after = self.random() * self.ways[way].socket_us * 1e3;
+                let host = &mut self.hosts[next.to ^ 1];
+                host.socket_at = host.socket_at.max(now + after as u64);
+                let (at, to, packet) = (host.socket_at, next.to, next.packet);
+                self.at(at, What::Sent { way, to, packet });
+            } else {
+                self.pass(way, next.to, next.packet);
+            }
+            if rate.is_some() {
+                let free = match self.finds {
+                    Some(_) if way == 0 => now as f64 + takes,
+                    _ if self.told < 1.0 => now as f64 + takes,
+                    _ => self.free_at[way],
+                };
+                self.at(free as u64, What::Free { way });
+                return;
             }
         }
-        self.pass(way, next.to, next.packet);
-        self.at(self.free_at[way] as u64, What::Free { way });
     }
 
-    /// Through the narrow place, behind what is there, and to the other end.
+    /// Everything goes through a TCP connection that has a window of so many
+    /// segments: ten if it is new. All peers are behind one, or each has its own
+    /// (`each`). Sessions fill larger packets there, as over the driver's.
+    pub(super) fn over_tcp(&mut self, segments: f64, each: bool) {
+        self.tcp = Some((segments * SEGMENT, each));
+        self.cut_packets(16_000);
+    }
+
+    /// Every session starts anew, with packets of so many bytes.
+    pub(super) fn cut_packets(&mut self, packet: usize) {
+        for n in 0..self.hosts.len() {
+            let dice = self.random_u64();
+            let session = Session::new(n % 2 == 0, Config::default(), packet, dice);
+            (self.hosts[n].packet, self.hosts[n].session) = (packet, session);
+        }
+    }
+
+    /// What the kernel of a TCP connection sends now, a segment at a time. One
+    /// that finds no room in the path goes again a round trip later, and all
+    /// behind it waits.
+    fn tcp_sends(&mut self, of: (usize, u64)) {
+        let way = of.0;
+        let w = self.ways[way];
+        let trip = (w.delay_us + self.ways[1 - way].delay_us) * 1e3;
+        let Some(mut tcp) = self.tcps.remove(&of) else {
+            return;
+        };
+        while let Some((_, packet)) = tcp.waiting.front() {
+            if tcp.rest <= 0.0 {
+                tcp.rest = (packet.len() + self.headers) as f64;
+            }
+            let size = tcp.rest.min(SEGMENT);
+            if tcp.under_way + size > tcp.window.max(SEGMENT) {
+                break;
+            }
+            let now = self.now as f64;
+            let start = self.free_at[way].max(now);
+            let mut at = start + size * 1e9 / w.rate + w.delay_us * 1e3;
+            if (start - now) * w.rate / 1e9 + size > w.buffer || self.random() < w.lost {
+                self.dropped[way] += 1;
+                at += trip;
+                if now >= tcp.heeded_until {
+                    // Once for all that is on its way with it.
+                    tcp.heeded_until = tcp.there_at.max(at) + trip;
+                    tcp.on_lost();
+                }
+            } else {
+                self.free_at[way] = start + size * 1e9 / w.rate;
+            }
+            tcp.there_at = tcp.there_at.max(at);
+            tcp.under_way += size;
+            tcp.rest -= size;
+            let back = tcp.there_at + self.ways[1 - way].delay_us * 1e3;
+            let (bytes, waited) = (size, start - now);
+            self.at(back as u64, What::Acked { of, bytes, waited });
+            if tcp.rest <= 0.0 {
+                if let Some((to, packet)) = tcp.waiting.pop_front() {
+                    self.at(tcp.there_at as u64, What::Arrive { to, packet });
+                }
+            }
+        }
+        self.tcps.insert(of, tcp);
+    }
+
+    /// Somebody else sends on so many TCP connections from now on, and has
+    /// enough until then.
+    pub(super) fn others_until_us(&mut self, many: usize, until_us: u64) {
+        self.others_until = until_us * 1000;
+        for _ in 0..many {
+            let mut tcp = Tcp::new(10.0 * SEGMENT, self.cubic);
+            tcp.waiting.push_back((0, Vec::new()));
+            self.others.push(tcp);
+            self.other_sends(self.others.len() - 1);
+        }
+    }
+
+    fn other_sends(&mut self, n: usize) {
+        let w = self.ways[0];
+        let trip = (w.delay_us + self.ways[1].delay_us) * 1e3;
+        if self.now >= self.others_until {
+            return;
+        }
+        let mut tcp = self.others[n].clone();
+        while tcp.under_way + SEGMENT <= tcp.window.max(SEGMENT) {
+            let now = self.now as f64;
+            let start = self.free_at[0].max(now);
+            let mut at = start + SEGMENT * 1e9 / w.rate + w.delay_us * 1e3;
+            if (start - now) * w.rate / 1e9 + SEGMENT > w.buffer {
+                at += trip;
+                if now >= tcp.heeded_until {
+                    tcp.heeded_until = tcp.there_at.max(at) + trip;
+                    tcp.on_lost();
+                }
+            } else {
+                self.free_at[0] = start + SEGMENT * 1e9 / w.rate;
+            }
+            tcp.there_at = tcp.there_at.max(at);
+            tcp.under_way += SEGMENT;
+            let back = tcp.there_at + self.ways[1].delay_us * 1e3;
+            let waited = start - now;
+            self.at(back as u64, What::OtherAcked { n, waited });
+        }
+        self.others[n] = tcp;
+    }
+
+    /// Through the narrow place, behind what is there.
     fn pass(&mut self, way: usize, to: usize, packet: Vec<u8>) {
+        if let Some((window, each)) = self.tcp {
+            let of = (way, if each { self.peer[to] } else { 0 });
+            let cubic = self.cubic;
+            let tcp = self.tcps.entry(of);
+            let tcp = tcp.or_insert_with(|| Tcp::new(window, cubic));
+            tcp.waiting.push_back((to, packet));
+            self.tcp_sends(of);
+            return;
+        }
         let w = self.ways[way];
         let now = self.now as f64;
         let start = self.free_at[way].max(now);
         let size = (packet.len() + self.headers) as f64;
-        if (start - now) * w.rate / 1e9 + size > w.buffer {
+        let waits = (start - now) * w.rate / 1e9 + self.turns[way].bytes;
+        if waits + size > w.buffer {
             self.dropped[way] += 1;
             return;
         }
+        if w.turns {
+            let peer = self.peer[to];
+            let turns = &mut self.turns[way];
+            turns.bytes += size;
+            match turns.peers.iter_mut().find(|(who, ..)| *who == peer) {
+                Some((_, waiting, _)) => waiting.push_back((to, packet)),
+                None => {
+                    let waiting = VecDeque::from([(to, packet)]);
+                    turns.peers.insert(turns.new, (peer, waiting, TURN));
+                    turns.new += 1;
+                }
+            }
+            self.next_turn(way);
+            return;
+        }
         self.free_at[way] = start + size * 1e9 / w.rate;
+        self.goes_on(way, to, packet);
+    }
+
+    /// Where the peers take turns the narrow place sends the next packet, if it
+    /// is free.
+    fn next_turn(&mut self, way: usize) {
+        let turns = &mut self.turns[way];
+        while !turns.busy {
+            let Some((peer, mut waiting, left)) = turns.peers.pop_front() else {
+                return;
+            };
+            let is_new = turns.new > 0;
+            turns.new -= usize::from(is_new);
+            let Some((to, packet)) = waiting.pop_front() else {
+                continue;
+            };
+            let size = (packet.len() + self.headers) as f64;
+            if left < size {
+                // That is for its next turn.
+                waiting.push_front((to, packet));
+                turns.peers.push_back((peer, waiting, left + TURN));
+                continue;
+            }
+            // It has a place in line until it is due again and has nothing.
+            turns.peers.push_front((peer, waiting, left - size));
+            turns.new += usize::from(is_new);
+            turns.bytes -= size;
+            turns.busy = true;
+            self.free_at[way] = self.now as f64 + size * 1e9 / self.ways[way].rate;
+            self.at(self.free_at[way] as u64, What::Next { way });
+            self.goes_on(way, to, packet);
+            return;
+        }
+    }
+
+    /// Behind the narrow place, which it has left when that is free, and to the
+    /// other end.
+    fn goes_on(&mut self, way: usize, to: usize, packet: Vec<u8>) {
+        let w = self.ways[way];
+        let size = (packet.len() + self.headers) as f64;
         let copies =
             usize::from(self.random() >= w.lost) * (1 + usize::from(self.random() < w.twice));
+        let mut through = self.free_at[way];
+        let own = self.own_line.get_mut(&self.peer[to]).filter(|_| way == 0);
+        if let Some((rate, free)) = own {
+            *free = free.max(through) + size * 1e9 / *rate;
+            through = *free;
+        }
         for _ in 0..copies {
-            let mut at = self.free_at[way] + w.delay_us * 1e3;
+            let mut at = through + w.delay_us * 1e3;
             if w.late > 0.0 && self.random() < w.late {
                 at += self.random() * w.late_us * 1e3;
             }
@@ -508,13 +1083,19 @@ impl World {
 
     fn serve(&mut self, h: usize) {
         let mut t = self.now;
-        let room = self.room_at_home(h);
+        let ranked = self.is_ranked(h % 2);
+        // What the application has begun by now.
+        self.hosts[h].app(&self.pattern, t / 1000);
+        let next = self.hosts[h].next_stream();
+        let room = self.look(h, next);
+        let most = room.and(self.most_at_home(h % 2));
         let host = &mut self.hosts[h];
-        for (number, at, yielded) in core::mem::take(&mut host.left) {
+        for (number, at, yielded, before) in core::mem::take(&mut host.left) {
             let at = host.clock(at);
-            host.session.left(number, at, yielded / 1000);
+            host.session.left(number, at, yielded / 1000, Some(before));
         }
         host.session.set_room_at_home(room);
+        host.session.set_most_at_home(most);
         for _ in 0..BATCH {
             let Some(packet) = host.inbox.pop_front() else {
                 break;
@@ -522,6 +1103,11 @@ impl World {
             host.inbox_bytes -= packet.len();
             t += host.cost_ns;
             host.session.handle(packet, host.clock(t));
+            let uplink = self.finds.as_mut().filter(|_| h.is_multiple_of(2));
+            if let (Some(mut packet), Some(uplink)) = (host.session.through(), uplink) {
+                packet.left_us = host.when(packet.left_us) / 1000;
+                uplink.on_through(self.peer[h ^ 1], h as u64, packet, t / 1000);
+            }
         }
         for _ in 0..4 {
             let clock = host.clock(t);
@@ -531,9 +1117,10 @@ impl World {
         }
         host.app(&self.pattern, t / 1000);
         let company = self.company.entry(self.node[h]).or_default();
-        let own = host.session.traffic(host.clock(t));
+        let clock = host.clock(t);
+        let own = host.session.traffic(clock);
         host.session
-            .set_company(company.meet(h as u64, own, t / 1000));
+            .set_company(company.meet(h as u64, own, clock, t / 1000));
         host.most_held = host.most_held.max(host.session.held());
         let mut buf = [0u8; 20_000];
         let mut sent = 0;
@@ -562,7 +1149,7 @@ impl World {
             sent += 1;
             if !quiet {
                 host.asked += len as u64;
-                host.at_home += if self.ranked { len } else { 0 };
+                host.at_home += if ranked { len } else { 0 };
             }
         }
         if host.session.failure().is_none() {
@@ -578,6 +1165,8 @@ impl World {
             .filter(|j| j.id.is_none() && j.at_us * 1000 > t)
             .map(|j| j.at_us * 1000)
             .min();
+        let wants = host.session.waits_for_room(host.clock(t));
+        let wants = wants.map(|(priority, since)| (priority, since.map(|at| host.when(at))));
         for (at, packet, rank, since, number) in out {
             let to = h ^ 1;
             self.at(
@@ -590,6 +1179,9 @@ impl World {
                     number,
                 },
             );
+        }
+        if ranked {
+            self.at(t, What::Looked { host: h, wants });
         }
         if busy {
             self.wake(h, t);
@@ -630,7 +1222,7 @@ impl World {
         self.company
             .entry(node)
             .or_default()
-            .meet(u64::MAX, traffic, now);
+            .meet(u64::MAX, traffic, now, now);
     }
 
     /// Whether no host waits for anything: nothing under way, no timer set.
@@ -658,6 +1250,12 @@ impl Host {
 
     fn when(&self, clock_us: u64) -> u64 {
         ((clock_us - self.ahead_us) as f64 * 1e3 / self.clock_rate).ceil() as u64
+    }
+
+    /// The stream whose turn it is, by the world's time.
+    fn next_stream(&self) -> Option<(u8, Option<u64>)> {
+        let (priority, since) = self.session.next_stream()?;
+        Some((priority, since.map(|at| self.when(at))))
     }
 
     fn app(&mut self, pattern: &[u8], now_us: u64) {
@@ -695,12 +1293,13 @@ impl Host {
         if self.generous && self.session.window_wanted().is_some() {
             self.session.widen();
         }
+        let now = clock(self.ahead_us, self.clock_rate, now_us * 1000);
+        self.session.set_now(now);
         for job in &mut self.jobs {
             if job.at_us > now_us || job.written == job.bytes && job.id.is_some() {
                 continue;
             }
             if job.id.is_none() {
-                let now = clock(self.ahead_us, self.clock_rate, now_us * 1000);
                 job.id = self.session.open(job.priority, now);
                 if let Some(id) = job.id {
                     self.session.set_group(id, job.group);
@@ -825,8 +1424,25 @@ mod explore {
             var("BUF", 100.0),
         );
         way.lost = var("LOSS", 0.0);
-        let mut w = World::new([way, way], 1, Config::default(), var("SEED", 7.0) as u64);
-        w.send(0, 0, u64::MAX >> 8, 1);
+        let mut w = World::new([way, way], 2, Config::default(), var("SEED", 7.0) as u64);
+        let window = var("TCP", 0.0);
+        if window > 0.0 {
+            w.over_tcp(window, false);
+        }
+        w.send(
+            0,
+            (var("AT", 0.0) * 1e3) as u64,
+            u64::MAX >> 8,
+            var("PRIO", 1.0) as u8,
+        );
+        let mut calls = Vec::new();
+        if var("CALL", 0.0) > 0.0 {
+            w.node[2] = 0;
+            let until = (var("SECS", 1.0) * 1e6) as u64;
+            for at in (0..until).step_by(5_000) {
+                calls.push(w.send(2, at, 200, 0));
+            }
+        }
         let step = (var("STEP", 20.0) * 1e3) as u64;
         let mut read = 0;
         let mut at = 0;
@@ -847,6 +1463,31 @@ mod explore {
                 w.hosts[0].session.describe(),
             );
             read = w.hosts[1].read;
+        }
+        let mut waits: Vec<u64> = Vec::new();
+        for &n in &calls {
+            let job = &w.hosts[2].jobs[n];
+            let Some(delivered) = job.delivered_us else {
+                continue;
+            };
+            waits.push(delivered - job.at_us);
+            if var("SLOW", 0.0) > 0.0 && (delivered - job.at_us) as f64 > var("SLOW", 0.0) * 1e3 {
+                println!(
+                    "   from {:.1} ms on: {:.1} ms",
+                    job.at_us as f64 / 1e3,
+                    waits[waits.len() - 1] as f64 / 1e3
+                );
+            }
+        }
+        waits.sort_unstable();
+        if let Some(last) = waits.len().checked_sub(1) {
+            let at = |part: f64| waits[(last as f64 * part) as usize] as f64 / 1e3;
+            println!(
+                "call, there and back: {:.1} {:.1} {:.1}",
+                at(0.5),
+                at(0.95),
+                at(1.0)
+            );
         }
     }
 

@@ -8,8 +8,8 @@
 //!
 //! The session does not see that queue. It would take the wait in it for a
 //! path that is full, and send less than its turn allows. So its [`Desk`]
-//! tells how much more the queue takes, when each packet left, and for how
-//! long others went before it.
+//! tells when each packet left, and for how long others went before it. How
+//! much it may put in is in [`super::room`].
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -17,21 +17,15 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use super::{EgressClass, TIERS};
+use super::{EgressClass, Wants, TIERS};
 use crate::sync_ext::MutexRecover;
-
-/// How much of what the uplink takes one session may have waiting: enough for
-/// a pump that a timer wakes, which is late by a millisecond or two, and
-/// little enough for what comes next to overtake it. The rest waits with the
-/// session, where its streams still go by their priority.
-const AT_HOME: Duration = Duration::from_micros(2_500);
 
 /// Who goes first: the lower tier, and in one tier what is older.
 pub(super) type Rank = (usize, Instant);
 
 /// The tier of a stream: beside the class that has its use, and the sound of
 /// a call before all of them.
-const fn tier(priority: u8) -> usize {
+pub(super) const fn tier(priority: u8) -> usize {
     match priority {
         0 => EgressClass::Audio.tier() + 1,
         1 => EgressClass::Video.tier(),
@@ -44,8 +38,10 @@ const fn tier(priority: u8) -> usize {
 #[derive(Debug, Clone)]
 pub(crate) struct StreamPacket {
     pub(crate) data: Arc<[u8]>,
-    /// Its number, if the session waits to hear that it left.
+    /// Its number, if the session is to hear when it left.
     pub(crate) number: Option<u64>,
+    /// Whether the session waits for that.
+    pub(crate) waits: bool,
     /// The priority of the most important stream in it, 0 to 3.
     pub(crate) priority: u8,
     /// When that was opened, if of its like the oldest goes first.
@@ -59,6 +55,8 @@ pub(crate) struct Left {
     pub(crate) at: Instant,
     /// How long, while it was the first of its session, others were sent.
     pub(crate) yielded: Duration,
+    /// What the node had sent in all before it. `None`: it was not sent.
+    pub(crate) before: Option<u64>,
 }
 
 /// Where a session hears of its packets in the queue. Used with the
@@ -72,10 +70,14 @@ pub(crate) struct Desk {
 
 #[derive(Default)]
 struct AtDesk {
-    /// Bytes that wait, and how many may.
+    /// Bytes that wait.
     bytes: usize,
-    most: usize,
     left: Vec<Left>,
+    /// None do for want of room, and what the node had sent when that began.
+    waits_since: Option<u64>,
+    /// Since when it has had a stream of each priority that there is no room
+    /// for. What is more urgent may go in between.
+    in_line_since: [Option<Instant>; 4],
 }
 
 impl Desk {
@@ -86,54 +88,90 @@ impl Desk {
         })
     }
 
-    /// `packets` go, or are lost, without having waited in the queue.
-    pub(crate) fn pass<'a>(&self, packets: impl IntoIterator<Item = &'a StreamPacket>) {
-        let at = Instant::now();
-        let left = packets.into_iter().filter_map(|packet| {
-            Some(Left {
-                number: packet.number?,
+    /// `packets` go, or are lost, at `at` without having waited in the queue.
+    /// `before`: what the node had sent before the first of them, if they went
+    /// that way.
+    pub(crate) fn pass<'a>(
+        &self,
+        at: Instant,
+        packets: impl IntoIterator<Item = &'a StreamPacket>,
+        mut before: Option<u64>,
+    ) {
+        let mut waits = false;
+        let mut state = self.state.lock_recover();
+        for packet in packets {
+            waits |= packet.waits;
+            state.left.extend(packet.number.map(|number| Left {
+                number,
                 at,
                 yielded: Duration::ZERO,
-            })
-        });
-        let mut state = self.state.lock_recover();
-        let before = state.left.len();
-        state.left.extend(left);
-        if state.left.len() > before {
-            // It thinks that they wait.
+                before,
+            }));
+            before = before.map(|before| before + packet.data.len() as u64);
+        }
+        if waits {
+            // It thinks that they do.
             self.wake.notify_one();
         }
     }
 
-    /// Give what was told since the last time to `left`, and say how many
-    /// bytes more may wait at `rate` bytes a second. `None`: there is no rate
-    /// and nothing waits, so whatever comes goes on at once.
-    pub(super) fn look(&self, rate: Option<f64>, left: &mut Vec<Left>) -> Option<usize> {
+    /// Give what was told since the last time to `left`. Says whether any of
+    /// its packets still wait.
+    pub(super) fn take(&self, left: &mut Vec<Left>) -> bool {
         let mut state = self.state.lock_recover();
         left.append(&mut state.left);
-        if rate.is_none() && state.bytes == 0 {
-            return None;
+        state.bytes > 0
+    }
+
+    /// Its session `wants` room for a packet, or does not. The node has sent
+    /// `sent` bytes so far.
+    pub(super) fn waits(&self, wants: bool, sent: u64) {
+        let mut state = self.state.lock_recover();
+        let since = state.waits_since.unwrap_or(sent);
+        state.waits_since = (wants && state.bytes == 0).then_some(since);
+    }
+
+    /// Where its session is in line with this, the most urgent that it has.
+    /// What has no age of its own goes by when it began to wait.
+    pub(super) fn rank(&self, wants: Wants, now: Instant) -> Rank {
+        let line = &mut self.state.lock_recover().in_line_since;
+        let priority = usize::from(wants.priority);
+        line[..priority].fill(None);
+        let since = *line[priority].get_or_insert(now);
+        (tier(wants.priority), wants.since.unwrap_or(since))
+    }
+
+    /// It has something of this priority no more, or puts some of it in: with
+    /// what is left it is the last in line.
+    pub(super) fn leaves_the_line(&self, priority: u8) {
+        let line = &mut self.state.lock_recover().in_line_since;
+        line[usize::from(priority)] = None;
+    }
+
+    /// There is room for it.
+    pub(super) fn call(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Nothing holds it up any longer but what still waits of it. It is woken
+    /// when that has left.
+    pub(super) fn goes_on(&self) {
+        if self.state.lock_recover().bytes == 0 {
+            self.wake.notify_one();
         }
-        let most = rate.unwrap_or(0.0) * AT_HOME.as_secs_f64();
-        // However slow, one packet may always wait.
-        state.most = (most as usize).max(1);
-        Some(state.most.saturating_sub(state.bytes))
     }
 
     fn enters(&self, len: usize) {
         self.state.lock_recover().bytes += len;
     }
 
-    /// One of `len` bytes no longer waits. The session is woken when it can
-    /// put in as much again as is still here, and when nothing is: then it has
-    /// to wait for answers.
+    /// One of `len` bytes no longer waits. When none does the session is woken,
+    /// for it has to wait for answers then.
     fn leaves(&self, len: usize, left: Option<Left>) {
         let mut state = self.state.lock_recover();
-        let before = state.bytes;
         state.bytes -= len;
         state.left.extend(left);
-        let half = state.most / 2;
-        if state.bytes == 0 || state.bytes <= half && before > half {
+        if state.bytes == 0 {
             self.wake.notify_one();
         }
     }
@@ -164,10 +202,12 @@ pub(super) type Tiers = [u64; TIERS];
 impl LaneQueue {
     /// `sent`: the bytes the node has sent so far.
     pub(super) fn new(desk: Arc<Desk>, sent: u64) -> Self {
+        // It has had something to send since it began to wait for room.
+        let since = desk.state.lock_recover().waits_since.take();
         LaneQueue {
             desk,
             packets: VecDeque::new(),
-            first_since: sent,
+            first_since: since.unwrap_or(sent),
         }
     }
 
@@ -179,7 +219,15 @@ impl LaneQueue {
         self.packets.is_empty()
     }
 
-    pub(super) fn push(&mut self, packet: StreamPacket, at: Instant, seq: u64, tiers: &mut Tiers) {
+    /// `bytes`: those of streams that wait for its interface, by tier.
+    pub(super) fn push(
+        &mut self,
+        packet: StreamPacket,
+        at: Instant,
+        seq: u64,
+        tiers: &mut Tiers,
+        bytes: &mut [usize; TIERS],
+    ) {
         let rank = (tier(packet.priority), packet.since.unwrap_or(at));
         // The ranks never fall from the first to the last, so that this ends
         // at the first one that need not wait for more urgent ones.
@@ -187,9 +235,12 @@ impl LaneQueue {
         for waiting in before.take_while(|waiting| waiting.rank > rank) {
             tiers[waiting.rank.0] -= 1;
             tiers[rank.0] += 1;
+            bytes[waiting.rank.0] -= waiting.data.len();
+            bytes[rank.0] += waiting.data.len();
             waiting.rank = rank;
         }
         tiers[rank.0] += 1;
+        bytes[rank.0] += packet.data.len();
         self.desk.enters(packet.data.len());
         self.packets.push_back(Waiting {
             data: packet.data,
@@ -206,25 +257,39 @@ impl LaneQueue {
         Some((head.rank, head.seq, &head.data))
     }
 
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.packets.iter().map(|packet| packet.data.len()).sum()
+    }
+
     pub(super) fn oldest(&self) -> Option<Instant> {
         self.packets.front().map(|head| head.at)
     }
 
     /// The first packet was sent at `now`, or thrown away. Before it the node
     /// had sent `sent` bytes in all, at `rate` bytes a second.
-    pub(super) fn pop(&mut self, now: Instant, sent: u64, rate: Option<f64>, tiers: &mut Tiers) {
+    pub(super) fn pop(
+        &mut self,
+        now: Instant,
+        sent: u64,
+        rate: Option<f64>,
+        tiers: &mut Tiers,
+        bytes: &mut [usize; TIERS],
+    ) {
         let Some(head) = self.packets.pop_front() else {
             return;
         };
+        let len = head.data.len();
         tiers[head.rank.0] -= 1;
+        bytes[head.rank.0] -= len;
         let others = sent.saturating_sub(self.first_since) as f64;
         let yielded = rate.map_or(0.0, |rate| others / rate);
-        let len = head.data.len();
         self.first_since = sent + len as u64;
         let left = head.number.map(|number| Left {
             number,
             at: now,
             yielded: Duration::from_secs_f64(yielded),
+            before: Some(sent),
         });
         self.desk.leaves(len, left);
     }
@@ -236,11 +301,12 @@ impl LaneQueue {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::ports::tests::{drain, handle, packet};
     use super::super::{EgressFloor, EgressScheduler, MediaKind, Port};
     use super::*;
     use crate::interfaces::{InterfaceRegistry, OutgoingPacket};
+    use leviculum_core::bulk::HomeRoom;
     use leviculum_core::egress::{classify_frame, FrameClass, FrameHint};
     use leviculum_core::traits::InterfaceKind;
     use leviculum_core::transport::InterfaceId;
@@ -248,15 +314,15 @@ mod tests {
     use tokio::sync::mpsc;
 
     /// Interfaces of one node whose uplink takes `rate` bits a second.
-    struct Rig {
-        egress: Arc<EgressScheduler>,
-        registry: InterfaceRegistry,
-        ports: Vec<Port>,
-        rx: Vec<mpsc::Receiver<OutgoingPacket>>,
-        t0: Instant,
+    pub(crate) struct Rig {
+        pub(crate) egress: Arc<EgressScheduler>,
+        pub(crate) registry: InterfaceRegistry,
+        pub(crate) ports: Vec<Port>,
+        pub(crate) rx: Vec<mpsc::Receiver<OutgoingPacket>>,
+        pub(crate) t0: Instant,
     }
 
-    fn rig(interfaces: usize, rate: u64) -> Rig {
+    pub(crate) fn rig(interfaces: usize, rate: u64) -> Rig {
         let egress = EgressScheduler::new();
         let mut registry = InterfaceRegistry::with_egress(Arc::clone(&egress));
         let mut rx = vec![];
@@ -283,11 +349,26 @@ mod tests {
     }
 
     impl Rig {
-        fn at(&self, ms: u64) -> Instant {
+        pub(crate) fn at(&self, ms: u64) -> Instant {
             self.t0 + Duration::from_millis(ms)
         }
 
-        fn offer(&self, ms: u64, port: usize, desk: &Arc<Desk>, packets: Vec<StreamPacket>) {
+        /// One more interface, whose channel holds `packets`.
+        pub(crate) fn add(&mut self, packets: usize) {
+            let id = self.ports.len();
+            let (h, rx) = handle(id, InterfaceKind::Udp, packets);
+            self.registry.register(h);
+            self.rx.push(rx);
+            self.ports.push(self.egress.port(InterfaceId(id)).unwrap());
+        }
+
+        pub(crate) fn offer(
+            &self,
+            ms: u64,
+            port: usize,
+            desk: &Arc<Desk>,
+            packets: Vec<StreamPacket>,
+        ) {
             let offered = &mut packets.into();
             let port = &self.ports[port];
             self.egress.offer_at(self.at(ms), port, desk, offered);
@@ -295,7 +376,7 @@ mod tests {
         }
 
         /// One packet that takes the uplink for `ms` more milliseconds.
-        fn fill(&mut self, ms: u64, rate: u64) {
+        pub(crate) fn fill(&mut self, ms: u64, rate: u64) {
             let len = (rate / 8 * ms / 1000) as usize;
             let packet = OutgoingPacket {
                 data: Arc::from(vec![0; len]),
@@ -309,35 +390,39 @@ mod tests {
             };
             let tx = &self.ports[0].channel();
             self.egress
-                .submit_at(self.t0, InterfaceId(0), tx, Some(control), packet)
+                .submit_at(self.t0, InterfaceId(0), tx, Some(control), false, packet)
                 .unwrap();
             assert_eq!(drain(&mut self.rx[0]).len(), 1);
         }
 
-        fn look(&self, port: usize, desk: &Desk) -> (Option<usize>, Vec<Left>) {
+        /// What room there is for a session that has nothing in mind, and what
+        /// left.
+        fn look(&self, port: usize, desk: &Arc<Desk>) -> (Option<HomeRoom>, Vec<Left>) {
             let mut left = vec![];
-            let room = self.egress.look(Some(&self.ports[port]), desk, &mut left);
+            let port = Some(&self.ports[port]);
+            let room = self.egress.look_at(self.t0, port, desk, None, 0, &mut left);
+            let room = room.map(|room| room.streams);
             (room, left)
         }
 
-        fn desk(&self) -> Arc<Desk> {
+        pub(crate) fn desk(&self) -> Arc<Desk> {
             Desk::new(Arc::default())
         }
     }
 
-    fn since(at: Instant, packet: StreamPacket) -> StreamPacket {
+    pub(crate) fn since(at: Instant, packet: StreamPacket) -> StreamPacket {
         StreamPacket {
             since: Some(at),
             ..packet
         }
     }
 
-    fn woken(desk: &Desk) -> bool {
+    pub(crate) fn woken(desk: &Desk) -> bool {
         std::pin::pin!(desk.wake.notified()).enable()
     }
 
     /// 8 Mbit/s: 1,000 bytes a millisecond.
-    const RATE: u64 = 8_000_000;
+    pub(crate) const RATE: u64 = 8_000_000;
 
     /// The queue is one for all links. Streams stand beside the class that
     /// has their use, and of pictures the older one goes first.
@@ -367,7 +452,7 @@ mod tests {
             let at = w.t0 + Duration::from_millis(ms);
             let sent = w
                 .egress
-                .submit_at(at, InterfaceId(0), tx, Some(hint), packet);
+                .submit_at(at, InterfaceId(0), tx, Some(hint), false, packet);
             sent.unwrap();
         };
         submit(8, 0x0C, 0x01, 7); // a Resource's part
@@ -434,10 +519,7 @@ mod tests {
     #[tokio::test]
     async fn nobody_goes_before_who_waits_for_its_interface() {
         let mut w = rig(1, RATE);
-        let (h, rx) = handle(1, InterfaceKind::Udp, 1);
-        w.registry.register(h);
-        w.rx.push(rx);
-        w.ports.push(w.egress.port(InterfaceId(1)).unwrap());
+        w.add(1);
         w.fill(5, RATE);
         let (stuck, other) = (w.desk(), w.desk());
         w.offer(1, 1, &stuck, vec![packet(1, 100, 1), packet(2, 100, 1)]);
@@ -453,35 +535,93 @@ mod tests {
         assert!(left[1].yielded.is_zero(), "{:?}", left[1]);
     }
 
-    /// Room is for what leaves in a few milliseconds, and for one packet
-    /// however slow that is. A session without room is woken when there is
-    /// some again, and when nothing of it is left.
+    /// A session is woken when nothing of it is left in the queue: then it has
+    /// to wait for answers.
     #[tokio::test]
-    async fn a_session_hears_how_much_room_there_is() {
+    async fn a_session_is_woken_when_all_of_it_left() {
         let mut w = rig(1, RATE);
-        let desk = w.desk();
-        assert_eq!(w.look(0, &desk).0, Some(2_500));
         w.fill(20, RATE);
-        let ten = (0..4).map(|mark| packet(mark, 500, 3)).collect();
-        w.offer(1, 0, &desk, ten);
-        assert_eq!(w.look(0, &desk).0, Some(500));
-        w.offer(1, 0, &desk, vec![packet(4, 500, 3), packet(5, 500, 3)]);
-        assert_eq!(w.look(0, &desk).0, Some(0));
-        assert!(!woken(&desk));
-        let mut told = vec![];
+        let desk = w.desk();
+        let packets = (0..4).map(|mark| packet(mark, 500, 3)).collect();
+        w.offer(1, 0, &desk, packets);
         for ms in 2..30 {
             w.egress.run(w.at(ms));
-            if woken(&desk) {
-                told.push(w.look(0, &desk).0.unwrap());
-            }
+            let left = drain(&mut w.rx[0]).len();
+            assert_eq!(
+                woken(&desk),
+                left > 0 && w.egress.depth().total_bytes() == 0
+            );
         }
-        assert_eq!(told.len(), 2, "{told:?}");
-        assert!(told[0] >= 1_250 && told[1] == 2_500, "{told:?}");
+        assert_eq!(w.look(0, &desk).1.len(), 4);
+    }
 
-        w.egress.set_rate(Some(1_000));
-        assert_eq!(w.look(0, &desk).0, Some(1));
-        w.egress.set_rate(None);
-        assert_eq!(w.look(0, &desk).0, None, "nothing waits");
+    /// The path of a session that waits for room has no part in that: others
+    /// were sent meanwhile, as if its packets had been in the queue.
+    #[tokio::test]
+    async fn who_waits_for_room_yields_to_others() {
+        let mut w = rig(2, RATE);
+        w.fill(3, RATE);
+        let (other, file) = (w.desk(), w.desk());
+        w.offer(1, 0, &other, (0..4).map(|n| packet(n, 1_000, 3)).collect());
+        let wants = Wants {
+            priority: 3,
+            since: None,
+        };
+        let port = Some(&w.ports[1]);
+        w.egress.done_at(w.at(1), port, &file, Some(wants));
+        w.egress.run(w.at(5));
+        assert_eq!(drain(&mut w.rx[0]), [0, 1, 2, 3]);
+        w.offer(5, 1, &file, vec![packet(9, 100, 3)]);
+        w.egress.run(w.at(9));
+        let (_, left) = w.look(1, &file);
+        assert_eq!(left[0].yielded, Duration::from_millis(4));
+        // It waits for nothing now.
+        w.egress.done_at(w.at(9), port, &file, None);
+        w.offer(
+            20,
+            0,
+            &other,
+            vec![packet(5, 1_000, 3), packet(6, 1_000, 3)],
+        );
+        w.offer(20, 1, &file, vec![packet(10, 100, 3)]);
+        w.egress.run(w.at(40));
+        let (_, left) = w.look(1, &file);
+        assert!(left[0].yielded.is_zero(), "{left:?}");
+    }
+
+    /// It has waited since it first found no room, however often it looks. While
+    /// any of its own packets are in the queue it waits for those.
+    #[tokio::test]
+    async fn who_waits_for_room_counts_from_when_it_began() {
+        for has_some in [false, true] {
+            let mut w = rig(2, RATE);
+            w.fill(3, RATE);
+            let (other, file) = (w.desk(), w.desk());
+            if has_some {
+                w.offer(1, 1, &file, vec![packet(7, 1_000, 3), packet(8, 1_000, 3)]);
+            }
+            let wants = Some(Wants {
+                priority: 3,
+                since: None,
+            });
+            for ms in [1, 6] {
+                w.egress.done_at(w.at(ms), Some(&w.ports[1]), &file, wants);
+                if !has_some {
+                    w.offer(
+                        ms,
+                        0,
+                        &other,
+                        vec![packet(1, 1_000, 3), packet(2, 1_000, 3)],
+                    );
+                }
+                w.egress.run(w.at(ms + 5));
+            }
+            w.look(1, &file);
+            w.offer(20, 1, &file, vec![packet(9, 100, 3)]);
+            let (_, left) = w.look(1, &file);
+            let yielded = Duration::from_millis(if has_some { 0 } else { 4 });
+            assert_eq!(left[0].yielded, yielded, "{has_some}");
+        }
     }
 
     /// A session that thinks its packets wait is woken when they did not: the
@@ -497,6 +637,7 @@ mod tests {
         assert_eq!(w.look(0, &desk).1.len(), 1);
         let unasked = StreamPacket {
             number: None,
+            waits: false,
             ..packet(2, 100, 2)
         };
         w.offer(2, 0, &desk, vec![unasked]);
@@ -515,8 +656,8 @@ mod tests {
         w.fill(5, RATE);
         let (file, picture) = (w.desk(), w.desk());
         for ms in 1..=1000 {
-            for (port, desk, mark) in [(0, &file, 3), (1, &picture, 1)] {
-                while w.look(port, desk).0 > Some(0) {
+            for (port, desk, mark) in [(1, &picture, 1), (0, &file, 3)] {
+                while w.look(port, desk).0.unwrap()[usize::from(mark)] > 0 {
                     w.offer(ms, port, desk, vec![packet(mark, 500, mark)]);
                 }
             }
@@ -546,7 +687,7 @@ mod tests {
             assert!(woken(&desk));
             let (room, left) = w.look(0, &desk);
             let numbers: Vec<u64> = left.iter().map(|left| left.number).collect();
-            assert_eq!((room, &numbers[..]), (Some(2_500), &[1, 2, 3][..]));
+            assert_eq!((room, &numbers[..]), (Some([2_500; 4]), &[1, 2, 3][..]));
             assert_eq!(w.egress.depth().total_bytes(), 0);
             let bulk = w.egress.stats().class(EgressClass::Bulk);
             assert_eq!(bulk.dropped_packets, 3);
@@ -595,12 +736,7 @@ mod tests {
             let _here = runtime.enter();
             // Channels that fill up.
             let mut w = rig(0, RATE);
-            for id in 0..3 {
-                let (h, rx) = handle(id, InterfaceKind::Udp, 8);
-                w.registry.register(h);
-                w.rx.push(rx);
-                w.ports.push(w.egress.port(InterfaceId(id)).unwrap());
-            }
+            (0..3).for_each(|_| w.add(8));
             let desks: Vec<_> = (0..4).map(|_| w.desk()).collect();
             let mut numbers = [0u64; 4];
             let mut offered = vec![vec![vec![]; 4]; 3];
@@ -626,6 +762,7 @@ mod tests {
                         let packet = StreamPacket {
                             data: data.into(),
                             number: Some(number),
+                            waits: true,
                             priority,
                             since,
                         };
@@ -646,8 +783,7 @@ mod tests {
                     Step::Remove(port) => w.egress.forget(InterfaceId(port)),
                 }
                 for (desk, told) in desks.iter().zip(&mut told) {
-                    let mut left = vec![];
-                    w.egress.look(w.ports.first(), desk, &mut left);
+                    let (_, left) = w.look(0, desk);
                     told.extend(left.iter().map(|left| left.number));
                 }
             }
@@ -658,8 +794,7 @@ mod tests {
             }
             prop_assert_eq!(w.egress.depth().total_bytes(), 0);
             for (session, desk) in desks.iter().enumerate() {
-                let mut left = vec![];
-                w.egress.look(w.ports.first(), desk, &mut left);
+                let (_, left) = w.look(0, desk);
                 told[session].extend(left.iter().map(|left| left.number));
                 // Over several interfaces their order is nobody's.
                 told[session].sort();

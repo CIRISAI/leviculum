@@ -1,0 +1,482 @@
+//! One node sends sound and pictures to several others, and a file to one more,
+//! all through its uplink. What goes first there, and how the node finds out
+//! what it takes.
+
+use super::*;
+use crate::bulk::uplink::Uplink;
+
+/// Who sent what.
+type Sent = Vec<(usize, Vec<usize>)>;
+
+struct Calls {
+    w: World,
+    viewers: usize,
+    sound: Sent,
+    pictures: Sent,
+}
+
+/// What they do and see from here on is looked at, when all have found their
+/// place.
+const LOOKED_AT: u64 = 3 * SEC;
+const ENDS: u64 = 9 * SEC;
+
+impl Calls {
+    /// From one second on so many see pictures that take the part `load` of
+    /// `way`. Each hears sound besides, on a link of its own or on that of the
+    /// pictures (`joined`). `down`: one sees many.
+    fn new(way: Way, viewers: usize, load: f64, joined: bool, down: bool, seed: u64) -> Self {
+        let pairs = 2 * viewers + 1;
+        let mut w = World::new(both(way), pairs, Config::default(), seed);
+        w.clocks_differ();
+        let one = usize::from(down);
+        w.node = (0..2 * pairs)
+            .map(|h| if h % 2 == one { one } else { h })
+            .collect();
+        let whose = |h: usize| {
+            if h / 2 == 2 * viewers {
+                viewers
+            } else {
+                h / 2 % viewers
+            }
+        };
+        w.peer = (0..2 * pairs).map(|h| whose(h) as u64).collect();
+        let bytes = (way.rate * load / viewers as f64 / 30.0) as u64;
+        let (mut sound, mut pictures) = (Vec::new(), Vec::new());
+        for v in 0..viewers {
+            // One camera for all, or each its own.
+            let from = f64::from(u8::from(down)) * w.random() * 33_000.0;
+            let sent = super::pictures(&mut w, 2 * v, SEC + from as u64, ENDS, bytes);
+            for n in &sent {
+                w.hosts[2 * v].jobs[*n].group = Some(1);
+            }
+            pictures.push((2 * v, sent));
+            let host = if joined { 2 * v } else { 2 * (viewers + v) };
+            let words = (0..450).map(|n| w.send(host, n * 20_000 + 7_000, 160, 0));
+            sound.push((host, words.collect()));
+        }
+        Calls {
+            w,
+            viewers,
+            sound,
+            pictures,
+        }
+    }
+
+    fn with_file(mut self) -> Self {
+        self.w.send(4 * self.viewers, 0, FILE, 3);
+        self
+    }
+
+    fn finds(mut self, finds: bool) -> Self {
+        self.w.finds = finds.then(Uplink::default);
+        self
+    }
+
+    /// Runs to the end. Says how fast the file went, Mbit/s.
+    fn run(&mut self, mut meanwhile: impl FnMut(&mut World)) -> f64 {
+        let reader = 4 * self.viewers + 1;
+        self.w.run_until_us(LOOKED_AT);
+        let read = self.w.hosts[reader].read;
+        meanwhile(&mut self.w);
+        self.w.run_until_us(ENDS);
+        let read = self.w.hosts[reader].read - read;
+        self.w.run_until_us(ENDS + 2 * SEC);
+        read as f64 / (ENDS - LOOKED_AT) as f64 * 8.0
+    }
+
+    /// How much longer than on an empty line half of these took, 19 in 20 and
+    /// all, milliseconds.
+    fn took(&self, sent: &Sent) -> [f64; 3] {
+        let ms = self.all(sent);
+        [0.5, 0.95, 1.0].map(|part| ms[((ms.len() - 1) as f64 * part) as usize])
+    }
+
+    /// The same of each, the shortest first.
+    fn all(&self, sent: &Sent) -> Vec<f64> {
+        let mut ms: Vec<f64> = Vec::new();
+        for (h, sent) in sent {
+            for job in sent.iter().map(|n| &self.w.hosts[*h].jobs[*n]) {
+                if job.at_us < LOOKED_AT {
+                    continue;
+                }
+                let got = job.id.and_then(|id| self.w.hosts[h ^ 1].got.get(&id));
+                let ended = got.and_then(|got| got.ended_us);
+                let took = ended.map_or(f64::INFINITY, |at| (at - job.at_us) as f64);
+                ms.push((took - self.w.ways[h % 2].delay_us) / 1e3);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        ms
+    }
+}
+
+/// 50 Mbit/s with four viewers and a file beside, 15 ms from each other.
+fn usual(uplink: Way, finds: bool, seed: u64) -> Calls {
+    let calls = Calls::new(uplink, 4, 0.4, false, false, seed);
+    calls.with_file().finds(finds)
+}
+
+/// Sound need not wait behind the packets of all others once the node has found
+/// out what its uplink takes, and the file has no less for it.
+#[test]
+fn who_finds_its_uplink_keeps_sound_in_time() {
+    for (mbit, tcp) in [(5.0, false), (50.0, false), (50.0, true), (200.0, false)] {
+        let [found, unknown] = [true, false].map(|finds| {
+            let mut calls = usual(Way::new(mbit, 15.0, 200.0), finds, 3);
+            if tcp {
+                calls.w.over_tcp(10.0, true);
+            }
+            let file = calls.run(|_| {});
+            (calls.took(&calls.sound)[1], file)
+        });
+        let case = std::format!("{mbit} Mbit/s, TCP {tcp}: {found:?} and {unknown:?}");
+        assert!(found.0 < 0.7 * unknown.0, "{case}");
+        assert!(found.1 > 0.95 * unknown.1, "{case}");
+    }
+}
+
+/// In a router with fair queueing the peers take turns, so that a picture's
+/// packets overtake those of the file that came before them. That says nothing
+/// about how much was through by then, and the node finds out all the same.
+#[test]
+fn a_router_that_lets_the_peers_take_turns_misleads_nobody() {
+    let mut way = Way::new(5.0, 15.0, 200.0);
+    way.turns = true;
+    let mut share = 0.0;
+    for seed in 3..8 {
+        let [found, unknown] = [true, false].map(|finds| {
+            let mut calls = usual(way, finds, seed);
+            calls.run(|_| {});
+            calls.took(&calls.sound)[1]
+        });
+        share += found / unknown / 5.0;
+    }
+    assert!(share < 0.65, "{share} of the time");
+}
+
+/// It takes half as much all of a sudden, or twice as much.
+#[test]
+fn an_uplink_that_changes_is_found_again() {
+    for falls in [true, false] {
+        let half = Way::new(25.0, 15.0, 200.0);
+        let (before, after) = if falls { (2.0, 1.0) } else { (1.0, 2.0) };
+        let mut calls = usual(Way::new(50.0, 15.0, 200.0), true, 3);
+        calls.run(|w| {
+            w.ways[0].rate = before * half.rate;
+            w.run_until_us(5 * SEC);
+            w.ways[0].rate = after * half.rate;
+        });
+        let [_, usual, longest] = calls.took(&calls.sound);
+        assert!(
+            usual < 10.0 && longest < 80.0,
+            "falls {falls}: {usual}, {longest} ms"
+        );
+    }
+}
+
+/// Each viewer has a line of its own that is narrow, and the uplink is wide. The
+/// file, which goes elsewhere, is not held up.
+#[test]
+fn the_lines_of_the_viewers_are_not_the_uplink() {
+    let [found, unknown] = [true, false].map(|finds| {
+        let mut calls = Calls::new(Way::new(1_000.0, 15.0, 200.0), 4, 0.032, false, false, 3);
+        for v in 0..4 {
+            calls.w.own_line.insert(v, (20.0 * 125_000.0, 0.0));
+        }
+        calls.w.own_line.insert(4, (200.0 * 125_000.0, 0.0));
+        let mut calls = calls.with_file().finds(finds);
+        calls.run(|_| {})
+    });
+    assert!(found > 0.95 * unknown, "{found} and {unknown} Mbit/s");
+}
+
+/// A call for four viewers with a file beside, and somebody else's TCP uploads
+/// on the same line of 20 Mbit/s.
+struct Beside {
+    load: f64,
+    uploads: usize,
+    cubic: bool,
+    /// Over TCP connections, and not UDP.
+    tcp: bool,
+    /// For 300 ms the line takes half, when the uploads begin.
+    hiccup: bool,
+}
+
+/// How many of the call's pictures did not come within half a second, in a
+/// hundred, and the time in which 19 of 20 packets of sound came, milliseconds.
+fn beside_uploads(case: &Beside, seed: u64) -> (f64, f64) {
+    let way = Way::new(20.0, 15.0, 200.0);
+    let mut calls = Calls::new(way, 4, case.load, true, false, seed).with_file();
+    if case.tcp {
+        calls.w.over_tcp(10.0, true);
+    }
+    calls.w.cubic = case.cubic;
+    let late = 500_000;
+    for (h, sent) in &calls.pictures {
+        for n in sent {
+            calls.w.hosts[*h].jobs[*n].within_us = Some(late);
+        }
+    }
+    calls.run(|w| {
+        w.others_until_us(case.uploads, ENDS);
+        if case.hiccup {
+            w.ways[0].rate = way.rate / 2.0;
+            w.run_until_us(LOOKED_AT + 300_000);
+            w.ways[0].rate = way.rate;
+        }
+    });
+    let took = calls.all(&calls.pictures);
+    let given_up = took.iter().filter(|ms| **ms > 500.0).count();
+    let [_, sound, _] = calls.took(&calls.sound);
+    (100.0 * given_up as f64 / took.len() as f64, sound)
+}
+
+/// Somebody else's TCP upload fills the queue at the uplink as far as that
+/// goes, 200 ms here. A call beside it gets what it needs of the line all the
+/// same, though it did get less and less while it kept its own queue short.
+#[test]
+fn a_call_goes_on_beside_somebody_elses_upload() {
+    let usual = Beside {
+        load: 0.6,
+        uploads: 1,
+        cubic: true,
+        tcp: false,
+        hiccup: false,
+    };
+    let cases = [
+        (
+            Beside {
+                hiccup: true,
+                ..usual
+            },
+            3.0,
+        ),
+        (
+            Beside {
+                cubic: false,
+                load: 0.75,
+                ..usual
+            },
+            15.0,
+        ),
+        (
+            Beside {
+                uploads: 4,
+                ..usual
+            },
+            5.0,
+        ),
+        (
+            Beside {
+                cubic: false,
+                tcp: true,
+                ..usual
+            },
+            45.0,
+        ),
+    ];
+    for (n, (case, most)) in cases.iter().enumerate() {
+        let fared: Vec<_> = (5..9).map(|seed| beside_uploads(case, seed)).collect();
+        let late = fared.iter().map(|(late, _)| late).sum::<f64>() / 4.0;
+        let sound = fared.iter().map(|(_, ms)| ms).sum::<f64>() / 4.0;
+        assert!(late < *most && sound < 260.0, "case {n}: {fared:?}");
+    }
+}
+
+/// A call that wants more than there is, on a line that nobody else uses, finds
+/// out that it stands in its own way, and all its links do when one of them has.
+/// Sound does not wait behind its pictures.
+#[test]
+fn a_call_that_is_too_much_for_its_line_does_not_go_on() {
+    let alone = Beside {
+        load: 1.2,
+        uploads: 0,
+        cubic: true,
+        tcp: false,
+        hiccup: false,
+    };
+    let sound = |seed| beside_uploads(&alone, seed).1;
+    let sound = [5, 6, 7, 8].map(sound);
+    assert!(sound.iter().sum::<f64>() < 4.0 * 40.0, "{sound:.0?} ms");
+}
+
+/// The same when the node had found out before what the uplink takes.
+#[test]
+fn what_an_uplink_took_before_does_not_hold_a_call_back() {
+    for seed in [3, 4, 6] {
+        let mut calls = usual(Way::new(20.0, 15.0, 200.0), true, seed);
+        calls.run(|w| w.others_until_us(1, 7 * SEC));
+        let [_, usual, _] = calls.took(&calls.pictures);
+        assert!(usual < 700.0, "seed {seed}: {usual} ms");
+    }
+}
+
+/// Whether a measurement is asked for `case`: all that `name` says are parts of
+/// that.
+fn asked(name: &str, case: &str) -> bool {
+    let only = std::env::var(name);
+    only.map_or(true, |only| only.split(',').all(|part| case.contains(part)))
+}
+
+fn show(what: &str, calls: &mut Calls, file: f64) {
+    let ms = |sent| {
+        let [half, usual, longest] = calls.took(sent);
+        std::format!("{half:5.1} {usual:5.1} {longest:6.1}")
+    };
+    let (sound, pictures) = (ms(&calls.sound), ms(&calls.pictures));
+    std::println!("{what} | {sound} | {pictures} | {file:5.1}");
+}
+
+/// What it costs a call that nobody told the node what its uplink takes, and
+/// what it costs one that sees many. `CASE` says which, by a part of the name.
+#[test]
+#[ignore = "a measurement"]
+fn what_an_unknown_uplink_costs() {
+    std::println!("sound and pictures: half/19 in 20/longest, ms; the file, Mbit/s");
+    let mut cases = Vec::new();
+    for (mbit, rtt_ms) in [(5, 40.0), (20, 30.0), (100, 20.0), (500, 20.0)] {
+        for viewers in [1, 4, 12] {
+            for file in ["alone", "a file"] {
+                for links in ["one link", "two links"] {
+                    for how in ["known", "found", "unknown", "down"] {
+                        cases.push((mbit, rtt_ms, viewers, file, links, how));
+                    }
+                }
+            }
+        }
+    }
+    for (mbit, rtt_ms, viewers, file, links, how) in cases {
+        let case = std::format!("{mbit} Mbit/s, {viewers} viewers, {file}, {links}, {how}");
+        if !asked("CASE", &case) {
+            continue;
+        }
+        let way = Way::new(f64::from(mbit), rtt_ms / 2.0, 200.0);
+        let (joined, down) = (links == "one link", how == "down");
+        let calls = Calls::new(way, viewers, 0.6, joined, down, 3);
+        let mut calls = calls.finds(how == "found");
+        calls.w.ranked = how == "known";
+        if file == "a file" {
+            calls = calls.with_file();
+        }
+        let read = calls.run(|_| {});
+        show(&std::format!("{case:50}"), &mut calls, read);
+    }
+}
+
+/// The same where the uplink is not what is narrow, or not alone, or takes
+/// now this and now that. `CASE` says which, and `SEED` another chance.
+#[test]
+#[ignore = "a measurement"]
+fn what_looking_for_an_uplink_costs() {
+    std::println!("sound and pictures: half/19 in 20/longest, ms; the file, Mbit/s");
+    let seed = std::env::var("SEED").map_or(3, |seed| seed.parse().unwrap());
+    let worlds = [
+        "lines 10 20 50 100",
+        "lines 20 20 20 20",
+        "lines 12 14 16 18",
+        "lines 20 20 20 200",
+        "other",
+        "falls",
+        "rises",
+        "wavers",
+        "clumps 5",
+        "clumps 10",
+        "late",
+        "lossy",
+        "tcp",
+        "sockets 20",
+        "sockets 50",
+        "sockets 200",
+        "turns 5",
+        "turns 20",
+        "turns 100",
+        "one slow 3",
+        "one slow 6",
+        "little 0.1",
+        "little 0.2",
+        "little 0.3",
+        "bursts 100",
+        "bursts 200",
+        "bursts 400",
+    ];
+    for world in worlds {
+        for how in ["known", "found", "unknown"] {
+            let case = std::format!("{world:18} {how:7}");
+            if !asked("CASE", &case) {
+                continue;
+            }
+            let (kind, of) = world.rsplit_once(" slow ").map_or_else(
+                || world.split_once(' ').unwrap_or((world, "")),
+                |(_, of)| ("slow", of),
+            );
+            let numbers: Vec<f64> = of.split_whitespace().map(|n| n.parse().unwrap()).collect();
+            let mbit = match kind {
+                "lines" => 1_000.0,
+                "other" | "bursts" => 20.0,
+                "sockets" | "turns" => numbers[0],
+                _ => 50.0,
+            };
+            let mut way = Way::new(mbit, 15.0, 200.0);
+            match kind {
+                "clumps" => way.clump_us = numbers[0] * 1e3,
+                "late" => (way.late, way.late_us) = (0.2, 8_000.0),
+                "lossy" => way.lost = 0.01,
+                "sockets" => way.socket_us = 1_000.0,
+                "turns" => way.turns = true,
+                "little" => way.clump_us = 5_000.0,
+                _ => {}
+            }
+            let load = match kind {
+                "lines" => 0.032,
+                "little" => numbers[0],
+                _ => 0.4,
+            };
+            let calls = Calls::new(way, 4, load, false, false, seed);
+            let mut calls = calls.finds(how == "found");
+            calls.w.ranked = how == "known";
+            if kind != "little" {
+                calls = calls.with_file();
+            }
+            if kind == "slow" {
+                calls.w.own_line.insert(0, (numbers[0] * 125_000.0, 0.0));
+            }
+            if kind == "lines" {
+                for (v, mbit) in numbers.iter().chain([&200.0]).enumerate() {
+                    calls.w.own_line.insert(v as u64, (mbit * 125_000.0, 0.0));
+                }
+            }
+            if kind == "tcp" {
+                calls.w.over_tcp(10.0, true);
+            }
+            let read = calls.run(|w| match kind {
+                "falls" => {
+                    w.run_until_us(5 * SEC);
+                    w.ways[0].rate = way.rate / 2.0;
+                }
+                "rises" => {
+                    w.ways[0].rate = way.rate / 2.0;
+                    w.run_until_us(5 * SEC);
+                    w.ways[0].rate = way.rate;
+                }
+                "wavers" => {
+                    for n in 0..60 {
+                        w.ways[0].rate = way.rate * (0.5 + 0.5 * w.random());
+                        w.run_until_us(LOOKED_AT + n * SEC / 10);
+                    }
+                }
+                "other" => w.others_until_us(1, 7 * SEC),
+                "bursts" => {
+                    // Somebody else sends something every now and then.
+                    for n in 0..6 {
+                        let after = (w.random() * 400_000.0) as u64;
+                        w.run_until_us(LOOKED_AT + n * SEC + after);
+                        let now = w.now_us();
+                        w.others_until_us(1, now + numbers[0] as u64 * 1_000);
+                    }
+                }
+                _ => {}
+            });
+            show(&case, &mut calls, read);
+        }
+    }
+}

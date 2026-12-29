@@ -7,11 +7,13 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Config, Session};
+use leviculum_core::crypto::{token_len, Unsealed};
 use leviculum_core::node::{BulkCipher, BulkLane, BulkRoute, NodeCoreBuilder};
+use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
 
 use super::hub::{Hub, Share};
-use super::lane::{Happened, Lane};
+use super::lane::{Happened, Inbound, Lane};
 use super::stream::{BulkReader, BulkWriter};
 use super::task::Served;
 use super::{BulkError, BulkOptions};
@@ -31,12 +33,23 @@ pub(super) fn hub() -> (tempfile::TempDir, Arc<Hub>) {
 }
 
 pub(super) fn lane(first: bool, config: Config) -> Arc<Lane> {
+    let links_own = BulkCipher::new(&[7; 64], first);
+    lane_with(first, config, links_own, Duration::from_secs(4))
+}
+
+/// A key of the hosts' for a link.
+fn cipher(key: u8, first: bool) -> BulkCipher {
+    BulkCipher::under(&[key; 32], &[7; 64], &LinkId::new([1; 16]), first)
+}
+
+/// `answer`: how long the peer has for the first one.
+fn lane_with(first: bool, config: Config, cipher: BulkCipher, answer: Duration) -> Arc<Lane> {
     let link = BulkLane {
         link_id: LinkId::new([1; 16]),
         wire_id: LinkId::new([1; 16]),
         is_initiator: first,
         rtt_us: Some(1000),
-        cipher: BulkCipher::new(&[7; 64], first),
+        cipher,
     };
     let route = BulkRoute {
         interface: None,
@@ -44,7 +57,6 @@ pub(super) fn lane(first: bool, config: Config) -> Arc<Lane> {
         masked: false,
     };
     let session = Session::new(first, config, MDU, 1 + u64::from(first));
-    let answer = Duration::from_secs(4);
     let share = Share::alone(session.promised());
     Arc::new(Lane::new(1, link, route, session, share, answer))
 }
@@ -107,7 +119,7 @@ pub(super) fn open(
 ) -> Poll<Result<u64, BulkError>> {
     let by = options.within.map(|time| Instant::now() + time);
     poll(async {
-        let writer = BulkWriter::open(Arc::clone(lane), meta, options, by).await?;
+        let writer = BulkWriter::open(Arc::clone(lane), |_| meta.to_vec(), options, by).await?;
         // The test looks at streams, not at their writers.
         let id = writer.id();
         std::mem::forget(writer);
@@ -116,7 +128,7 @@ pub(super) fn open(
 }
 
 /// Two lanes that hold 150,000 bytes unread each, and have met.
-fn small() -> [Arc<Lane>; 2] {
+pub(super) fn small() -> [Arc<Lane>; 2] {
     let config = Config {
         first_window: 100_000,
         window: 100_000,
@@ -126,6 +138,206 @@ fn small() -> [Arc<Lane>; 2] {
     assert!(open(&ends[0], b"", BulkOptions::new()).is_pending());
     assert!(talk([&ends[0], &ends[1]]).is_empty());
     ends
+}
+
+/// A session whose pictures wait for room in the node's queue is woken for a
+/// word, for that there may be some. For more pictures there is no more than
+/// before.
+#[test]
+fn what_is_urgent_wakes_who_waits_for_room() {
+    let [lane, peer] = small();
+    let opened = [0, 1, 1].map(|priority| {
+        let options = BulkOptions::new().priority(priority);
+        match open(&lane, b"", options) {
+            Poll::Ready(Ok(id)) => id,
+            other => panic!("{other:?}"),
+        }
+    });
+    talk([&lane, &peer]);
+    let woken = || std::pin::pin!(lane.wake.notified()).enable();
+    woken();
+    {
+        // As its task leaves it.
+        let mut state = lane.state();
+        state.session.set_room_at_home(Some([0; 4]));
+        state.waits_with = Some(1);
+        state.sleeps_until = state.session.next_timeout().unwrap_or(u64::MAX);
+    }
+    for id in &opened[1..] {
+        lane.write(*id, vec![5; 5_000]);
+        assert!(!woken());
+    }
+    lane.write(opened[0], vec![5; 100]);
+    assert!(woken());
+}
+
+/// A session that had nothing to send knows of the room in the node's queue only
+/// how it was then: full of what others had. What comes to it since has to find its
+/// place there, and nobody else says that there is any.
+#[test]
+fn what_comes_to_an_idle_session_finds_its_place_in_line() {
+    type Asks = fn(&Lane, u64);
+    let ways: [Asks; 3] = [
+        |lane, id| lane.write(id, vec![5; 5_000]),
+        |lane, id| lane.finish(id),
+        |lane, id| lane.reset(id, 3),
+    ];
+    for (n, asks) in ways.into_iter().enumerate() {
+        let [lane, peer] = small();
+        let Poll::Ready(Ok(id)) = open(&lane, b"", BulkOptions::new()) else {
+            panic!("no stream");
+        };
+        talk([&lane, &peer]);
+        let woken = || std::pin::pin!(lane.wake.notified()).enable();
+        woken();
+        {
+            // As its task leaves it.
+            let mut state = lane.state();
+            state.session.set_room_at_home(Some([0; 4]));
+            state.waits_with = None;
+            state.sleeps_until = u64::MAX;
+        }
+        asks(&lane, id);
+        assert!(woken(), "{n}");
+    }
+}
+
+/// A stream that is written to after a pause has waited since then, not since the
+/// session's last turn. It would count as held up at once, and all that is less
+/// important on this node would make room for it.
+#[test]
+fn a_pause_is_no_wait() {
+    let [lane, peer] = small();
+    let Poll::Ready(Ok(id)) = open(&lane, b"", BulkOptions::new()) else {
+        panic!("no stream");
+    };
+    talk([&lane, &peer]);
+    let sends = || {
+        let mut state = lane.state();
+        format!("{:?}", state.session.traffic(lane.now_us()).sends)
+    };
+    std::thread::sleep(Duration::from_millis(60));
+    lane.write(id, vec![5; 5_000]);
+    let at_once = sends();
+    std::thread::sleep(Duration::from_millis(60));
+    let held_up = sends();
+    // A bit for each priority under way, and four more for those that are short.
+    assert!(at_once.contains("kinds: 4,"), "{at_once}");
+    assert!(held_up.contains("kinds: 68,"), "{held_up}");
+}
+
+/// A packet that says `text`, as the end that asked for the link seals it.
+fn sealed(cipher: &BulkCipher, text: &[u8]) -> Vec<u8> {
+    let mut token = vec![0; token_len(text.len())];
+    token[16..16 + text.len()].copy_from_slice(text);
+    let unsealed = Unsealed::new(&mut token, text.len()).unwrap();
+    cipher.seal(&mut [unsealed], &mut rand_core::OsRng);
+    token
+}
+
+/// A packet from the end that asked for the link, under a key of the hosts'.
+fn packet_under(key: u8) -> Inbound {
+    Inbound {
+        interface: InterfaceId(0),
+        buf: sealed(&cipher(key, true), b"word"),
+        token_at: 0,
+        opened: 0,
+    }
+}
+
+/// How long the packets under these keys are to a lane, 0 for what is none.
+fn opened<const N: usize>(lane: &Lane, keys: [u8; N]) -> [usize; N] {
+    let mut packets = keys.map(packet_under);
+    lane.open(packets.iter_mut());
+    packets.map(|packet| packet.opened)
+}
+
+/// A key that another took the place of is good for a time and not for ever.
+#[test]
+fn a_lane_gives_an_old_key_up() {
+    let began = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    let lane = lane(false, Config::default());
+    lane.renew(cipher(8, false), began);
+    lane.renew(cipher(9, false), Instant::now());
+    assert_eq!(opened(&lane, [8, 9]), [4, 4]);
+    let lane = self::lane(false, Config::default());
+    lane.renew(cipher(8, false), began);
+    lane.renew(cipher(9, false), began + Duration::from_secs(1));
+    assert_eq!(opened(&lane, [8, 9]), [0, 4]);
+}
+
+/// A peer whose host has not given it the key yet says nothing, as one does
+/// that has no streams. So it is asked again soon, and at once if the key is
+/// another here.
+#[test]
+fn a_peer_that_may_get_the_key_yet_is_asked_again_soon() {
+    let short = Duration::from_millis(1);
+    let links_own = BulkCipher::new(&[7; 64], true);
+    let [without, with] = [links_own, cipher(8, true)]
+        .map(|cipher| lane_with(true, Config::default(), cipher, short));
+    let asks = |lane| open(lane, b"", BulkOptions::new());
+    let has_none = |lane| matches!(asks(lane), Poll::Ready(Err(BulkError::Unsupported)));
+    for lane in [&without, &with] {
+        assert!(asks(lane).is_pending());
+        std::thread::sleep(2 * short);
+        assert!(has_none(lane));
+    }
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert!(has_none(&without) && asks(&with).is_pending());
+    without.renew(cipher(8, true), Instant::now());
+    assert!(asks(&without).is_pending());
+}
+
+/// A lane takes a key that comes while it opens packets under the one before.
+#[test]
+fn a_lane_forgets_no_key_that_came_meanwhile() {
+    let lane = lane(false, Config::default());
+    let now = Instant::now();
+    lane.renew(cipher(7, false), now);
+    lane.renew(cipher(8, false), now);
+    // What the task opens at the moment when the next key comes.
+    let mut first = Some(packet_under(8));
+    let packets = std::iter::from_fn(|| {
+        let next = first.take();
+        if next.is_none() {
+            lane.renew(cipher(9, false), now);
+        }
+        next.map(|packet| &mut *Box::leak(Box::new(packet)))
+    });
+    lane.open(packets);
+    assert_eq!(opened(&lane, [7, 8, 9]), [4, 4, 4]);
+}
+
+/// Somebody else than the writer changes the priority, also while a write
+/// waits. The handle keeps nothing alive.
+#[test]
+fn a_priority_changes_while_a_write_waits() {
+    let ends = small();
+    let lane = &ends[0];
+    let writer = BulkWriter::open(Arc::clone(lane), |_| Vec::new(), BulkOptions::new(), None);
+    let Poll::Ready(Ok(mut writer)) = poll(writer) else {
+        panic!("no stream");
+    };
+    let handle = writer.priority_handle();
+    let mut taken = 0;
+    while poll(writer.write(vec![0; 100_000])).is_ready() {
+        taken += 1;
+        assert!(taken < 1_000, "it never waits");
+    }
+    let next = || lane.state().session.next_stream().unwrap().0;
+    {
+        let waker = Waker::from(Arc::new(Somebody));
+        let mut waits = std::pin::pin!(writer.write(vec![0; 100_000]));
+        let waits = waits.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(waits.is_pending());
+        assert_eq!(next(), 2);
+        handle.set(0);
+        assert_eq!(next(), 0);
+    }
+    let left = Arc::downgrade(lane);
+    drop((writer, ends));
+    assert!(left.upgrade().is_none());
+    handle.set(1);
 }
 
 /// What a stream is called takes memory as well. A peer that opens many whose

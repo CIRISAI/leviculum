@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use leviculum_core::egress::{FrameClass, FrameHint};
 use leviculum_core::traits::InterfaceKind;
@@ -22,7 +22,8 @@ use leviculum_core::transport::InterfaceId;
 use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
-use super::{exempt, Desk, EgressClass, EgressScheduler, Left, State, StreamPacket};
+use super::room::Room;
+use super::{exempt, Desk, EgressClass, EgressScheduler, Left, State, StreamPacket, Wants};
 use crate::interfaces::{InterfaceCounters, InterfaceHandle, OutgoingPacket};
 use crate::sync_ext::MutexRecover;
 
@@ -58,6 +59,22 @@ impl Port {
     #[cfg(test)]
     pub(super) fn channel(&self) -> mpsc::Sender<OutgoingPacket> {
         self.tx.clone()
+    }
+
+    /// Whether what goes there does not go through the node's uplink.
+    pub(crate) fn is_near(&self) -> bool {
+        self.counters.remote.is_near()
+    }
+
+    /// A packet there and its answer took `trip`, and none less.
+    pub(crate) fn answers_in(&self, trip: Duration) {
+        self.counters.remote.answers_in(trip);
+    }
+
+    /// Whose way it is: two interfaces to one address have the same.
+    pub(super) fn way(&self) -> u64 {
+        let own = u64::MAX - self.id.0 as u64;
+        self.counters.remote.way().unwrap_or(own)
     }
 
     /// What bulk leaves of the channel to others.
@@ -123,18 +140,64 @@ impl EgressScheduler {
     }
 
     /// For the session at `desk`, once it has what arrived and before it
-    /// looks at that: hand it what of its packets left, and say how many
-    /// bytes of streams the queue takes from it. `None`: nothing waits, what
-    /// is offered goes on to the interface.
+    /// looks at that: hand it what of its packets left, and say how much the
+    /// queue takes from it, which would send `next` and no more than `batch`
+    /// bytes at a time. `None`: nothing waits, what is offered goes on to the
+    /// interface. After [`Self::offer`] it says that it is done.
     pub(crate) fn look(
         &self,
         port: Option<&Port>,
-        desk: &Desk,
+        desk: &Arc<Desk>,
+        next: Option<Wants>,
+        batch: usize,
         left: &mut Vec<Left>,
-    ) -> Option<usize> {
-        let st = self.state.lock_recover();
-        let room = desk.look(st.rate_bps.map(|r| r as f64 / 8.0), left);
-        room.filter(|_| port.is_some_and(|port| !exempt(port.kind)))
+    ) -> Option<Room> {
+        self.look_at(Instant::now(), port, desk, next, batch, left)
+    }
+
+    pub(super) fn look_at(
+        &self,
+        now: Instant,
+        port: Option<&Port>,
+        desk: &Arc<Desk>,
+        next: Option<Wants>,
+        batch: usize,
+        left: &mut Vec<Left>,
+    ) -> Option<Room> {
+        let mut st = self.state.lock_recover();
+        let waits = desk.take(left);
+        let rate = port.and_then(|port| Some((port.id, st.rate_for(port)?)));
+        let Some((interface, rate)) = rate else {
+            st.is_done(desk, None, now);
+            return waits.then(Room::default);
+        };
+        st.refill(now);
+        let streams = st.looks(interface, desk, next, batch, rate, now);
+        let most = Some(State::most_at_home(rate));
+        Some(Room { streams, most })
+    }
+
+    /// The session at `desk` has offered what it had room for, and has this
+    /// besides if there was none. It is woken when there is.
+    pub(crate) fn done(&self, port: Option<&Port>, desk: &Arc<Desk>, wants: Option<Wants>) {
+        self.done_at(Instant::now(), port, desk, wants);
+    }
+
+    pub(super) fn done_at(
+        &self,
+        now: Instant,
+        port: Option<&Port>,
+        desk: &Arc<Desk>,
+        wants: Option<Wants>,
+    ) {
+        let mut st = self.state.lock_recover();
+        let has_rate = port.is_some_and(|port| st.rate_for(port).is_some());
+        if wants.is_some() && !has_rate {
+            // The rate is gone, and with it what it waits for.
+            desk.goes_on();
+        }
+        let wants = port.filter(|_| has_rate).map(|port| port.id).zip(wants);
+        st.is_done(desk, wants, now);
     }
 
     /// Hand the packets of the session at `desk` to an interface, in their
@@ -161,7 +224,7 @@ impl EgressScheduler {
         }
         if exempt(port.kind) {
             let (offered, sent) = port.fill(port.half(), packets);
-            desk.pass(packets.range(..sent));
+            desk.pass(now, packets.range(..sent), None);
             packets.drain(..sent);
             return offered;
         }
@@ -169,8 +232,8 @@ impl EgressScheduler {
         st.refill(now);
         if st.goes_straight(port) {
             let (offered, sent) = port.fill(port.half(), packets);
-            st.passed(EgressClass::Bulk, packets.range(..sent));
-            desk.pass(packets.range(..sent));
+            let before = st.passed(EgressClass::Bulk, port, packets.range(..sent), now);
+            desk.pass(now, packets.range(..sent), before);
             packets.drain(..sent);
             return offered;
         }
@@ -202,7 +265,12 @@ impl EgressScheduler {
             let mut st = self.state.lock_recover();
             if st.goes_straight(port) {
                 let (offered, sent) = port.fill(0, &answers);
-                st.passed(EgressClass::Proof, answers.range(..sent));
+                st.passed(
+                    EgressClass::Proof,
+                    port,
+                    answers.range(..sent),
+                    Instant::now(),
+                );
                 return offered;
             }
         }
@@ -214,7 +282,11 @@ impl EgressScheduler {
         };
         for packet in answers {
             let packet = outgoing(packet.data);
-            if self.submit(port.id, &port.tx, Some(hint), packet).is_err() {
+            let near = port.is_near();
+            if self
+                .submit(port.id, &port.tx, Some(hint), near, packet)
+                .is_err()
+            {
                 break;
             }
         }
@@ -226,26 +298,39 @@ impl EgressScheduler {
 }
 
 impl State {
-    /// Whether what is for `port` need not wait here for anything.
-    fn goes_straight(&self, port: &Port) -> bool {
-        self.rate_bps.is_none() && !self.ifaces.iter().any(|q| q.id == port.id)
+    /// The rate that holds for `port`, bytes a second.
+    fn rate_for(&self, port: &Port) -> Option<f64> {
+        let apart = exempt(port.kind) || self.is_apart(port.is_near());
+        let rate = self.rate_bps.filter(|_| !apart);
+        rate.map(|rate| rate as f64 / 8.0)
     }
 
-    /// `packets` went straight to their interface.
+    /// Whether what is for `port` need not wait here for anything.
+    fn goes_straight(&self, port: &Port) -> bool {
+        self.rate_for(port).is_none() && !self.ifaces.iter().any(|q| q.id == port.id)
+    }
+
+    /// `packets` went straight to `port`. Says what the node had sent before
+    /// them, if it finds out what its uplink takes and they go through that.
     fn passed<'a>(
         &mut self,
         class: EgressClass,
+        port: &Port,
         packets: impl IntoIterator<Item = &'a StreamPacket>,
-    ) {
+        now: Instant,
+    ) -> Option<u64> {
+        let apart = self.is_apart(port.is_near());
+        let before = self.sent;
         for packet in packets {
-            self.on_sent(class, class.tier(), packet.data.len());
+            self.on_sent(class, class.tier(), packet.data.len(), apart, now);
             self.stats.direct_packets += 1;
         }
+        (self.finds.is_some() && !apart).then_some(before)
     }
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::interfaces::{InterfaceRegistry, ReadySignal};
 
@@ -292,6 +377,7 @@ pub(super) mod tests {
         StreamPacket {
             data: Arc::from(vec![mark; len]),
             number: Some(u64::from(mark)),
+            waits: true,
             priority,
             since: None,
         }
@@ -332,12 +418,12 @@ pub(super) mod tests {
             assert_eq!(drain(&mut rx), [4, 5]);
             // Without a rate nothing waits, and all have left.
             let mut left = Vec::new();
-            assert_eq!(egress.look(Some(&port), &desk, &mut left), None);
+            assert_eq!(egress.look(Some(&port), &desk, None, 0, &mut left), None);
             let left: Vec<u64> = left.iter().map(|left| left.number).collect();
             assert_eq!(left, [0, 1, 2, 3, 4, 5]);
             // With one they do, unless they never go through the uplink.
             egress.set_rate(Some(8_000_000));
-            let room = egress.look(Some(&port), &desk, &mut Vec::new());
+            let room = egress.look(Some(&port), &desk, None, 0, &mut Vec::new());
             assert_eq!(room.is_some(), kind == InterfaceKind::Tcp);
             if kind == InterfaceKind::Tcp {
                 let stats = egress.stats();
@@ -370,7 +456,9 @@ pub(super) mod tests {
         assert_eq!(egress.stats().class(EgressClass::Bulk).refused_packets, 0);
         // More would only wait.
         let mut left = Vec::new();
-        assert_eq!(egress.look(Some(&port), &desk, &mut left), Some(0));
+        let room = egress.look(Some(&port), &desk, None, 0, &mut left);
+        let streams = room.map(|room| room.streams);
+        assert_eq!(streams, Some([1, 1, 0, 0]), "of files");
         assert_eq!(left.len() as u64, sent);
     }
 

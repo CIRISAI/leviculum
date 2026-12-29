@@ -35,6 +35,8 @@ pub enum Path {
     /// The same with an access code on the interface: every packet passes
     /// through the node to get it on or off.
     Coded,
+    /// Each sends to the other's UDP interface.
+    Udp,
     /// b dials a's WebSocket server.
     WebSocket,
     /// The same with an access code on the interface.
@@ -122,6 +124,15 @@ impl Pair {
                 let a = start(end().add_tcp_server_ifac(LOOPBACK_ANY_PORT, code.0, code.1, code.2));
                 let a = a.await;
                 let b = start(end().add_tcp_client_ifac(a.addr(), code.0, code.1, code.2)).await;
+                (a, b, None)
+            }
+            Path::Udp => {
+                // port-handoff: each is told where the other one is before
+                // either of them is there.
+                let port = || crate::port_alloc::try_free_udp_port().expect("a free UDP port");
+                let [at_a, at_b] = [(); 2].map(|()| SocketAddr::from(([127, 0, 0, 1], port())));
+                let a = start(end().add_udp_interface(at_a, at_b)).await;
+                let b = start(end().add_udp_interface(at_b, at_a)).await;
                 (a, b, None)
             }
             Path::WebSocket => {

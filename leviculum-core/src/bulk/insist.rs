@@ -1,0 +1,715 @@
+//! When a call goes on with what it needs, whatever queue there is.
+//!
+//! A session makes room when a queue stands on its way ([`super::control`]).
+//! Somebody else's TCP connection on the same line does not: it fills whatever
+//! room the queue has, so that who gives way to it gets less and less. For a
+//! file that is right. A call would fall seconds behind, though what it needs
+//! is little; sent into the same queue it is as late as that is long.
+//!
+//! So a call that falls behind goes on with what it is given if somebody else
+//! seems to have what it lacks, and all calls of its node with it. (A session is
+//! a call that has nothing but sound and pictures to send, and either had all of
+//! it on the way now and then or gives up what is late.) It looks whether that
+//! helps. If not, the queue was its own, or the line has become
+//! too narrow for it: nobody is there who would give way. Then it makes room
+//! again, and each time waits twice as long before the next try.
+//!
+//! Whose a queue is shows neither in its length nor in how it grows: as much
+//! comes through as was sent, less what it grew by, whoever made it. It shows
+//! when the node happens to send less for a moment. Its own queue then gets
+//! shorter by the time that was missing, somebody else's does not.
+//!
+//! Times are microseconds, rates bytes per second.
+
+use super::company::{Calls, Insists};
+
+/// A queue is somebody else's that has stood for so many rounds, as long as
+/// this or so many times as long as the session would keep its own.
+const THEIRS_ROUNDS: u32 = 2;
+const THEIRS_US: f64 = 30_000.0;
+const THEIRS_TIMES: f64 = 3.0;
+/// No more rounds count, and one in which it got shorter as its own would takes
+/// off so many.
+const ROUNDS_MOST: u32 = 6;
+const OURS: u32 = 2;
+/// Its own gets shorter by the time that was missing. It has to be so much to
+/// show, and half of it does: the rest comes in the next round.
+const MISSING_US: f64 = 5_000.0;
+const SHOWS: f64 = 0.5;
+/// One no longer than this is none.
+const NONE_US: f64 = 12_000.0;
+/// The shortest way there and the most that came through are remembered for so
+/// long at least, and for twice that at most.
+const KNOWN_US: u64 = 10_000_000;
+
+/// Somebody else has what a call lacks if the node gets less than this part of
+/// what the path is known to carry.
+const LITTLE: f64 = 0.75;
+/// And it does not send so many times what it would anyway for nothing.
+const FASTER: f64 = 1.1;
+/// It sends what has been waiting in about so long,
+const CATCHES_UP_US: f64 = 500_000.0;
+/// no more than so many times what it is given,
+const MORE: f64 = 1.25;
+const MORE_LEAST: f64 = 1.05;
+/// nor than this part of it, if the path has never carried so much for all calls
+/// of the node together: they would only be in each other's way,
+const FAR: f64 = 2.0;
+/// all calls of the node together no more than this part of what the path is
+/// known to carry,
+const FILLS: f64 = 0.95;
+/// and where no queue stands no more than so many times what came through a
+/// round trip ago: the path may carry less than it did.
+const GROWS: f64 = 1.5;
+
+/// After so long, and so many rounds, it has to have helped:
+const TRIES_US: u64 = 500_000;
+const TRIES_ROUNDS: u32 = 3;
+/// the calls have this part of what they need, or this part of what the call
+/// needs comes through besides what did before.
+const ENOUGH: f64 = 0.95;
+const HELPS: f64 = 0.1;
+/// Nobody makes room for one that loses more than this part of what it sends;
+/// taken over about so long.
+const LOST: f64 = 0.1;
+const LOST_US: f64 = 500_000.0;
+/// A queue that has become so much longer while no more came through than so
+/// many times as much is its own.
+const LONGER_US: f64 = 40_000.0;
+const GAINS: f64 = 1.05;
+/// How long it does not try again after one in vain, at first and at most, and
+/// how long one that helped is not doubted.
+const PAUSE_US: u64 = 2_000_000;
+const PAUSE_MAX_US: u64 = 60_000_000;
+const SURE_US: u64 = 5_000_000;
+/// What comes through of its own is taken over about so long.
+const CAME_US: f64 = 300_000.0;
+
+/// What a call needs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Needs {
+    /// How much it is given, and how many bytes have not gone yet.
+    pub(super) rate: u64,
+    pub(super) waits: u64,
+    /// Some of them have waited for longer than a round trip.
+    pub(super) late: bool,
+}
+
+/// What one round of a session brought.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Brought {
+    pub(super) acked: u64,
+    pub(super) took_us: u64,
+    /// The share that was lost.
+    pub(super) loss: f64,
+    pub(super) held_back: bool,
+    /// How fast it would go on, if that is known.
+    pub(super) rate: f64,
+    /// How long a queue the session would keep.
+    pub(super) queue_us: f64,
+    /// It is looking for the rate of its path, or insists.
+    pub(super) starts: bool,
+    pub(super) insists: bool,
+}
+
+/// What a session does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turn {
+    /// It makes room for whoever is there.
+    MakesRoom,
+    /// It sends what it needs, from now on or still.
+    Insists,
+    /// It has caught up, and looks for the rate of its path.
+    Starts,
+    /// It insisted in vain, and makes room again.
+    GivesUp,
+}
+
+/// The packet of a round that waited the least: how long, when it left, and
+/// what all of the node had sent before it.
+#[derive(Debug, Clone, Copy)]
+struct Low {
+    waited_us: f64,
+    left_us: u64,
+    of_all: u64,
+}
+
+impl Low {
+    /// Whether the queue got shorter since `before` as it would if only this
+    /// node filled a path that carries `rate`.
+    fn is_ours(&self, before: &Low, rate: f64) -> bool {
+        let took = self.left_us.saturating_sub(before.left_us) as f64;
+        let sent = self.of_all.saturating_sub(before.of_all) as f64;
+        let missing = (took - sent * 1e6 / rate.max(1.0)).min(before.waited_us);
+        missing >= MISSING_US && before.waited_us - self.waited_us > SHOWS * missing
+    }
+}
+
+/// The queue on a session's way, and whose it is.
+#[derive(Debug, Clone, Default)]
+struct Queue {
+    /// The shortest way there in the running while, and in the one before.
+    least: [Option<i64>; 2],
+    /// Of the running round, and of the one before.
+    low: Option<Low>,
+    before: Option<Low>,
+    /// For how many rounds somebody else's has stood.
+    theirs: u32,
+}
+
+impl Queue {
+    /// How long a packet waited whose way there took `there_us`.
+    fn waited_us(&mut self, there_us: i64) -> f64 {
+        let least = self.least[0].map_or(there_us, |least| least.min(there_us));
+        self.least[0] = Some(least);
+        let least = self.least[1].map_or(least, |before| before.min(least));
+        there_us.saturating_sub(least) as f64
+    }
+
+    /// `tells`: the session did not make one of its own to find its rate.
+    /// `long_us`: from what length on it counts. `rate`: what came through of
+    /// all that the node sent.
+    fn end_round(&mut self, tells: bool, long_us: f64, rate: f64) {
+        let Some(low) = self.low.take() else {
+            return;
+        };
+        let before = self.before.replace(low);
+        if low.waited_us <= long_us {
+            self.theirs = 0;
+        } else if before.is_some_and(|before| low.is_ours(&before, rate)) {
+            self.theirs = self.theirs.saturating_sub(OURS);
+        } else if tells {
+            self.theirs = (self.theirs + 1).min(ROUNDS_MOST);
+        }
+    }
+
+    fn is_theirs(&self) -> bool {
+        self.theirs >= THEIRS_ROUNDS
+    }
+
+    /// How long all packets of the last round waited at the least.
+    fn stands_us(&self) -> f64 {
+        self.before.map_or(0.0, |low| low.waited_us)
+    }
+}
+
+/// What a session knows for that, and how it fares with it.
+#[derive(Debug, Clone)]
+pub(super) struct Insist {
+    queue: Queue,
+    /// The most that came through of all that the node sends, as
+    /// [`Queue::least`], and since when the running while is.
+    carried: [f64; 2],
+    known_at: u64,
+    /// What came through until the last round ended.
+    all: f64,
+    /// What comes through of the session's own, and in the last round if that
+    /// is more.
+    came: f64,
+    through: f64,
+    /// Since when all calls of the node insist, and what came through before.
+    together: Insists,
+    /// Since when this one does, for how many rounds, how much came through of
+    /// its own before and how long the queue was.
+    since: u64,
+    rounds: u32,
+    before: f64,
+    waited_us: f64,
+    /// The share that is lost.
+    lost: f64,
+    /// What came through when it last found that this brings nothing, when it
+    /// may try again, and how long it waits after the next time.
+    judged: f64,
+    again_at: u64,
+    pause_us: u64,
+    sure_until: u64,
+    in_vain_at: u64,
+}
+
+impl Default for Insist {
+    fn default() -> Self {
+        Insist {
+            queue: Queue::default(),
+            carried: [0.0; 2],
+            known_at: 0,
+            all: 0.0,
+            came: 0.0,
+            through: 0.0,
+            together: Insists::default(),
+            since: 0,
+            rounds: 0,
+            before: 0.0,
+            waited_us: 0.0,
+            lost: 0.0,
+            judged: 0.0,
+            again_at: 0,
+            pause_us: PAUSE_US,
+            sure_until: 0,
+            in_vain_at: 0,
+        }
+    }
+}
+
+impl Insist {
+    /// A packet arrived whose way there took `there_us`, that left at `left_us`
+    /// and before which the node had sent `of_all` bytes.
+    pub(super) fn on_trip(&mut self, there_us: i64, left_us: u64, of_all: u64) {
+        let waited_us = self.queue.waited_us(there_us);
+        let low = self.queue.low;
+        if low.is_none_or(|low| waited_us <= low.waited_us) {
+            self.queue.low = Some(Low {
+                waited_us,
+                left_us,
+                of_all,
+            });
+        }
+    }
+
+    /// What a way there takes is told by another clock from now on, or of other
+    /// packets.
+    pub(super) fn forget_way(&mut self) {
+        self.queue = Queue::default();
+    }
+
+    /// Of all calls of the node, if this one insists.
+    pub(super) fn together(&self) -> Insists {
+        Insists {
+            sure_until: self.sure_until,
+            ..self.together
+        }
+    }
+
+    /// When it last found that it brings nothing.
+    pub(super) fn in_vain_at(&self) -> u64 {
+        self.in_vain_at
+    }
+
+    /// What comes through of its own.
+    pub(super) fn came(&self) -> f64 {
+        self.came
+    }
+
+    /// The same, or in the last round if that was more.
+    pub(super) fn through(&self) -> f64 {
+        self.through
+    }
+
+    fn carried(&self) -> f64 {
+        self.carried[0].max(self.carried[1])
+    }
+
+    /// How fast it sends while it insists. `least`: no slower for what came
+    /// through.
+    pub(super) fn pace(&self, needs: Needs, calls: Calls, least: f64) -> f64 {
+        let rate = needs.rate as f64;
+        let all = rate + needs.waits as f64 * 1e6 / CATCHES_UP_US;
+        let known = self.carried() / (calls.needs as f64).max(rate).max(1.0);
+        let more = (FILLS * known).clamp(MORE_LEAST, MORE).min(FAR * known);
+        let most = (rate * more).max(self.through);
+        let grows = match self.queue.theirs {
+            0 => (GROWS * self.through).max(least),
+            _ => f64::INFINITY,
+        };
+        all.min(most).min(grows)
+    }
+
+    /// A round is over. `needs`: `None` if the session is no call, or something
+    /// more important is about.
+    pub(super) fn end_round(
+        &mut self,
+        round: &Brought,
+        needs: Option<Needs>,
+        calls: Calls,
+        now: u64,
+    ) -> Turn {
+        let took = round.took_us.max(1) as f64;
+        let through = round.acked as f64 * 1e6 / took;
+        self.came += (through - self.came) * (took / CAME_US).min(1.0);
+        self.through = through.max(self.came);
+        if now.saturating_sub(self.known_at) > KNOWN_US {
+            self.known_at = now;
+            self.carried = [0.0, self.carried[0]];
+            self.queue.least = [None, self.queue.least[0]];
+        }
+        let before = core::mem::replace(&mut self.all, (calls.through as f64).max(self.came));
+        self.carried[0] = self.carried[0].max(self.all);
+        let long_us = (THEIRS_TIMES * round.queue_us).max(THEIRS_US);
+        // One that insists makes its own queue longer, which is no sign.
+        let tells = match round.insists {
+            true => self.queue.theirs > 0,
+            false => !round.starts || round.held_back,
+        };
+        self.queue.end_round(tells, long_us, before);
+        match needs {
+            None if round.insists => Turn::GivesUp,
+            None => Turn::MakesRoom,
+            Some(needs) if round.insists => self.goes_on(round, needs, calls, now),
+            Some(needs) if self.begins(round, needs, calls, now) => {
+                self.together = calls.insists.unwrap_or(Insists {
+                    since: now,
+                    before: self.all as u64,
+                    sure_until: self.sure_until,
+                });
+                (self.since, self.rounds, self.lost) = (now, 0, 0.0);
+                (self.before, self.waited_us) = (self.came, self.queue.stands_us());
+                Turn::Insists
+            }
+            Some(_) => Turn::MakesRoom,
+        }
+    }
+
+    /// Whether to send what it needs from now on.
+    fn begins(&mut self, round: &Brought, needs: Needs, calls: Calls, now: u64) -> bool {
+        let theirs = self.queue.is_theirs();
+        if theirs && needs.late && self.all < LITTLE * self.judged {
+            // It made room, and somebody else took that.
+            self.sure_until = now + SURE_US;
+            return true;
+        }
+        if now < self.again_at {
+            return false;
+        }
+        if round.starts {
+            // It does not hold back yet, and need not begin to.
+            return theirs;
+        }
+        let none = self.queue.stands_us() <= NONE_US;
+        let little = self.all < LITTLE * self.carried();
+        let part = needs.rate as f64 / calls.needs.max(needs.rate).max(1) as f64;
+        let could = self.pace(needs, calls, 0.0).min(self.carried() * part);
+        let faster = could > FASTER * round.rate;
+        calls.insists.is_some() || needs.late && little && faster && (none || theirs)
+    }
+
+    /// Whether to do so still.
+    fn goes_on(&mut self, round: &Brought, needs: Needs, calls: Calls, now: u64) -> Turn {
+        self.rounds += 1;
+        self.lost += (round.loss - self.lost) * (round.took_us as f64 / LOST_US).min(1.0);
+        if let Some(all) = calls.insists {
+            self.sure_until = self.sure_until.max(all.sure_until);
+        }
+        let sure = now < self.sure_until;
+        if calls.in_vain_at > self.together.since && !sure {
+            // So another call of the node found.
+            self.rests(now);
+            return Turn::GivesUp;
+        }
+        let enough = calls.own as f64 >= ENOUGH * calls.needs as f64;
+        let helps = HELPS * (needs.rate as f64).max(self.before);
+        let gains = self.all >= self.together.before as f64 + helps;
+        let tried = now >= self.since + TRIES_US;
+        if !needs.late && round.held_back && self.queue.theirs == 0 && (enough || gains) {
+            if tried {
+                self.sure_until = now + SURE_US;
+            }
+            return Turn::Starts;
+        }
+        if !tried || self.rounds < TRIES_ROUNDS {
+            return Turn::Insists;
+        }
+        let longer = self.queue.stands_us() > self.waited_us + LONGER_US;
+        let own = longer && self.all < GAINS * self.together.before as f64;
+        let has = self.came >= (self.before + helps).min(0.9 * needs.rate as f64);
+        let loses = self.lost >= LOST;
+        if loses {
+            self.sure_until = now;
+        }
+        if (enough || has && gains && !own) && !loses {
+            self.sure_until = now + SURE_US;
+            self.pause_us = PAUSE_US;
+        } else if (!sure || loses)
+            && (needs.late || self.came < LITTLE * needs.rate as f64)
+            && (self.queue.theirs == 0 || longer || loses)
+        {
+            self.in_vain_at = now;
+            self.rests(now);
+            return Turn::GivesUp;
+        }
+        Turn::Insists
+    }
+
+    /// It does not try again for a while.
+    fn rests(&mut self, now: u64) {
+        self.queue.theirs = 0;
+        self.judged = self.all;
+        self.again_at = now + self.pause_us;
+        self.pause_us = (2 * self.pause_us).min(PAUSE_MAX_US);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    const MS: u64 = 1_000;
+    const SEC: u64 = 1_000_000;
+    /// What the line carries, bytes a second: 30,000 in a round of 30 ms.
+    const LINE: u64 = 1_000_000;
+
+    /// A call on a line, one round trip of 30 ms after the other.
+    struct Trial {
+        insist: Insist,
+        now: u64,
+        /// What the node has sent.
+        of_all: u64,
+        needs: Needs,
+        calls: Calls,
+        round: Brought,
+    }
+
+    impl Trial {
+        /// It is given half of what the line carries, and has got all of that
+        /// for a while.
+        fn new() -> Self {
+            let mut trial = Trial {
+                insist: Insist::default(),
+                now: 0,
+                of_all: 0,
+                needs: Needs {
+                    rate: LINE / 2,
+                    ..Needs::default()
+                },
+                calls: Calls {
+                    needs: LINE / 2,
+                    ..Calls::default()
+                },
+                round: Brought {
+                    acked: 0,
+                    took_us: 30 * MS,
+                    loss: 0.0,
+                    held_back: false,
+                    rate: LINE as f64 / 2.0,
+                    queue_us: 8_000.0,
+                    starts: false,
+                    insists: false,
+                },
+            };
+            // A file has the other half.
+            for _ in 0..20 {
+                assert_eq!(trial.goes(LINE, LINE / 2, 0), Turn::MakesRoom);
+            }
+            trial
+        }
+
+        /// One round in which `all` a second came through of the node's bytes,
+        /// `own` of them this session's, and the luckiest packet waited
+        /// `waited_ms`.
+        fn goes(&mut self, all: u64, own: u64, waited_ms: u64) -> Turn {
+            let of = |rate: u64| rate * self.round.took_us / SEC;
+            self.now += self.round.took_us;
+            self.of_all += of(all);
+            let there = 15 * MS + waited_ms * MS;
+            self.insist.on_trip(there as i64, self.now, self.of_all);
+            self.round.acked = of(own);
+            (self.calls.through, self.calls.own) = (all, own);
+            let round = self.round;
+            let turn = self
+                .insist
+                .end_round(&round, Some(self.needs), self.calls, self.now);
+            self.round.insists = turn == Turn::Insists;
+            self.calls.insists = self.round.insists.then(|| self.insist.together());
+            turn
+        }
+
+        /// Somebody else's queue stands there, and the call has a fifth of what
+        /// it needs and more and more behind it.
+        fn is_squeezed(&mut self) -> Turn {
+            (self.needs.late, self.needs.waits) = (true, 100_000);
+            self.round.rate = LINE as f64 / 10.0;
+            self.goes(LINE / 10, LINE / 10, 100)
+        }
+    }
+
+    /// It goes on when somebody else's queue has stood for two rounds, and has
+    /// what it needs again. Then it looks for the rate of its path.
+    #[test]
+    fn a_call_goes_on_until_it_has_what_it_needs() {
+        let mut trial = Trial::new();
+        assert_eq!(trial.is_squeezed(), Turn::MakesRoom);
+        assert_eq!(trial.is_squeezed(), Turn::Insists);
+        for _ in 0..40 {
+            assert_eq!(trial.goes(LINE / 2, LINE / 2, 150), Turn::Insists);
+        }
+        // The queue goes, it has caught up, and has no more to send.
+        trial.needs.late = false;
+        trial.round.held_back = true;
+        let turns: Vec<_> = (0..6).map(|_| trial.goes(LINE / 2, LINE / 2, 5)).collect();
+        assert_eq!(turns[0], Turn::Starts, "{turns:?}");
+    }
+
+    /// Nor does it as long as nothing is late, or nobody could have what it
+    /// lacks.
+    #[test]
+    fn who_is_not_squeezed_makes_room() {
+        let mut in_time = Trial::new();
+        let mut alone = Trial::new();
+        for _ in 0..20 {
+            assert_eq!(in_time.goes(LINE / 10, LINE / 10, 100), Turn::MakesRoom);
+            // All of the line is this node's.
+            (alone.needs.late, alone.needs.waits) = (true, 100_000);
+            assert_eq!(alone.goes(LINE, LINE / 10, 100), Turn::MakesRoom);
+        }
+    }
+
+    /// What it does itself is in vain when no more comes through for it: the
+    /// queue was its own. It makes room, and tries again after two seconds, then
+    /// after four, and so on, a minute at the most.
+    #[test]
+    fn who_insists_in_vain_waits_longer_each_time() {
+        let mut trial = Trial::new();
+        let (mut begins, mut ends) = (Vec::new(), Vec::new());
+        while trial.now < 400 * SEC {
+            let before = trial.round.insists;
+            // The line carries a tenth from now on, and this node has it all.
+            let waited = 100 + 50 * u64::from(before);
+            (trial.needs.late, trial.needs.waits) = (true, 100_000);
+            trial.round.rate = LINE as f64 / 10.0;
+            // What it knew of the line it still thinks true.
+            trial.insist.carried = [LINE as f64; 2];
+            trial.insist.judged = 0.0;
+            match (before, trial.goes(LINE / 10, LINE / 10, waited)) {
+                (false, Turn::Insists) => begins.push(trial.now),
+                (true, Turn::GivesUp) => ends.push(trial.now),
+                (true, Turn::Insists) | (false, Turn::MakesRoom) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(ends.len() >= 7, "{ends:?}");
+        for (n, (begun, ended)) in begins.iter().zip(&ends).enumerate() {
+            let tried = ended - begun;
+            assert!((500 * MS..700 * MS).contains(&tried), "{tried}");
+            let Some(next) = begins.get(n + 1) else { break };
+            let rested = next - ended;
+            let pause = ((2 * SEC) << n).min(60 * SEC);
+            assert!((pause..pause + 200 * MS).contains(&rested), "{n}: {rested}");
+        }
+    }
+
+    /// Two calls of a node find the same queue: when one begins or finds that it
+    /// is in vain, so do both, unless this one is known to be right.
+    #[test]
+    fn the_calls_of_a_node_go_together() {
+        let mut trial = Trial::new();
+        for _ in 0..60 {
+            trial.goes(LINE / 10, LINE / 10, 5);
+        }
+        trial.calls.insists = Some(Insists {
+            since: trial.now,
+            before: LINE / 10,
+            sure_until: 0,
+        });
+        // Not late, and by itself it would wait for more.
+        trial.needs = Needs {
+            rate: LINE / 2,
+            ..Needs::default()
+        };
+        assert_eq!(trial.goes(LINE / 10, LINE / 10, 5), Turn::Insists);
+        let sure = trial.insist.clone();
+        trial.needs.late = true;
+        trial.calls.in_vain_at = trial.now + MS;
+        assert_eq!(trial.goes(LINE / 10, LINE / 10, 100), Turn::GivesUp);
+        // It rests as if it had found out itself.
+        trial.calls.in_vain_at = 0;
+        for _ in 0..60 {
+            assert_eq!(trial.is_squeezed(), Turn::MakesRoom);
+        }
+
+        let mut trial = Trial {
+            insist: sure,
+            ..trial
+        };
+        trial.round.insists = true;
+        trial.insist.sure_until = trial.now + SEC;
+        trial.calls.in_vain_at = trial.now + MS;
+        assert_eq!(trial.goes(LINE / 10, LINE / 10, 100), Turn::Insists);
+    }
+
+    /// Nobody makes room for one whose packets are lost.
+    #[test]
+    fn who_loses_too_much_gives_up() {
+        let mut trial = Trial::new();
+        while trial.is_squeezed() != Turn::Insists {}
+        trial.round.loss = 0.3;
+        let mut rounds = 0;
+        while trial.goes(LINE / 2, LINE / 2, 150) == Turn::Insists {
+            rounds += 1;
+            assert!(rounds < 40, "it goes on");
+        }
+        assert!(rounds > 10, "after {rounds} rounds");
+    }
+
+    /// The node's own queue gets shorter when it sends less for a moment, and
+    /// somebody else's does not.
+    #[test]
+    fn whose_a_queue_is_shows_when_less_is_sent() {
+        for ours in [true, false] {
+            let mut queue = Queue::default();
+            let (mut left, mut of_all, mut waited) = (0, 0, 100_000.0);
+            queue.waited_us(0);
+            for round in 0..40 {
+                // Every other round it sends half.
+                let part = 1 + round % 2;
+                left += 30 * MS;
+                of_all += LINE * 30 / 1_000 / part;
+                if ours {
+                    waited += if part == 2 { -15_000.0 } else { 15_000.0 };
+                }
+                queue.low = Some(Low {
+                    waited_us: waited,
+                    left_us: left,
+                    of_all,
+                });
+                queue.end_round(true, 30_000.0, LINE as f64);
+                if round > 8 && !ours {
+                    assert!(queue.is_theirs());
+                }
+            }
+            assert_eq!(queue.theirs, if ours { 0 } else { ROUNDS_MOST });
+            // One that is short is nobody's.
+            queue.low = Some(Low {
+                waited_us: 20_000.0,
+                left_us: left,
+                of_all,
+            });
+            queue.end_round(true, 30_000.0, LINE as f64);
+            assert_eq!(queue.theirs, 0);
+        }
+    }
+
+    /// How fast it sends: what it is given and a part of what waits, but not much
+    /// more than the first, no more than the line is known to carry for all calls
+    /// of the node, and without a queue not much more than just came through.
+    #[test]
+    fn it_sends_what_it_needs_and_not_much_more() {
+        let mut insist = Trial::new().insist;
+        let needs = |rate: u64, waits: u64| Needs {
+            rate,
+            waits,
+            late: true,
+        };
+        let calls = |needs: u64| Calls {
+            needs,
+            ..Calls::default()
+        };
+        let half = LINE / 2;
+        insist.queue.theirs = 2;
+        let pace = |insist: &Insist, rate, waits, all| {
+            (insist.pace(needs(rate, waits), calls(all), 0.0) / LINE as f64 * 1e3) as u64
+        };
+        assert_eq!(pace(&insist, half, 0, half), 500);
+        assert_eq!(pace(&insist, half, 25_000, half), 550);
+        assert_eq!(pace(&insist, half, 1_000_000, half), 625);
+        // Others need the other half.
+        assert_eq!(pace(&insist, half, 1_000_000, LINE), 525);
+        // All together need four times what the line ever carried.
+        insist.through = 0.0;
+        assert_eq!(pace(&insist, half, 1_000_000, 4 * LINE), 250);
+        // No queue, and little came through.
+        (insist.queue.theirs, insist.through) = (0, LINE as f64 / 5.0);
+        assert_eq!(pace(&insist, half, 1_000_000, half), 300);
+        let least = insist.pace(needs(half, 1_000_000), calls(half), 0.4 * LINE as f64);
+        assert_eq!(least, 0.4 * LINE as f64);
+    }
+}

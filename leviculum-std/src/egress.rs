@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use leviculum_core::bounded_map::BoundedMap;
+use leviculum_core::bulk::Uplink;
 use leviculum_core::egress::{classify_frame, FrameClass, FrameHint};
 use leviculum_core::traits::{InterfaceError, InterfaceKind};
 use leviculum_core::transport::InterfaceId;
@@ -41,11 +43,15 @@ use tokio::sync::Notify;
 use crate::interfaces::OutgoingPacket;
 use crate::sync_ext::MutexRecover;
 
+mod found;
 mod lanes;
-mod ports;
+pub(crate) mod ports;
+mod room;
 pub(crate) use lanes::{Desk, Left, StreamPacket};
 use lanes::{LaneQueue, Rank, Tiers};
 pub(crate) use ports::{Offered, Port};
+use room::Gate;
+pub(crate) use room::Wants;
 
 /// How many classes there are; the length of every per-class array here.
 pub const EGRESS_CLASSES: usize = 7;
@@ -262,8 +268,14 @@ const TIERS: usize = 8;
 /// The smallest token bucket, bytes: room for a full-MTU frame over UDP
 /// and its IFAC.
 const BURST_MIN_BYTES: f64 = 1_500.0;
-/// The token bucket holds this much of the rate, beyond the minimum.
+/// The token bucket holds this much of the rate, beyond the minimum, while
+/// something waits: what a pump that came late makes up for. Of a rate that the
+/// node found out less, for it looks at the queue behind.
 const BURST_WINDOW: Duration = Duration::from_millis(10);
+const BURST_FOUND: Duration = Duration::from_micros(2_500);
+/// And this much while nothing does. It goes at once and stands at the line, in
+/// the way of all that comes next.
+const BURST_IDLE: Duration = Duration::from_millis(1);
 /// Most the floor credit may bank while the low classes have nothing big
 /// waiting, bytes.
 const FLOOR_BURST_BYTES: f64 = 1_500.0;
@@ -277,14 +289,17 @@ const LINK_HINTS_MAX: usize = 4_096;
 /// Bytes one interface may hold queued in one class before the next frame
 /// of that class is refused with `BufferFull`, so a peer that stops draining
 /// is refused (and its circuit breaker opens) as it was before the
-/// scheduler, instead of growing the node's heap.
-const fn class_bound_bytes(class: EgressClass) -> usize {
-    match class {
+/// scheduler, instead of growing the node's heap. A rate may leave soon more
+/// than that.
+fn class_bound_bytes(class: EgressClass, rate_bps: Option<u64>) -> usize {
+    let soon = rate_bps.map_or(0.0, |r| r as f64 / 8.0 * BURST_WINDOW.as_secs_f64());
+    let bound = match class {
         EgressClass::Control | EgressClass::Proof | EgressClass::LinkSetup => 256 * 1024,
         EgressClass::Audio | EgressClass::Video => 128 * 1024,
         EgressClass::Announce => 64 * 1024,
         EgressClass::Bulk => 256 * 1024,
-    }
+    };
+    bound.max(soon as usize)
 }
 
 /// What strangers may send through this node beside everything else there is, in
@@ -323,8 +338,11 @@ struct IfaceQueue {
     tx: mpsc::Sender<OutgoingPacket>,
     q: [VecDeque<Entry>; EGRESS_CLASSES],
     bytes: [usize; EGRESS_CLASSES],
-    /// The bulk sessions that have packets here.
+    /// The bulk sessions that have packets here, and their bytes by tier.
     lanes: Vec<LaneQueue>,
+    streams: [usize; TIERS],
+    /// Its channel was full when a packet was last to go there, and is looked
+    /// at again now.
     blocked_until: Option<Instant>,
 }
 
@@ -350,6 +368,7 @@ impl IfaceQueue {
             q: Default::default(),
             bytes: [0; EGRESS_CLASSES],
             lanes: Vec::new(),
+            streams: [0; TIERS],
             blocked_until: None,
         }
     }
@@ -387,10 +406,21 @@ impl IfaceQueue {
     fn blocked(&self, now: Instant) -> bool {
         self.blocked_until.is_some_and(|t| now < t)
     }
+
+    /// Whether what waits here waits for the interface, and not for its turn.
+    fn is_stuck(&self) -> bool {
+        self.blocked_until.is_some()
+    }
 }
 
 struct State {
+    /// The one in force: what the host said, or what the node found out.
     rate_bps: Option<u64>,
+    /// How it does. `None`: the host said the rate, or wants none.
+    finds: Option<Uplink>,
+    /// Whether it is to while the host says none.
+    may_find: bool,
+    born: Instant,
     /// Token bucket, bytes; negative is debt (a frame larger than the
     /// balance went out and the bucket pays it back before the next).
     tokens: f64,
@@ -404,7 +434,10 @@ struct State {
     media_bound: [Duration; 2],
     ifaces: Vec<IfaceQueue>,
     tiers: Tiers,
-    /// Bytes handed to the interfaces, of all classes.
+    /// Who else has something to put there.
+    gate: Gate,
+    /// Bytes handed to the interfaces, of all classes. While the node finds out
+    /// what its uplink takes, those that go through that.
     sent: u64,
     depth_pkts: [u64; EGRESS_CLASSES],
     depth_bytes: [u64; EGRESS_CLASSES],
@@ -412,8 +445,7 @@ struct State {
     link_class: HashMap<[u8; 16], EgressClass>,
     /// Per-send hints, by frame fingerprint: a datagram's media kind or a
     /// Channel frame's class. Used once.
-    media_hint: HashMap<u64, EgressClass>,
-    media_hint_order: VecDeque<u64>,
+    media_hint: BoundedMap<u64, EgressClass>,
     next_seq: u64,
 }
 
@@ -459,6 +491,9 @@ impl EgressScheduler {
         Arc::new_cyclic(|me| Self {
             state: Mutex::new(State {
                 rate_bps: None,
+                finds: None,
+                may_find: false,
+                born: Instant::now(),
                 tokens: BURST_MIN_BYTES,
                 last_refill: None,
                 floor: EgressFloor::default(),
@@ -468,13 +503,13 @@ impl EgressScheduler {
                 media_bound: [DEFAULT_MEDIA_AGE_BOUND; 2],
                 ifaces: Vec::new(),
                 tiers: [0; TIERS],
+                gate: Gate::default(),
                 sent: 0,
                 depth_pkts: [0; EGRESS_CLASSES],
                 depth_bytes: [0; EGRESS_CLASSES],
                 stats: EgressStats::default(),
                 link_class: HashMap::new(),
-                media_hint: HashMap::new(),
-                media_hint_order: VecDeque::new(),
+                media_hint: BoundedMap::new(MEDIA_HINTS_MAX),
                 next_seq: 0,
             }),
             ports: Default::default(),
@@ -494,15 +529,22 @@ impl EgressScheduler {
         *self.home.lock_recover() = Some(home);
     }
 
-    /// Set the pacing rate, bits per second; `None` stops pacing. A rate
+    /// Set the pacing rate, bits per second. `None`: the node finds it out, if
+    /// it may ([`Self::may_find_rate`]), and paces nothing until then. A rate
     /// below [`MIN_RATE_BPS`] is raised to it.
     pub(crate) fn set_rate(&self, rate_bps: Option<u64>) {
         let mut st = self.state.lock_recover();
         let now = Instant::now();
         st.refill(now);
+        let begins = rate_bps.is_none() && st.may_find;
+        if begins && st.finds.is_some() {
+            return;
+        }
+        st.finds = begins.then(Uplink::default);
         st.rate_bps = rate_bps.map(|r| r.max(MIN_RATE_BPS));
         let cap = st.bucket_cap();
         st.tokens = st.tokens.min(cap);
+        st.call(now);
         drop(st);
         // Queued frames may be free to go now (a raised or removed rate).
         self.notify.notify_one();
@@ -566,13 +608,7 @@ impl EgressScheduler {
     /// Control frame takes it as it is; a datagram only a media class.
     pub(crate) fn hint_class(&self, fingerprint: u64, kind: EgressClass) {
         let mut st = self.state.lock_recover();
-        if st.media_hint_order.len() >= MEDIA_HINTS_MAX {
-            if let Some(old) = st.media_hint_order.pop_front() {
-                st.media_hint.remove(&old);
-            }
-        }
         st.media_hint.insert(fingerprint, kind);
-        st.media_hint_order.push_back(fingerprint);
     }
 
     /// A packet of `class` and `bytes` came by at `now`.
@@ -618,7 +654,9 @@ impl EgressScheduler {
         self.abandon(id);
         let mut st = self.state.lock_recover();
         if let Some(i) = st.ifaces.iter().position(|q| q.id == id) {
-            st.discard(i, Instant::now());
+            let now = Instant::now();
+            st.discard(i, now);
+            st.call(now);
         }
     }
 
@@ -639,9 +677,10 @@ impl EgressScheduler {
         id: InterfaceId,
         tx: &mpsc::Sender<OutgoingPacket>,
         hint: Option<FrameHint>,
+        near: bool,
         pkt: OutgoingPacket,
     ) -> Result<(), InterfaceError> {
-        self.submit_at(Instant::now(), id, tx, hint, pkt)
+        self.submit_at(Instant::now(), id, tx, hint, near, pkt)
     }
 
     pub(crate) fn submit_at(
@@ -650,6 +689,7 @@ impl EgressScheduler {
         id: InterfaceId,
         tx: &mpsc::Sender<OutgoingPacket>,
         hint: Option<FrameHint>,
+        near: bool,
         pkt: OutgoingPacket,
     ) -> Result<(), InterfaceError> {
         let mut st = self.state.lock_recover();
@@ -660,7 +700,8 @@ impl EgressScheduler {
         st.refill(now);
         let idx = st.ifaces.iter().position(|q| q.id == id);
         let ahead = idx.is_some_and(|i| st.ifaces[i].queued_at_or_above(class.tier()));
-        let paced = st.rate_bps.is_some();
+        let apart = st.is_apart(near);
+        let paced = st.rate_bps.is_some() && !apart;
         let rate_ok =
             !paced || (!st.queued_at_or_above(class.tier()) && st.tokens >= 0.0 && !st.floor_due());
         if passing {
@@ -677,7 +718,10 @@ impl EgressScheduler {
         if !ahead && rate_ok {
             match tx.try_send(pkt) {
                 Ok(()) => {
-                    st.on_sent(class, class.tier(), len);
+                    if let Some(i) = idx {
+                        st.ifaces[i].blocked_until = None;
+                    }
+                    st.on_sent(class, class.tier(), len, apart, now);
                     st.stats.direct_packets += 1;
                     return Ok(());
                 }
@@ -696,7 +740,7 @@ impl EgressScheduler {
         }
         let i = idx.unwrap_or_else(|| st.queue_for(id, tx));
         let c = class.index();
-        if st.ifaces[i].bytes[c] + len > class_bound_bytes(class) {
+        if st.ifaces[i].bytes[c] + len > class_bound_bytes(class, st.rate_bps) {
             if st.ifaces[i].is_empty() {
                 st.ifaces.swap_remove(i);
             }
@@ -803,10 +847,20 @@ fn without_it<T>(e: TrySendError<T>) -> TrySendError<()> {
 
 impl State {
     fn bucket_cap(&self) -> f64 {
+        let window = match (self.anybody_waits(), &self.finds) {
+            (false, _) => BURST_IDLE,
+            (true, Some(_)) => BURST_FOUND,
+            (true, None) => BURST_WINDOW,
+        };
         match self.rate_bps {
-            Some(r) => (r as f64 / 8.0 * BURST_WINDOW.as_secs_f64()).max(BURST_MIN_BYTES),
+            Some(r) => (r as f64 / 8.0 * window.as_secs_f64()).max(BURST_MIN_BYTES),
             None => BURST_MIN_BYTES,
         }
+    }
+
+    /// Whether anything would leave if the rate let it.
+    fn anybody_waits(&self) -> bool {
+        self.gate.anybody_waits() || self.ifaces.iter().any(|q| !q.is_stuck() && !q.is_empty())
     }
 
     fn refill(&mut self, now: Instant) {
@@ -814,6 +868,11 @@ impl State {
             Some(t) => now.saturating_duration_since(t).as_secs_f64(),
             None => 0.0,
         };
+        let now_us = self.us(now);
+        if let Some(uplink) = &mut self.finds {
+            let rate = uplink.limit(now_us);
+            self.rate_bps = rate.map(|r| ((r * 8.0) as u64).max(MIN_RATE_BPS));
+        }
         // An Instant earlier than the last one adds nothing and does not move
         // the clock back.
         if self.last_refill.is_none_or(|t| now > t) {
@@ -871,7 +930,7 @@ impl State {
             q.lanes.push(LaneQueue::new(Arc::clone(desk), self.sent));
             q.lanes.len() - 1
         });
-        q.lanes[l].push(packet, now, seq, &mut self.tiers);
+        q.lanes[l].push(packet, now, seq, &mut self.tiers, &mut q.streams);
     }
 
     fn resolve(&mut self, hint: Option<FrameHint>, data: &[u8]) -> (EgressClass, bool) {
@@ -938,11 +997,20 @@ impl State {
         c.dropped_bytes += len as u64;
     }
 
-    fn on_sent(&mut self, class: EgressClass, tier: usize, len: usize) {
+    /// `apart`: not through the uplink, [`Self::is_apart`].
+    fn on_sent(&mut self, class: EgressClass, tier: usize, len: usize, apart: bool, now: Instant) {
         let c = &mut self.stats.classes[class.index()];
         c.sent_packets += 1;
         c.sent_bytes += len as u64;
+        if apart {
+            return;
+        }
+        let (before, now_us) = (self.sent, self.us(now));
         self.sent += len as u64;
+        let waits = self.queued_at_or_above(TIERS - 1) || self.gate.anybody_waits();
+        if let Some(uplink) = &mut self.finds {
+            uplink.on_sent(before, len, waits, now_us);
+        }
         if self.rate_bps.is_some() {
             self.tokens -= len as f64;
         }
@@ -994,7 +1062,7 @@ impl State {
         let rate = self.rate_bps.map(|r| r as f64 / 8.0);
         let q = &mut self.ifaces[i];
         let len = q.lanes[l].head().map_or(0, |(_, _, data)| data.len());
-        q.lanes[l].pop(now, self.sent, rate, &mut self.tiers);
+        q.lanes[l].pop(now, self.sent, rate, &mut self.tiers, &mut q.streams);
         if q.lanes[l].is_empty() {
             q.lanes.swap_remove(l);
         }
@@ -1014,8 +1082,9 @@ impl State {
                 };
                 let pkt = entry.pkt.clone();
                 self.ifaces[i].tx.try_send(pkt).map_err(without_it)?;
+                self.ifaces[i].blocked_until = None;
                 self.pop(i, class);
-                self.on_sent(class, class.tier(), head.len);
+                self.on_sent(class, class.tier(), head.len, false, now);
             }
             Source::Lane(l) => {
                 let Some(((tier, _), _, data)) = self.ifaces[i].lanes[l].head() else {
@@ -1023,8 +1092,9 @@ impl State {
                 };
                 let pkt = ports::outgoing(Arc::clone(data));
                 self.ifaces[i].tx.try_send(pkt).map_err(without_it)?;
+                self.ifaces[i].blocked_until = None;
                 self.pop_stream(i, l, now);
-                self.on_sent(EgressClass::Bulk, tier, head.len);
+                self.on_sent(EgressClass::Bulk, tier, head.len, false, now);
             }
         }
         Ok(())
@@ -1119,6 +1189,7 @@ impl State {
             self.low_credit = self.low_credit.min(cap);
         }
         self.ifaces.retain(|q| !q.is_empty());
+        self.call(now);
         out.next = self.next_wake(now);
         out
     }
@@ -1254,7 +1325,7 @@ mod tests {
         fn submit(&self, ms: u64, data: Vec<u8>) -> Result<(), InterfaceError> {
             let h = hint(&data);
             self.s
-                .submit_at(self.at(ms), InterfaceId(0), &self.tx, h, pkt(data))
+                .submit_at(self.at(ms), InterfaceId(0), &self.tx, h, false, pkt(data))
         }
         /// Submit a `class` frame, tagged audio as an owner would when the
         /// class is Audio; returns its bytes.
@@ -1734,7 +1805,8 @@ mod tests {
                 s.hint_media(hint.fingerprint, MediaKind::Audio);
             }
             let at = s.born + Duration::from_millis(ms);
-            s.submit_at(at, InterfaceId(1), &tx, hint, frame).unwrap();
+            s.submit_at(at, InterfaceId(1), &tx, hint, false, frame)
+                .unwrap();
         };
         let long = Duration::from_secs(3600);
         send(EgressClass::Bulk, 0);
@@ -1795,6 +1867,26 @@ mod tests {
         assert_eq!(st.resolve(None, &masked), (EgressClass::Control, false));
     }
 
+    /// A packet that goes out again has a hint again, which is as young as any
+    /// other of that moment.
+    #[test]
+    fn a_hint_given_again_lasts_as_long_as_the_others() {
+        let s = EgressScheduler::new();
+        let again = frame_of(EgressClass::Audio, 100, 1);
+        let of_it = classify_frame(&again).fingerprint;
+        s.hint_media(of_it, MediaKind::Audio);
+        assert_eq!(class_of(&s, &again), EgressClass::Audio);
+        s.hint_media(of_it, MediaKind::Audio);
+        for other in 1..MEDIA_HINTS_MAX as u64 {
+            s.hint_media(of_it.wrapping_add(other), MediaKind::Audio);
+        }
+        assert_eq!(class_of(&s, &again), EgressClass::Audio);
+        for other in 0..=MEDIA_HINTS_MAX as u64 {
+            s.hint_media(of_it.wrapping_add(other), MediaKind::Audio);
+        }
+        assert_eq!(class_of(&s, &again), EgressClass::Video, "forgotten");
+    }
+
     /// An interface that goes away takes its queued frames (counted as
     /// dropped) and the sender clone with it, so its channel closes.
     #[test]
@@ -1825,7 +1917,7 @@ mod tests {
             .collect();
         let t0 = Instant::now();
         for f in &frames {
-            s.submit(InterfaceId(0), &tx, hint(f), pkt(f.clone()))
+            s.submit(InterfaceId(0), &tx, hint(f), false, pkt(f.clone()))
                 .unwrap();
         }
         let mut got = Vec::new();

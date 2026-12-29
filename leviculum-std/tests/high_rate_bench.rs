@@ -25,7 +25,7 @@
 //! `a_call_over_a_slow_uplink` is about the other end of the scale: a node
 //! that was told what its uplink takes (`set_egress_rate`) sends the pictures
 //! of a call to several peers at once, over a TCP connection each, and a file
-//! to one more.
+//! to one more, or to one of them.
 //!
 //! Real nodes, real sockets, loopback, both ends in this process: the rates
 //! are what the two ends together manage on this machine, so they understate
@@ -37,6 +37,7 @@
 //! SECS=5 BULK_MIB=256 HIGH_RATE_JSON=out.json   # knobs
 //! ONLY="tcp stream"                             # rows whose name has every word
 //! MBIT=20,1000 VIEWERS=4,100 LOAD=60            # uplinks, how many watch, the pictures' share
+//! PICTURES=0                                    # their priority
 //! ```
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -576,11 +577,21 @@ async fn frames(name: &'static str, mut ends: Ends, beside: bool) -> Row {
     }
 }
 
+/// Who gets a file while a call is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum File {
+    Nobody,
+    /// A peer who sees no pictures.
+    AnotherPeer,
+    /// The first of those who do, on the same link.
+    AViewer,
+}
+
 /// The pictures of a call, one for each of `viewers` at the same moment and
-/// `load` percent of an uplink of `mbit` together; `beside` a file for somebody
-/// else, or alone.
-async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
+/// `load` percent of an uplink of `mbit` together, beside a `file` or alone.
+async fn call(mbit: u64, viewers: usize, load: u64, file: File) {
     let secs = env_u64("SECS", 5);
+    let pictures = env_u64("PICTURES", 1) as u8;
     let Star { middle, others } = Star::new(viewers + 1).await;
     let node = Arc::new(middle.node);
     node.set_egress_rate(Some(mbit * 1_000_000));
@@ -595,12 +606,13 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
             watch(Arc::new(other.node), side).await;
         }));
     }
-    let file = links[viewers];
-    if beside {
+    let takes = if file == File::AViewer { 0 } else { viewers };
+    if file != File::Nobody {
+        let to = links[takes];
         let node = Arc::clone(&node);
         tasks.push(tokio::spawn(async move {
             let options = BulkOptions::new().priority(3);
-            let Ok(mut stream) = node.open_bulk_with(&file, b"file", options).await else {
+            let Ok(mut stream) = node.open_bulk_with(&to, b"file", options).await else {
                 return;
             };
             while stream.write(vec![0xF1u8; 100_000]).await.is_ok() {}
@@ -615,8 +627,8 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
     for n in 0..(1 + secs) * FPS {
         tick.tick().await;
         if n == FPS {
-            let file = sides[viewers].file.load(Ordering::Relaxed);
-            start = Some((Instant::now(), file, cpu_seconds()));
+            let got = sides[takes].file.load(Ordering::Relaxed);
+            start = Some((Instant::now(), got, cpu_seconds()));
             sides
                 .iter()
                 .for_each(|side| side.took.lock().unwrap().clear());
@@ -625,7 +637,7 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
         for link in &links[..viewers] {
             let (node, link, late) = (Arc::clone(&node), *link, Arc::clone(&late));
             sending.push(tokio::spawn(async move {
-                let options = BulkOptions::new().priority(1).group(1);
+                let options = BulkOptions::new().priority(pictures).group(1);
                 let send = async {
                     let options = options.within(PICTURE_LIMIT);
                     let mut stream = node.open_bulk_with(&link, &meta, options).await?;
@@ -639,9 +651,9 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
         }
     }
     let (at, before, cpu) = start.expect("more than a second of pictures");
-    let file = sides[viewers].file.load(Ordering::Relaxed) - before;
+    let got = sides[takes].file.load(Ordering::Relaxed) - before;
     let elapsed = at.elapsed().as_secs_f64();
-    let rate = file as f64 * 8.0 / elapsed / 1e6;
+    let rate = got as f64 * 8.0 / elapsed / 1e6;
     let cores = (cpu_seconds() - cpu) / elapsed;
     futures::future::join_all(sending).await;
     tasks.iter().for_each(|t| t.abort());
@@ -657,15 +669,19 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
     let left = mbit as f64 * (100 - load) as f64 / 100.0;
     println!(
         "| {mbit} | {viewers} | {} | {all:.0} | {mean:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {cores:.1} |",
-        if beside { "yes" } else { "no" },
+        match file {
+            File::Nobody => "no",
+            File::AnotherPeer => "another peer",
+            File::AViewer => "a viewer",
+        },
         share(0.5),
         share(0.95),
         share(1.0),
         late.load(Ordering::Relaxed),
-        if beside {
-            format!("{:.0} %", rate / left * 100.0)
-        } else {
+        if file == File::Nobody {
             "-".into()
+        } else {
+            format!("{:.0} %", rate / left * 100.0)
         },
     );
 }
@@ -675,12 +691,12 @@ async fn call(mbit: u64, viewers: usize, load: u64, beside: bool) {
 #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
 async fn a_call_over_a_slow_uplink() {
     let load = env_u64("LOAD", 60);
-    println!("| uplink Mbit/s | viewers | file | all of a moment take ms | mean | middle | 95 in 100 | longest | late | the file has of the rest | cores, all nodes |");
+    println!("| uplink Mbit/s | viewers | a file for | all of a moment take ms | mean | middle | 95 in 100 | longest | late | the file has of the rest | cores, all nodes |");
     println!("|---|---|---|---|---|---|---|---|---|---|---|");
     for mbit in env_list("MBIT", &[20, 100, 500]) {
         for viewers in env_list("VIEWERS", &[1, 4, 12]) {
-            for beside in [false, true] {
-                call(mbit, viewers as usize, load, beside).await;
+            for file in [File::Nobody, File::AnotherPeer, File::AViewer] {
+                call(mbit, viewers as usize, load, file).await;
             }
         }
     }

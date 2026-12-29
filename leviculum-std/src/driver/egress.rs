@@ -32,18 +32,39 @@ impl ReticulumNodeBuilder {
 
 impl ReticulumNode {
     /// Pace everything this node sends on its network interfaces at
-    /// `rate_bps` bits per second, or with `None` stop pacing (the default:
-    /// packets leave as fast as the interfaces take them).
+    /// `rate_bps` bits per second. `None`, as in the beginning: packets leave
+    /// as fast as the interfaces take them, unless the node is to find out what
+    /// its uplink takes ([`Self::find_egress_rate`]).
     ///
     /// The rate counts the frames as handed to the interfaces (IFAC
-    /// included; HDLC, IP, UDP and TCP overhead not), so set it a little
-    /// under the uplink. A rate below [`crate::egress::MIN_RATE_BPS`] is
-    /// raised to it. Takes effect at once, for what is already queued too.
+    /// included; HDLC, IP, UDP and TCP overhead not), so nine tenths of what
+    /// the uplink takes is right: a rate that is too high does nothing. One
+    /// below [`crate::egress::MIN_RATE_BPS`] is raised to it. Takes effect at
+    /// once, for what is already queued too, and can be taken back at any time.
     pub fn set_egress_rate(&self, rate_bps: Option<u64>) {
         self.egress.set_rate(rate_bps);
     }
 
-    /// The pacing rate in force, bits per second; `None` = unpaced.
+    /// Whether the node finds out what its uplink takes while nobody says it
+    /// ([`Self::set_egress_rate`]). It does not unless this is called with
+    /// `true`.
+    ///
+    /// Bulk streams show how long their packets stood in a queue on the way.
+    /// Where those to several peers did at once, that was the uplink, and what
+    /// it let through is how much it takes. From then on the node sends a
+    /// little less, so that what waits does so where its importance counts, and
+    /// tries now and then whether it takes more. Peers in the same network are
+    /// left out: what goes to them does not go through the uplink.
+    ///
+    /// That is worth it where nothing else uses the line. Where somebody else's
+    /// upload fills it, the node takes up to half a second to see that the
+    /// queue is not its own, and holds the pictures of a call back until then.
+    pub fn find_egress_rate(&self, find: bool) {
+        self.egress.may_find_rate(find);
+    }
+
+    /// The pacing rate in force, bits per second, said or found out; `None` =
+    /// unpaced.
     pub fn egress_rate(&self) -> Option<u64> {
         self.egress.rate()
     }

@@ -21,7 +21,7 @@ use rand_core::CryptoRngCore;
 use super::link_management::LinkRx;
 use super::NodeCore;
 use crate::constants::{TOKEN_KEY_SIZE, TRUNCATED_HASHBYTES};
-use crate::crypto::{TokenCipher, Unsealed};
+use crate::crypto::{derive_key, TokenCipher, Unsealed};
 use crate::destination::DestinationType;
 use crate::link::label::{Label, What, RANDOM};
 use crate::link::{LinkId, LinkState};
@@ -34,6 +34,12 @@ pub const BULK_HEADER_LEN: usize = 2 + TRUNCATED_HASHBYTES + 1;
 
 /// Packets put aside for a host at most, between two times it takes them.
 const INTAKE_MAX: usize = 1024;
+
+/// Bytes of a secret that the hosts at both ends of a link have
+/// ([`NodeCore::bulk_lane_under`]).
+pub const BULK_HOST_KEY_LEN: usize = 32;
+/// What the key made of it and of the link's is for.
+const HOST_KEY_INFO: &[u8] = b"leviculum bulk packets, link key and host key";
 
 /// What a host keeps of a link to seal and open its bulk packets.
 #[derive(Debug, Clone)]
@@ -57,6 +63,7 @@ pub struct BulkLane {
 pub struct BulkCipher {
     tokens: TokenCipher,
     is_initiator: bool,
+    under_host_key: bool,
 }
 
 impl BulkCipher {
@@ -69,7 +76,38 @@ impl BulkCipher {
         Self {
             tokens: TokenCipher::new(link_key),
             is_initiator,
+            under_host_key: false,
         }
+    }
+
+    /// The same for a link whose hosts have a secret of their own besides:
+    /// only who knows both opens what this seals. Each end has to do it.
+    /// [`NodeCore::bulk_lane_under`] makes one for a link of the node.
+    pub fn under(
+        host_key: &[u8; BULK_HOST_KEY_LEN],
+        link_key: &[u8; TOKEN_KEY_SIZE],
+        wire_id: &LinkId,
+        is_initiator: bool,
+    ) -> Self {
+        let mut both = [0; BULK_HOST_KEY_LEN + TOKEN_KEY_SIZE];
+        both[..BULK_HOST_KEY_LEN].copy_from_slice(host_key);
+        both[BULK_HOST_KEY_LEN..].copy_from_slice(link_key);
+        let mut key = [0; TOKEN_KEY_SIZE];
+        derive_key(
+            &both,
+            Some(wire_id.as_bytes()),
+            Some(HOST_KEY_INFO),
+            &mut key,
+        );
+        BulkCipher {
+            under_host_key: true,
+            ..Self::new(&key, is_initiator)
+        }
+    }
+
+    /// Whether [`Self::under`] made it.
+    pub fn is_under_a_host_key(&self) -> bool {
+        self.under_host_key
     }
 
     /// Seal every token in `tokens` where it lies, its first 16 bytes
@@ -183,11 +221,37 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// What a host needs to run bulk streams on a link: `None` unless the
     /// link is established.
     pub fn bulk_lane(&self, link_id: &LinkId) -> Option<BulkLane> {
+        self.lane(link_id, None)
+    }
+
+    /// The same for a host that has agreed on a secret with the one at the
+    /// other end, for this link alone, in whatever way it trusts more than
+    /// the link's own key exchange. The packets are then sealed under a key
+    /// made of both, so that who learns the link's opens none of them. Both
+    /// ends have to be told, or neither opens what the other sends.
+    pub fn bulk_lane_under(
+        &self,
+        link_id: &LinkId,
+        host_key: &[u8; BULK_HOST_KEY_LEN],
+    ) -> Option<BulkLane> {
+        self.lane(link_id, Some(host_key))
+    }
+
+    fn lane(
+        &self,
+        link_id: &LinkId,
+        host_key: Option<&[u8; BULK_HOST_KEY_LEN]>,
+    ) -> Option<BulkLane> {
         let wire_id = self.resolve_link_id(link_id);
         let link = self.links.get(&wire_id)?;
         if !matches!(link.state(), LinkState::Active | LinkState::Stale) {
             return None;
         }
+        let (link_key, is_initiator) = (link.link_key()?, link.is_initiator());
+        let cipher = match host_key {
+            None => BulkCipher::new(link_key, is_initiator),
+            Some(host_key) => BulkCipher::under(host_key, link_key, &wire_id, is_initiator),
+        };
         Some(BulkLane {
             link_id: self
                 .link_origin_ids
@@ -195,9 +259,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .copied()
                 .unwrap_or(wire_id),
             wire_id,
-            is_initiator: link.is_initiator(),
+            is_initiator,
             rtt_us: link.rtt_us(),
-            cipher: BulkCipher::new(link.link_key()?, link.is_initiator()),
+            cipher,
         })
     }
 

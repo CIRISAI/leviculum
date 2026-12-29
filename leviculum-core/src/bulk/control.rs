@@ -15,6 +15,8 @@
 //!
 //! Times are microseconds, rates bytes per second.
 
+use super::company::{Calls, Insists};
+use super::insist::{Brought, Insist, Needs, Turn};
 use super::trains::{Came, Speed};
 
 /// The share of a round that may be lost, beyond what the path loses anyway,
@@ -56,6 +58,10 @@ const YIELD: f64 = 0.5;
 const YIELD_A_LITTLE: f64 = 0.7;
 /// With so little left of its rate it starts over when there is room again.
 const CUT_FAR: f64 = 0.125;
+/// Over a stream what a call sends though a queue stands may wait there for so
+/// long: longer than most queues on a line, and no matter to somebody who has
+/// one of his own.
+const STREAM_QUEUE_US: f64 = 250_000.0;
 /// How long the shortest way is believed before it is measured anew: twice as
 /// long each time, from the least to the most. A session that begins behind
 /// others takes the queue they keep for a part of the way, and as long as it
@@ -68,7 +74,14 @@ const STEP_MIN_US: u64 = 5_000;
 /// The first window: what [RFC 6928] and its followers send into an unknown
 /// path.
 const FIRST_WINDOW_PACKETS: u64 = 32;
+/// No datagram on the way to a peer is as large.
+const DATAGRAM_MAX: u64 = 9_000;
 const WINDOW_MIN_PACKETS: u64 = 4;
+/// Over a stream of bytes a packet may be large. It is no larger than what the
+/// path takes in this time, as far as is known, or this much: what goes behind
+/// it waits for all of it.
+const PACKET_US: f64 = 2_000.0;
+const PACKET_LEAST: u64 = 1_500;
 /// How far sending may fall behind its pace and catch up in one go: timers
 /// are a millisecond coarse.
 const CATCH_UP_US: f64 = 2_000.0;
@@ -117,6 +130,8 @@ enum Mode {
     Probe,
     /// Sending little, to see the round trip without a queue.
     Empty,
+    /// Sending what a call needs, whatever queue there is ([`super::insist`]).
+    Insist,
 }
 
 /// Who else is about.
@@ -133,6 +148,10 @@ pub(super) struct Room {
     pub(super) large: bool,
     /// And that one is short.
     pub(super) urgent: bool,
+    /// What this session needs if it sends sound and pictures only.
+    pub(super) needs: Option<Needs>,
+    /// How all calls of the node fare.
+    pub(super) calls: Calls,
     /// This session is short, and what is less important than what it is short
     /// of will make room: so many bytes a second are to be had there.
     pub(super) takes: Option<u64>,
@@ -153,6 +172,9 @@ pub(super) struct Trip {
     pub(super) full: bool,
     /// How far its train had come in with it.
     pub(super) came: Option<Came>,
+    /// When it left, and what all of the node had sent by then.
+    pub(super) left_us: u64,
+    pub(super) of_all: u64,
 }
 
 /// What one ACK said.
@@ -199,6 +221,53 @@ impl Round {
     }
 }
 
+/// How much came through lately: bytes delivered in all, the newest first, at
+/// moments a quarter of a round trip apart, and when that was.
+#[derive(Debug, Default, Clone, Copy)]
+struct Lately {
+    marks: [(u64, u64); Lately::MARKS],
+    known: usize,
+}
+
+impl Lately {
+    /// In a round trip.
+    const PARTS: usize = 4;
+    const MARKS: usize = 2 * Lately::PARTS + 1;
+
+    fn note(&mut self, delivered: u64, trip_us: f64, now: u64) {
+        let pause = (trip_us / Lately::PARTS as f64) as u64;
+        if self.known > 0 && now < self.marks[0].1 + pause.max(1) {
+            return;
+        }
+        self.marks.rotate_right(1);
+        self.marks[0] = (delivered, now);
+        self.known = (self.known + 1).min(Lately::MARKS);
+    }
+
+    /// The rate between two marks.
+    fn between(&self, newer: usize, older: usize) -> Option<f64> {
+        if older >= self.known {
+            return None;
+        }
+        let (newer, older) = (self.marks[newer], self.marks[older]);
+        Some((newer.0 - older.0) as f64 * 1e6 / (newer.1 - older.1).max(1) as f64)
+    }
+
+    /// The rate of the last round trip.
+    fn rate(&self) -> Option<f64> {
+        self.between(0, Lately::PARTS.min(self.known.saturating_sub(1)).max(1))
+    }
+
+    /// Whether that was more than in the one before, as far as is known.
+    fn grows(&self) -> bool {
+        let before = self.between(Lately::PARTS, 2 * Lately::PARTS);
+        match (self.rate(), before) {
+            (Some(now), Some(before)) => now >= STARTUP_GROWTH * before,
+            _ => true,
+        }
+    }
+}
+
 /// The rate model of one session on one path.
 #[derive(Debug, Clone)]
 pub(super) struct Control {
@@ -207,7 +276,11 @@ pub(super) struct Control {
     full_queue_us: f64,
     queue_us: f64,
     room: Room,
+    /// How large a packet is now, may be on this link, and may be for the
+    /// host's sake.
     packet: u64,
+    largest: u64,
+    most: u64,
     mode: Mode,
     mode_at: u64,
     /// The highest delivery rate of this probe cycle and the one before.
@@ -233,6 +306,8 @@ pub(super) struct Control {
     least_us: Option<i64>,
     least_at: u64,
     least_age: u64,
+    /// The shortest way there of packets that were not full.
+    least_small_us: Option<i64>,
     /// The peer tells when a packet arrived.
     timed: bool,
     /// Only full packets are compared. On a slow path a packet takes the
@@ -246,6 +321,8 @@ pub(super) struct Control {
     speed: Speed,
     round: Round,
     round_end: u64,
+    /// The first one begins with the first packet.
+    round_at: Option<u64>,
     rounds_here: u32,
     hold_rounds: u32,
     /// Whether the last round was measured while there was more to send. If
@@ -255,8 +332,15 @@ pub(super) struct Control {
     /// The best rate before the running round, and how many rounds it stood.
     best: f64,
     flat: u32,
+    /// Whether a call sends what it needs though a queue stands.
+    insist: Insist,
     startup_window: f64,
     startup_pace: f64,
+    lately: Lately,
+    /// Something on the way has a window of its own, which holds this one up
+    /// and still grows: a TCP connection that is new, or was idle. What waits
+    /// for it waits in the sender's kernel, and a call behind it.
+    shut: bool,
     empty_window: f64,
     release_us: f64,
     dice: u64,
@@ -267,12 +351,15 @@ impl Control {
     /// size of a full packet. `dice` seeds the spacing of the probes, so that
     /// sessions sharing a path do not probe together.
     pub(super) fn new(queue_us: u64, packet: u64, dice: u64) -> Self {
-        let packet = packet.max(1);
+        let largest = packet.max(1);
+        let packet = largest.min(PACKET_LEAST);
         Control {
             full_queue_us: queue_us.max(1_000) as f64,
             queue_us: queue_us.max(1_000) as f64,
             room: Room::default(),
             packet,
+            largest,
+            most: u64::MAX,
             mode: Mode::Startup,
             mode_at: 0,
             rates: [0.0; 2],
@@ -285,6 +372,7 @@ impl Control {
             probe_gain: PROBE_GAIN,
             min_rtt_us: None,
             least_us: None,
+            least_small_us: None,
             least_at: 0,
             least_age: LEAST_AGE_MIN_US,
             timed: false,
@@ -294,15 +382,19 @@ impl Control {
             speed: Speed::default(),
             round: Round::default(),
             round_end: 0,
+            round_at: None,
             rounds_here: 0,
             hold_rounds: 6,
             filled: false,
             best: 0.0,
             flat: 0,
+            insist: Insist::default(),
             startup_window: (FIRST_WINDOW_PACKETS * packet) as f64,
             // Nothing measured: the first window goes out as over a short
             // round trip.
             startup_pace: (FIRST_WINDOW_PACKETS * packet) as f64 / 0.001,
+            lately: Lately::default(),
+            shut: false,
             empty_window: 0.0,
             release_us: 0.0,
             dice: dice | 1,
@@ -331,6 +423,9 @@ impl Control {
     pub(super) fn make_room(&mut self, room: Room, under_way: u64, now_us: u64) {
         let before = core::mem::replace(&mut self.room, room);
         self.queue_us = self.queue_for(room.here.max(room.elsewhere));
+        if self.min_rtt_us.is_none() {
+            self.startup_window = self.first_window();
+        }
         if !room.large && before.large && self.min_rtt_us.is_some() {
             // The path is ours again, and what it carries is not known.
             self.enter(Mode::Startup, now_us);
@@ -413,6 +508,32 @@ impl Control {
         self.min_rtt_us
     }
 
+    /// How long a packet took on its way there, and how long one like it does
+    /// that stands in no queue, as far as is known.
+    pub(super) fn way_there(&self, trip: &Trip) -> Option<(i64, i64)> {
+        let there = trip.there_us.unwrap_or(trip.rtt_us as i64);
+        if self.timed != trip.there_us.is_some() {
+            return None;
+        }
+        if !trip.full {
+            // How long one takes that is not full depends on its size, which
+            // makes little difference only where a full one is small.
+            let least = self.least_small_us;
+            let least = least.filter(|_| self.packet <= PACKET_LEAST);
+            return least.map(|least| (there, least));
+        }
+        // The first full ones often stand in a queue, for a transfer begins
+        // with many. Before them small ones may have gone that did not. A full
+        // one takes longer than those by what the path needs for it.
+        let rate = self.speed.exact_rate();
+        let more = rate.map(|rate| (self.packet as f64 * 1e6 / rate) as i64);
+        let by_small = self.least_small_us.zip(more);
+        let by_small = by_small.map(|(least, more)| least.saturating_add(more));
+        let least = self.least_us.filter(|_| self.full);
+        let least = [least, by_small].into_iter().flatten().min()?;
+        Some((there, least))
+    }
+
     /// The queue on the way there, as the last few answers show it.
     pub(super) fn queue_now_us(&self) -> u64 {
         self.queued_us as u64
@@ -421,8 +542,10 @@ impl Control {
     #[cfg(test)]
     pub(super) fn describe(&self) -> alloc::string::String {
         alloc::format!(
-            "{:?} best {:.0} cap {:.0} own {:.3} flat {} flight_cap {:.0}K",
+            "{:?}{} shown {:.0} best {:.0} cap {:.0} own {:.3} flat {} flight_cap {:.0}K",
             self.mode,
+            if self.shut { "~" } else { "" },
+            self.speed.rate() / 125_000.0,
             self.rates[0].max(self.rates[1]) / 125_000.0,
             self.rate_cap / 125_000.0,
             self.own_loss,
@@ -434,6 +557,25 @@ impl Control {
     /// The size of a full packet.
     pub(super) fn packet(&self) -> u64 {
         self.packet
+    }
+
+    /// The most that a packet may ever be.
+    pub(super) fn largest(&self) -> u64 {
+        self.largest
+    }
+
+    /// No packet is larger than `most` bytes from now on, or than the least.
+    pub(super) fn set_most(&mut self, most: u64) {
+        if self.most != most {
+            self.most = most;
+            self.resize();
+        }
+    }
+
+    fn resize(&mut self) {
+        let fits = self.rate().unwrap_or(0.0) * PACKET_US / 1e6;
+        let least = self.largest.min(PACKET_LEAST);
+        self.packet = (fits as u64).min(self.most).clamp(least, self.largest);
     }
 
     /// Bytes in flight that stand in no queue: the path holds them, or the
@@ -470,26 +612,61 @@ impl Control {
         // beside a big one.
         let queue = rate * queue_us / 1e6 + self.crumb();
         let window = match self.mode {
-            Mode::Startup => self
-                .startup_window
-                .min(STARTUP_WINDOW * path.max(self.shown() * self.rest_us / 1e6) + queue)
-                .max(self.first_window()),
+            Mode::Startup => {
+                let shown = self.shown() * self.rest_us / 1e6;
+                let most = if self.is_shut() {
+                    // What comes through, and a little more than what the path
+                    // is known to hold is no use.
+                    let comes = self.lately.rate().unwrap_or(0.0) * self.rest_us / 1e6;
+                    let comes = path.max(comes);
+                    let twice = STARTUP_WINDOW * comes;
+                    match self.speed.exact_rate() {
+                        Some(_) => twice.min((PROBE_GAIN * shown).max(comes)),
+                        None => twice,
+                    }
+                } else {
+                    STARTUP_WINDOW * path.max(shown)
+                };
+                self.startup_window
+                    .min(most + queue)
+                    .max(self.first_window())
+            }
             Mode::Empty => self.empty_window,
             Mode::Probe => (path + queue)
                 .max(self.probe_gain * path + self.crumb())
                 .min(self.flight_cap * self.probe_gain),
             Mode::Drain | Mode::Hold => (path + queue).min(self.flight_cap),
+            Mode::Insist => {
+                let trip = self.rest_us + self.queued_us;
+                let most = match self.is_stream() {
+                    true => self.insist.through() * (self.rest_us + STREAM_QUEUE_US),
+                    false => f64::INFINITY,
+                };
+                (STARTUP_WINDOW * self.insists_at() * trip).min(most) / 1e6 + self.crumb()
+            }
         };
         window.max(least) as u64
     }
 
-    /// What goes into a path of which little is known.
+    /// What goes into a path of which little is known: little beside pictures,
+    /// and beside sound if it is not what comes next to it.
     fn first_window(&self) -> f64 {
-        let packets = match self.gives_way() {
+        let packets = match self.room.large || self.room.elsewhere > 1 {
             true => WINDOW_MIN_PACKETS,
             false => FIRST_WINDOW_PACKETS,
         };
         (packets * self.packet) as f64
+    }
+
+    /// The way there is a stream of bytes, a TCP connection.
+    fn is_stream(&self) -> bool {
+        self.largest > DATAGRAM_MAX
+    }
+
+    /// Whether to send no more than twice what comes through, whatever the
+    /// path is known to carry.
+    fn is_shut(&self) -> bool {
+        self.shut || self.is_stream() && self.gives_way()
     }
 
     fn crumb(&self) -> f64 {
@@ -514,9 +691,27 @@ impl Control {
             Mode::Probe => rate * self.probe_gain,
             Mode::Drain => rate * self.drain_gain,
             Mode::Hold | Mode::Empty => rate,
+            Mode::Insist => self.insists_at(),
         };
         // Never so slow that a packet waits a second for the one before it.
         pace.max(train).max(self.packet as f64)
+    }
+
+    /// The rate of a call that sends what it needs.
+    fn insists_at(&self) -> f64 {
+        let least = (WINDOW_MIN_PACKETS * self.packet) as f64 * 1e6 / self.rest_us.max(1_000.0);
+        let needs = self.room.needs.unwrap_or_default();
+        self.insist.pace(needs, self.room.calls, least)
+    }
+
+    /// Since when it does, if it does.
+    pub(super) fn insists(&self) -> Option<Insists> {
+        (self.mode == Mode::Insist).then(|| self.insist.together())
+    }
+
+    /// When it last found that this brings nothing.
+    pub(super) fn in_vain_at(&self) -> u64 {
+        self.insist.in_vain_at()
     }
 
     /// When the next packet may go. In the past: now.
@@ -529,6 +724,7 @@ impl Control {
 
     /// `held_back`: as in [`Self::carries`].
     pub(super) fn on_sent(&mut self, bytes: u64, held_back: bool, now_us: u64) {
+        self.round_at.get_or_insert(now_us);
         let from = self.release_us.max(now_us as f64 - CATCH_UP_US);
         self.release_us = from + bytes as f64 * 1e6 / self.pace(held_back);
     }
@@ -562,11 +758,12 @@ impl Control {
                 self.rates[0] = self.rates[0].max(rate);
             }
         }
+        self.lately.note(ack.delivered, self.rest_us, now);
         if self.mode == Mode::Startup {
             // Up to what trains show that the path holds, four times a round
             // trip; beyond that twice.
             let holds = self.shown() * self.rest_us / 1e6;
-            let more = if self.startup_window < holds {
+            let more = if self.startup_window < holds && !self.is_shut() {
                 3.0
             } else {
                 1.0
@@ -579,7 +776,7 @@ impl Control {
         if ack.delivered_before >= self.round_end {
             self.round_end = ack.delivered;
             let done = core::mem::take(&mut self.round);
-            if self.gives_way() && shows {
+            if self.gives_way() && shows && self.mode != Mode::Insist {
                 // More than our own share stands in the queue: somebody more
                 // important fills the path, or would if there was room.
                 let queued = self.queued_us(&done) / self.queue_us;
@@ -593,9 +790,12 @@ impl Control {
                     self.cut(rate * left, ack.under_way);
                 }
             }
-            self.end_round(&done, now);
+            let began = self.round_at.replace(now).unwrap_or(now);
+            let took = now.saturating_sub(began);
+            self.end_round(&done, took, now);
         }
         self.step(ack.in_flight.saturating_sub(ack.bytes + ack.lost), now);
+        self.resize();
     }
 
     fn on_trip(&mut self, trip: Trip, now: u64) {
@@ -606,6 +806,13 @@ impl Control {
             self.startup_pace = STARTUP_GAIN * self.startup_window * 1e6 / rtt as f64;
         }
         self.min_rtt_us = Some(self.min_rtt_us.map_or(rtt, |min| min.min(rtt)));
+        if self.timed != trip.there_us.is_some() {
+            self.least_small_us = None;
+        }
+        if !trip.full {
+            let least = self.least_small_us.map_or(there, |least| least.min(there));
+            self.least_small_us = Some(least);
+        }
         if self.full && !trip.full {
             // It took less than a full one would, so it can only show that
             // the queue is shorter than it was.
@@ -620,6 +827,7 @@ impl Control {
             self.timed = trip.there_us.is_some();
             self.least_us = None;
             self.round.there_us = None;
+            self.insist.forget_way();
         }
         // No queue is longer than the whole trip took. One of the clocks did
         // not go on, because its host slept.
@@ -628,8 +836,11 @@ impl Control {
             .is_some_and(|least| there.saturating_sub(least) > rtt as i64)
         {
             self.least_us = None;
+            self.least_small_us = None;
             self.round.there_us = None;
+            self.insist.forget_way();
         }
+        self.insist.on_trip(there, trip.left_us, trip.of_all);
         let round = &mut self.round;
         round.rtt_us = Some(round.rtt_us.map_or(rtt, |least| least.min(rtt)));
         round.there_us = Some(round.there_us.map_or(there, |least| least.min(there)));
@@ -666,6 +877,7 @@ impl Control {
                 self.startup_pace = STARTUP_GAIN * rate.max(first);
                 self.best = rate;
                 self.flat = 0;
+                self.shut = false;
                 self.cut_from = 0.0;
                 // What stood in the queue lately was somebody else's.
                 self.queued_us = 0.0;
@@ -700,6 +912,7 @@ impl Control {
                 // over from what the last round showed.
                 self.min_rtt_us = self.round.rtt_us.or(self.min_rtt_us);
                 self.least_us = self.round.there_us.or(self.least_us);
+                self.least_small_us = None;
                 self.least_at = now;
                 self.least_age = (2 * self.least_age).min(LEAST_AGE_MAX_US);
             }
@@ -727,7 +940,7 @@ impl Control {
         }
     }
 
-    fn end_round(&mut self, round: &Round, now: u64) {
+    fn end_round(&mut self, round: &Round, took: u64, now: u64) {
         self.rounds_here += 1;
         let queued = self.queued_us(round);
         let overloaded = self.overloaded(round);
@@ -755,6 +968,9 @@ impl Control {
                 self.flat += 1;
             }
         }
+        if self.insist(round, took, now) {
+            return;
+        }
         if self.mode == Mode::Startup {
             // While the rate still grows, a few lost packets are the path's,
             // and many of the first ones ran into somebody else's queue.
@@ -764,7 +980,14 @@ impl Control {
             if full {
                 self.flight_cap = (round.in_flight as f64).max(self.on_the_path().unwrap_or(0.0));
             }
-            if full || self.flat >= 3 {
+            // Before a window that grows some of a round trip's packets do not
+            // wait, and more of them come through than in the one before.
+            let stands = self.shut && queued > self.startup_queue_us();
+            let stands = stands && !self.lately.grows();
+            if stands {
+                self.rates[0] = self.rates[0].max(self.lately.rate().unwrap_or(0.0));
+            }
+            if full || stands || self.flat >= 3 {
                 self.enter(Mode::Drain, now);
             }
             return;
@@ -811,6 +1034,35 @@ impl Control {
         }
     }
 
+    /// Whether a call sends what it needs, or did until now, whatever else a
+    /// round says.
+    fn insist(&mut self, round: &Round, took_us: u64, now: u64) -> bool {
+        let brought = Brought {
+            acked: round.acked,
+            took_us,
+            loss: round.loss(),
+            held_back: round.held_back,
+            rate: self.rate().unwrap_or(0.0),
+            queue_us: self.queue_us,
+            starts: self.mode == Mode::Startup,
+            insists: self.mode == Mode::Insist,
+        };
+        let needs = self.room.needs.filter(|_| !self.room.large);
+        match self.insist.end_round(&brought, needs, self.room.calls, now) {
+            Turn::MakesRoom => return false,
+            Turn::Insists if brought.insists => {}
+            Turn::Insists => self.enter(Mode::Insist, now),
+            Turn::Starts => self.enter(Mode::Startup, now),
+            Turn::GivesUp => {
+                self.rates = [self.insist.came().max(1.0); 2];
+                self.rate_cap = f64::INFINITY;
+                self.flight_cap = f64::INFINITY;
+                self.enter(Mode::Drain, now);
+            }
+        }
+        true
+    }
+
     /// The queue that says startup has filled the path. Above what hosts and
     /// radios add by themselves; stopping early costs little, a probe finds
     /// the rest.
@@ -830,7 +1082,11 @@ impl Control {
             Mode::Startup => {
                 // As long as it sends only what there is, the queue is somebody
                 // else's, and what it found is no rate to go on with.
-                if self.filled && self.queued_us > self.startup_queue_us() {
+                let waits = self.filled && self.queued_us > self.startup_queue_us();
+                // In a stream it may wait for the window of that, which a
+                // round trip as a whole shows (`end_round`).
+                self.shut |= waits && self.is_stream();
+                if waits && !self.shut {
                     // The path is full, which the last round trip as a whole
                     // does not show yet.
                     let goes = in_flight as f64 * 1e6 / (self.rest_us + self.queued_us);
@@ -874,6 +1130,7 @@ impl Control {
                     self.enter(Mode::Probe, now);
                 }
             }
+            Mode::Insist => {}
         }
     }
 }

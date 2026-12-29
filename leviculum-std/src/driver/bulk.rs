@@ -2,8 +2,9 @@
 
 use leviculum_core::LinkId;
 
-use super::ReticulumNode;
-use crate::bulk::{BulkError, BulkIncoming, BulkOptions, BulkStats, BulkWriter};
+use super::{ReticulumNode, ReticulumNodeBuilder};
+use crate::bulk::BULK_META_MAX;
+use crate::bulk::{BulkError, BulkIncoming, BulkKey, BulkOptions, BulkStats, BulkWriter};
 
 impl ReticulumNode {
     /// Open a stream to the peer of `link_id` and tell it `meta` (at most
@@ -27,6 +28,22 @@ impl ReticulumNode {
         meta: &[u8],
         options: BulkOptions,
     ) -> Result<BulkWriter, BulkError> {
+        if meta.len() > BULK_META_MAX {
+            return Err(BulkError::MetaTooLong);
+        }
+        self.bulk.open(link_id, |_| meta.to_vec(), options).await
+    }
+
+    /// [`open_bulk_with`](Self::open_bulk_with) for a host that puts the
+    /// stream's number into what the stream begins with, as a seal of its own
+    /// may have to: `meta` is asked for it once there is one
+    /// ([`BulkWriter::id`]).
+    pub async fn open_bulk_numbered(
+        &self,
+        link_id: &LinkId,
+        options: BulkOptions,
+        meta: impl FnOnce(u64) -> Vec<u8>,
+    ) -> Result<BulkWriter, BulkError> {
         self.bulk.open(link_id, meta, options).await
     }
 
@@ -41,6 +58,37 @@ impl ReticulumNode {
     ) -> Result<BulkWriter, BulkError> {
         let options = BulkOptions::new().priority(priority);
         self.open_bulk_with(link_id, meta, options).await
+    }
+
+    /// Seal all packets of a link's streams under `key` as well from now on,
+    /// for a host that has agreed on one with the host at the other end in a
+    /// way that it trusts more than the link's own key exchange (X25519), such
+    /// as one that a quantum computer does not break. It has to be told there
+    /// too: until it is, neither end hears the other's streams.
+    ///
+    /// The seal stays Reticulum's (AES-256 and HMAC-SHA256), under a key made
+    /// of the link's and this one: who knows only one of them opens nothing
+    /// and forges nothing. It covers all that a stream's packets say, so also
+    /// what a host cannot seal itself: how much goes at which priority, and
+    /// that a stream was given up, with the code. Only that they are stream
+    /// packets and how long they are can be seen on the way.
+    ///
+    /// The first key takes the place of the link's own at once, both ways: what
+    /// is written after this call never goes under the link's key alone, and
+    /// nothing that comes under it is taken. Streams that run stop until the
+    /// other end has the key too, and then go on. So best give it before the
+    /// first stream.
+    ///
+    /// After that it can be changed while streams run, and none of them notices
+    /// if the other end gets it within a second: this end goes on under the old
+    /// one until the peer uses the new one, or for a second. It opens what comes
+    /// under the old one until a second after the peer used the new one, for ten
+    /// seconds at most, and knows three old ones at once.
+    ///
+    /// Fails with [`BulkError::NoLink`] if there is no such link. Takes the
+    /// core lock.
+    pub fn set_bulk_key(&self, link_id: &LinkId, key: &BulkKey) -> Result<(), BulkError> {
+        self.bulk.set_key(link_id, key)
     }
 
     /// Take the streams that peers open, from now on and until the
@@ -61,5 +109,17 @@ impl ReticulumNode {
     /// stays so. Links that get little of it are slower on long fast paths.
     pub fn set_bulk_memory(&self, bytes: u64) {
         self.bulk.set_memory(bytes);
+    }
+}
+
+impl ReticulumNodeBuilder {
+    /// No streams on a link before the host has given it a key of its own
+    /// ([`ReticulumNode::set_bulk_key`]): opening one fails with
+    /// [`BulkError::NoKey`], and to a peer that opens one it looks as if this
+    /// node took none. So nothing of a stream is ever under the link's key
+    /// alone.
+    pub fn bulk_needs_key(mut self) -> Self {
+        self.bulk_needs_key = true;
+        self
     }
 }

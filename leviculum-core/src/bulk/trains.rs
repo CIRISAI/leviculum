@@ -130,6 +130,9 @@ impl Point {
 pub(super) struct Speed {
     /// The highest lately and before that, and since when it is lately.
     rates: [f64; 2],
+    /// Whether that took long enough to be the rate itself, and is not only
+    /// known to be no less.
+    timed: [bool; 2],
     /// Whether a train met a queue then, so that the path held it up.
     held_up: [bool; 2],
     since: u64,
@@ -146,6 +149,13 @@ impl Speed {
     /// What the path carries at the least. 0: nothing was measured lately.
     pub(super) fn rate(&self) -> f64 {
         self.rates[0].max(self.rates[1])
+    }
+
+    /// The same if it is known that it carries no more either: trains came in
+    /// at this rate, however fast they were sent.
+    pub(super) fn exact_rate(&self) -> Option<f64> {
+        let best = usize::from(self.rates[1] > self.rates[0]);
+        self.timed[best].then_some(self.rates[best])
     }
 
     /// Whether more has not got through lately because of the path.
@@ -185,7 +195,12 @@ impl Speed {
             bytes: packet,
             at_us: least_us,
         };
-        let mut rate = point.rate_since(alone).min(point.rate_since(*quickest));
+        let since = |before: Point| {
+            let timed = point.at_us - before.at_us > LEAST_US;
+            (point.rate_since(before), timed)
+        };
+        let lower = |a: (f64, bool), b: (f64, bool)| if a.0 < b.0 { a } else { b };
+        let mut rate = lower(since(alone), since(*quickest));
         // And since its own first moment, all of which may have stood in the
         // same queue.
         if self.train != Some(came.train) {
@@ -193,14 +208,20 @@ impl Speed {
         } else if point.at_us - self.began.at_us < MOMENT_US {
             self.began.bytes = point.bytes;
         } else {
-            rate = rate.max(point.rate_since(self.began));
+            let own = since(self.began);
+            if own.0 > rate.0 {
+                rate = own;
+            }
         }
         if now_us.saturating_sub(self.since) > AGE_US {
             self.rates = [0.0, self.rates[0]];
+            self.timed = [false, self.timed[0]];
             self.held_up = [false, self.held_up[0]];
             self.since = now_us;
         }
-        self.rates[0] = self.rates[0].max(rate);
+        if rate.0 > self.rates[0] {
+            (self.rates[0], self.timed[0]) = rate;
+        }
         self.held_up[0] |= there_us - least_us > LEAST_US;
     }
 }

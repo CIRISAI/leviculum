@@ -11,6 +11,9 @@ Code: `leviculum-core/src/egress.rs` (the class read from the header),
 `leviculum-std/src/egress.rs` (the queue, the pacer, the pump),
 `leviculum-std/src/egress/lanes.rs` (the streams in the queue),
 `leviculum-std/src/egress/ports.rs` (how their packets get there),
+`leviculum-std/src/egress/room.rs` (how much of them waits there),
+`leviculum-std/src/egress/found.rs` and `leviculum-core/src/bulk/uplink.rs`
+([finding the rate](#finding-the-rate)),
 `leviculum-std/src/driver/egress.rs` (the node API), and
 `LinkHandle::send_unordered_as` in `leviculum-std/src/driver/stream/datagram.rs`.
 
@@ -118,9 +121,19 @@ twelfth of each at a time.
 
 The packets of one link keep their order, for the session takes one that a
 later one overtook for lost. So a packet that is urgent takes along those of
-its session that wait before it. They are few: a session has no more in the
-queue than what leaves in 2.5 ms, and one packet in any case. The rest waits
-with the session, where what is written next can still overtake it.
+its session that wait before it. They are few. All sessions of a node together
+have no more in the queue than what leaves in 2.5 ms, once for calls (priorities
+0 and 1) and once for files (2 and 3), and one packet in any case. The rest
+waits with its session, where what is written next can still overtake it. So a
+sound or a picture does not wait for a file of the same link that was written
+first.
+
+A packet finds room there if little waits of what goes before it or with it.
+What is urgent does, however much else there is. A session that finds none is
+called as soon as half of the room is free, the one with the most urgent packet
+first. A file keeps its place in line while something more urgent of its link goes in
+between. What waits for a connection that takes nothing at the moment keeps nobody
+waiting whose own does.
 
 What waits here has not been sent as far as the session is concerned. It is
 told when each packet left, and for how long others went before it, and takes
@@ -128,7 +141,7 @@ neither for a path that is slow. A file to one peer therefore gives way at once
 when a picture for another comes, and takes the whole uplink between two
 pictures.
 
-This works where the queue is. **Set the rate a little under what the uplink
+This works where the queue is. **Set the rate to nine tenths of what the uplink
 carries.** With a higher one, or with none, packets wait in the kernel or in
 the router, which know nothing of priorities; then a file makes room only by
 sending less. On Linux and Android the kernel holds 256 KiB at the most of what a
@@ -153,13 +166,42 @@ floor is a share, not a burst. `ReticulumNode::set_egress_floor`.
 ## Pacing
 
 `ReticulumNode::set_egress_rate(Some(bits_per_second))` paces everything
-the node's network interfaces send; `None` (the default) paces nothing. A
-token bucket of 10 ms of the rate (at least 1500 bytes) lets a frame go when
-its balance is not negative; a frame larger than the balance goes and the
-debt is paid before the next. The rate counts the frames as handed to the
-interfaces: IFAC included, HDLC/IP/UDP/TCP overhead not, so set it a little
-under the uplink. A frame that has to wait is sent by a pump task, one per
-node, on the node's own runtime, alive only while something is queued.
+the node's network interfaces send; `None` (the default) paces nothing, and
+takes a rate back at any time. A token bucket lets a frame go when its balance
+is not negative; a frame larger than the balance goes and the debt is paid
+before the next. While nothing waits it holds 1 ms of the rate (at least 1500
+bytes): what goes at once stands at the line, in the way of whatever comes
+next. While something waits it holds 10 ms, so that a pump that the timer woke
+late can catch up. The rate counts the frames as handed to the interfaces: IFAC
+included, HDLC/IP/UDP/TCP overhead not. So nine tenths of the uplink is right.
+A frame that has to wait is sent by a pump task, one per node, on the node's own
+runtime, alive only while something is queued.
+
+## Finding the rate
+
+`ReticulumNode::find_egress_rate(true)` lets a node that was told no rate find
+one. **It is off unless a host asks for it.**
+
+Each session of streams knows how long its packets stood in queues on the way,
+and the node how much it had sent before each of them. Packets to several peers
+that stood in one queue at the same time stood at the uplink, and what that let
+through meanwhile is how much it takes. The node then sends 2 % less, and less
+than that while a queue is left, and tries now and then with a few packets
+whether the line takes more. Peers in the same network are left out: what goes to
+them does not go through the uplink.
+
+It helps where a node with several peers has a line to itself. Where it does not:
+
+- **Somebody else's upload on the same line.** The node takes up to half a second
+  to see that the queue is not its own, and holds pictures back until then. A call
+  loses more by that than it gains. This is why it is off.
+- One peer alone shows nothing, and neither do datagrams: only streams are looked
+  at.
+- When a line falls to less than half at once, or takes more than twice as much
+  as before, the node goes on without a rate for some seconds.
+- Several peers that lie together can make a node send too little.
+
+`egress_rate()` says what was found. A rate that the host sets goes first.
 
 ## Head-drop by age
 
@@ -201,7 +243,8 @@ hands a channel more than the channel takes. A frame the channel refuses
 under a rate stays at the head of its queue, the interface is skipped for
 2 ms, and order holds (`a_full_channel_holds_frames_in_order`). A queue is
 bounded per interface and class (256 KiB for Control, Proof and LinkSetup,
-128 KiB per media class, 64 KiB for Announce, 256 KiB for Bulk); past it a
+128 KiB per media class, 64 KiB for Announce, 256 KiB for Bulk, or what leaves
+in 10 ms if that is more); past it a
 frame is refused with `BufferFull`, so a peer that stops draining is refused
 and its breaker opens as before, rather than growing the heap. Streams have no
 bound of their own here: each session is told how much it may queue, and waits.

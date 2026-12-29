@@ -32,6 +32,7 @@
 
 mod company;
 mod control;
+mod insist;
 mod ranges;
 mod session;
 #[cfg(test)]
@@ -40,10 +41,14 @@ mod sim;
 mod tests;
 mod trains;
 mod turns;
+mod uplink;
 pub mod wire;
 
 pub use company::{Company, Flows, Traffic};
-pub use session::{Chunk, Config, Event, Failure, Packet, Read, Session, SessionStats, Taken};
+pub use session::{
+    Chunk, Config, Event, Failure, HomeRoom, Packet, Read, Session, SessionStats, Taken,
+};
+pub use uplink::{Through, Uplink};
 
 /// Bytes a stream, and a session, may send before the peer has said how much
 /// it takes: a small message goes out with the first packet.

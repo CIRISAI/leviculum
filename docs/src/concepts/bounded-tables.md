@@ -128,7 +128,7 @@ Each key is held once where the table does not say otherwise.
 | `KnockBudget` | sliding windows, token buckets | the last ten minutes | a walk for each datagram | escalated knock | a fixed window lets twice its limit through around its edge |
 | `Reprobe::probed` | a set | 256 | forgets all | address of a peer | starting over costs a probe or two |
 | link hints in `EgressScheduler` | no order | 4,096 | nothing, a new one is turned away | link with a class | |
-| media hints in `EgressScheduler` | FIFO, each key twice | 1,024 | one entry | media packet | can be a `BoundedMap` once the scheduler's rework is in |
+| media hints in `EgressScheduler` | FIFO | 1,024 | a `BoundedMap` since leviculum#124 | media packet | |
 | `SegmentAssembler` | by bytes | 64 MiB a transfer, 256 in all | nothing, a larger one passes in pieces | transfer in segments | no transfer is dropped for another |
 | `PacketRadioCache` | FIFO | 512 | one entry, but a read looks at all | packet by radio | as in Python, a packet heard twice is held twice |
 | `ScanLineGate` | LRU that expires | 64 | a look at all | Bluetooth sighting | small |

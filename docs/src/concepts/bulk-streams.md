@@ -55,7 +55,9 @@ let mut stream = node.open_bulk_with(&link, &header, picture).await?;
 
 | | |
 |---|---|
-| `BulkWriter::set_priority(p)` | Another priority, for what is not sent yet. |
+| `BulkWriter::set_priority(p)` | Another priority, for what is not sent yet. `priority_handle()` gives a handle that does it while a `write` waits. |
+| `id()` of a writer and a reader | The stream's number, the same at both ends. No other stream of the link gets it. `open_bulk_numbered` says it before the metadata is made, for a host that seals each stream under its number. |
+| `set_bulk_key(&link, &key)` | A key that the hosts at both ends have, besides the link's own ([Security](#a-key-of-the-hosts)). |
 | `BulkWriter::reset(code)` | Give the stream up: what was not sent is not sent, and the reader gets `Reset(code)`. Dropping a writer before `finish` resets it with 0. |
 | `BulkReader::read_all(limit)` | The whole stream at once. One with more than `limit` bytes is stopped, and is `None`. |
 | `BulkReader::stop(code)` | The same as `reset` from the reading end; the writer gets `Stopped(code)`. |
@@ -126,9 +128,10 @@ With 120 % at least 36 % of the fine ones have to be late.
 
 **With a rate set, order replaces courtesy.** Sending less takes a round trip or
 two to show. If the node was told what its uplink takes (`set_egress_rate`, in
-**bits** a second, a little under it), packets wait in the node's own queue instead of the router's,
-and there the most important goes first, whichever peer it is for. How that
-queue works is in `docs/egress-scheduler.md`.
+**bits** a second, nine tenths of it), packets wait with their sessions and in the
+node's own queue instead of the router's, and there the most important goes first,
+whichever peer it is for and on whichever link. How that queue works, and how a node
+can look for the rate itself, is in `docs/egress-scheduler.md`.
 
 Real nodes over TCP on one machine, the uplink at 60 % with the pictures of a
 call, each moment's together 20 ms long, and a file for one more peer beside
@@ -136,11 +139,25 @@ them:
 
 | uplink | viewers | a picture in the middle | the longest | the file has of the rest |
 |---|---|---|---|---|
-| 20 Mbit/s | 1 | 24 ms | 28 ms | 98 % |
-| 20 Mbit/s | 12 | 13 ms | 27 ms | 92 % |
-| 100 Mbit/s | 1 | 25 ms | 33 ms | 99 % |
-| 100 Mbit/s | 12 | 12 ms | 25 ms | 98 % |
-| 500 Mbit/s | 12 | 13 ms | 25 ms | 99 % |
+| 20 Mbit/s | 1 | 24 ms | 27 ms | 96 % |
+| 20 Mbit/s | 12 | 12 ms | 31 ms | 92 % |
+| 100 Mbit/s | 1 | 24 ms | 31 ms | 99 % |
+| 100 Mbit/s | 12 | 13 ms | 26 ms | 98 % |
+| 500 Mbit/s | 12 | 13 ms | 26 ms | 98 % |
+
+With the file for one of the twelve viewers, so on the link of that viewer's pictures,
+it is 15 and 34 ms at 20 Mbit/s, 14 and 30 at 100, 15 and 28 at 500.
+
+**Somebody else's upload.** Another device on the same line uploads something over
+TCP. That fills the router's queue and does not make room for anybody. A file on
+a stream does make room, and gets little beside it. A call does not: when it falls
+behind although what it needs is well under what the line has carried, it goes on
+sending what it needs, and the upload has to give way. If that does not help within
+half a second, the queue was its own, and it makes room again; the next try comes
+after 2 s, then after twice as long each time. A session counts as a call when it
+has nothing to send but priorities 0 and 1, and either all of it is on its way now
+and then or its streams have a `within`. What that comes to is
+[below](#beside-somebody-elses-upload).
 
 **Up and down do not hold each other up.** One acknowledgement answers for up to
 32 packets, so that a download takes little of the uplink. They go ahead of the
@@ -170,6 +187,14 @@ learns nothing from that, and does not take what little it sent for all there is
 When it has much to send at last, also in the middle of a call, the first few
 pictures take a round trip more, and the others do not.
 
+Over TCP and WebSocket a packet may be large. It is as large as what the path
+carries in 2 ms, or a set uplink in 2.5 ms if that is less, and 1,500 bytes at
+least, because whatever is more urgent has to wait until it is through.
+
+In its first seconds a stream sends faster and faster until a queue shows that the
+path is full. At 400 Mbit/s and 80 ms round trip it has more than half of the line
+in its second second. Until `0.36.0+ciris.4` that took eight.
+
 A session that starts while others fill the path takes their queue for part of
 the way, and would hold more than its share for as long as they run. It looks
 again after half a second, then each time after twice as long, up to every ten
@@ -182,6 +207,41 @@ once pictures of several packets have gone over it. Where a radio gives each
 station its turn it is the rate within the turn, which can be some times what the
 station gets in the long run. So raise the quality of a call in steps while
 pictures arrive in time, not at once to what `rate` says.
+
+## Beside somebody else's upload
+
+A call of four viewers, sound and pictures, and a file for one more peer, on a line of
+20 Mbit/s with 30 ms round trip and a router that holds 200 ms. Another device uploads
+over TCP all the while. A picture that is not there after 500 ms is given up. Simulated,
+the mean of 24 runs of 30 s:
+
+| the call takes | the upload goes by | given up without the rule | with it | in the worst run |
+|---|---|---|---|---|
+| 40 % | CUBIC | 16 % | 1 % | 6 % |
+| 60 % | CUBIC | 40 % | 3 % | 9 % |
+| 60 % | CUBIC, four at a time | 52 % | 4 % | 12 % |
+| 60 % | Reno | 58 % | 4 % | 11 % |
+| 75 % | CUBIC | 49 % | 2 % | 5 % |
+| 90 % | CUBIC | 59 % | 5 % | 18 % |
+| 60 %, on links over TCP | CUBIC | 80 % | 36 % | 58 % |
+| 60 %, on links over TCP | Reno | 97 % | 23 % | 40 % |
+
+Of the sound 19 in 20 pieces are there within 200 ms (over TCP within 280), and without
+the rule within 1.4 to 8.6 s. That is as long as the router's queue is: somebody else
+fills it, and nobody on this line can empty it. Weak spots:
+
+- **Over TCP and WebSocket** the call's own connection gives way too, whatever its
+  sessions do. Between two real kernels with CUBIC none to a seventh of the pictures
+  were late, and half of them with BBR, which is the system's on some servers
+  ([how to change that](../guide/configuration.md#calls-and-the-systems-tcp-ciris)).
+- **Two nodes that do not know of each other** and together want more than their line
+  carries: both think that the other one has to make room.
+- **A line that suddenly carries a third** of what it did: it takes the call some
+  seconds to believe that.
+- **A call and a file on one link** are no call for this rule.
+
+Where the host can choose, less picture is the better answer: `rate` in
+`bulk_stats` falls when somebody else takes part of the line.
 
 ## Limits
 
@@ -206,12 +266,44 @@ pictures arrive in time, not at once to what `rate` says.
 
 ## Security
 
-A stream has the link's protection and no other: the packets are sealed with the
-link's key, so nobody on the way reads or changes them, and a link to an
-identified peer says whom they are from. Whoever relays them sees their size,
-their time, and by the context byte that they are bulk.
+A stream has the link's protection, and that of [a key of the
+host's](#a-key-of-the-hosts) if there is one. The packets are sealed with the link's
+key, so nobody on the way reads or changes them, and a link to an identified peer says
+whom they are from. Whoever relays them sees their size, their time, and by the context
+byte that they are bulk.
 
-What a session makes sure of itself:
+### A key of the host's
+
+A link's key comes from X25519, which a quantum computer breaks. Hosts that have
+agreed on a key in another way, as CIRISEdge does with X25519 and ML-KEM-768
+together, can put it under the streams of a link:
+
+```rust
+node.set_bulk_key(&link, &BulkKey::new(key))?;    // 32 bytes, at both ends
+```
+
+From then on, at once and in both directions, every packet of a stream is sealed under
+a key made of the link's and this one. Who knows only one of them opens nothing and forges
+nothing. It covers the names, offsets and lengths of streams, how much goes at which
+priority, and that a stream was given up, which a host cannot seal itself. It costs
+nothing: there is one seal as before.
+
+- **Both ends have to have it.** With only one, neither hears the other's streams.
+  Those that run stop until the other end has it too, and then go on. Opening the first
+  one ends in `Unsupported` or `Late`; the next try asks the peer again. So best give
+  it before there are any.
+- **A builder with `bulk_needs_key()`** makes a node that has no streams on a link
+  before there is a key for it. Opening one then fails with `NoKey`. Without that,
+  what was sent before the first key was set went under the link's key alone.
+- **It can be changed for another while streams run**, and nothing of them is lost if
+  the other end changes it within a second. An end goes on under the one before until
+  the peer has used the new one, or for a second, and takes the old one for ten at the
+  most.
+- The key goes when the link closes. leviculum makes none and agrees on none.
+- Datagrams, messages and files of Reticulum's own stay under the link's key.
+
+### What a session makes sure of
+
 
 - Both directions of a link have one key. A packet sent back to its sender is
   known by the role in it, one that comes twice by its number.
@@ -234,8 +326,11 @@ the way there. QUIC has the same weakness.
 
 ## On the wire
 
-Link DATA packets with context `0xF1`, a byte the reference does not assign.
-Under the seal:
+Link DATA packets with context `0xF1`, a byte the reference does not assign. The
+seal is Reticulum's token, AES-256-CBC and HMAC-SHA256, whose 64 bytes of key are the
+link's. With a key of the host's they are HKDF-SHA256 of that key and the link's, one
+after the other, with the link's id as the salt and
+`leviculum bulk packets, link key and host key` as the purpose. Under the seal:
 
 ```text
 packet = role:1 number:varint frame+
@@ -281,7 +376,8 @@ may send 64 KiB and 16 streams.
 - `leviculum-core/src/bulk/`: the engine, without I/O and without a clock.
   `session.rs` has the streams, acknowledgements and credit, `control.rs` the
   rate, `trains.rs` what a picture's packets show of it, `company.rs` what
-  sessions tell each other, `wire.rs` the frames.
+  sessions tell each other, `insist.rs` when a call does not make room,
+  `uplink.rs` what an uplink takes, `wire.rs` the frames.
 - `leviculum-core/src/node/bulk.rs`: what the node gives a host to run it.
 - `leviculum-std/src/bulk/`: a task for each link. It opens and seals outside
   every lock, a batch at a time, and hands the packets to the link's interface

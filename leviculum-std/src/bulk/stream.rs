@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::Instant;
 
@@ -92,6 +92,11 @@ impl BulkReader {
     /// The link the stream came over.
     pub fn link_id(&self) -> LinkId {
         self.lane.link_id
+    }
+
+    /// The stream's number on its link ([`BulkWriter::id`]).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// What the writer said the stream is.
@@ -192,25 +197,27 @@ pub struct BulkWriter {
 
 impl BulkWriter {
     /// Open a stream on `lane` once the peer takes one, if that is before
-    /// `by`.
+    /// `by`. `meta` makes what it begins with, given its number.
     pub(super) async fn open(
         lane: Arc<Lane>,
-        meta: &[u8],
+        meta: impl FnOnce(u64) -> Vec<u8>,
         options: BulkOptions,
         by: Option<Instant>,
     ) -> Result<Self, BulkError> {
-        let head = lane::head(meta)?;
         let id = poll_fn(|cx| lane.poll_open(cx, options, by)).await?;
-        lane.write(id, head);
-        Ok(BulkWriter {
+        // Dropped if there is no head: the stream is given up then.
+        let stream = BulkWriter {
             lane,
             id,
             finished: false,
-        })
+        };
+        stream.lane.write(id, lane::head(&meta(id))?);
+        Ok(stream)
     }
 
-    #[cfg(test)]
-    pub(super) fn id(&self) -> u64 {
+    /// The stream's number: at both ends the same, and no other stream of the
+    /// link's has it, whoever opens it and for as long as the link is there.
+    pub fn id(&self) -> u64 {
         self.id
     }
 
@@ -223,6 +230,14 @@ impl BulkWriter {
     /// it has not left yet.
     pub fn set_priority(&self, priority: u8) {
         self.lane.set_priority(self.id, priority);
+    }
+
+    /// The same from elsewhere, also while a [`write`](Self::write) waits.
+    pub fn priority_handle(&self) -> BulkPriority {
+        BulkPriority {
+            lane: Arc::downgrade(&self.lane),
+            id: self.id,
+        }
     }
 
     /// Append `data`, waiting while the stream holds as much as the path can
@@ -255,6 +270,23 @@ impl BulkWriter {
     fn end(&mut self) {
         if !std::mem::replace(&mut self.finished, true) {
             self.lane.finish(self.id);
+        }
+    }
+}
+
+/// Changes the priority of one stream ([`BulkWriter::priority_handle`]). It
+/// keeps nothing alive: once the stream is over it does nothing.
+#[derive(Clone)]
+pub struct BulkPriority {
+    lane: Weak<Lane>,
+    id: u64,
+}
+
+impl BulkPriority {
+    /// [`BulkWriter::set_priority`].
+    pub fn set(&self, priority: u8) {
+        if let Some(lane) = self.lane.upgrade() {
+            lane.set_priority(self.id, priority);
         }
     }
 }

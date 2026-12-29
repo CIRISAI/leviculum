@@ -12,6 +12,7 @@ use leviculum_core::LinkId;
 use tokio::sync::Notify;
 
 use super::hub::Share;
+use super::keys::Keys;
 use super::{BulkError, BulkOptions, BulkStats, BULK_META_MAX};
 use crate::sync_ext::MutexRecover;
 
@@ -21,8 +22,10 @@ const INBOX_MAX: usize = 8 << 20;
 /// What one call of a reader takes at most, so that what is read ahead of
 /// the application stays small.
 const READ_MAX: usize = 256 * 1024;
-/// How long a peer that did not answer is not asked again.
+/// How long a peer that did not answer is not asked again. With a key of the
+/// hosts' not for long: the other one has it, or will have it soon.
 const ASK_AGAIN_US: u64 = 60_000_000;
+const ASK_AGAIN_SOON_US: u64 = 1_000_000;
 
 /// A sealed packet on its way to the session.
 pub(super) struct Inbound {
@@ -50,7 +53,7 @@ pub(super) struct Lane {
     /// And as its packets name it.
     pub(super) wire_id: LinkId,
     pub(super) header: [u8; BULK_HEADER_LEN],
-    pub(super) cipher: BulkCipher,
+    keys: Mutex<Keys>,
     /// Where its packets went when the session began.
     pub(super) first_route: BulkRoute,
     /// The session's clock counts from here.
@@ -74,6 +77,8 @@ pub(super) struct State {
     ended: Option<BulkError>,
     /// Until when the task sleeps if nobody wakes it.
     pub(super) sleeps_until: u64,
+    /// How important what is that it waits with for room in the node's queue.
+    pub(super) waits_with: Option<u8>,
     /// When an opener stops waiting for the peer's first packet, and from
     /// then on when the next may ask again.
     answer_by: Option<u64>,
@@ -144,7 +149,7 @@ impl Lane {
             link_id: link.link_id,
             wire_id: link.wire_id,
             header: link.header(),
-            cipher: link.cipher,
+            keys: Mutex::new(Keys::new(link.cipher)),
             first_route,
             born: Instant::now(),
             answer_us: answer.as_micros() as u64,
@@ -156,6 +161,7 @@ impl Lane {
                 relieved: 0,
                 ended: None,
                 sleeps_until: 0,
+                waits_with: None,
                 answer_by: None,
                 ask_again_at: 0,
                 openers: Vec::new(),
@@ -187,7 +193,33 @@ impl Lane {
         self.state().session.stats()
     }
 
+    /// The host has given the link another key. A peer that did not answer may
+    /// have this one.
+    pub(super) fn renew(&self, cipher: BulkCipher, now: Instant) {
+        self.keys.lock_recover().renew(cipher, now);
+        self.state().ask_again_at = 0;
+    }
+
+    /// What to seal with. To be asked for when there is something to seal, so
+    /// that what was written after [`Self::renew`] never is under the old one.
+    pub(super) fn keys(&self) -> Keys {
+        self.keys.lock_recover().clone()
+    }
+
     // The task's side.
+
+    /// Open `packets` where they lie.
+    pub(super) fn open<'a>(&self, packets: impl Iterator<Item = &'a mut Inbound>) {
+        let now = Instant::now();
+        let keys = {
+            let mut keys = self.keys.lock_recover();
+            keys.forget(now);
+            keys.clone()
+        };
+        for packet in packets {
+            packet.opened = keys.open(&mut packet.buf[packet.token_at..], now);
+        }
+    }
 
     /// Put a packet where the task finds it; the caller wakes it.
     pub(super) fn push(&self, packet: Inbound) {
@@ -235,12 +267,30 @@ impl Lane {
 
     // The application's side.
 
+    /// The state, for a call that may give the session something to send.
+    fn state_by_now(&self) -> crate::sync_ext::TrackedGuard<'_, State> {
+        let mut state = self.state();
+        state.session.set_now(self.now_us());
+        state
+    }
+
     /// After a call that may have given the session something to send: wake
     /// the task if it would sleep through it.
     fn nudge(&self, state: &State) {
         let now = self.now_us();
         let sooner = |at: u64| at < state.sleeps_until;
-        if state.session.is_due(now) || state.session.next_timeout().is_some_and(sooner) {
+        let next = state.session.next_stream();
+        let asks_for_room = match state.waits_with {
+            // There may be some for this, or it goes before others that wait.
+            Some(waits) => next.is_some_and(|(priority, _)| priority < waits),
+            // It has no place in line, and how much there was it saw when it had
+            // nothing to send.
+            None => state.session.waits_for_room(now).is_some(),
+        };
+        if state.session.is_due(now)
+            || state.session.next_timeout().is_some_and(sooner)
+            || asks_for_room
+        {
             self.wake.notify_one();
         }
     }
@@ -281,7 +331,11 @@ impl Lane {
             }
             if state.answer_by.is_none() {
                 state.answer_by = Some(now + self.answer_us);
-                state.ask_again_at = now + self.answer_us + ASK_AGAIN_US;
+                let pause = match self.keys.lock_recover().are_the_hosts() {
+                    true => ASK_AGAIN_SOON_US,
+                    false => ASK_AGAIN_US,
+                };
+                state.ask_again_at = now + self.answer_us + pause;
                 self.wake.notify_one();
             }
         }
@@ -294,7 +348,7 @@ impl Lane {
     }
 
     pub(super) fn set_priority(&self, id: u64, priority: u8) {
-        let mut state = self.state();
+        let mut state = self.state_by_now();
         state.session.set_priority(id, priority);
         self.nudge(&state);
     }
@@ -316,13 +370,13 @@ impl Lane {
     }
 
     pub(super) fn write(&self, id: u64, data: Vec<u8>) {
-        let mut state = self.state();
+        let mut state = self.state_by_now();
         state.session.write(id, data);
         self.nudge(&state);
     }
 
     pub(super) fn finish(&self, id: u64) {
-        let mut state = self.state();
+        let mut state = self.state_by_now();
         state.session.finish(id);
         self.nudge(&state);
     }
@@ -352,7 +406,7 @@ impl Lane {
 
     /// Give a stream up; the reader is told `code`.
     pub(super) fn reset(&self, id: u64, code: u64) {
-        let mut state = self.state();
+        let mut state = self.state_by_now();
         state.writers.remove(&id);
         state.session.reset(id, code);
         self.nudge(&state);

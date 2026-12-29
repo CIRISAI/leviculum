@@ -89,11 +89,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "each receipt has a time of its own, so they do not end in the order they came",
     ),
     (
-        "leviculum-std/src/egress.rs",
-        "media_hint_order",
-        "a FIFO that BoundedMap could be; it moves when the scheduler's rework is in",
-    ),
-    (
         "leviculum-std/src/file_propagation_store.rs",
         "tickets",
         "writes the disk has not confirmed: settled in order, never dropped",

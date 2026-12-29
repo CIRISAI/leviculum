@@ -14,13 +14,14 @@ use std::vec::Vec;
 use rand_core::OsRng;
 
 use crate::bulk::{Config, Packet, Read, Session, Taken};
+use crate::constants::TOKEN_KEY_SIZE;
 use crate::crypto::{encrypt_token, token_len, Unsealed};
 use crate::destination::{Destination, DestinationType, Direction, ProofStrategy};
 use crate::identity::Identity;
 use crate::link::{LinkId, LinkState};
 use crate::memory_storage::MemoryStorage;
 use crate::node::{bulk_link_of, BULK_HEADER_LEN};
-use crate::node::{BulkLane, NodeCore, NodeCoreBuilder, NodeEvent};
+use crate::node::{BulkCipher, BulkLane, NodeCore, NodeCoreBuilder, NodeEvent};
 use crate::packet::{packet_hash, PacketContext};
 use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::traits::Storage;
@@ -206,6 +207,72 @@ fn a_lane_opens_only_the_peers_bulk_packets() {
         encrypt_token(&key.unwrap(), &[0xA5; 16], b"drawn", token).unwrap();
         assert_eq!(opens(&raw).unwrap(), b"drawn");
     }
+}
+
+/// With a secret of the hosts' own both ends make the same key, for this link
+/// alone. Who has only one of the two halves opens nothing, and what is sealed
+/// under the link's key does not pass for theirs.
+#[test]
+fn only_who_has_both_halves_opens_what_is_under_the_hosts_key() {
+    let rig = Rig::new(false);
+    let under = |rig: &Rig, end: usize, secret: u8| {
+        let lane = rig.ends[end].bulk_lane_under(&rig.link, &[secret; 32]);
+        lane.unwrap()
+    };
+    let opens = |lane: &BulkLane, raw: &[u8]| {
+        let mut token = raw[BULK_HEADER_LEN..].to_vec();
+        let plain = lane.cipher.open(&mut token);
+        plain.map(|plain| plain.to_vec())
+    };
+    for end in [0, 1] {
+        let sealed = seal(&under(&rig, end, 7), b"ours alone");
+        let peer = end ^ 1;
+        assert_eq!(
+            opens(&under(&rig, peer, 7), &sealed).unwrap(),
+            b"ours alone"
+        );
+        assert_eq!(opens(&under(&rig, end, 7), &sealed), None);
+        assert_eq!(opens(&under(&rig, peer, 8), &sealed), None);
+        assert_eq!(opens(&rig.lane(peer), &sealed), None);
+        let without = seal(&rig.lane(end), b"by the link's");
+        assert_eq!(opens(&under(&rig, peer, 7), &without), None);
+    }
+    // One who has the secret and knows the link's id, but not its key.
+    let with = |link_key: u8, first| {
+        let link_key = [link_key; TOKEN_KEY_SIZE];
+        BulkCipher::under(&[7; 32], &link_key, &rig.link, first)
+    };
+    for (link_key, opens_it) in [(1, true), (2, false)] {
+        let lane = |link_key, first| BulkLane {
+            cipher: with(link_key, first),
+            ..rig.lane(0)
+        };
+        let sealed = seal(&lane(1, true), b"ours alone");
+        assert_eq!(opens(&lane(link_key, false), &sealed).is_some(), opens_it);
+    }
+    // The same secret given for another link.
+    let other = Rig::new(false);
+    let sealed = seal(&under(&rig, 0, 7), b"ours alone");
+    assert_eq!(opens(&under(&other, 1, 7), &sealed), None);
+}
+
+/// Both ends have to make the same key of the two halves, whichever version of
+/// this each of them has. The token is not from here: a key by RFC 5869 out of the
+/// host's and the link's, with the link's id as the salt, then AES-256-CBC and
+/// HMAC-SHA256 as for any packet, by Python's `hashlib` and `cryptography`.
+#[test]
+fn the_key_of_both_halves_is_the_one_that_others_make() {
+    let mut token = [
+        0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6,
+        0xd7, 0x65, 0xbb, 0xa1, 0x78, 0x33, 0x8e, 0x92, 0xbb, 0xa3, 0x62, 0x82, 0x79, 0x45, 0xd5,
+        0xd4, 0x1a, 0x5f, 0xf5, 0x14, 0x14, 0x76, 0x54, 0xf8, 0xb4, 0x18, 0xba, 0xf7, 0x3b, 0x50,
+        0xf8, 0x94, 0x14, 0xc9, 0x52, 0xbe, 0xa8, 0xb1, 0x23, 0xc2, 0x57, 0xd3, 0x32, 0x22, 0x5f,
+        0x19, 0x38, 0xec, 0x62,
+    ];
+    let link_key: [u8; TOKEN_KEY_SIZE] = core::array::from_fn(|n| n as u8);
+    let wire_id = LinkId::new(core::array::from_fn(|n| 100 + n as u8));
+    let cipher = BulkCipher::under(&[7; 32], &link_key, &wire_id, true);
+    assert_eq!(cipher.open(&mut token).unwrap(), b"ours alone");
 }
 
 #[test]

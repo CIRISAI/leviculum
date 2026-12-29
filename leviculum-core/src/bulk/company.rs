@@ -8,13 +8,15 @@
 //! important than that has, and tells its peer, whose streams share the
 //! downlink here with others that the peer knows nothing of.
 
-use super::session::PRIORITIES;
+use super::session::{PICTURES, PRIORITIES};
 
 /// How long after the last bytes of its streams a priority counts as under
 /// way: longer than between two pictures of a screen where little happens.
 pub(super) const UNDER_WAY_US: u64 = 5_000_000;
 /// How long one counts as short after it said so last.
 const SHORT_US: u64 = 250_000;
+/// And how long its calls insist.
+const INSISTS_US: u64 = 50_000;
 
 /// Something for each priority.
 pub(super) type Each = [u64; PRIORITIES];
@@ -162,6 +164,11 @@ impl Flows {
             .map(|last| last as usize)
     }
 
+    /// Whether there is nothing but sound and pictures.
+    pub(super) fn is_call(self) -> bool {
+        self.last().is_some_and(|last| last <= PICTURES)
+    }
+
     /// The most important priority that is short.
     pub(super) fn first_short(self) -> Option<usize> {
         Flows::of(self.kinds >> PRIORITIES).first()
@@ -234,6 +241,34 @@ impl Flows {
 pub struct Traffic {
     pub sends: Flows,
     pub gets: Flows,
+    pub(super) calls: Calls,
+}
+
+/// What the calls of a node tell each other so that they go on together beside
+/// somebody else's queue ([`super::insist`]). How much something is: of a
+/// session what it was since it said so last, of all together bytes a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Calls {
+    /// What came through of all that the node sends, and what of its calls.
+    pub(super) through: u64,
+    pub(super) own: u64,
+    /// What these were given to send.
+    pub(super) needs: u64,
+    pub(super) insists: Option<Insists>,
+    /// When one of them found last that it brings nothing.
+    pub(super) in_vain_at: u64,
+    /// What the node has sent since there is it, in bytes.
+    pub(super) sent: u64,
+}
+
+/// The calls of a node go on with what they need whatever queue there is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Insists {
+    /// Since when, and what came through before of all that it sends.
+    pub(super) since: u64,
+    pub(super) before: u64,
+    /// Until when they are sure that somebody else has what they lack.
+    pub(super) sure_until: u64,
 }
 
 /// Who said something last, and when. Two are enough to tell anybody whether
@@ -265,6 +300,7 @@ impl Last {
 pub struct Company {
     sends: All,
     gets: All,
+    calls: AllCalls,
 }
 
 /// Who sends or gets what, and how much all together.
@@ -298,18 +334,75 @@ impl All {
     }
 }
 
+/// How the calls of a node fare.
+#[derive(Debug, Default)]
+struct AllCalls {
+    moved: Meter,
+    /// And when one of them said so last.
+    insists: Option<(Insists, u64)>,
+    in_vain_at: u64,
+    sent: u64,
+}
+
+impl Calls {
+    /// The same with its times by a clock that shows `to` when the one they
+    /// are by shows `from`. 0 stays: it is no time.
+    fn by_clock(mut self, from: u64, to: u64) -> Calls {
+        let by = |at: u64| match at {
+            0 => 0,
+            at => (at.saturating_add(to)).saturating_sub(from).max(1),
+        };
+        if let Some(insists) = &mut self.insists {
+            insists.since = by(insists.since);
+            insists.sure_until = by(insists.sure_until);
+        }
+        self.in_vain_at = by(self.in_vain_at);
+        self
+    }
+}
+
+impl AllCalls {
+    fn meet(&mut self, own: Calls, sent: Each, now: u64) -> Calls {
+        self.moved.count([own.through, own.own, own.needs, 0], now);
+        let [through, calls, needs, _] = self.moved.rates(now);
+        let still = |(_, at): &(Insists, u64)| now <= at + INSISTS_US;
+        self.insists = self.insists.filter(still);
+        if let Some(own) = own.insists {
+            let mut all = self.insists.map_or(own, |(all, _)| all);
+            all.sure_until = all.sure_until.max(own.sure_until);
+            self.insists = Some((all, now));
+        }
+        self.in_vain_at = self.in_vain_at.max(own.in_vain_at);
+        self.sent = sent.iter().fold(self.sent, |all, n| all.saturating_add(*n));
+        Calls {
+            through,
+            own: calls,
+            needs,
+            insists: self.insists.map(|(all, _)| all),
+            in_vain_at: self.in_vain_at,
+            sent: self.sent,
+        }
+    }
+}
+
 impl Company {
-    /// Session `who` has `own` under way at `now_us` ([`Session::traffic`]).
-    /// Returns what the others have, for [`Session::set_company`].
+    /// Session `who` has `own` under way at `now_us` ([`Session::traffic`]),
+    /// when its own clock says `its_us`. Returns what the others have, for
+    /// [`Session::set_company`].
     ///
     /// [`Session::traffic`]: super::Session::traffic
     /// [`Session::set_company`]: super::Session::set_company
-    pub fn meet(&mut self, who: u64, own: Traffic, now_us: u64) -> Traffic {
+    pub fn meet(&mut self, who: u64, own: Traffic, its_us: u64, now_us: u64) -> Traffic {
         // From 1 on, so that what is said at 0 counts as well.
         let now = now_us + 1;
+        let calls = own.calls.by_clock(its_us, now);
         Traffic {
             sends: self.sends.meet(who, own.sends, now),
             gets: self.gets.meet(who, own.gets, now),
+            calls: self
+                .calls
+                .meet(calls, own.sends.moved, now)
+                .by_clock(now, its_us),
         }
     }
 }
@@ -423,14 +516,16 @@ mod tests {
             let mut sends = flows(&[(3, false)]);
             sends.rates[3] = rate;
             sends.moved[3] = moved;
-            let gets = Flows::default();
-            Traffic { sends, gets }
+            Traffic {
+                sends,
+                ..Traffic::default()
+            }
         };
         let mut all = Company::default();
         for n in 0..100 {
             // Two that send 100 kB and 300 kB a second.
-            let first = all.meet(1, own(100_000, 1_000), n * 10_000);
-            let second = all.meet(2, own(300_000, 3_000), n * 10_000);
+            let first = all.meet(1, own(100_000, 1_000), n * 10_000, n * 10_000);
+            let second = all.meet(2, own(300_000, 3_000), n * 10_000, n * 10_000);
             if n >= 40 {
                 assert!(
                     (270_000..=330_000).contains(&first.sends.rates[3]),
@@ -443,26 +538,26 @@ mod tests {
             }
         }
         // It has nothing to hear of when it is alone.
-        let later = 100 * UNDER_WAY_US;
-        assert_eq!(all.meet(1, own(0, 0), later), Traffic::default());
+        let alone = all.meet(1, own(0, 0), 100 * UNDER_WAY_US, 100 * UNDER_WAY_US);
+        assert_eq!((alone.sends, alone.gets), Default::default());
     }
 
     #[test]
     fn a_session_hears_of_the_others_and_not_of_itself() {
         let sends = |all: &[(usize, bool)]| Traffic {
             sends: flows(all),
-            gets: Flows::default(),
+            ..Traffic::default()
         };
         let (video, file) = (sends(&[(1, false)]), sends(&[(3, false)]));
         let none = Traffic::default();
         let mut all = Company::default();
-        assert_eq!(all.meet(1, video, 0), none);
-        assert_eq!(all.meet(1, video, 10), none);
-        assert_eq!(all.meet(2, file, 20), video);
-        assert_eq!(all.meet(1, video, 30), file);
+        assert_eq!(all.meet(1, video, 0, 0), none);
+        assert_eq!(all.meet(1, video, 10, 10), none);
+        assert_eq!(all.meet(2, file, 20, 20), video);
+        assert_eq!(all.meet(1, video, 30, 30), file);
         // However many there are, each hears of another.
         for n in 0..50 {
-            let heard = all.meet(1 + n % 5, video, 100 + n);
+            let heard = all.meet(1 + n % 5, video, 100 + n, 100 + n);
             let both = sends(&[(1, false), (3, false)]);
             let expected = if n == 0 {
                 file
@@ -475,19 +570,22 @@ mod tests {
         }
         // One that has nothing under way counts for nothing, and what is over
         // is forgotten.
-        assert_eq!(all.meet(9, none, 200).sends.first(), Some(1));
-        assert_eq!(all.meet(9, none, 149 + UNDER_WAY_US), none);
+        assert_eq!(all.meet(9, none, 200, 200).sends.first(), Some(1));
+        assert_eq!(
+            all.meet(9, none, 149 + UNDER_WAY_US, 149 + UNDER_WAY_US),
+            none
+        );
         // What comes is another matter than what goes.
         let gets = Traffic {
-            sends: Flows::default(),
             gets: flows(&[(2, true)]),
+            ..Traffic::default()
         };
         let later = 20 * UNDER_WAY_US;
-        assert_eq!(all.meet(1, gets, later), none);
-        assert_eq!(all.meet(2, video, later), gets);
-        assert_eq!(all.meet(1, gets, later), video);
+        assert_eq!(all.meet(1, gets, later, later), none);
+        assert_eq!(all.meet(2, video, later, later), gets);
+        assert_eq!(all.meet(1, gets, later, later), video);
         // Being short is soon over.
-        let heard = all.meet(2, video, later + SHORT_US);
+        let heard = all.meet(2, video, later + SHORT_US, later + SHORT_US);
         assert_eq!(heard.gets, flows(&[(2, false)]));
     }
 }

@@ -15626,7 +15626,7 @@ pub use datagram::{datagram_sink_reserve_for, DATAGRAM_SINK_RESERVE};
 // Bulk packets handled by the host (+ciris).
 mod bulk;
 pub use bulk::bulk_link_of;
-pub use bulk::{BulkCipher, BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN};
+pub use bulk::{BulkCipher, BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN, BULK_HOST_KEY_LEN};
 #[cfg(test)]
 mod mvr_bulk_lane;
 pub use event::FrameExpiry;

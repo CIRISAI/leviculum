@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use leviculum_std::bulk::{
-    BulkError, BulkIncoming, BulkOptions, BulkReader, BulkStats, BULK_META_MAX,
+    BulkError, BulkIncoming, BulkKey, BulkOptions, BulkReader, BulkStats, BULK_META_MAX,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -116,6 +116,199 @@ async fn a_file_crosses_a_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_crosses_a_direct_path() {
     a_file_crosses(Path::Direct, 6_000_001).await;
+}
+
+/// What is urgent waits for all of the packet before it. So none is larger than
+/// what an uplink takes in a moment, once the node was told how much that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_packet_is_no_larger_than_the_uplink_likes() {
+    let pair = Pair::new(Path::Tcp).await;
+    let node = &pair.a.node;
+    let mut incoming = pair.b.node.bulk_incoming();
+    let mut sizes = vec![];
+    for rate in [None, Some(20_000_000), None] {
+        node.set_egress_rate(rate);
+        let before = node.bulk_stats(&pair.link).unwrap_or_default();
+        let send = async {
+            let mut stream = node.open_bulk(&pair.link, b"").await?;
+            stream.write(vec![1; 1_000_000]).await?;
+            stream.finish().await
+        };
+        let take = async { whole(incoming.next().await.unwrap()).await.len() };
+        let done = within("a file", async { tokio::join!(send, take) }).await;
+        assert_eq!(done, (Ok(()), 1_000_000));
+        let now = node.bulk_stats(&pair.link).unwrap();
+        let packets = now.sent_packets - before.sent_packets;
+        sizes.push((now.sent_bytes - before.sent_bytes) / packets);
+    }
+    // 2.5 ms of it are 6,250 bytes.
+    assert!((5_000..=6_250).contains(&sizes[1]), "{sizes:?}");
+    assert!(sizes[0] > 7_000 && sizes[2] > 10_000, "{sizes:?}");
+}
+
+/// A stream has one number, which both ends know and no other stream of the link
+/// has, and what it begins with can name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_has_one_number_at_both_ends() {
+    let pair = Pair::new(Path::Tcp).await;
+    let (a, b, link) = (&pair.a.node, &pair.b.node, &pair.link);
+    let mut incoming = [a.bulk_incoming(), b.bulk_incoming()];
+    let mut numbers = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        for (from, taker) in [(a, 1), (b, 0)] {
+            let named = |id: u64| id.to_be_bytes().to_vec();
+            let stream = from.open_bulk_numbered(link, BulkOptions::new(), named);
+            let stream = within("open", stream).await.expect("open");
+            let came = within("next", incoming[taker].next()).await.unwrap();
+            assert_eq!(came.id(), stream.id());
+            assert_eq!(came.meta(), came.id().to_be_bytes());
+            assert!(numbers.insert(came.id()), "twice: {}", came.id());
+            stream.finish().await.expect("finish");
+        }
+    }
+    // One whose name is too long is given up.
+    let long = |_| vec![0; BULK_META_MAX + 1];
+    let opened = b.open_bulk_numbered(link, BulkOptions::new(), long).await;
+    assert_eq!(opened.err(), Some(BulkError::MetaTooLong));
+    let after = b.open_bulk(link, b"after").await.expect("open");
+    let came = within("next", incoming[0].next()).await.unwrap();
+    assert_eq!((came.meta(), came.id()), (&b"after"[..], after.id()));
+}
+
+/// Hosts that need a key of their own for every stream: without one there are
+/// none, neither from here nor from the peer, and with the same one at both
+/// ends they are as fast and whole as any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_go_under_a_key_of_the_hosts() {
+    let pair = Pair::with(Path::Tcp, |builder| builder.bulk_needs_key()).await;
+    let (a, b, link) = (&pair.a.node, &pair.b.node, &pair.link);
+    let mut incoming = a.bulk_incoming();
+    let none = b.open_bulk(link, b"").await.err();
+    assert_eq!(none, Some(BulkError::NoKey));
+
+    // One end has a key, and the other none, then another one.
+    b.set_bulk_key(link, &BulkKey::new([7; 32])).unwrap();
+    let soon = BulkOptions::new().within(Duration::from_millis(700));
+    assert_eq!(
+        b.open_bulk_with(link, b"", soon).await.err(),
+        Some(BulkError::Late)
+    );
+    assert!(a.bulk_stats(link).is_none(), "nobody has a key here");
+    a.set_bulk_key(link, &BulkKey::new([8; 32])).unwrap();
+    assert_eq!(
+        b.open_bulk_with(link, b"", soon).await.err(),
+        Some(BulkError::Late)
+    );
+    assert!(a.bulk_stats(link).is_none(), "it is another key");
+
+    a.set_bulk_key(link, &BulkKey::new([7; 32])).unwrap();
+    let file = bytes(3_000_000, 9);
+    let send = async {
+        let mut stream = b.open_bulk(link, b"sealed").await?;
+        stream.write(file.clone()).await?;
+        stream.finish().await
+    };
+    let take = async { whole(incoming.next().await.expect("a stream")).await };
+    let (sent, got) = within("the file", async { tokio::join!(send, take) }).await;
+    assert_eq!(sent, Ok(()));
+    assert!(got == file, "the bytes differ");
+
+    let gone = leviculum_std::LinkId::new([9; 16]);
+    let answer = a.set_bulk_key(&gone, &BulkKey::new([7; 32]));
+    assert_eq!(answer, Err(BulkError::NoLink));
+}
+
+/// The first key of the hosts holds from the moment on that it is given, both
+/// ways: what runs on the link stops until the other end has the key too, and
+/// then goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_key_holds_at_once_for_what_runs() {
+    let pair = Pair::new(Path::Tcp).await;
+    let ends = [&pair.a.node, &pair.b.node];
+    let link = &pair.link;
+    let mut incoming = ends.map(|end| end.bulk_incoming());
+    let mut streams = Vec::new();
+    for (from, to) in [(0, 1), (1, 0)] {
+        let mut stream = within("open", ends[from].open_bulk(link, b""))
+            .await
+            .unwrap();
+        stream.write(vec![1; 1_000]).await.unwrap();
+        let mut taken = within("next", incoming[to].next()).await.unwrap();
+        let first = within("the first", taken.chunk()).await.unwrap().unwrap();
+        assert!(first.iter().all(|byte| *byte == 1));
+        streams.push((stream, taken, 1_000 - first.len()));
+    }
+
+    let key = BulkKey::new([7; 32]);
+    ends[1].set_bulk_key(link, &key).unwrap();
+    for (stream, taken, left) in &mut streams {
+        stream.write(vec![2; 1_000]).await.unwrap();
+        let more = async {
+            while let Some(chunk) = taken.chunk().await.unwrap() {
+                *left = left.saturating_sub(chunk.len());
+                assert!(chunk.iter().all(|byte| *byte == 1), "under the link's key");
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_millis(1_500), more).await;
+        assert!(ended.is_err() && *left == 0);
+    }
+    ends[0].set_bulk_key(link, &key).unwrap();
+    for (stream, mut taken, _) in streams {
+        let take = async {
+            let mut got = 0;
+            while let Some(chunk) = taken.chunk().await.unwrap() {
+                assert!(chunk.iter().all(|byte| *byte == 2));
+                got += chunk.len();
+            }
+            got
+        };
+        let (sent, got) = within("the rest", async { tokio::join!(stream.finish(), take) }).await;
+        assert_eq!((sent, got), (Ok(()), 1_000));
+    }
+}
+
+/// The keys change while a file is on its way, one end some time after the
+/// other, and nothing is lost on that account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_can_change_while_a_file_is_on_its_way() {
+    let pair = Pair::new(Path::Tcp).await;
+    let (a, b, link) = (&pair.a.node, &pair.b.node, &pair.link);
+    for end in [a, b] {
+        end.set_bulk_key(link, &BulkKey::new([9; 32])).unwrap();
+    }
+    let mut incoming = a.bulk_incoming();
+    let mut stream = within("open", b.open_bulk(link, b"")).await.unwrap();
+    let mut taken = within("next", incoming.next()).await.unwrap();
+    let piece = bytes(100_000, 3);
+    let send = async {
+        for round in 0..3 {
+            let (first, second) = if round == 1 { (a, b) } else { (b, a) };
+            let key = BulkKey::new([round; 32]);
+            first.set_bulk_key(link, &key).unwrap();
+            for step in 0..20 {
+                if step == 10 {
+                    second.set_bulk_key(link, &key).unwrap();
+                }
+                stream.write(piece.clone()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        stream.finish().await
+    };
+    let take = async {
+        let mut got = 0;
+        while let Some(chunk) = taken.chunk().await.unwrap() {
+            for byte in chunk.iter() {
+                assert_eq!(*byte, piece[got % piece.len()]);
+                got += 1;
+            }
+        }
+        got
+    };
+    let (sent, got) = within("the file", async { tokio::join!(send, take) }).await;
+    assert_eq!((sent, got), (Ok(()), 60 * piece.len()));
+    let stats = b.bulk_stats(link).unwrap();
+    assert_eq!(stats.lost_bytes, 0, "{stats:?}");
 }
 
 /// Whoever passes a link's packets on knows its id. That is not enough to begin
@@ -537,6 +730,51 @@ async fn a_file_to_one_peer_makes_room_for_pictures_to_another() {
     assert!(rate > 3e6, "{rate} bit/s");
 }
 
+/// A file keeps the queue of a slow uplink full. A link that has something to send
+/// now and then gets its turn all the same, each time at once: not only when its
+/// session wakes for its report, once a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_that_was_idle_gets_its_turn_beside_a_file() {
+    let star = Star::new(2).await;
+    let node = &star.middle.node;
+    node.set_egress_rate(Some(4_000_000));
+    let link = |n: usize| *star.others[n].1.link_id();
+    let mut files = star.others[0].0.node.bulk_incoming();
+    let mut words = star.others[1].0.node.bulk_incoming();
+    let file = async {
+        let mut stream = node.open_bulk(&link(0), b"").await.unwrap();
+        loop {
+            stream.write(vec![7; 100_000]).await.unwrap();
+        }
+    };
+    let take_file = async {
+        let mut stream = files.next().await.unwrap();
+        while stream.chunk().await.unwrap().is_some() {}
+    };
+    let word = async {
+        let mut took = vec![];
+        for n in 0..11 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let began = Instant::now();
+            let send = async {
+                let mut stream = node.open_bulk(&link(1), b"").await?;
+                stream.write(vec![n; 5_000]).await?;
+                stream.finish().await
+            };
+            let take = async { whole(words.next().await.unwrap()).await };
+            let both = async { tokio::join!(send, take) };
+            assert_eq!(both.await, (Ok(()), vec![n; 5_000]));
+            took.push(began.elapsed());
+        }
+        took.sort();
+        assert!(took[5] < Duration::from_millis(500), "{took:?}");
+    };
+    tokio::select! {
+        () = word => {}
+        _ = async { tokio::join!(file, take_file) } => unreachable!(),
+    }
+}
+
 /// Streams on more links than there are threads for them all wait for a slow
 /// uplink. None of them keeps the others from it, or what empties the queue
 /// from its work.
@@ -772,4 +1010,30 @@ async fn a_node_that_stops_leaves_nobody_waiting() {
 
     drop(pair.a);
     assert!(within("the end", incoming.next()).await.is_none());
+}
+
+/// `stop` leaves a node its links, and over UDP the other end notices nothing of
+/// it. What was on its way goes on when the node starts again, and what waited in
+/// its queue for its turn is sent anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_on_when_its_node_stops_and_starts() {
+    let Pair { a, mut b, link, .. } = Pair::new(Path::Udp).await;
+    b.node.set_egress_rate(Some(20_000_000));
+    let mut incoming = a.node.bulk_incoming();
+    let data = bytes(2_000_000, 1);
+    let mut stream = within("open", b.node.open_bulk(&link, b"")).await.unwrap();
+    let sent = data.clone();
+    let send = tokio::spawn(async move {
+        stream.write(sent).await?;
+        stream.finish().await
+    });
+    let mut taken = within("next", incoming.next()).await.unwrap();
+    let first = within("a chunk", taken.chunk()).await.unwrap().unwrap();
+    assert!(!send.is_finished(), "all of it was there at once");
+
+    within("stop", b.node.stop()).await.unwrap();
+    within("start", b.node.start()).await.unwrap();
+    let rest = within("the rest", whole(taken)).await;
+    assert!([&first[..], &rest].concat() == data);
+    within("the writer", send).await.unwrap().unwrap();
 }

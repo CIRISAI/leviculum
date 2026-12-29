@@ -1,12 +1,12 @@
 //! The node's bulk sessions, one per link that has streams.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Company, Config, Session, Traffic};
-use leviculum_core::node::{bulk_link_of, BulkLane, BulkRoute, BULK_HEADER_LEN};
+use leviculum_core::node::{bulk_link_of, BulkCipher, BulkLane, BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::traits::InterfaceKind;
 use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use super::lane::{Inbound, Lane};
 use super::stream::{BulkIncoming, BulkReader, BulkWriter};
-use super::{task, BulkError, BulkOptions, BulkStats};
+use super::{task, BulkError, BulkKey, BulkOptions, BulkStats};
 use crate::driver::{ActionTx, StdNodeCore};
 use crate::egress::{exempt, EgressScheduler};
 use crate::interfaces::IncomingPacket;
@@ -50,13 +50,17 @@ const VIDEO: usize = 1;
 
 /// Every link's session, and what they share. One per node.
 ///
-/// Locks are taken in this order: the core, `lanes`, `run`, a lane's own,
-/// `company`.
+/// Locks are taken in this order: the core, `lanes`, `keyed`, `run`, a lane's
+/// own, `company`.
 pub(crate) struct Hub {
     pub(super) core: Arc<Mutex<StdNodeCore>>,
     pub(super) egress: Arc<EgressScheduler>,
     /// By the link's id in its packets.
     lanes: Mutex<HashMap<LinkId, Arc<Lane>>>,
+    /// What the host gave links a key of its own for, by the link's id as the
+    /// host knows it; and whether there are no streams on any other.
+    keyed: Mutex<HashMap<LinkId, BulkCipher>>,
+    only_keyed: AtomicBool,
     run: Mutex<Run>,
     /// Where incoming streams go; `None` while the application takes none.
     acceptor: Mutex<Option<mpsc::UnboundedSender<BulkReader>>>,
@@ -208,6 +212,8 @@ impl Hub {
             core,
             egress,
             lanes: Mutex::default(),
+            keyed: Mutex::default(),
+            only_keyed: AtomicBool::new(false),
             run: Mutex::default(),
             acceptor: Mutex::default(),
             memory: Memory::new(MEMORY),
@@ -291,9 +297,9 @@ impl Hub {
 
     // What shares the way.
 
-    /// Lane `who` has `own` under way. Returns what all else has that this
-    /// node sends or gets.
-    pub(super) fn meet(&self, who: u64, own: Traffic) -> Traffic {
+    /// Lane `who` has `own` under way, and its clock says `its_us`. Returns
+    /// what all else has that this node sends or gets.
+    pub(super) fn meet(&self, who: u64, own: Traffic, its_us: u64) -> Traffic {
         let now = self.now_us();
         let [audio, video] = self.egress.media_within(CALL_LASTS);
         let called_at = self.called_at.load(Ordering::Relaxed);
@@ -301,17 +307,18 @@ impl Hub {
         let came = called.then(|| self.called.load(Ordering::Relaxed));
         let mut shared = self.company.lock_recover();
         let (company, calls) = &mut *shared;
-        company.meet(CALLS, calls.traffic([audio, video, came], now), now);
-        company.meet(who, own, now)
+        company.meet(CALLS, calls.traffic([audio, video, came], now), now, now);
+        company.meet(who, own, its_us, now)
     }
 
     // Links.
 
-    /// Open a stream on a link once the peer takes one.
+    /// Open a stream on a link once the peer takes one. `meta` makes what it
+    /// begins with, given its number.
     pub(crate) async fn open(
         self: &Arc<Self>,
         link_id: &LinkId,
-        meta: &[u8],
+        meta: impl FnOnce(u64) -> Vec<u8>,
         options: BulkOptions,
     ) -> Result<BulkWriter, BulkError> {
         let by = options
@@ -327,11 +334,43 @@ impl Hub {
         }
         let mut core = self.core.lock_recover();
         let link = core.bulk_lane(link_id).ok_or(BulkError::NoLink)?;
+        let link = self.under_its_key(link).ok_or(BulkError::NoKey)?;
         let route = Self::route(&core, link_id).ok_or(BulkError::Unsupported)?;
         // The answer may come over an interface with an access code, which
         // only the node can take off.
         core.set_bulk_intake(true);
         self.adopt(link, route)
+    }
+
+    /// The link with the key that the host gave it, if it did. `None` if it
+    /// has to and did not. The core lock is held here, as wherever a key comes
+    /// or goes.
+    fn under_its_key(&self, mut link: BulkLane) -> Option<BulkLane> {
+        match self.keyed.lock_recover().get(&link.link_id) {
+            Some(cipher) => link.cipher = cipher.clone(),
+            None if self.only_keyed.load(Ordering::Relaxed) => return None,
+            None => {}
+        }
+        Some(link)
+    }
+
+    /// The hosts at both ends of a link have a secret of their own for it.
+    pub(crate) fn set_key(&self, link_id: &LinkId, key: &BulkKey) -> Result<(), BulkError> {
+        let core = self.core.lock_recover();
+        let link = core.bulk_lane_under(link_id, &key.0);
+        let link = link.ok_or(BulkError::NoLink)?;
+        let lanes = self.lanes.lock_recover();
+        let mut keyed = self.keyed.lock_recover();
+        if let Some(lane) = lanes.get(&link.wire_id) {
+            lane.renew(link.cipher.clone(), Instant::now());
+        }
+        keyed.insert(link.link_id, link.cipher);
+        Ok(())
+    }
+
+    /// No streams on a link that the host has given no key.
+    pub(crate) fn needs_keys(&self) {
+        self.only_keyed.store(true, Ordering::Relaxed);
     }
 
     /// The core lock is held here, so that a link that closes now finds its
@@ -374,6 +413,7 @@ impl Hub {
     /// A link has closed.
     pub(crate) fn link_closed(&self, link_id: &LinkId) {
         let mut lanes = self.lanes.lock_recover();
+        self.keyed.lock_recover().remove(link_id);
         let wire_id = lanes.values().find(|l| l.link_id == *link_id);
         let Some(wire_id) = wire_id.map(|l| l.wire_id) else {
             return;
@@ -418,7 +458,7 @@ impl Hub {
                 if !self.accepts() {
                     return None;
                 }
-                let link = core.bulk_lane(&packet.wire_id)?;
+                let link = self.under_its_key(core.bulk_lane(&packet.wire_id)?)?;
                 let route = Self::route(core, &packet.wire_id)?;
                 // Anybody on the way knows a link's id. Only the peer begins
                 // a session.
@@ -577,7 +617,7 @@ mod tests {
         // Whether there is sound and pictures that go out, and what comes in:
         // all that did just now, or less if this takes long.
         let meet = |bytes: u64| {
-            let all = hub.meet(1, Traffic::default());
+            let all = hub.meet(1, Traffic::default(), 0);
             let rates = [
                 all.sends.rate(AUDIO),
                 all.sends.rate(VIDEO),
@@ -616,14 +656,29 @@ mod tests {
         let mut company = Company::default();
         let mut kilobytes = |video: u64, now: u64| {
             let moved = calls.traffic([None, Some(video), None], now);
-            company.meet(CALLS, moved, now);
-            let all = company.meet(1, Traffic::default(), now);
+            company.meet(CALLS, moved, now, now);
+            let all = company.meet(1, Traffic::default(), now, now);
             all.sends.rate(VIDEO).map(|rate| (rate + 500) / 1_000)
         };
         assert_eq!(kilobytes(0, SECOND), Some(0));
         assert_eq!(kilobytes(10_000_000, 11 * SECOND), Some(1_000));
         // What goes from now on counts in full.
         assert_eq!(kilobytes(10_050_000, 11 * SECOND + 50_000), Some(1_250));
+    }
+
+    /// The key that a host gave a link goes with it, whether there was a stream
+    /// or not.
+    #[test]
+    fn no_key_outlives_its_link() {
+        let (_storage, hub) = super::super::tests::hub();
+        let [gone, other] = [1, 2].map(|n| LinkId::new([n; 16]));
+        for link in [gone, other] {
+            let cipher = BulkCipher::new(&[1; 64], true);
+            hub.keyed.lock_recover().insert(link, cipher);
+        }
+        hub.link_closed(&gone);
+        let left: Vec<_> = hub.keyed.lock_recover().keys().copied().collect();
+        assert_eq!(left, [other]);
     }
 
     #[test]

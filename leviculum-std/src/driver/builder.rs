@@ -118,6 +118,8 @@ pub struct ReticulumNodeBuilder {
     pub(super) peer_limits_explicit: Option<crate::PeerLimits>,
     /// +ciris (leviculum#48): the method is in `peer_limits.rs`.
     pub(super) connections_per_source: Option<usize>,
+    /// +ciris: the method is in `bulk.rs`.
+    pub(super) bulk_needs_key: bool,
     /// +ciris: the method is in `egress.rs`.
     pub(super) tcp_congestion_control: Option<String>,
 }
@@ -170,6 +172,7 @@ impl ReticulumNodeBuilder {
             port_map_cfg: None,
             peer_limits_explicit: None,
             connections_per_source: None,
+            bulk_needs_key: false,
             tcp_congestion_control: None,
         }
     }
@@ -1484,6 +1487,9 @@ impl ReticulumNodeBuilder {
             self.peer_limits_explicit
                 .unwrap_or(crate::PeerLimits::of(&config.reticulum)),
         );
+        if self.bulk_needs_key {
+            node.bulk.needs_keys();
+        }
         // +ciris: the interfaces above have it from their configs.
         if let Some(name) = &self.tcp_congestion_control {
             let named = super::interface_build::congestion_named(name).map_err(Error::Config)?;

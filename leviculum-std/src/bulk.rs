@@ -47,7 +47,10 @@
 
 use std::time::Duration;
 
+use leviculum_core::node::BULK_HOST_KEY_LEN;
+
 mod hub;
+mod keys;
 mod lane;
 mod stream;
 mod task;
@@ -58,7 +61,7 @@ pub(crate) use hub::Hub;
 #[cfg(test)]
 pub(crate) use hub::MEMORY;
 pub use leviculum_core::bulk::{Chunk, SessionStats as BulkStats};
-pub use stream::{BulkIncoming, BulkReader, BulkWriter};
+pub use stream::{BulkIncoming, BulkPriority, BulkReader, BulkWriter};
 
 /// The most bytes of `meta` a stream can begin with.
 pub const BULK_META_MAX: usize = u16::MAX as usize;
@@ -108,7 +111,7 @@ impl BulkOptions {
     ///
     /// It does so by sending less, which takes a round trip or two. Where the
     /// node knows what its uplink takes
-    /// ([`ReticulumNode::set_egress_rate`], a little under it) the more
+    /// ([`ReticulumNode::set_egress_rate`], nine tenths of it) the more
     /// important packet simply goes first, whichever link it is for.
     ///
     /// [`ReticulumNode::set_egress_rate`]: crate::ReticulumNode::set_egress_rate
@@ -152,6 +155,28 @@ impl Default for BulkOptions {
     }
 }
 
+/// A secret that the hosts at both ends of a link have for it, and nobody else
+/// ([`ReticulumNode::set_bulk_key`]).
+///
+/// [`ReticulumNode::set_bulk_key`]: crate::ReticulumNode::set_bulk_key
+#[derive(Clone)]
+pub struct BulkKey(pub(crate) [u8; BULK_HOST_KEY_LEN]);
+
+impl BulkKey {
+    /// Of 32 bytes that nobody can guess: what a key exchange gave, or was
+    /// derived from that, and no password.
+    pub const fn new(secret: [u8; 32]) -> Self {
+        BulkKey(secret)
+    }
+}
+
+impl std::fmt::Debug for BulkKey {
+    /// Names the type and nothing of the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BulkKey")
+    }
+}
+
 /// Why a bulk stream cannot go on, or could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -163,6 +188,12 @@ pub enum BulkError {
     /// slow for them. A resource gets through.
     #[error("this link takes no bulk streams")]
     Unsupported,
+    /// The host has not given this link the key that its streams need
+    /// ([`ReticulumNodeBuilder::bulk_needs_key`]).
+    ///
+    /// [`ReticulumNodeBuilder::bulk_needs_key`]: crate::ReticulumNodeBuilder::bulk_needs_key
+    #[error("the link has no key for its streams")]
+    NoKey,
     /// The metadata is longer than [`BULK_META_MAX`].
     #[error("a stream's metadata may have {BULK_META_MAX} bytes")]
     MetaTooLong,
@@ -194,7 +225,7 @@ impl From<BulkError> for std::io::Error {
     fn from(e: BulkError) -> Self {
         use std::io::ErrorKind;
         let kind = match e {
-            BulkError::NoLink | BulkError::NotRunning => ErrorKind::NotConnected,
+            BulkError::NoLink | BulkError::NoKey | BulkError::NotRunning => ErrorKind::NotConnected,
             BulkError::Unsupported => ErrorKind::Unsupported,
             BulkError::MetaTooLong => ErrorKind::InvalidInput,
             BulkError::Refused => ErrorKind::ConnectionRefused,
