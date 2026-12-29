@@ -147,6 +147,12 @@ impl PnHost {
     async fn absorb(&mut self, output: TickOutput) {
         let mut queue = vec![output];
         while let Some(output) = queue.pop() {
+            // +ciris: a network takes a moment too. The reference registers a
+            // packet or a request only after it has sent it, and drops what comes
+            // back before that.
+            if !output.actions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             for action in &output.actions {
                 match action {
                     Action::SendPacket { data, .. } | Action::Broadcast { data, .. } => {
@@ -435,10 +441,8 @@ async fn upload_and_drain(force_dropped_response: bool) {
         .pump_until(Duration::from_secs(30), |h| h.role.store().len() == 1)
         .await;
     assert!(stored, "the upload must be appended to our store");
-    // +ciris: a proof that comes before the reference has registered the
-    // packet is dropped there (`_send_registered` in `scripts/test_daemon.py`
-    // has the lines), in 15 of 120 runs on a busy machine. The client uploads
-    // again after ten seconds or more, five times in all
+    // +ciris: a proof that the reference drops (`absorb` says why) is no harm.
+    // The client uploads again after ten seconds or more, five times in all
     // (`reference/LXMF/LXMF/LXMRouter.py:30-32`), and is proven each time.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
