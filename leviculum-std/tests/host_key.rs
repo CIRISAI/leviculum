@@ -7,7 +7,7 @@
 //! own, and what a node does that will not do without.
 
 use std::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use leviculum_core::node::DirectLinkError;
 use leviculum_std::bulk::{BulkError, BulkIncoming, BulkKey, BulkOptions, BulkWriter};
@@ -164,17 +164,67 @@ async fn a_stream_is_under_the_hosts_key() {
             will_not.open_bulk(link, b"").await.err(),
             Some(BulkError::NoKey)
         );
-        let soon = BulkOptions::new().within(Duration::from_millis(300));
-        let none = other.open_bulk_with(link, b"", soon).await.err();
+        let soon = || BulkOptions::new().within(Duration::from_millis(300));
+        let none = other.open_bulk_with(link, b"", soon()).await.err();
         assert_eq!(none, Some(BulkError::Late));
-        for end in ends {
-            end.set_host_key(link, &key(7)).await.unwrap();
-        }
+        // Nor does it once it has the key itself and the other one has not.
+        will_not.set_host_key(link, &key(7)).await.unwrap();
+        let none = other.open_bulk_with(link, b"", soon()).await.err();
+        assert_eq!(none, Some(BulkError::Late));
+        other.set_host_key(link, &key(7)).await.unwrap();
         let mut from_there = stream(other, &mut incoming[strict], link).await;
         assert!(crosses(&mut from_there, other, link, 5_000).await);
         let mut from_here = stream(will_not, &mut incoming[strict ^ 1], link).await;
         assert!(crosses(&mut from_here, will_not, link, 5_000).await);
     }
+}
+
+/// Whether the peer, which takes no stream, was asked. That takes some seconds.
+async fn asks(pair: &Pair) -> bool {
+    let begins = Instant::now();
+    let opened = within("open", pair.b.node.open_bulk(&pair.link, b"")).await;
+    assert_eq!(opened.err(), Some(BulkError::Unsupported));
+    begins.elapsed() > Duration::from_secs(1)
+}
+
+/// A peer that answers no stream is left alone for a while, but not if it may
+/// have got a key: one for the streams alone at any time, one for the link when
+/// the link says so.
+async fn a_silent_peer_is_asked_again(for_the_link: bool) {
+    let made = Cell::new(0);
+    let mut pair = Pair::with(Path::Tcp, |builder| match made.replace(made.get() + 1) {
+        0 => builder.bulk_needs_key(),
+        _ => builder,
+    })
+    .await;
+    let link = pair.link;
+    let mut incoming = pair.a.node.bulk_incoming();
+    assert!(asks(&pair).await);
+    assert!(!asks(&pair).await);
+    if for_the_link {
+        pair.b.node.set_host_key(&link, &key(7)).await.unwrap();
+        assert!(asks(&pair).await);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(!asks(&pair).await, "the link will say when it is there");
+        pair.a.node.set_host_key(&link, &key(7)).await.unwrap();
+        told(&mut pair.b, 1).await;
+    } else {
+        for end in [&pair.a, &pair.b] {
+            end.node.set_bulk_key(&link, &key(7)).unwrap();
+        }
+    }
+    let begins = Instant::now();
+    let mut stream = stream(&pair.b.node, &mut incoming, &link).await;
+    assert!(crosses(&mut stream, &pair.b.node, &link, 5_000).await);
+    assert!(begins.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_was_silent_is_asked_again_when_there_is_a_key() {
+    tokio::join!(
+        a_silent_peer_is_asked_again(false),
+        a_silent_peer_is_asked_again(true),
+    );
 }
 
 /// A node that does without the links' own keys tells no peer an address for a

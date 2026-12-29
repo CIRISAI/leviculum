@@ -27,7 +27,7 @@
 #
 # Baseline measured 2026-09-17 (Codeberg #199).
 
-TOTAL 115
+TOTAL 117
 
 driver::ReticulumNode::accept_direct_link
 driver::ReticulumNode::accept_resource
@@ -110,6 +110,8 @@ driver::ReticulumNode::start_shared
 driver::ReticulumNode::transport_stats
 driver::ReticulumNode::tunnel_ids
 driver::ReticulumNode::unregister_destination
+driver::host_key::ReticulumNode::host_key_state
+driver::host_key::ReticulumNode::set_host_key
 driver::nat_report::ReticulumNode::direct_link_outcomes
 driver::nat_report::ReticulumNode::nat_report
 driver::nat_report::ReticulumNode::probe_nat

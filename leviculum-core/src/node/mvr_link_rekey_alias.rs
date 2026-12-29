@@ -452,3 +452,39 @@ fn wire_link_id_maps_the_callers_id_to_the_one_both_ends_share() {
     assert_eq!(responder.link_list()[0].wire_link_id, wire_link_id);
     assert_eq!(initiator.wire_link_id(&LinkId::new([0xEE; 16])), None);
 }
+
+/// A key of the hosts' (+ciris) may be given under either id. The two ends make
+/// the same of it, and each host is told by the id that it knows.
+#[test]
+fn a_rekeyed_link_takes_a_key_of_the_hosts() {
+    use crate::link::host_key::HostKeyState::Holds;
+
+    for by_wire_id in [false, true] {
+        let (initiator, responder, caller_link_id, wire_link_id) = active_pair_via_rekey();
+        let id = if by_wire_id {
+            wire_link_id
+        } else {
+            caller_link_id
+        };
+        let mut ends = [initiator, responder];
+        let mut told = [Vec::new(), Vec::new()];
+        let mut way = Vec::new();
+        for (end, id) in [(0, id), (1, wire_link_id)] {
+            let (number, out) = ends[end].set_host_key(&id, &[7; 32]).unwrap();
+            assert_eq!(number, 1);
+            way.push((end, out));
+        }
+        while let Some((end, out)) = way.pop() {
+            for raw in action_data(&out) {
+                way.push((end ^ 1, ends[end ^ 1].handle_packet(InterfaceId(0), &raw)));
+            }
+            told[end].extend(out.events.into_iter().filter_map(|event| match event {
+                NodeEvent::LinkKeyed { link_id, state, .. } => Some((link_id, state)),
+                _ => None,
+            }));
+        }
+        assert_eq!(told[0].last(), Some(&(caller_link_id, Holds)));
+        assert_eq!(told[1].last(), Some(&(wire_link_id, Holds)));
+        assert_eq!(ends[0].host_key_state(&id), Some(Holds));
+    }
+}

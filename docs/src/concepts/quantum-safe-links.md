@@ -28,7 +28,8 @@ is either: the hosts' handshake says that.
 
 1. **Derive 32 bytes for this** from what the handshake gave, with a label of
    their own and bound to the link, for example HKDF-SHA256 with the link id as
-   the salt. Not the key that something else is sealed with.
+   the salt. Not the key that something else is sealed with. The id has to be the
+   one that both ends see: `wire_link_id()`.
 2. **Give them to the node** as soon as they are there. One end has them half a
    round trip before the other. That does not matter, and neither does the order.
 3. **Wait for `state.seals()`** with whatever must never be under X25519 alone. If
@@ -62,7 +63,7 @@ go out all the same, because its handshake has to.
 | Resources: advertisement, parts, requests for parts, cancelling | sealed |
 | [Bulk streams](bulk-streams.md) | sealed, with names, offsets, priorities and codes |
 | Direct paths: every address, and the secret that picks the path | sealed |
-| Who identifies themselves, and the end of the link | sealed |
+| Who identifies themselves, and the end of the link | sealed, if it comes after the key |
 | The proof that a packet has arrived | an HMAC under the key, not an Ed25519 signature. So nobody forges one who breaks Ed25519 |
 
 | Not covered | |

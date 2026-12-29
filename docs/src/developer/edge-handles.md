@@ -49,8 +49,8 @@ every proof that a packet came in. The key that Edge's handshake makes can cover
 that too ([how it works](../concepts/quantum-safe-links.md)), and nothing in the handshake
 changes for it.
 
-- **Derive 32 bytes from the session keys**, as Edge does for its hop seal, with a label
-  of their own and the link id as the salt.
+- **Derive 32 bytes from the session keys**, of both directions, as Edge does for its hop
+  seal: with a label of their own, and Edge's own link id as the salt.
 - **Give them to the node where the session keys are there**: `ResponderStep::Answer` at
   the end that was dialled, `InitiatorStep::Keyed` at the other. After a promotion give
   the next one from phase 1. `node.set_host_key(&link_id, &HostKey::new(bytes)).await`

@@ -35,7 +35,9 @@
 # crypto/ (processor.rs, token_cipher.rs) print how fast this machine encrypts;
 # they run on the ARM machine of ci.yml. 11 -> 13: two in bulk/tests/calls.rs
 # print what a call loses where nobody told the node what its uplink takes.
-13   -p leviculum-core --lib
+# 13 -> 14: how_dear_a_proof_is (node/mvr_host_key.rs) prints what a packet and
+# its proof cost two ends, signed and under a key of the hosts'.
+14   -p leviculum-core --lib
 3    -p leviculum-core --doc
 
 # measure_send_lock_costs is a timing harness for the lock-budget doc page,
