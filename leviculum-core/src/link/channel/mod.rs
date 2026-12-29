@@ -236,6 +236,10 @@ struct OutboundEnvelope {
     /// +ciris (leviculum#122): the tries spent before the link moved to the
     /// path it is on ([`Channel::path_changed`]).
     tries_elsewhere: u8,
+    /// +ciris (leviculum#113): how often it was sent on the path the link is
+    /// on. Not `tries`, which also counts the timeouts at which it only
+    /// waited behind an older message.
+    sends: u8,
     /// +ciris (leviculum#122): what its retries may last is counted from
     /// here: its first send, or a later move of the link, at most one stale
     /// bound after it.
@@ -258,6 +262,7 @@ impl OutboundEnvelope {
             deadline_ms: None,
             past_window: false,
             tries_elsewhere: 0,
+            sends: 0,
             span_from_ms: 0,
         }
     }
@@ -612,6 +617,7 @@ impl Channel {
         };
         for out in &mut self.tx_ring {
             out.tries_elsewhere = out.tries.saturating_sub(1);
+            out.sends = 1;
             out.span_from_ms = self.last_seen_ms.min(latest(out.first_sent_ms));
         }
         let pacing_rtt = self.pacing_rtt_ms(handshake_rtt_ms);
@@ -1035,6 +1041,7 @@ impl Channel {
         let mut outbound = OutboundEnvelope::new(envelope);
         outbound.state = MessageState::Sent;
         outbound.tries = 1;
+        outbound.sends = 1;
         outbound.sent_at_ms = now_ms;
         outbound.armed_at_ms = now_ms;
         outbound.first_sent_ms = now_ms;
@@ -1518,31 +1525,55 @@ impl Channel {
     /// RACK rests on, which may have come since that poll (leviculum#119).
     /// Both the resend and the wake for it ask this.
     fn evidence_fresh(&self, now_ms: u64) -> bool {
-        let proved = self.rack.map(|(sent, rtt, _)| sent.saturating_add(rtt));
-        self.hold_bound_ms > 0
-            && self
-                .last_evidence_ms
-                .max(proved)
-                .is_some_and(|t| now_ms < t.saturating_add(self.hold_bound_ms))
+        now_ms < self.fresh_until_ms()
     }
 
-    /// +ciris (RACK while held): the oldest message out is OVERDUE: its proof
-    /// is later than the path explains, 2 x the latest measured RTT since its
-    /// FIRST send (its own probes do not move that: on a FIFO path the
-    /// original is what arrives). On a path the link just moved to, with
+    /// When the latest evidence is one stale bound old.
+    fn fresh_until_ms(&self) -> u64 {
+        let proved = self.rack.map(|(sent, rtt, _)| sent.saturating_add(rtt));
+        match self.last_evidence_ms.max(proved) {
+            Some(at) if self.hold_bound_ms > 0 => at.saturating_add(self.hold_bound_ms),
+            _ => 0,
+        }
+    }
+
+    /// +ciris (RACK while held): when the oldest message out is OVERDUE: its
+    /// proof is later than the path explains, 2 x the latest measured RTT
+    /// since its FIRST send (its own probes do not move that: on a FIFO path
+    /// the original is what arrives). On a path the link just moved to, with
     /// nothing measured yet, 2 x the handshake RTT (review 9 D7: a direct
     /// path's 5 ms on the relay it fell back to switched head-of-line off);
     /// with no RTT measured ever, at once.
-    fn oldest_overdue(&self, now_ms: u64, handshake_rtt_ms: u64) -> bool {
+    fn overdue_at_ms(&self, handshake_rtt_ms: u64) -> u64 {
         let Some(oldest) = self.tx_ring.iter().find(|e| e.state == MessageState::Sent) else {
-            return true;
+            return 0;
         };
         let rtt = match self.rack {
             Some((_, rtt, _)) => rtt,
             None if self.path_since_ms.is_some() => handshake_rtt_ms,
-            None => return true,
+            None => return 0,
         };
-        now_ms >= oldest.first_sent_ms.saturating_add(rtt.saturating_mul(2))
+        oldest.first_sent_ms.saturating_add(rtt.saturating_mul(2))
+    }
+
+    /// +ciris (RACK while held): the first message sent since the peer was
+    /// last heard from, where it is not the oldest one out, and from when on
+    /// it is resent at its timers like that one: once the oldest is overdue,
+    /// or the evidence is no longer fresh.
+    fn first_unheard(&self, handshake_rtt_ms: u64) -> Option<(usize, u64)> {
+        let heard = self.last_evidence_ms?;
+        let out = self.tx_ring.iter().enumerate();
+        let mut out = out.filter(|(_, e)| e.state == MessageState::Sent);
+        let (_, oldest) = out.next()?;
+        let (first, unheard) = out.find(|(_, e)| e.first_sent_ms >= heard)?;
+        if oldest.first_sent_ms >= heard {
+            return None;
+        }
+        let from = self.overdue_at_ms(handshake_rtt_ms);
+        match unheard.marker_unsent {
+            true => Some((first, 0)),
+            false => Some((first, from.min(self.fresh_until_ms()))),
+        }
     }
 
     /// +ciris (RACK while held): the reorder window, a quarter of the
@@ -1688,10 +1719,12 @@ impl Channel {
     pub fn next_retransmit_due_ms(&self, rtt_ms: u64) -> Option<u64> {
         let eff_rtt = self.effective_rtt_ms(rtt_ms);
         let eff_learned = self.effective_learned_rtt_ms(rtt_ms);
-        let timers = self
-            .tx_ring
-            .iter()
-            .filter_map(|outbound| self.retransmit_due_ms(outbound, eff_rtt, eff_learned));
+        let unheard = self.first_unheard(rtt_ms);
+        let timers = self.tx_ring.iter().enumerate().filter_map(|(i, outbound)| {
+            let due = self.retransmit_due_ms(outbound, eff_rtt, eff_learned)?;
+            let from = unheard.filter(|(first, _)| *first == i);
+            Some(due.max(from.map_or(0, |(_, at)| at)))
+        });
         // +ciris (RACK while held): wake when a message behind a proved
         // later transmission becomes lost, unless the evidence is stale by
         // then: the poll would resend nothing, and be asked for again at once
@@ -1766,25 +1799,30 @@ impl Channel {
     ///   (backed off, each held wait capped at CHANNEL_HELD_RETRY_MAX_MS:
     ///   RFC 8985's RTO backstop, so a lost tail message is retried as
     ///   often as before, re-review 8 R1); any other is QUEUED behind it:
-    ///   not resent, no window taken, but the timeout still counts toward
-    ///   the ladder. An expired frame's MSG_EXPIRED marker always goes out
-    ///   at its next timer. Ties in send time break by sequence order.
+    ///   not resent, no window taken and no try spent, though its next wait
+    ///   is longer as after one. An expired frame's MSG_EXPIRED marker always
+    ///   goes out at its next timer. Ties in send time break by sequence
+    ///   order.
     /// - head-of-line: observable, an older message out that is not
     ///   OVERDUE (its proof is not yet later than 2 x the latest measured
     ///   RTT since its first send). Action: this message's own timer does not
     ///   end the link: on a FIFO path it cannot be proved before the older
     ///   one is, so its timer says nothing about the peer. The oldest keeps
-    ///   today's rule (out of tries and not alive: torn down), and once it
-    ///   is overdue every message's does again. Must never: delay the
-    ///   detection of a peer silent on every link past the later of the
-    ///   cold ladder of the first message sent after it fell silent and the
-    ///   oldest message's overdue point, plus at most one held wait: the
-    ///   overdue point is not a wake, a message already out of tries is
-    ///   judged at its next timer (review 9 D2: up to 2 s on the fast tier;
-    ///   elsewhere up to its 5th wait, about 6 s at an RTT of 500 ms, 25 s at
-    ///   2 s, 56 s there with a full queue term). A peer that dies mid-queue
-    ///   is so found once the queue it left behind should have drained, not
-    ///   at the stale bound.
+    ///   today's rule (out of tries and not alive: torn down). From when it
+    ///   is overdue the first message sent since the peer was last heard
+    ///   from is resent too, at once if its own first wait is over, and has
+    ///   the tries and waits of a new message: it tells a peer that is gone
+    ///   from messages that were lost. (Its timeouts behind the oldest were
+    ///   tries before, and lost messages that were not sent again ended a
+    ///   live link: loss_tests.rs, docs/channel/PathMoveLoss.cfg.) Must never:
+    ///   delay the detection of a peer silent on every link past the cold
+    ///   ladder of the first message sent after it fell silent; or, where the
+    ///   oldest is overdue only after that one's first wait, past that point
+    ///   plus the rest of the ladder (1.2 s on the fast tier; 15 s at an RTT
+    ///   of 500 ms, 61 s at 2 s, more with a full queue term). A peer that
+    ///   dies mid-queue is so found once the queue it left behind should have
+    ///   drained, not at the stale bound. From its own stale bound on each
+    ///   timeout of a message is a try, sent or not.
     /// - past the stale bound (docs/channel/HeadOfLineQueue.cfg): observable,
     ///   the oldest message out is not overdue, or this one was first sent
     ///   over a path the link has left and twice that path's RTT has not
@@ -1820,7 +1858,8 @@ impl Channel {
     ///   every 750 ms (uplink_queue_tests.rs). A link that comes back to a path
     ///   with a queue is at an onset again for all it sent since it left.
     /// - a lost message behind the oldest (review 9 D6) that nothing later
-    ///   proves lost waits for the oldest's proof plus the rest of the wait
+    ///   proves lost, unless it is the first sent since the peer was last
+    ///   heard from, waits for the oldest's proof plus the rest of the wait
     ///   it had re-armed as queued (2 s on the fast tier, its 5th wait
     ///   elsewhere: 6 to 79 s at an RTT of 500 ms, 25 to 276 s at 2 s), then
     ///   is resent at its own timers as the oldest.
@@ -1893,15 +1932,17 @@ impl Channel {
             .tx_ring
             .iter()
             .position(|e| e.state == MessageState::Sent);
-        let oldest_overdue = self.oldest_overdue(now_ms, rtt_ms);
+        let oldest_overdue = now_ms >= self.overdue_at_ms(rtt_ms);
+        let unheard = self.first_unheard(rtt_ms);
 
         // First pass: collect indices that need processing and their current
         // tries, and whether only RACK (not the timer) flagged them.
         let mut timed_out: Vec<(usize, u8, bool)> = Vec::new();
         for (i, outbound) in self.tx_ring.iter().enumerate() {
+            let from = unheard.filter(|(first, _)| *first == i);
             let timer = self
                 .retransmit_due_ms(outbound, eff_rtt, eff_learned)
-                .is_some_and(|due| now_ms >= due);
+                .is_some_and(|due| now_ms >= due.max(from.map_or(0, |(_, at)| at)));
             if timer {
                 timed_out.push((i, outbound.tries, false));
             } else if fresh
@@ -1919,8 +1960,9 @@ impl Channel {
             // +ciris (leviculum#122): fresh tries on a new path, while the
             // retry span lasts.
             let in_span = now_ms < self.tx_ring[i].span_from_ms.saturating_add(hold_bound_ms);
-            let tries_here = match in_span {
-                true => self.tx_ring[i].tries_here(),
+            // +ciris (leviculum#113): and what was not sent was not tried.
+            let tried = match in_span {
+                true => self.tx_ring[i].sends,
                 false => tries,
             };
             // First sent over a path the link has left, and not overdue there.
@@ -1935,7 +1977,7 @@ impl Channel {
             // +ciris (leviculum#119): last sent over a path the link has
             // left, it says nothing about the one the link is on.
             let untried = !self.on_this_path(self.tx_ring[i].sent_at_ms) && in_span;
-            if !rack_only && !behind_oldest && !untried && tries_here >= self.max_tries && !alive {
+            if !rack_only && !behind_oldest && !untried && tried >= self.max_tries && !alive {
                 let seq = self.tx_ring[i].envelope.sequence;
                 crate::tracing::debug!(
                     seq,
@@ -1959,14 +2001,18 @@ impl Channel {
                 // of its own (backed-off, held-capped) timers, as the cold
                 // ladder does: that is RFC 8985's RTO backstop, and one resend
                 // per held wait per link still breaks the queue's feedback.
-                // An expired frame's marker always goes out.
-                let resend = lost || (!rack_only && (oldest == Some(i) || outbound.marker_unsent));
+                // An expired frame's marker always goes out. So does the
+                // first message sent since the peer was last heard from,
+                // whose timer waited for the oldest to be overdue.
+                let due = oldest == Some(i)
+                    || outbound.marker_unsent
+                    || unheard.is_some_and(|(first, _)| first == i);
+                let resend = lost || (!rack_only && due);
                 if !resend {
                     // Queued, not lost: a message behind the oldest, nothing
                     // sent after it proved (or the reorder window not passed).
-                    // The timeout counts toward the ladder (the hold and the
-                    // teardown are unchanged) but nothing is resent, no window
-                    // is taken.
+                    // The timeout lengthens its next wait, but nothing is
+                    // resent, no window is taken and no try is spent.
                     let outbound = &mut self.tx_ring[i];
                     outbound.tries = new_tries;
                     outbound.armed_at_ms = now_ms;
@@ -1982,6 +2028,7 @@ impl Channel {
             // Mutate the outbound envelope
             let outbound = &mut self.tx_ring[i];
             outbound.tries = new_tries;
+            outbound.sends = outbound.sends.saturating_add(1);
             outbound.sent_at_ms = now_ms;
             outbound.armed_at_ms = now_ms;
             outbound.marker_unsent = false;
@@ -2006,7 +2053,7 @@ impl Channel {
             );
 
             decrement_for.push(Some((i, new_tries))); // always — matches Python
-            if tries_here >= 2 {
+            if tried >= 2 {
                 pacing_doublings += 1; // only 2nd+ retry triggers pacing MD
             }
         }
@@ -4330,8 +4377,7 @@ mod tests {
             .send(&TestMessage { data: vec![1] }, MDU, t, rtt_ms)
             .unwrap();
         assert!(channel.mark_delivered_attempt(1, 1, direct, direct + 5, rtt_ms));
-        assert!(!channel.oldest_overdue(t + 299, rtt_ms));
-        assert!(channel.oldest_overdue(t + 300, rtt_ms));
+        assert_eq!(channel.overdue_at_ms(rtt_ms), t + 300);
         // SRTT (131 ms) is still partly the left path's: the cap is the
         // handshake's 150 ms.
         assert!(channel.srtt_ms() < 150.0);
@@ -5068,6 +5114,8 @@ pub(super) use lap::HALF_A_LAP;
 // +ciris (leviculum#119, leviculum#113): the channel against a modelled
 // network, declared last so the fork moves no line an upstream citation
 // points at.
+#[cfg(test)]
+mod loss_tests;
 #[cfg(test)]
 mod path_move_tests;
 #[cfg(test)]

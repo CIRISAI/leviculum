@@ -10,6 +10,17 @@ never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
 
+## [Unreleased]
+
+### Fixed
+
+- **A link that had only lost two messages could be given up** (#113, since
+  `0.34.0+ciris.4`). Where an uplink had queued before, the last two messages of a
+  conversation, each lost once, ended their link within two seconds although neither
+  had been sent again. A timeout at which nothing is sent again no longer counts as a
+  try. A peer that is gone is noticed as fast as before, or about a second later behind
+  a queue of seconds.
+
 ## [0.36.0+ciris.5] — CIRIS fork
 
 What Edge asked for is all here

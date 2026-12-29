@@ -33,12 +33,15 @@
 (*                what the path takes, the one the link is on or the one   *)
 (*                the message was first sent over (before leviculum#113    *)
 (*                the bound ended every hold)                              *)
+(*   WaitsCount   a timeout in which a message only waited behind an older *)
+(*                one is a try (before: two lost messages could end a link *)
+(*                that never sent either of them again)                    *)
 (*                                                                         *)
-(* Not here: the learned ladder (ChannelHold.tla. SRTT is at least the     *)
-(* handshake's after a move, so the cold waits are the relay's); the       *)
-(* window and its give-back, and forgetting a longest round trip after one *)
-(* stale bound (the code's tests). Time is whole ticks. What is due in a   *)
-(* tick is done in it, arrivals before the poll, and a move last.          *)
+(* Not here: how the learned waits come about (ChannelHold.tla. SRTT is at *)
+(* least the handshake's after a move, so the cold waits are the relay's); *)
+(* the window and its give-back, and forgetting a longest round trip after *)
+(* one stale bound (the code's tests). Time is whole ticks. What is due in *)
+(* a tick is done in it, arrivals before the poll, and a move last.        *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -47,6 +50,8 @@ CONSTANTS
     Gap,          \* at most this long after the one before
     Max,          \* CHANNEL_MAX_TRIES
     Ord,          \* the cold waits, try 1..Max; Ord[1] is 2.5 x Handshake
+    Learned,      \* the waits of a message since whose first send the peer
+                  \* was heard from: longer where a queue was learned
     Cap,          \* CHANNEL_HELD_RETRY_MAX_MS
     Bound,        \* the stale bound
     Reo,          \* RACK's reorder window
@@ -59,14 +64,15 @@ CONSTANTS
                   \* link is on dies, or a working one loses a transmission
                   \* or its proof
     PeerSpeaks,   \* the peer sends all the time, not only proofs
-    OldPath, Unmeasured, Capped, Wake, TryNewPath, PastBound
+    OldPath, Unmeasured, Capped, Wake, TryNewPath, PastBound, WaitsCount
 
 VARIABLES
     now,
     path, stay,   \* the path the link is on, and which stay on one this is
     since,        \* path_since_ms: when it moved there
     dead, faults, \* that path is dead; what has gone wrong so far
-    msg,          \* per message: state, first and last send, timer, tries
+    msg,          \* per message: state, first and last send, timer, how
+                  \* often it was sent, how many timeouts it only waited
     air,          \* what is on its way: [m, sent, stay, at, ok]. `at`: its
                   \* proof is back (ok), or it arrives and the proof is lost
     rack,         \* the latest proved transmission: when sent, round trip, m
@@ -96,8 +102,8 @@ Mini(a, b) == IF a < b THEN a ELSE b
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
 Today == LET RECURSIVE S(_) S(k) == IF k = 0 THEN 0 ELSE Ord[k] + S(k - 1)
          IN S(Max)
-HeldWait == Maxi(Cap, Ord[Max])
-Wait(k) == IF k <= Max THEN Ord[k] ELSE HeldWait
+HeldWait == Maxi(Cap, Learned[Max])
+Wait(waits, k) == IF k <= Max THEN waits[k] ELSE Maxi(Cap, waits[Max])
 Rtts == IF path = "relay" THEN RelayRtts ELSE {DirectRtt}
 
 NoProof == [sent |-> None, rtt |-> 0, m |-> 0]
@@ -117,7 +123,8 @@ Init ==
                              /\ auth = -1
     /\ shown = [s \in 0..Moves |-> IF s = 0 THEN longest ELSE 0]
     /\ seen \in {None, auth}
-    /\ msg = [m \in Msgs |-> [st |-> "unsent", first |-> 0, sent |-> 0, armed |-> 0, tries |-> 0]]
+    /\ msg = [m \in Msgs |-> [st |-> "unsent", first |-> 0, sent |-> 0, armed |-> 0,
+                              sends |-> 0, waits |-> 0]]
     /\ air = {} /\ old = 0
     /\ next = 1 /\ ring = {} /\ got = [m \in Msgs |-> 0]
     /\ torn = "no" /\ needless = FALSE
@@ -135,25 +142,38 @@ RttFor(m) ==
     ELSE Maxi(rack.rtt, IF Capped THEN Mini(old, Bound \div 2) ELSE old)
 LossDue(m) == msg[m].sent + RttFor(m) + Reo
 Judged(m) == Out(m) /\ Before(m) /\ (OldPath = "never" => OnThisPath(msg[m].sent))
-TimerDue(m) == msg[m].armed + Wait(msg[m].tries)
+\* Each of its timeouts lengthens the next wait, sent again or not.
+Timeouts(m) == msg[m].sends + msg[m].waits
+\* evidence_fresh, for one who was told `e` of when the peer was last heard
+\* from.
+FreshUntil(e) == LET known == IF Wake = "fresh" THEN Maxi(e, ProvedAt) ELSE e
+                 IN IF known = None THEN None ELSE known + Bound
+Fresh(e) == now < FreshUntil(e)
 
-\* evidence_fresh, for one who was told `e`.
-Fresh(e) == LET known == IF Wake = "fresh" THEN Maxi(e, ProvedAt) ELSE e
-            IN known /= None /\ now < known + Bound
+Oldest == CHOOSE m \in Msgs : Out(m) /\ \A k \in 1..(m - 1) : ~Out(k)
+OverdueAt == msg[Oldest].first + 2 * (IF rack /= NoProof THEN rack.rtt
+                                      ELSE IF stay > 0 THEN Handshake ELSE 0)
+Overdue == now >= OverdueAt
+
+\* The first message sent since the peer was last heard from, if that was
+\* after the oldest one's first send: what tells whether it is still there.
+\* It is due no sooner than the oldest is overdue (or the peer was not heard
+\* from for a stale bound), and is then sent again as the oldest is.
+Decides(m, e) == /\ ~WaitsCount /\ m /= Oldest /\ ~(e > msg[m].first)
+                 /\ \A k \in 1..(m - 1) : Out(k) => e > msg[k].first
+TimerDue(m, e) ==
+    Maxi(msg[m].armed + Wait(IF e > msg[m].first THEN Learned ELSE Ord, Timeouts(m)),
+         IF Decides(m, e) THEN Mini(OverdueAt, FreshUntil(e)) ELSE 0)
 
 \* next_retransmit_due_ms has come: the node polls.
 Woken == \E m \in Msgs :
-    \/ Out(m) /\ TimerDue(m) <= now
+    \/ Out(m) /\ TimerDue(m, seen) <= now
     \/ /\ Judged(m) /\ LossDue(m) <= now
        /\ IF Wake = "fresh" THEN Fresh(seen) ELSE seen /= None
 
 \* What a poll finds to do, told `auth`.
 RackLost(m) == Judged(m) /\ LossDue(m) <= now
-Work(m) == Out(m) /\ (TimerDue(m) <= now \/ (Fresh(auth) /\ RackLost(m)))
-
-Oldest == CHOOSE m \in Msgs : Out(m) /\ \A k \in 1..(m - 1) : ~Out(k)
-Overdue == now >= msg[Oldest].first + 2 * (IF rack /= NoProof THEN rack.rtt
-                                           ELSE IF stay > 0 THEN Handshake ELSE 0)
+Work(m) == Out(m) /\ (TimerDue(m, auth) <= now \/ (Fresh(auth) /\ RackLost(m)))
 
 \* What keeps a message that is out of tries from ending the link.
 InBound(m) == now < msg[m].first + Bound
@@ -163,6 +183,8 @@ Alive(m) == /\ auth > msg[m].first
                \/ Fresh(auth) /\ ((PastBound /\ ~Overdue) \/ There(m))
 Behind(m) == Fresh(auth) /\ m /= Oldest /\ ~Overdue
 Untried(m) == TryNewPath /\ ~OnThisPath(msg[m].sent) /\ InBound(m)
+\* The tries it has had. For as long as a hold lasts only what was sent is one.
+Tries(m) == IF WaitsCount \/ ~InBound(m) THEN Timeouts(m) ELSE msg[m].sends
 
 -----------------------------------------------------------------------------
 (* The network.                                                            *)
@@ -225,31 +247,36 @@ SendDue == Sent < N /\ (Sent = 0 \/ now >= msg[Sent].first + Gap)
 Send ==
     /\ Live /\ Settled /\ Sent < N
     /\ msg' = [msg EXCEPT ![Sent + 1] = [st |-> "out", first |-> now, sent |-> now,
-                                         armed |-> now, tries |-> 1]]
+                                         armed |-> now, sends |-> 1, waits |-> 0]]
     /\ Transmit(Sent + 1)
     /\ UNCHANGED <<now, network, rack, longest, old, auth, seen, receiver, torn,
                    shown, needless>>
 
-\* One message of a poll (what it finds does not depend on the others'). A
-\* node may poll at any time; when it is woken it does, see Tick.
+\* One message of a poll. What it finds does not depend on the others'.
+Handle(m) ==
+    LET timer == TimerDue(m, auth) <= now
+        upto(k) == Mini(k, Max + 1)
+    IN IF timer /\ Tries(m) >= Max /\ ~Alive(m) /\ ~Behind(m) /\ ~Untried(m)
+       THEN /\ torn' = IF auth > msg[m].first THEN "bound" ELSE "silent"
+            /\ UNCHANGED <<msg, air, faults, needless>>
+       ELSE IF Fresh(auth) /\ ~RackLost(m) /\ m /= Oldest /\ ~Decides(m, auth)
+       THEN /\ msg' = [msg EXCEPT ![m].armed = now, ![m].waits = upto(@ + 1)]
+            /\ UNCHANGED <<air, faults, needless, torn>>
+       ELSE /\ msg' = [msg EXCEPT ![m].armed = now, ![m].sent = now,
+                                  ![m].sends = upto(@ + 1)]
+            /\ Transmit(m)
+            /\ needless' = (needless \/ (~timer /\ \E a \in air :
+                  /\ a.m = m /\ a.ok /\ a.stay < stay
+                  /\ a.at - a.sent <= Mini(shown[a.stay], Bound \div 2)))
+            /\ UNCHANGED torn
+
+\* A node may poll at any time; when it is woken it does, see Tick. By what
+\* it is told then a timer may have become a longer one: it finds nothing.
 Poll ==
     /\ Live /\ Settled /\ Due = {}
-    /\ \E m \in Msgs :
-       /\ Work(m) /\ \A k \in 1..(m - 1) : ~Work(k)
-       /\ LET timer == TimerDue(m) <= now
-              tried == [msg[m] EXCEPT !.armed = now, !.tries = Mini(@ + 1, Max + 1)]
-          IN IF timer /\ msg[m].tries >= Max /\ ~Alive(m) /\ ~Behind(m) /\ ~Untried(m)
-             THEN /\ torn' = IF auth > msg[m].first THEN "bound" ELSE "silent"
-                  /\ UNCHANGED <<msg, air, faults, needless>>
-             ELSE IF Fresh(auth) /\ ~RackLost(m) /\ m /= Oldest
-             THEN /\ msg' = [msg EXCEPT ![m] = tried]
-                  /\ UNCHANGED <<air, faults, needless, torn>>
-             ELSE /\ msg' = [msg EXCEPT ![m] = [tried EXCEPT !.sent = now]]
-                  /\ Transmit(m)
-                  /\ needless' = (needless \/ (~timer /\ \E a \in air :
-                        /\ a.m = m /\ a.ok /\ a.stay < stay
-                        /\ a.at - a.sent <= Mini(shown[a.stay], Bound \div 2)))
-                  /\ UNCHANGED torn
+    /\ IF \E m \in Msgs : Work(m)
+       THEN Handle(CHOOSE m \in Msgs : Work(m) /\ \A k \in 1..(m - 1) : ~Work(k))
+       ELSE Woken /\ seen /= auth /\ UNCHANGED <<msg, air, faults, needless, torn>>
     /\ seen' = auth
     /\ UNCHANGED <<now, network, rack, longest, old, auth, receiver, shown>>
 
@@ -302,6 +329,10 @@ QueueWaitedFor == (torn = "bound" /\ ~dead /\ ~AtOnset) => \A a \in air :
 LiveNotTorn == (torn /= "no" /\ stay > 0 /\ 2 * MaxOf(Rtts) <= Today) =>
     dead \/ now < since + Today
 
+\* ... nor by losses that the tries of one message cover, on a path that
+\* works, whatever they hit.
+LossesCovered == (torn /= "no" /\ ~dead /\ stay = 0) => faults >= Max
+
 \* Every message out is proved, or ends the link, by the later of the stale
 \* bound and today's cold span after its first send, plus one held wait; or, if
 \* a path showed more than half that bound, by twice what it showed, and one
@@ -331,7 +362,7 @@ LossResentInTime == \A m \in Msgs :
                rtt == IF OnThisPath(msg[m].sent) THEN rack.rtt ELSE Maxi(rack.rtt, left)
            IN now <= Maxi(ProvedAt, msg[m].sent + rtt + Reo)
 
-\* A wake is for something. (Else the node is woken again at once, every
-\* millisecond, until some timer runs out.)
-NoIdleWake == (Live /\ Settled /\ Due = {} /\ Woken) => \E m \in Msgs : Work(m)
+\* A wake is for something, unless the poll is told news. (Else the node is
+\* woken again at once, every millisecond, until some timer runs out.)
+NoIdleWake == (Live /\ Settled /\ Due = {} /\ Woken) => seen /= auth \/ \E m \in Msgs : Work(m)
 =============================================================================

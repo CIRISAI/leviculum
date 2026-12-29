@@ -18,6 +18,8 @@ const BOUND: u64 = 10_000;
 /// of the bound.
 const HELD: u64 = 3_838;
 const RAMP: u64 = 30_000;
+/// All the waits of a message that is sent on this path and never answered.
+const LADDER: u64 = 1_320;
 /// Long after everything has arrived, or the link was given up.
 const OVER: u64 = 20 * RAMP;
 
@@ -198,20 +200,46 @@ fn dying(end: End, gone: Gone, every: u64, heard: bool, at: u64) -> Run {
     run
 }
 
-/// The control: while the queue is not deeper than half the stale bound, a
-/// dead link is given up in the very millisecond it was before a deeper queue
-/// was allowed for. The times are from then.
+/// The control: how long a dead link is kept, to the millisecond, while the
+/// queue is not deeper than half the stale bound. Allowing for a deeper one
+/// changed none of these times. Tries that have to be sent did: once the
+/// queue takes seconds they end a second later than `before`.
 #[test]
-fn a_link_that_dies_is_given_up_when_it_always_was() {
-    for (end, gone, times) in [
-        (End::P, Gone::Peer, [1_320, 1_320, 1_323, 2_088]),
-        (End::P, Gone::Uplink, [10_934, 10_934, 9_934, 9_069]),
-        (End::A, Gone::Peer, [1_320, 3_325, 5_093, 9_112]),
-        (End::A, Gone::Uplink, [1_320, 1_320, 1_323, 2_088]),
+fn a_link_that_dies_is_given_up_about_when_it_always_was() {
+    for (end, gone, before, times) in [
+        (
+            End::P,
+            Gone::Peer,
+            [1_320, 1_320, 1_323, 2_088],
+            [1_320, 1_320, 1_323, 3_080],
+        ),
+        (
+            End::P,
+            Gone::Uplink,
+            [10_934, 10_934, 9_934, 9_069],
+            [10_938, 10_938, 9_938, 9_165],
+        ),
+        (
+            End::A,
+            Gone::Peer,
+            [1_320, 3_325, 5_093, 9_112],
+            [1_320, 3_327, 5_975, 9_690],
+        ),
+        (
+            End::A,
+            Gone::Uplink,
+            [1_320, 1_320, 1_323, 2_088],
+            [1_320, 1_320, 1_323, 3_094],
+        ),
     ] {
-        for (at, after) in [0, 1_000, 2_000, 4_000].into_iter().zip(times) {
+        for (i, at) in [0, 1_000, 2_000, 4_000].into_iter().enumerate() {
             let run = dying(end, gone, 1_000, true, at);
-            assert_eq!(run.torn_at(), Some(at + after), "{end:?} {gone:?} at {at}");
+            assert_eq!(
+                run.torn_at(),
+                Some(at + times[i]),
+                "{end:?} {gone:?} at {at}"
+            );
+            assert!(times[i] <= before[i] + LADDER, "{end:?} {gone:?} at {at}");
         }
     }
 }
