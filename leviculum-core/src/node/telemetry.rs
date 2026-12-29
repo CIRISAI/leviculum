@@ -221,6 +221,19 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.links.contains_key(&wire).then_some(wire)
     }
 
+    /// +ciris (leviculum#48): the interface that has the other end of a link on
+    /// its far side and nobody in between: the link's direct path, or one on which
+    /// its packets come from the peer itself. `None` if a relay passes them on, or
+    /// there is no such link. How often it was passed on is what the peer says.
+    pub fn link_neighbour(&self, link_id: &LinkId) -> Option<usize> {
+        let direct = self.direct_link_interface(link_id);
+        direct.or_else(|| {
+            let link = self.links.get(&self.resolve_link_id(link_id))?;
+            let straight = link.hops() <= 1;
+            straight.then(|| link.attached_interface()).flatten()
+        })
+    }
+
     /// Cumulative link lifecycle counters (leviculum#77).
     pub fn link_lifecycle(&self) -> LinkLifecycle {
         self.link_telemetry.lifecycle

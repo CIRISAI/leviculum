@@ -123,9 +123,9 @@ async fn lets_in(node: &TestNode, kind: Kind, from: IpAddr) -> bool {
     }
 }
 
-/// A node with a server of each kind, each taking 16 connections from one
-/// address, or as many as `places` says.
-async fn node(limits: PeerLimits, places: Option<usize>) -> TestNode {
+/// What a node with a server of each kind is made of, each server taking as many
+/// connections from one address as `places` says.
+fn servers(limits: PeerLimits, places: Option<usize>) -> ReticulumNodeBuilder {
     let server = |kind: &str| InterfaceConfig {
         name: format!("{kind} server"),
         interface_type: format!("{kind}ServerInterface"),
@@ -134,12 +134,16 @@ async fn node(limits: PeerLimits, places: Option<usize>) -> TestNode {
         max_connections_per_source: places,
         ..Default::default()
     };
-    let node = ReticulumNodeBuilder::new()
+    ReticulumNodeBuilder::new()
         .enable_transport(true)
         .peer_limits(limits)
         .add_interface_config(server("TCP"))
-        .add_interface_config(server("WebSocket"));
-    start(node).await
+        .add_interface_config(server("WebSocket"))
+}
+
+/// The same, running. 16 connections from one address unless `places` says so.
+async fn node(limits: PeerLimits, places: Option<usize>) -> TestNode {
+    start(servers(limits, places)).await
 }
 
 /// Here every address stands for one neighbour.
@@ -373,6 +377,27 @@ async fn who_connects_all_the_time_is_let_in_no_more() {
     assert!(node.node.blocked_addresses().is_empty());
 }
 
+/// A host says once how many may come from one address. A server with a number of
+/// its own keeps to that.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_number_is_for_every_server() {
+    for (own, most) in [(None, 3), (Some(2), 2)] {
+        let node = servers(limits(), own).max_connections_per_source(3);
+        let node = start(node).await;
+        for kind in KINDS {
+            let mut lines = Vec::new();
+            for n in 0..most {
+                let line = Line::dial(&node, kind, STRANGER).await;
+                let mut line = line.unwrap_or_else(|e| panic!("{kind:?} number {n}: {e}"));
+                assert!(!line.ends(Duration::from_millis(50)).await);
+                lines.push(line);
+            }
+            assert!(!lets_in(&node, kind, STRANGER).await, "{kind:?}, {most}");
+            assert!(lets_in(&node, kind, FRIEND).await, "{kind:?}");
+        }
+    }
+}
+
 /// What the host says of an address holds at every server and for whoever is
 /// there, for as long as it says.
 #[tokio::test(flavor = "multi_thread")]
@@ -414,6 +439,61 @@ async fn a_host_blocks_an_address() {
     // It knows that already.
     let told = node.next(Duration::from_millis(100), |event| blocked(event).is_some());
     assert!(told.await.is_none());
+}
+
+/// A friend shares an address with somebody who forges, and cannot come back. The
+/// host knows the friend by their link and says so. Then the address is blocked no
+/// more, whatever else comes from there, until the host takes that back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_lets_in_whom_it_knows() {
+    let mut node = node(limits(), None).await;
+    let mut friend = friend_of(&node).await;
+    let (mut link, _) = join(&node, &mut friend).await;
+    let forge = async |kind| {
+        let mut line = Line::dial(&node, kind, FRIEND).await.expect("connect");
+        line.says(&packets(300, ANNOUNCE, 0)).await;
+        line
+    };
+    let mut line = forge(Kind::Tcp).await;
+    assert!(line.ends(SOON).await);
+    for kind in KINDS {
+        assert!(!lets_in(&node, kind, FRIEND).await, "{kind:?}");
+    }
+
+    assert!(node.node.vouch_for_link(link.link_id(), None));
+    assert_eq!(node.node.vouched_addresses(), [(FRIEND, None)]);
+    assert!(node.node.blocked_addresses().is_empty());
+    for kind in KINDS {
+        let mut line = forge(kind).await;
+        assert!(!line.ends(Duration::from_secs(1)).await, "{kind:?}");
+        assert!(lets_in(&node, kind, FRIEND).await, "{kind:?}");
+    }
+
+    assert!(node.node.unvouch_for_address(FRIEND));
+    assert!(node.node.vouched_addresses().is_empty());
+    let mut line = forge(Kind::WebSocket).await;
+    assert!(line.ends(SOON).await);
+    assert!(!lets_in(&node, Kind::Tcp, FRIEND).await);
+
+    link.close().await.expect("close");
+    let closed = |event: &NodeEvent| matches!(event, NodeEvent::LinkClosed { .. });
+    assert!(node.next(SOON, closed).await.is_some());
+    assert!(!node.node.vouch_for_link(link.link_id(), None), "gone");
+    assert!(node.node.vouched_addresses().is_empty());
+}
+
+/// Behind a proxy all have its address, and behind a gateway with a private one many
+/// may. To vouch for somebody there would be to vouch for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_vouched_for_by_an_address_of_many() {
+    let behind_a_proxy = (limits(), Some(0));
+    for (limits, places) in [behind_a_proxy, (PeerLimits::new(), None)] {
+        let node = node(limits, places).await;
+        let mut friend = friend_of(&node).await;
+        let (link, _) = join(&node, &mut friend).await;
+        assert!(!node.node.vouch_for_link(link.link_id(), None));
+        assert!(node.node.vouched_addresses().is_empty());
+    }
 }
 
 /// An identity that is blocked is not heard of, and its destinations cannot be

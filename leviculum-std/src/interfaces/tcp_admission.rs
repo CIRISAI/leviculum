@@ -18,7 +18,7 @@
 //! eviction; [`AcceptBackoff`] paces the accept loop after an error; the
 //! descriptor helpers raise and read `RLIMIT_NOFILE`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -58,6 +58,11 @@ const ARRIVALS_PER_PLACE: usize = 4;
 const ARRIVALS_WINDOW: Duration = Duration::from_secs(16);
 /// How many sources are counted, the last ones.
 const ARRIVALS_SOURCES: usize = 4096;
+
+/// +ciris (leviculum#48): so many times as many connections as anybody else has a
+/// source that the host vouches for, held and new ones. More than one household is
+/// behind some addresses, and the one that the host knows is not the only one there.
+const VOUCHED: usize = 4;
 
 /// Least time between two reports of the same capped source.
 const CAP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -227,7 +232,8 @@ pub(crate) struct AdmissionStats {
     pub connections: usize,
     /// Of those, the ones that have not delivered a frame yet.
     pub silent: usize,
-    /// Connections refused by either cap since start.
+    /// Connections refused by either cap since start, and those that made room for
+    /// somebody the host knows.
     pub capped: u64,
     /// Connections closed as silent (timeout or eviction) since start.
     pub silent_closed: u64,
@@ -270,8 +276,10 @@ impl fmt::Debug for ConnTracker {
 impl ConnTracker {
     pub(crate) fn new(config: AdmissionConfig) -> Self {
         let places = config.max_connections_per_source;
+        // In fourths of a connection: one from a source that the host vouches for
+        // counts for so much.
         let arrivals = RateRule {
-            limit: places.saturating_mul(ARRIVALS_PER_PLACE) as u64,
+            limit: places.saturating_mul(ARRIVALS_PER_PLACE * VOUCHED) as u64,
             window: ARRIVALS_WINDOW.as_millis() as u64,
             start: WindowStart::FirstUse,
             denied: Denied::Ignore,
@@ -301,14 +309,18 @@ impl ConnTracker {
     pub(crate) fn admit_by(&mut self, guard: &Guard, peer: IpAddr, now: Instant) -> Admission {
         let source = SourceKey::from(peer);
         let itself = self.config.block_peers;
+        // Behind a proxy that would be everybody.
+        let vouched = |source| itself && guard.vouches_for(source, now);
+        let counts = if vouched(source) { 1 } else { VOUCHED as u64 };
+        let one_neighbour = itself && guard.limits().is_one_neighbour(peer);
         let reason = if !guard.lets_in(peer, itself, now) {
             self.blocked += 1;
             Refusal::Blocked
-        } else if itself && guard.limits().is_one_neighbour(peer) && !self.arrives(source, now) {
+        } else if one_neighbour && !self.arrives(source, counts, now) {
             self.capped += 1;
             Refusal::Hurry
         } else {
-            return self.admit(peer, now);
+            return self.admit_where(vouched, peer, now);
         };
         Admission::Refuse {
             reason,
@@ -331,10 +343,10 @@ impl ConnTracker {
             .unwrap_or_default()
     }
 
-    /// Whether the source may connect once more.
-    fn arrives(&mut self, source: SourceKey, now: Instant) -> bool {
+    /// Whether the source may connect once more, which `counts` for so many fourths.
+    fn arrives(&mut self, source: SourceKey, counts: u64, now: Instant) -> bool {
         let at = now.saturating_duration_since(self.began);
-        self.arrivals.charge(source, 1, at.as_millis() as u64)
+        self.arrivals.charge(source, counts, at.as_millis() as u64)
     }
 
     /// Whether to say something about a source: once a minute for each.
@@ -366,10 +378,27 @@ impl ConnTracker {
     }
 
     /// Decide on a connection just accepted from `peer`.
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, peer: IpAddr, now: Instant) -> Admission {
+        self.admit_where(|_| false, peer, now)
+    }
+
+    /// Decide on a connection just accepted from `peer`, where the host vouches for
+    /// some sources (+ciris, leviculum#48). One of them holds [`VOUCHED`] times as
+    /// many connections, none of which makes room for anybody, and when every
+    /// connection has spoken it takes the place of a stranger's.
+    fn admit_where(
+        &mut self,
+        vouched: impl Fn(SourceKey) -> bool,
+        peer: IpAddr,
+        now: Instant,
+    ) -> Admission {
         let source = SourceKey::from(peer);
+        let known = vouched(source);
         let held = self.per_source.get(&source).copied().unwrap_or(0);
+        let places = if known { VOUCHED } else { 1 };
         let per_source_cap = self.config.max_connections_per_source;
+        let per_source_cap = per_source_cap.saturating_mul(places);
         if per_source_cap > 0 && held >= per_source_cap {
             self.capped += 1;
             let report = self.reports_source(source, now);
@@ -383,8 +412,13 @@ impl ConnTracker {
         let mut evicted = None;
         let total_cap = self.config.max_connections;
         if total_cap > 0 && self.conns.len() >= total_cap {
-            match self.eviction_victim() {
-                Some(victim) => evicted = self.release(victim, now, "evicted"),
+            let silent = self.eviction_victim(&vouched).map(|id| (id, "evicted"));
+            let victim = silent.or_else(|| {
+                let stranger = known.then(|| self.youngest_of_a_stranger(&vouched));
+                stranger.flatten().map(|id| (id, "replaced"))
+            });
+            match victim {
+                Some((victim, reason)) => evicted = self.release(victim, now, reason),
                 None => {
                     self.capped += 1;
                     let report = match self.total_reported {
@@ -457,7 +491,11 @@ impl ConnTracker {
     fn release(&mut self, id: u64, now: Instant, reason: &'static str) -> Option<Closed> {
         let mut c = self.conns.remove(&id)?;
         self.ends(&c);
-        self.silent_closed += 1;
+        if c.spoken {
+            self.capped += 1;
+        } else {
+            self.silent_closed += 1;
+        }
         Some(Closed {
             peer: c.peer,
             after: now.saturating_duration_since(c.accepted),
@@ -486,7 +524,7 @@ impl ConnTracker {
     /// oldest silent connection of the source that holds the most
     /// connections (ties go to the source whose silent connection is
     /// oldest). `None` when every connection has spoken.
-    pub(crate) fn eviction_victim(&self) -> Option<u64> {
+    fn eviction_victim(&self, vouched: &impl Fn(SourceKey) -> bool) -> Option<u64> {
         let mut oldest_silent: HashMap<SourceKey, u64> = HashMap::new();
         for (&id, c) in &self.conns {
             if !c.spoken {
@@ -495,12 +533,30 @@ impl ConnTracker {
         }
         oldest_silent
             .into_iter()
+            .filter(|(source, _)| !vouched(*source))
             .max_by(|(sa, ia), (sb, ib)| {
                 let na = self.per_source.get(sa).copied().unwrap_or(0);
                 let nb = self.per_source.get(sb).copied().unwrap_or(0);
                 na.cmp(&nb).then(ib.cmp(ia))
             })
             .map(|(_, id)| id)
+    }
+
+    /// The connection to close for somebody the host knows when every one has
+    /// spoken: the youngest of the source with the most, that the host does not
+    /// vouch for.
+    fn youngest_of_a_stranger(&self, vouched: &impl Fn(SourceKey) -> bool) -> Option<u64> {
+        let strangers = self
+            .per_source
+            .iter()
+            .filter(|(source, _)| !vouched(**source));
+        let most = strangers.clone().map(|(_, held)| *held).max()?;
+        let the_most = strangers.filter(|(_, held)| **held == most);
+        let the_most: HashSet<SourceKey> = the_most.map(|(source, _)| *source).collect();
+        let mut the_youngest = self.conns.iter().rev();
+        the_youngest
+            .find(|(_, conn)| the_most.contains(&conn.source))
+            .map(|(id, _)| *id)
     }
 
     /// Release every silent connection older than the silent timeout in
@@ -959,7 +1015,7 @@ mod tests {
         let c = accept_id(t.admit(ip("192.0.2.3"), now));
         t.mark_spoken(c);
         assert!(b_old > a_old);
-        assert_eq!(t.eviction_victim(), Some(a_old));
+        assert_eq!(t.eviction_victim(&|_| false), Some(a_old));
         match t.admit(ip("192.0.2.9"), now + Duration::from_secs(3)) {
             Admission::Accept {
                 evicted: Some(e), ..
@@ -973,7 +1029,7 @@ mod tests {
         assert_eq!(t.stats().connections, 6);
         // Sources tie at two now: the older silent connection goes.
         assert!(a_new < b_old);
-        assert_eq!(t.eviction_victim(), Some(a_new));
+        assert_eq!(t.eviction_victim(&|_| false), Some(a_new));
     }
 
     #[test]

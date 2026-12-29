@@ -172,6 +172,7 @@ host and to nobody else.
 | `set_peer_limits()`, `ReticulumNodeBuilder::peer_limits()` | other limits, at once: `PeerLimits::new().key_work(…).block_for(…).private_addresses(…)`; 0 is no limit, a first time of 0 blocks nobody |
 | `block_address()`, `unblock_address()` | nothing from this address, over TCP, WebSocket or UDP, for a time or until the host says otherwise. Connections from there and direct paths to it end; a link on such a path goes back to the way it came |
 | `blocked_addresses()`, `NodeEvent::PeerBlocked` | who is blocked, by whom and for how long; and each new one that the node blocked |
+| `vouch_for_link()`, `vouch_for_address()`, `unvouch_for_address()`, `vouched_addresses()` | the host knows who is at the other end of this link, or at this address, for a time or until it says otherwise. The node no longer blocks the address by itself. It may hold and open four times as many connections as another, and in a server that is full it takes the place of a stranger. What comes from there is limited as before: somebody else may have the same address. `vouch_for_link()` does nothing and says `false` where that is likely: for a private address, unless each is one neighbour, and at a server with `block_peers = no`, where an address is nobody in particular |
 | `block_identity()`, `unblock_identity()`, `blocked_identities()` | nothing of an identity: no announce of it, and no link that it identifies itself on. This is the one for a person who is not to come back, whatever their address is |
 | [`set_link_admission()`](link-admission.md) | a rule for each link request, before a key is made |
 
@@ -196,9 +197,10 @@ In a config: `peer_key_work`, `peer_block_secs`, `peer_block_max_secs` and
   /48 has 65,536 of those.
 - Somebody who has the same address as others: that of a carrier, or one from a /64
   that a hoster divides among its customers. They can have it blocked again and again,
-  and each time the others have to wait before they can connect anew. For such a place
-  there is `unblock_address()`, `block_peers = no` for one server, and
-  `peer_block_secs = 0` for all of them. What is above the limits is dropped even then.
+  and each time the others have to wait before they can connect anew. Whom the host
+  knows it can vouch for, and for such a place there is `block_peers = no` for one
+  server and `peer_block_secs = 0` for all of them. What is above the limits is dropped
+  even then.
 - What the peer of an accepted link does with it. That is for the host, which knows
   the peer: `close_link()`, `block_identity()`.
 - Somebody who sees a packet of this node go by, and sends thousands of wrong proofs

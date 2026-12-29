@@ -9,10 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leviculum_core::node::NodeEvent;
 use leviculum_core::transport::InterfaceId;
+use leviculum_core::LinkId;
 use tokio::sync::mpsc::{Sender, WeakSender};
 
 use super::{planes, Counter64, PlaneCounters, ReticulumNode, ReticulumNodeBuilder, StdNodeCore};
-use crate::interfaces::guard::{has_access_code, BlockedAddress, Offence, PeerLimits, Tell};
+use crate::interfaces::guard::{
+    has_access_code, BlockedAddress, Neighbour, Offence, PeerLimits, Tell,
+};
 use crate::interfaces::InterfaceStatsMap;
 use crate::sync_ext::MutexRecover;
 
@@ -133,6 +136,68 @@ impl ReticulumNode {
         self.guard.blocked(Instant::now())
     }
 
+    /// Say that the host knows who is at an address, for so long or until
+    /// [`unvouch_for_address`](Self::unvouch_for_address). At the TCP and WebSocket
+    /// servers of this node
+    ///
+    /// - this node does not block the address by itself, and has forgotten what
+    ///   there was against it,
+    /// - it holds four times as many connections as anybody else may, and connects
+    ///   four times as often, and
+    /// - when a server is full it takes the place of a stranger: of a connection that
+    ///   never said anything, or the youngest one from where the most come.
+    ///
+    /// What it may send stays limited ([`PeerLimits`]), and a flood from there is
+    /// paused: somebody else may have the same address. What the host said about the
+    /// address before no longer holds, [`block_address`](Self::block_address)
+    /// included. An IPv6 address stands for its /64, and a link-local one for itself.
+    /// This node forgets it when it ends. At a server with `block_peers = no` an
+    /// address is nobody in particular, and this changes nothing.
+    pub fn vouch_for_address(&self, address: IpAddr, time: Option<Duration>) {
+        self.guard.vouch(address, time, Instant::now());
+    }
+
+    /// [`vouch_for_address`](Self::vouch_for_address), for the address at the other
+    /// end of a link: a host knows somebody by their identity and seldom by where
+    /// they are. Takes the core lock.
+    ///
+    /// `false`, and nothing is different, if there is no such link, a relay is in
+    /// between, or its medium has no addresses. The same if the address may be that
+    /// of many, for this would let them all in: a private one, unless
+    /// [`PeerLimits::private_addresses`] says that each is one neighbour, or that of
+    /// a proxy, at a server with `block_peers = no`.
+    ///
+    /// Whether a relay is in between is known from the packets, and a relay that
+    /// says that it is none gets this for itself.
+    pub fn vouch_for_link(&self, link_id: &LinkId, time: Option<Duration>) -> bool {
+        let neighbour = self.inner.lock_recover().link_neighbour(link_id);
+        let address = neighbour.and_then(|interface| {
+            let interfaces = self.iface_stats_map.lock_recover();
+            let interface = interfaces.get(&interface)?;
+            let neighbour = interface.neighbour();
+            let of_many = neighbour.is_some_and(Neighbour::has_everybodys_address);
+            let address = interface.remote.get()?.ip();
+            let is_one = !of_many && self.guard.limits().is_one_neighbour(address);
+            is_one.then_some(address)
+        });
+        if let Some(address) = address {
+            self.vouch_for_address(address, time);
+        }
+        address.is_some()
+    }
+
+    /// Whether the host had vouched for the address. It does not any more, and the
+    /// address is anybody's again.
+    pub fn unvouch_for_address(&self, address: IpAddr) -> bool {
+        self.guard.unvouch(address, Instant::now())
+    }
+
+    /// Every address that the host vouches for, and for how long it still does:
+    /// `None` is until it says otherwise.
+    pub fn vouched_addresses(&self) -> Vec<(IpAddr, Option<Duration>)> {
+        self.guard.vouched(Instant::now())
+    }
+
     /// Take no announce from an identity, forget the paths to its destinations,
     /// and close each link on which it says who it is: for so long, or until
     /// [`unblock_identity`](Self::unblock_identity). What was said about the
@@ -170,6 +235,18 @@ impl ReticulumNodeBuilder {
     /// the default ([`PeerLimits`]).
     pub fn peer_limits(mut self, limits: PeerLimits) -> Self {
         self.peer_limits_explicit = Some(limits);
+        self
+    }
+
+    /// How many connections one address may have at once at each TCP and
+    /// WebSocket server of this node that was not told a number of its own
+    /// ([`InterfaceConfig::max_connections_per_source`]). It is 16 unless said
+    /// otherwise, too few for an office behind one address. With 0 there is no
+    /// limit, and no address is blocked for what comes from there.
+    ///
+    /// [`InterfaceConfig::max_connections_per_source`]: crate::config::InterfaceConfig::max_connections_per_source
+    pub fn max_connections_per_source(mut self, most: usize) -> Self {
+        self.connections_per_source = Some(most);
         self
     }
 }

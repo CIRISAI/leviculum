@@ -116,6 +116,8 @@ pub struct ReticulumNodeBuilder {
     pub(super) port_map_cfg: Option<crate::port_mapping::PortMappingConfig>,
     /// +ciris (leviculum#48): over config; the method is in `peer_limits.rs`.
     pub(super) peer_limits_explicit: Option<crate::PeerLimits>,
+    /// +ciris (leviculum#48): the method is in `peer_limits.rs`.
+    pub(super) connections_per_source: Option<usize>,
 }
 
 impl Default for ReticulumNodeBuilder {
@@ -165,6 +167,7 @@ impl ReticulumNodeBuilder {
             host_ram_explicit: None,
             port_map_cfg: None,
             peer_limits_explicit: None,
+            connections_per_source: None,
         }
     }
 
@@ -1272,6 +1275,11 @@ impl ReticulumNodeBuilder {
         let mut interfaces = config.interfaces.into_values().collect::<Vec<_>>();
         interfaces.sort_by(|a, b| a.name.cmp(&b.name));
         interfaces.extend(self.interfaces);
+        // +ciris (leviculum#48)
+        for interface in &mut interfaces {
+            let own = &mut interface.max_connections_per_source;
+            *own = own.or(self.connections_per_source);
+        }
         // +ciris (leviculum#81): refused here, before the start. A client of a
         // shared instance starts none of them.
         if self.connect_instance_name.is_none() {

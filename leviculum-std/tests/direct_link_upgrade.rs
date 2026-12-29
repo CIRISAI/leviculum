@@ -25,7 +25,7 @@ use leviculum_core::node::DirectLinkPolicy;
 use leviculum_core::{Destination, DestinationType, Direction, Identity};
 use leviculum_std::direct_link::DirectLinkSettings;
 use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
-use leviculum_std::{EventReceiver, NodeEvent};
+use leviculum_std::{EventReceiver, NodeEvent, PeerLimits};
 use tokio::net::UdpSocket;
 
 #[path = "support/port_alloc.rs"]
@@ -104,6 +104,8 @@ async fn leaf_probing(
     let mut builder = ReticulumNodeBuilder::new()
         .enable_transport(false)
         .add_tcp_client(addr)
+        // Here the address of a neighbour is always a private one.
+        .peer_limits(PeerLimits::new().private_addresses(true))
         .direct_link(settings)
         .nat_probe_servers(nat_servers);
     if udp {
@@ -762,6 +764,12 @@ async fn upgrade_and_drop_relay(
         Some(1),
         "A is one hop from B over the punched path"
     );
+    // The link was asked for through the relay. Now each end knows where the
+    // other one is.
+    for end in [&a, &b] {
+        assert!(end.node.vouch_for_link(&link_id, None));
+        assert_eq!(end.node.vouched_addresses().len(), 1);
+    }
 
     // Take the relay away (ours; an external one is the caller's to stop).
     // The link no longer needs it.

@@ -408,8 +408,59 @@ fn lasts(until: Option<Instant>, now: Instant) -> bool {
 struct Known {
     limits: PeerLimits,
     addresses: LruMap<SourceKey, Record>,
-    /// The ones the host blocked, and until when. They are its own to count.
-    by_host: HashMap<SourceKey, Option<Instant>>,
+    /// What the host said of an address last, and until when that holds. These
+    /// are its own to count.
+    by_host: HashMap<SourceKey, (Word, Option<Instant>)>,
+}
+
+/// What a host can say of an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Blocked,
+    /// It knows who that is.
+    Vouched,
+}
+
+impl Known {
+    /// What the host said of an address, if that holds.
+    fn word(&self, source: &SourceKey, now: Instant) -> Option<Word> {
+        let (word, until) = self.by_host.get(source)?;
+        lasts(*until, now).then_some(*word)
+    }
+
+    /// The host says something new of an address, for so long.
+    fn hears(&mut self, source: SourceKey, word: Word, time: Option<Duration>, now: Instant) {
+        if self.by_host.len() == self.by_host.capacity() {
+            self.by_host.retain(|_, (_, until)| lasts(*until, now));
+        }
+        let until = time.map(|time| now + time.min(FOR_EVER));
+        self.by_host.insert(source, (word, until));
+    }
+
+    /// It no longer says this of an address. Whether it did.
+    fn takes_back(&mut self, source: &SourceKey, word: Word, now: Instant) -> bool {
+        let said = self.word(source, now) == Some(word);
+        if said {
+            self.by_host.remove(source);
+        }
+        said
+    }
+
+    /// Every address that it said this of, and for how long that still holds.
+    fn of_the_host(
+        &self,
+        word: Word,
+        now: Instant,
+    ) -> impl Iterator<Item = (IpAddr, Option<Duration>)> + '_ {
+        let said = self.by_host.iter();
+        said.filter(move |(_, (said, until))| *said == word && lasts(*until, now))
+            .map(move |(source, (_, until))| (source.ip(), remains(*until, now)))
+    }
+}
+
+/// How long something holds that ends then, or not by itself.
+fn remains(until: Option<Instant>, now: Instant) -> Option<Duration> {
+    until.map(|until| until.saturating_duration_since(now))
 }
 
 /// Hears of each address this node blocks, why and for how long.
@@ -488,22 +539,29 @@ impl Guard {
     }
 
     /// Whether `source` may connect to a server of this node, that blocks addresses
-    /// itself or only for the host.
+    /// itself or only for the host. The host has the last word.
     pub(crate) fn lets_in(&self, source: impl Into<SourceKey>, itself: bool, now: Instant) -> bool {
         let source = source.into();
         let mut known = self.known.lock_recover();
-        if known.by_host.get(&source).is_some_and(|u| lasts(*u, now)) {
-            return false;
+        match known.word(&source, now) {
+            Some(word) => word == Word::Vouched,
+            None => {
+                let record = known.addresses.get(&source).filter(|_| itself);
+                !record.is_some_and(|record| record.blocked(now))
+            }
         }
-        let record = known.addresses.get(&source).filter(|_| itself);
-        !record.is_some_and(|record| record.blocked(now))
+    }
+
+    /// Whether the host knows who is at that address.
+    pub(super) fn vouches_for(&self, source: SourceKey, now: Instant) -> bool {
+        self.known.lock_recover().word(&source, now) == Some(Word::Vouched)
     }
 
     /// Hold `what` against an address. Whether that was too much.
     fn blames(&self, source: SourceKey, what: Offence, now: Instant) -> bool {
         let mut known = self.known.lock_recover();
         let limits = known.limits;
-        if !limits.block(source.ip()) {
+        if !limits.block(source.ip()) || known.word(&source, now) == Some(Word::Vouched) {
             return false;
         }
         if !known.addresses.contains_key(&source) {
@@ -546,14 +604,8 @@ impl Guard {
     /// end every connection from there and every direct path to it.
     pub(crate) fn block(&self, ip: IpAddr, time: Option<Duration>, now: Instant) {
         let source = SourceKey::from(ip);
-        let until = time.map(|time| now + time.min(FOR_EVER));
-        let mut known = self.known.lock_recover();
-        let by_host = &mut known.by_host;
-        if by_host.len() == by_host.capacity() {
-            by_host.retain(|_, until| lasts(*until, now));
-        }
-        by_host.insert(source, until);
-        drop(known);
+        let known = &self.known;
+        known.lock_recover().hears(source, Word::Blocked, time, now);
         let servers = self.servers.lock_recover();
         for server in servers.iter().filter_map(Weak::upgrade) {
             server.lock_recover().dismiss_from(source);
@@ -569,34 +621,50 @@ impl Guard {
     pub(crate) fn unblock(&self, ip: IpAddr, now: Instant) -> bool {
         let source = SourceKey::from(ip);
         let mut known = self.known.lock_recover();
-        let by_host = known.by_host.remove(&source);
         let itself = known.addresses.remove(&source);
-        by_host.is_some_and(|until| lasts(until, now))
+        known.takes_back(&source, Word::Blocked, now)
             || itself.is_some_and(|record| record.blocked(now))
+    }
+
+    /// The host knows who is at an address, for so long or until it says otherwise.
+    /// What was held against it is forgotten.
+    pub(crate) fn vouch(&self, ip: IpAddr, time: Option<Duration>, now: Instant) {
+        let source = SourceKey::from(ip);
+        let mut known = self.known.lock_recover();
+        known.addresses.remove(&source);
+        known.hears(source, Word::Vouched, time, now);
+    }
+
+    /// Whether the host had vouched for the address. It does not any more.
+    pub(crate) fn unvouch(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut known = self.known.lock_recover();
+        known.takes_back(&ip.into(), Word::Vouched, now)
+    }
+
+    /// Every address the host vouches for, and for how long it still does.
+    pub(crate) fn vouched(&self, now: Instant) -> Vec<(IpAddr, Option<Duration>)> {
+        let known = self.known.lock_recover();
+        let vouched = known.of_the_host(Word::Vouched, now).collect();
+        vouched
     }
 
     /// Every blocked address. One that the host blocked is there once, as that.
     pub(crate) fn blocked(&self, now: Instant) -> Vec<BlockedAddress> {
-        let known = self.known.lock_recover();
-        let by_host = |source: &SourceKey| {
-            let until = known.by_host.get(source).copied();
-            until.filter(|until| lasts(*until, now))
-        };
-        let of_the_host = known.by_host.keys().filter_map(|source| {
-            let until = by_host(source)?;
-            Some((source, until, true))
-        });
+        let known = &*self.known.lock_recover();
+        let of_the_host = known.of_the_host(Word::Blocked, now);
         let its_own = known.addresses.iter().filter_map(|(source, record)| {
-            let blocked = record.blocked(now) && by_host(source).is_none();
-            blocked.then_some((source, record.until, false))
+            let blocked = record.blocked(now) && known.word(source, now).is_none();
+            blocked.then(|| (source.ip(), remains(record.until, now)))
         });
-        let blocked =
-            |(source, until, by_host): (&SourceKey, Option<Instant>, bool)| BlockedAddress {
-                address: source.ip(),
-                remaining: until.map(|until| until.saturating_duration_since(now)),
+        let blocked = |by_host: bool| {
+            move |(address, remaining): (IpAddr, Option<Duration>)| BlockedAddress {
+                address,
+                remaining,
                 by_host,
-            };
-        of_the_host.chain(its_own).map(blocked).collect()
+            }
+        };
+        let of_the_host = of_the_host.map(blocked(true));
+        of_the_host.chain(its_own.map(blocked(false))).collect()
     }
 }
 
@@ -690,6 +758,12 @@ impl Neighbour {
     pub(crate) fn by_udp(guard: &Arc<Guard>, now: Instant) -> Arc<Self> {
         let nowhere = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
         Self::new(guard, nowhere, false, Box::new(|| {}), Arc::default(), now)
+    }
+
+    /// Whether it came to a server where an address is nobody in particular, as
+    /// behind a proxy.
+    pub(crate) fn has_everybodys_address(&self) -> bool {
+        !self.itself && !self.source.ip().is_unspecified()
     }
 
     /// Whether the connection has to end for `what` it did.
@@ -1562,6 +1636,80 @@ mod tests {
         assert_eq!(guard.blocked(now).len(), ADDRESSES + 5_000);
     }
 
+    /// This node blocks nobody that the host knows, whatever comes from there: only
+    /// what is too much is dropped. When the host no longer knows them they start
+    /// afresh.
+    #[test]
+    fn whom_the_host_knows_is_not_blocked() {
+        let (guard, told) = node(PeerLimits::new());
+        let mut now = Instant::now();
+        let is_let_in = |now| [false, true].map(|itself| guard.lets_in(HERE, itself, now));
+        let here = neighbour(&guard, HERE, true, now);
+        is_borne_ninety_nine_times(&here, Offence::Broken, now);
+        assert_eq!(is_let_in(now), [true, false]);
+
+        let hour = Duration::from_secs(3_600);
+        guard.vouch(HERE, Some(hour), now);
+        assert_eq!(is_let_in(now), [true; 2]);
+        assert_eq!(guard.blocked(now), []);
+        assert_eq!(guard.vouched(now), [(HERE, Some(hour))]);
+        let mut end = End::new(&guard, HERE, now);
+        end.goes_on(&broken(0), 1_000, 10.0);
+        end.goes_on(&announce(0), 100_000, 60.0);
+        assert!(!end.ended && end.not_read > Duration::from_secs(20));
+        assert!(end.taken < 100_000, "{}", end.taken);
+        drop(end);
+        assert_eq!(told.lock_recover().len(), 1, "that was before");
+
+        now += hour;
+        assert_eq!(guard.vouched(now), []);
+        assert_eq!(is_let_in(now), [true; 2]);
+        let here = neighbour(&guard, HERE, true, now);
+        is_borne_ninety_nine_times(&here, Offence::Broken, now);
+        assert_eq!(is_let_in(now), [true, false]);
+        assert_eq!(told.lock_recover().len(), 2);
+    }
+
+    /// What the host says last holds, and to take one thing back leaves the other.
+    #[test]
+    fn the_last_word_of_the_host_holds() {
+        let (guard, _) = node(PeerLimits::new());
+        let now = Instant::now();
+        let lists = || (guard.blocked(now).len(), guard.vouched(now).len());
+        guard.vouch(HERE, None, now);
+        assert_eq!(guard.vouched(now), [(HERE, None)]);
+        assert!(!guard.unblock(HERE, now), "nobody had");
+        assert_eq!(lists(), (0, 1));
+        guard.block(HERE, None, now);
+        assert_eq!(lists(), (1, 0));
+        assert!(!guard.lets_in(HERE, false, now));
+        assert!(!guard.unvouch(HERE, now), "that is over");
+        assert_eq!(lists(), (1, 0));
+        guard.vouch(HERE, None, now);
+        assert_eq!(lists(), (0, 1));
+        assert!(guard.lets_in(HERE, true, now));
+        assert!(guard.unvouch(HERE, now));
+        assert!(!guard.unvouch(HERE, now));
+        assert_eq!(lists(), (0, 0));
+        assert!(guard.lets_in(HERE, true, now));
+    }
+
+    /// The host lets in whom the node had blocked. When it takes that back, what
+    /// was held against them before is forgotten.
+    #[test]
+    fn whom_the_host_knew_starts_afresh() {
+        let (guard, _) = node(PeerLimits::new());
+        let now = Instant::now();
+        let here = neighbour(&guard, HERE, true, now);
+        is_borne_ninety_nine_times(&here, Offence::Broken, now);
+        assert!(!guard.lets_in(HERE, true, now));
+        guard.vouch(HERE, None, now);
+        assert!(guard.unvouch(HERE, now));
+        assert!(guard.lets_in(HERE, true, now));
+        let here = neighbour(&guard, HERE, true, now);
+        is_borne_ninety_nine_times(&here, Offence::Broken, now);
+    }
+
     /// Whoever has thousands of addresses gets nobody out of a block with one
     /// mistake at each.
     #[test]
@@ -1732,6 +1880,136 @@ mod tests {
                 let (id, _) = connects(&behind, &guard, HERE, now).unwrap();
                 behind.lock_recover().remove(id);
             }
+        }
+
+        /// Everybody behind a proxy has the proxy's address. The host may know who is
+        /// at that address elsewhere: here it still is nobody, and connections that say
+        /// nothing make room.
+        #[test]
+        fn behind_a_proxy_nobody_is_known_by_the_address() {
+            let (guard, _) = node(PeerLimits::new());
+            let now = Instant::now();
+            guard.vouch(HERE, None, now);
+            let places = AdmissionConfig {
+                max_connections_per_source: 3,
+                max_connections: 2,
+                block_peers: false,
+                ..Default::default()
+            };
+            let behind = server(&guard, places);
+            for _ in 0..2 {
+                connects(&behind, &guard, HERE, now).unwrap();
+            }
+            match behind.lock_recover().admit_by(&guard, HERE, now) {
+                Admission::Accept { evicted, .. } => {
+                    assert_eq!(evicted.expect("one goes").reason, "evicted");
+                }
+                refused => panic!("{refused:?}"),
+            }
+            let places = AdmissionConfig {
+                max_connections: 0,
+                ..places
+            };
+            let behind = server(&guard, places);
+            for _ in 0..3 {
+                connects(&behind, &guard, HERE, now).unwrap();
+            }
+            let refused = connects(&behind, &guard, HERE, now).unwrap_err();
+            assert_eq!(refused, Refusal::Source);
+        }
+
+        /// Somebody the host knows has four times the places, and may come four
+        /// times as often.
+        #[test]
+        fn whom_the_host_knows_has_more_places() {
+            let (guard, _) = node(PeerLimits::new());
+            let now = Instant::now();
+            let places = AdmissionConfig {
+                max_connections_per_source: 3,
+                ..Default::default()
+            };
+            let tracker = server(&guard, places);
+            guard.vouch(THERE, None, now);
+            for (ip, may_hold) in [(HERE, 3), (THERE, 12)] {
+                let came: Vec<_> = (0..may_hold)
+                    .map(|_| connects(&tracker, &guard, ip, now).unwrap().0)
+                    .collect();
+                assert_eq!(
+                    connects(&tracker, &guard, ip, now).unwrap_err(),
+                    Refusal::Source
+                );
+                for id in came {
+                    tracker.lock_recover().remove(id);
+                }
+                let mut more = 0;
+                let refused = loop {
+                    match connects(&tracker, &guard, ip, now) {
+                        Ok((id, _)) => tracker.lock_recover().remove(id),
+                        Err(refused) => break refused,
+                    }
+                    more += 1;
+                };
+                // The one that found no place counted as well.
+                assert_eq!((more, refused), (3 * may_hold - 1, Refusal::Hurry));
+            }
+        }
+
+        /// Strangers hold every place, and all of them have said something. Nobody
+        /// gets in but whom the host knows, in the place of who came last from where
+        /// the most are. Nobody the host knows has to make room, with or without a
+        /// word.
+        #[test]
+        fn a_full_server_has_room_for_whom_the_host_knows() {
+            let (guard, _) = node(PeerLimits::new());
+            let now = Instant::now();
+            let places = AdmissionConfig {
+                max_connections: 7,
+                ..Default::default()
+            };
+            let tracker = server(&guard, places);
+            let [other, silent, known] = [9, 10, 11].map(|n| IpAddr::from([192, 88, 99, n]));
+            guard.vouch(THERE, None, now);
+            guard.vouch(known, None, now);
+            let comes = |ip, speaks| {
+                let (id, close) = connects(&tracker, &guard, ip, now).unwrap();
+                if speaks {
+                    tracker.lock_recover().mark_spoken(id);
+                }
+                close
+            };
+            let mut stay = vec![
+                comes(HERE, true),
+                comes(THERE, true),
+                comes(THERE, true),
+                comes(THERE, false),
+            ];
+            let mut goes = [comes(HERE, true), comes(silent, false)];
+            stay.push(comes(other, true));
+
+            let makes_room = || match tracker.lock_recover().admit_by(&guard, known, now) {
+                Admission::Accept { evicted, .. } => evicted.expect("somebody goes"),
+                refused => panic!("{refused:?}"),
+            };
+            let first = makes_room();
+            assert_eq!((first.peer, first.reason), (silent, "evicted"));
+            for stranger in [HERE, other, silent] {
+                let refused = connects(&tracker, &guard, stranger, now).unwrap_err();
+                assert_eq!(refused, Refusal::Total);
+            }
+            let next = makes_room();
+            assert_eq!((next.peer, next.reason), (HERE, "replaced"));
+            for closed in [first, next] {
+                closed.close();
+            }
+            assert!(goes.iter_mut().all(is_told) && !stay.iter_mut().any(is_told));
+            let stats = tracker.lock_recover().stats();
+            assert_eq!((stats.connections, stats.silent_closed), (7, 1));
+            assert_eq!(stats.capped, 4);
+
+            // Until nobody is left but whom the host knows.
+            assert_eq!([(); 2].map(|()| makes_room().peer), [other, HERE]);
+            let refused = connects(&tracker, &guard, known, now).unwrap_err();
+            assert_eq!(refused, Refusal::Total);
         }
 
         /// A neighbour that has to go is told once, and its place is free when it

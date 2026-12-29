@@ -1006,7 +1006,7 @@ pub(super) fn refuse(
 }
 
 /// Log a silent close, at most once per ten seconds (the tracker counts the
-/// rest into `suppressed`).
+/// rest into `suppressed`), and one that made room for somebody the host knows.
 pub(super) fn report_silent_close(
     tracker: &Mutex<ConnTracker>,
     section: &str,

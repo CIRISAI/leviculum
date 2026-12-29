@@ -27,7 +27,7 @@
 #
 # Baseline measured 2026-09-17 (Codeberg #199).
 
-TOTAL 113
+TOTAL 115
 
 driver::ReticulumNode::accept_direct_link
 driver::ReticulumNode::accept_resource
@@ -119,11 +119,13 @@ driver::link_admission::ReticulumNode::set_link_admission
 driver::peer_limits::ReticulumNode::block_identity
 driver::peer_limits::ReticulumNode::blocked_identities
 driver::peer_limits::ReticulumNode::unblock_identity
+driver::peer_limits::ReticulumNode::vouch_for_link
 driver::relay_route::ReticulumNode::forward_refusals
 driver::relay_route::ReticulumNode::forwarded_links
 driver::relay_route::ReticulumNode::relay_routes
 driver::relay_route::ReticulumNode::request_path_on
 driver::relay_route::ReticulumNode::set_forward_admission
+driver::relay_route::ReticulumNode::set_forwarded_link
 driver::relay_route::ReticulumNode::set_relay_route_bounds
 driver::sender::PacketSender::send
 driver::sender::PacketSender::send_measured

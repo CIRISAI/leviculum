@@ -386,11 +386,12 @@ is `InterfaceConfig` (`leviculum-std/src/config.rs#InterfaceConfig`).
 | `silent_timeout_secs` | u64 (sec) | `120` | A connection that has not delivered one valid HDLC frame within this is closed (`TCP_SILENT_CLOSED`). A client that has spoken is never closed by it. `0` never closes a silent connection. (`silent_timeout_secs` (`ini_config.rs:1055`); `InterfaceConfig::silent_timeout_secs` (`leviculum-std/src/config.rs#InterfaceConfig::silent_timeout_secs`)) |
 | `silent_timeout_pressure_secs` | u64 (sec) | `10` | The silent timeout while the server holds more than `pressure_fraction` of `max_connections`. (`silent_timeout_pressure_secs` (`ini_config.rs:1056`); `InterfaceConfig::silent_timeout_pressure_secs` (`leviculum-std/src/config.rs#InterfaceConfig::silent_timeout_pressure_secs`)) |
 | `pressure_fraction` | float | `0.8` | Share of `max_connections` above which the server is under pressure. Outside `(0, 1]` is refused at startup. (`pressure_fraction` (`ini_config.rs:1057`); `InterfaceConfig::pressure_fraction` (`leviculum-std/src/config.rs#InterfaceConfig::pressure_fraction`)) |
-| `block_peers` | bool | `yes` | Whether this server blocks the address of a connection for what it sends (+ciris, leviculum#48). `no` behind a proxy, where all have the proxy's address: a connection that sends too much is then only limited and slowed down. With `max_connections_per_source = 0` it is `no` in any case. (`leviculum-std/src/config.rs#InterfaceConfig::block_peers`) |
+| `block_peers` | bool | `yes` | Whether this server blocks the address of a connection for what it sends (+ciris, leviculum#48). `no` behind a proxy, where all have the proxy's address: a connection that sends too much is then only limited and slowed down, and to vouch for an address changes nothing at this server. With `max_connections_per_source = 0` it is `no` in any case. (`leviculum-std/src/config.rs#InterfaceConfig::block_peers`) |
 | `tcp_keepalive_idle_secs` | u64 (sec) | `5` | Idle time before the kernel sends the first TCP keepalive probe on a connection (`TCP_KEEPIDLE`), 1 to 32767. On a server every accepted connection takes it. (`tcp_keepalive_idle_secs` (`leviculum-std/src/ini_config.rs#apply_interface_key`); `InterfaceConfig::tcp_keepalive_idle_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_idle_secs`)) |
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`leviculum-std/src/ini_config.rs#apply_interface_key`); `InterfaceConfig::tcp_keepalive_interval_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_interval_secs`)) |
 | `tcp_keepalive_probes` | u32 | `12` | Unanswered probes before the kernel drops the connection (`TCP_KEEPCNT`), 1 to 127. (`tcp_keepalive_probes` (`leviculum-std/src/ini_config.rs#apply_interface_key`); `InterfaceConfig::tcp_keepalive_probes` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_probes`)) |
 | `tcp_user_timeout_secs` | u64 (sec) | `24` | Longest time sent data may stay unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`, Linux and Android). `0` leaves the kernel default. (`tcp_user_timeout_secs` (`leviculum-std/src/ini_config.rs#apply_interface_key`); `InterfaceConfig::tcp_user_timeout_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_user_timeout_secs`)) |
+| `tcp_congestion_control` | string | the system's | How TCP finds out how fast it may send, by the kernel's name for it: `cubic`, `bbr`, `reno` (+ciris, Linux). Every accepted connection takes it. For calls `cubic` is better than `bbr`, see [below](#calls-and-the-systems-tcp-ciris). One that the kernel does not have, or not for this user, is left out with a warning. (`InterfaceConfig::tcp_congestion_control` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_congestion_control`)) |
 | `fixed_mtu` | u32 (bytes) | `16384` | Largest packet the interface carries, 500 to 524288; see [below](#the-mtu-of-a-tcp-interface-ciris-leviculum81). Every accepted connection takes it. (`fixed_mtu` (`leviculum-std/src/ini_config.rs#apply_interface_key`); `InterfaceConfig::hw_mtu` (`leviculum-std/src/config.rs#InterfaceConfig::hw_mtu`)) |
 
 Why these exist: on 2026-10-31 one address held 972 of the 1 135
@@ -413,7 +414,9 @@ page [Traffic rules](../concepts/traffic-rules.md#what-one-neighbour-may-send)
 (+ciris, leviculum#48). An address that was blocked for it is logged as `PEER_BLOCKED
 source=<tag> reason=<flood|broken|forged> for_s=<n>`. One that connects more than four
 times its cap in 16 seconds is refused as long as it goes on, and logged as
-`TCP_SOURCE_HURRIES iface=<name> source=<tag> held=<n>`, once a minute.
+`TCP_SOURCE_HURRIES iface=<name> source=<tag> held=<n>`, once a minute. `capped` counts
+that too, and each connection of a stranger that made room for somebody the host
+vouches for.
 
 ```ini
 [interfaces]

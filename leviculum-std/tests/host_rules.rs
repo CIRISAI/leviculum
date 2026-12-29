@@ -13,7 +13,7 @@ use leviculum_core::{
     AnnounceControl, Destination, DestinationHash, DestinationType, Direction, Identity,
 };
 use leviculum_std::driver::{EventReceiver, ReticulumNode, ReticulumNodeBuilder};
-use leviculum_std::NodeEvent;
+use leviculum_std::{NodeEvent, PeerLimits};
 use rand_core::OsRng;
 use tokio::time::sleep;
 
@@ -74,8 +74,13 @@ async fn between() -> Between {
     let server = ReticulumNodeBuilder::new().enable_transport(true);
     let (relay, one) = started(server.add_tcp_server(ports::LOOPBACK_ANY_PORT)).await;
     let to = ports::bound_tcp_addr(&relay.tcp_listen_addrs());
-    let (host, two) = started(ReticulumNodeBuilder::new().add_tcp_client(to)).await;
-    let (caller, three) = started(ReticulumNodeBuilder::new().add_tcp_client(to)).await;
+    let end = || {
+        let any_address = PeerLimits::new().private_addresses(true);
+        let end = ReticulumNodeBuilder::new().peer_limits(any_address);
+        end.add_tcp_client(to)
+    };
+    let (host, two) = started(end()).await;
+    let (caller, three) = started(end()).await;
     let identity = Identity::generate(&mut OsRng);
     let open = destination(&identity);
     let dest = *open.hash();
@@ -156,6 +161,12 @@ async fn a_link_that_is_passed_on_can_be_ended() {
     assert!(nodes.relay.set_forwarded_link(&id, ForwardDecision::ADMIT));
     assert!(arrives(b"after", &mut events).await);
     assert!(!nodes.host.set_forwarded_link(&id, no), "it ends there");
+
+    // Each end's neighbour is the relay, and it is not the one the host knows.
+    for end in [&nodes.host, &nodes.caller] {
+        assert!(!end.vouch_for_link(&id, None));
+        assert!(end.vouched_addresses().is_empty());
+    }
 }
 
 struct Broken;
