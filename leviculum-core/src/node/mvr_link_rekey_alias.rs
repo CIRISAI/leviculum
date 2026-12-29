@@ -470,8 +470,8 @@ fn a_rekeyed_link_takes_a_key_of_the_hosts() {
         let mut told = [Vec::new(), Vec::new()];
         let mut way = Vec::new();
         for (end, id) in [(0, id), (1, wire_link_id)] {
-            let (number, out) = ends[end].set_host_key(&id, &[7; 32]).unwrap();
-            assert_eq!(number, 1);
+            let (is_new, out) = ends[end].set_host_key(&id, 1, &[7; 32]).unwrap();
+            assert!(is_new);
             way.push((end, out));
         }
         while let Some((end, out)) = way.pop() {
@@ -485,6 +485,6 @@ fn a_rekeyed_link_takes_a_key_of_the_hosts() {
         }
         assert_eq!(told[0].last(), Some(&(caller_link_id, Holds)));
         assert_eq!(told[1].last(), Some(&(wire_link_id, Holds)));
-        assert_eq!(ends[0].host_key_state(&id), Some(Holds));
+        assert_eq!(ends[0].host_key_state(&id), Some((1, Holds)));
     }
 }

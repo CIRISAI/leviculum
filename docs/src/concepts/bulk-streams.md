@@ -312,6 +312,10 @@ nothing: there is one seal as before.
   the other end changes it within a second. An end goes on under the one before until
   the peer has used the new one, or for a second, and takes the old one for ten at the
   most.
+- **Both hosts give them in the same order.** They have no number, so with two the other
+  way round each end goes over to the one that the other gives up, and after ten seconds
+  no stream gets through. `set_host_key()` has a number.
+- On a link that is under a key of `set_host_key()` it changes nothing.
 - The key goes when the link closes. leviculum makes none and agrees on none.
 - Datagrams, messages and files of Reticulum's own stay under the link's key. That is
   what `set_host_key()` is for.

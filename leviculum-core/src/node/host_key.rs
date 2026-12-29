@@ -17,42 +17,53 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// exchange gave: Channel messages, datagrams, resources, requests, and what
     /// the nodes say to each other, the addresses for a direct path among them.
     ///
-    /// Both hosts give their nodes the same 32 bytes for the link, in any order.
-    /// They come from a handshake of theirs over it, or are known to both from
-    /// before. A host that has given one can give another: the newest that both
-    /// have is what counts.
+    /// Both hosts give their nodes the same 32 bytes for the link, whoever has
+    /// them first. They come from a handshake of theirs over it, or are known to
+    /// both from before. A host that has given one can give another.
+    ///
+    /// `number` is the key's place among those of the link, and both hosts give
+    /// it the same: a higher one is newer, and the newest that both have is what
+    /// counts. It is part of the key: with different numbers the two ends have
+    /// different keys. Where the first one gets which number does not matter.
     ///
     /// Nothing is lost on the way, and nothing has to stop: the nodes tell each
     /// other that they have it ([`HostKeyState`], [`NodeEvent::LinkKeyed`]).
     /// Until the peer has said so, all goes on as before.
     ///
-    /// Bulk streams have a cipher of their own ([`Self::bulk_lane_under`]), and
-    /// the host's driver has to see to it that they go over as well.
+    /// Given again, a key that the peer has not shown yet is asked for anew at
+    /// once. One that is older than what the link is under by now has no effect.
     ///
-    /// Returns the key's number: the first that a host gives a link is 1, and one
-    /// given again keeps the number it has. The events name it.
+    /// Bulk streams have a cipher of their own ([`Self::bulk_lane_under`]), and
+    /// the host's driver has to see to it that they go over as well. For that this
+    /// says whether the key is new to the link and can come into use.
     ///
     /// # Errors
     /// [`LinkError::NotFound`] and [`LinkError::InvalidState`] for a link that
-    /// is not up.
+    /// is not up, [`LinkError::HostKeyNumberTaken`] if it has another key of that
+    /// number, and [`LinkError::TooManyHostKeys`] if the peer has not shown any of
+    /// the last three.
     pub fn set_host_key(
         &mut self,
         link_id: &LinkId,
+        number: u32,
         host_key: &[u8; HOST_KEY_LEN],
-    ) -> Result<(u32, TickOutput), LinkError> {
+    ) -> Result<(bool, TickOutput), LinkError> {
         let (link_id, now_ms) = (self.resolve_link_id(link_id), self.now_ms());
         let alone = self.links_need_host_key;
         let link = self.links.get_mut(&link_id).ok_or(LinkError::NotFound)?;
-        let (number, news) = link.give_host_key(host_key, now_ms, alone, &mut self.rng)?;
+        let news = link.give_host_key(number, host_key, now_ms, alone, &mut self.rng)?;
+        let news = news.unwrap_or_default();
+        let is_new = news.is_new;
         self.pass_on_key_news(link_id, news);
-        Ok((number, self.process_events_and_actions()))
+        Ok((is_new, self.process_events_and_actions()))
     }
 
-    /// How far a link has got with the newest key its host gave it. `None`: no
-    /// such link.
-    pub fn host_key_state(&self, link_id: &LinkId) -> Option<HostKeyState> {
+    /// Which key of the hosts' a link is under, by its number, and how far it has
+    /// got with that; or if it is under none yet, the newest. `None`: its host
+    /// gave it none, or there is no such link.
+    pub fn host_key_state(&self, link_id: &LinkId) -> Option<(u32, HostKeyState)> {
         let link = self.links.get(&self.resolve_link_id(link_id))?;
-        Some(link.host_key_state())
+        link.host_key_state()
     }
 
     /// Whether a link does without a key of its hosts' (`false`, the default) or
@@ -70,7 +81,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Whether the addresses for a direct path are not to go over that link yet.
     pub(super) fn waits_for_a_host_key(&self, link_id: &LinkId) -> bool {
         let link = self.links.get(link_id);
-        self.links_need_host_key && link.is_none_or(|link| !link.is_under_host_keys())
+        self.links_need_host_key && link.is_none_or(|link| link.takes_its_own_key())
     }
 
     /// The peer says that it has a key.
@@ -108,7 +119,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 state,
             });
         }
-        if let Some(sign) = news.sign {
+        for sign in news.signs {
             self.route_link_packet(&link_id, &sign);
         }
     }

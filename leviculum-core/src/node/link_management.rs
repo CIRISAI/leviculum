@@ -1723,7 +1723,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             if self.refuse_off_link_interface(&link_id, packet, raw_hash, interface_index) {
                 return;
             }
-            self.handle_resource_proof(link_id, proof_data, now_ms);
+            // +ciris: under a key of the hosts' it comes as data.
+            if self.links.get_mut(&link_id).is_some_and(|link| {
+                link.let_old_keys_go(now_ms);
+                link.takes_its_own_key()
+            }) {
+                self.handle_resource_proof(link_id, proof_data, now_ms);
+            }
             return;
         }
 
@@ -2031,7 +2037,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let is_valid = link.is_some_and(|link| {
             link.let_old_keys_go(now_ms);
             if signed {
-                return link.takes_signed_proofs()
+                return link.takes_its_own_key()
                     && link.validate_data_proof(proof_data, &receipt_full_hash);
             }
             let under = link.key_of_proof(proof_data, &receipt_full_hash);
@@ -2208,9 +2214,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if self.refuse_off_link_interface(&link_id, packet, raw_hash, interface_index) {
             return;
         }
-        let rx = LinkRx {
+        let mut rx = LinkRx {
             raw_hash,
             interface_index,
+            under: Under::Nothing,
         };
 
         // +ciris (leviculum#48): it says itself that this end sealed it, or
@@ -2220,11 +2227,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let mut news = KeyNews::default();
         if self.links.get_mut(&link_id).is_some_and(|link| {
             link.let_old_keys_go(now_ms);
-            let under = link.key_of(context, payload);
-            let out_of_place = link.is_out_of_place_under(under, context, payload);
+            rx.under = link.key_of(context, payload);
+            let out_of_place = link.is_out_of_place_under(rx.under, context, payload);
             // A sign is under the key that it speaks of.
             if !out_of_place && context != PacketContext::LinkKey {
-                news.state = link.heard_under(under, now_ms);
+                news.state = link.heard_under(rx.under, now_ms);
             }
             out_of_place
         }) {
@@ -2343,6 +2350,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             PacketContext::CacheRequest => {
                 self.handle_cache_request(link_id, packet, now_ms);
             }
+            PacketContext::ResourcePrf => {
+                self.handle_sealed_resource_proof(link_id, packet, rx, now_ms);
+            }
             // A context byte we assign no meaning to must NOT fall into the
             // plain-data arm below: that arm means "this is link payload for
             // the application", which is a guess we have no basis for (#332).
@@ -2359,7 +2369,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 );
             }
             PacketContext::None
-            | PacketContext::ResourcePrf
             | PacketContext::PathResponse
             | PacketContext::Command
             | PacketContext::CommandStatus
@@ -2549,6 +2558,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         plaintext.truncate(decrypted_len);
 
+        // +ciris: a node that does without the link's own key may have to keep
+        // for later what came under that, but does not say so (`Link::takes`).
+        let under_its_own = self.links_need_host_key && link.is_its_own(rx.under);
+
         // 2. Channel receive + proof, link borrow scoped in this block so that
         // route_link_packet (which needs &mut self) can run afterward.
         //
@@ -2585,6 +2598,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             } else {
                 channel.receive(&plaintext, full_packet_hash)
             };
+            use ReceiveOutcome::{Buffered, DuplicateBuffered};
+            let kept = matches!(received, Ok(Buffered | DuplicateBuffered));
+            let unproven = kept && under_its_own;
+            link.takes(&plaintext, unproven);
             match received {
                 Ok(ReceiveOutcome::Delivered(envelope)) => {
                     advanced = true;
@@ -2654,6 +2671,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 }
             };
 
+            if unproven {
+                proofs.clear();
+            }
             proofs
         };
 
@@ -2700,7 +2720,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// Hand the host the buffered channel messages that are now in order,
     /// as many as it can still take (#280).
     ///
-    /// They were proven when they arrived, so no proof goes out here. What
+    /// They were proven when they arrived, so no proof goes out here (+ciris:
+    /// but for those that the link has without one, `Link::takes`). What
     /// stays buffered for want of room is drained by the next channel
     /// packet on the link or by the next `handle_timeout`: the sender has no
     /// retransmit left to wake it, because it was told the packet arrived.
@@ -2725,6 +2746,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .count();
             *budget = budget.saturating_sub(to_host);
         }
+        // +ciris: the peer has yet to hear of these.
+        let mut proofs = Vec::new();
+        for (envelope, hash) in &drained {
+            if link.hands_on(envelope.sequence) {
+                proofs.extend(Self::build_channel_proof_from_hash(link, &link_id, hash));
+            }
+        }
         let mut direct_link_signals = Vec::new();
         for (envelope, _proven_on_arrival) in drained {
             // Direct-link signals (leviculum#70) are the node's, not the
@@ -2743,6 +2771,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 sequence: envelope.sequence,
                 data: envelope.data,
             });
+        }
+        for proof in proofs {
+            self.answer_link_packet(&link_id, &proof);
         }
         if !direct_link_signals.is_empty() {
             let now_ms = self.transport.clock().now_ms();
@@ -3368,28 +3399,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         link.record_inbound(now_ms);
 
-        let data = packet.data.as_slice();
-        if data.len() != 32 {
+        let proof = link
+            .resource_proof_asked_for(packet.data.as_slice())
+            .and_then(|proof| link.build_resource_proof_packet(proof, &mut self.rng).ok());
+        let Some(proof_bytes) = proof else {
             crate::tracing::debug!(
                 link = %HexShort(link_id.as_bytes()),
-                len = data.len(),
-                "CacheRequest with invalid length"
+                len = packet.data.as_slice().len(),
+                "CacheRequest for unknown hash"
             );
             return;
-        }
-        let mut requested_hash = [0u8; 32];
-        requested_hash.copy_from_slice(data);
-
-        let proof_bytes = match link.get_cached_resource_proof(&requested_hash) {
-            Some(bytes) => bytes.clone(),
-            None => {
-                crate::tracing::debug!(
-                    link = %HexShort(link_id.as_bytes()),
-                    hash = %HexShort(&requested_hash),
-                    "CacheRequest for unknown hash"
-                );
-                return;
-            }
         };
 
         link.record_outbound(now_ms);
@@ -4237,9 +4256,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // link went Stale (leviculum#71).
                 let proof_pkt = match incoming.build_proof() {
                     Ok(pd) => self.links.get_mut(&link_id).and_then(|link| {
-                        let pkt = link.build_resource_proof_packet(&pd).ok()?;
-                        let ph = crate::packet::packet_hash(&pkt);
-                        link.conclude_resource(resource_hash, Some((ph, pkt.clone())));
+                        let pkt = link.build_resource_proof_packet(&pd, &mut self.rng).ok()?;
+                        link.conclude_resource(resource_hash, Some(pd));
                         link.record_outbound(now_ms);
                         Some(pkt)
                     }),
@@ -4545,6 +4563,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     is_sender: true,
                 });
             }
+        }
+    }
+
+    /// +ciris: one under a key of the hosts'.
+    fn handle_sealed_resource_proof(
+        &mut self,
+        link_id: LinkId,
+        packet: &Packet,
+        rx: LinkRx<'_>,
+        now_ms: u64,
+    ) {
+        let sealed = packet.data.as_slice();
+        let mut proof = alloc::vec![0u8; sealed.len()];
+        let link = self.links.get(&link_id);
+        match link.and_then(|link| link.decrypt(sealed, &mut proof).ok()) {
+            Some(len) => self.handle_resource_proof(link_id, &proof[..len], now_ms),
+            None => self.drop_link_packet(packet, rx, DropReason::LinkDecryptFail),
         }
     }
 
@@ -5366,31 +5401,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         }
                     }
                     ResourcePollResult::RequestProof { proof_data } => {
-                        // Reconstruct expected proof packet to get deterministic packet_hash
-                        let packet_hash = if let Some(link) = self.links.get(&link_id) {
-                            link.build_proof_packet_with_context(
-                                &proof_data,
-                                PacketContext::ResourcePrf,
-                            )
-                            .ok()
-                            .map(|mock| crate::packet::packet_hash(&mock))
-                        } else {
-                            None
-                        };
-                        if let Some(ph) = packet_hash {
-                            // CacheRequest is NOT encrypted (Python Packet.py:210-212)
-                            let cache_req = if let Some(link) = self.links.get(&link_id) {
-                                link.build_raw_data_packet(&ph, PacketContext::CacheRequest)
-                                    .ok()
-                            } else {
-                                None
-                            };
-                            if let Some(pkt) = cache_req {
-                                if let Some(link) = self.links.get_mut(&link_id) {
-                                    link.record_outbound(now_ms);
-                                }
-                                self.route_link_packet(&link_id, &pkt);
-                            }
+                        // CacheRequest is NOT encrypted (Python Packet.py:210-212),
+                        // but for one under a key of the hosts' (+ciris).
+                        let cache_req = self.links.get_mut(&link_id).and_then(|link| {
+                            let pkt = link.build_proof_request(&proof_data, &mut self.rng).ok()?;
+                            link.record_outbound(now_ms);
+                            Some(pkt)
+                        });
+                        if let Some(pkt) = cache_req {
+                            self.route_link_packet(&link_id, &pkt);
                         }
                     }
                     ResourcePollResult::Nothing => {}
@@ -5893,6 +5912,8 @@ mod receipt_tracker_tests {
 pub(super) struct LinkRx<'a> {
     raw_hash: Option<&'a [u8; 32]>,
     pub(super) interface_index: usize,
+    /// +ciris: which of the link's keys it is under.
+    pub(super) under: Under,
 }
 
 /// What [`NodeCore::handle_request_payload`] did with a decrypted request,

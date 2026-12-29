@@ -872,8 +872,8 @@ pub enum NodeEvent {
     LinkKeyed {
         /// The link ID
         link_id: LinkId,
-        /// Which key, by the number that `set_host_key` returned for it. After
-        /// the host has given another this can still be the one before.
+        /// Which key, by the number that the host gave it. After it has given
+        /// another this can still be the one before.
         key: u32,
         /// How far it has got.
         state: HostKeyState,

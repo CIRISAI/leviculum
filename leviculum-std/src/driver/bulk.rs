@@ -91,6 +91,12 @@ impl ReticulumNode {
     /// under the old one until a second after the peer used the new one, for ten
     /// seconds at most, and knows three old ones at once.
     ///
+    /// Nothing on the wire says which of two keys is the newer one, so both hosts
+    /// give them in the same order. The other way round each end goes over to the
+    /// one that the other gives up, and after ten seconds no stream gets through.
+    /// ([`Self::set_host_key`] has a number for that.) On a link that is under a
+    /// key for all of it, one given here changes nothing.
+    ///
     /// Fails with [`BulkError::NoLink`] if there is no such link. Takes the
     /// core lock.
     pub fn set_bulk_key(&self, link_id: &LinkId, key: &BulkKey) -> Result<(), BulkError> {

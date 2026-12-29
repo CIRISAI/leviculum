@@ -18,7 +18,7 @@ use crate::crypto::{decrypt_token, derive_key, encrypt_token, token_len};
 use crate::destination::ProofStrategy;
 use crate::identity::Identity;
 use crate::link::host_key::HostKeyState::{self, Holds, Sealing, Unanswered, Waiting};
-use crate::link::LinkState;
+use crate::link::{LinkError, LinkState};
 use crate::node::{NodeEvent, RequestPolicy, SendError};
 use crate::packet::{Packet, PacketContext, PacketType};
 use crate::resource::{prepare_resource_send, ResourceError, ResourceStrategy};
@@ -28,6 +28,9 @@ use crate::transport::{InterfaceId, TickOutput};
 /// Bytes of a packet before its payload.
 const HEADER: usize = 19;
 const PROOF: usize = 16 + 32;
+
+/// All that both ends say is under a key of the hosts'.
+const HOLDS: [Option<HostKeyState>; 2] = [Some(Holds); 2];
 
 struct Net {
     rig: Rig,
@@ -62,7 +65,7 @@ impl Net {
         net.give(0, secret);
         net.give(1, secret);
         net.settle();
-        assert_eq!(net.states(), [Holds; 2]);
+        assert_eq!(net.states(), HOLDS);
         net
     }
 
@@ -75,12 +78,17 @@ impl Net {
         self.events[end].extend(out.events);
     }
 
-    /// Returns the key's number.
-    fn give(&mut self, end: usize, secret: u8) -> u32 {
-        let given = self.rig.ends[end].set_host_key(&self.rig.link, &[secret; 32]);
-        let (number, out) = given.unwrap();
+    /// The host at that end has the hosts' key of that number. Whether the link
+    /// had it not yet.
+    fn give(&mut self, end: usize, number: u8) -> bool {
+        self.try_give(end, u32::from(number), number).unwrap()
+    }
+
+    fn try_give(&mut self, end: usize, number: u32, secret: u8) -> Result<bool, LinkError> {
+        let node = &mut self.rig.ends[end];
+        let (is_new, out) = node.set_host_key(&self.rig.link, number, &[secret; 32])?;
         self.did(end, out);
-        number
+        Ok(is_new)
     }
 
     /// Whether the Channel takes the message.
@@ -141,9 +149,13 @@ impl Net {
         self.settle();
     }
 
-    fn states(&self) -> [HostKeyState; 2] {
-        let state = |end: usize| self.rig.ends[end].host_key_state(&self.rig.link).unwrap();
-        [state(0), state(1)]
+    /// Which key an end is under, and how far it has got with that.
+    fn under(&self, end: usize) -> Option<(u32, HostKeyState)> {
+        self.rig.ends[end].host_key_state(&self.rig.link)
+    }
+
+    fn states(&self) -> [Option<HostKeyState>; 2] {
+        [0, 1].map(|end| self.under(end).map(|(_, state)| state))
     }
 
     /// What an end's host was told of which key.
@@ -169,6 +181,14 @@ impl Net {
             .collect()
     }
 
+    fn datagrams(&self, end: usize) -> Vec<Vec<u8>> {
+        let datagrams = self.events[end].iter().filter_map(|event| match event {
+            NodeEvent::LinkDatagramReceived { data, .. } => Some(data.clone()),
+            _ => None,
+        });
+        datagrams.collect()
+    }
+
     /// The Channel messages an end's host got.
     fn messages(&self, end: usize) -> Vec<Vec<u8>> {
         let messages = self.events[end].iter().filter_map(|event| match event {
@@ -185,15 +205,23 @@ impl Net {
             .count()
     }
 
-    /// What is sealed under the link's own key, or under that and the hosts'.
-    fn key(&self, secret: Option<u8>) -> [u8; TOKEN_KEY_SIZE] {
+    /// What is sealed under the link's own key, or under that and the hosts' of
+    /// that number.
+    fn key(&self, number: Option<u8>) -> [u8; TOKEN_KEY_SIZE] {
         let own = *self.link(0).link_key().unwrap();
-        let Some(secret) = secret else { return own };
+        let Some(number) = number else { return own };
         let mut key = [0; TOKEN_KEY_SIZE];
         derive_key(
-            &[&[secret; 32][..], &own].concat(),
+            &[&[number; 32][..], &own].concat(),
             Some(self.rig.link.as_bytes()),
-            Some(b"leviculum link packets, link key and host key"),
+            Some(
+                b"leviculum link packets, link key and host key\0\0\0"
+                    .iter()
+                    .chain([&number])
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            ),
             &mut key,
         );
         key
@@ -220,14 +248,19 @@ fn opened(raw: &[u8], key: &[u8; TOKEN_KEY_SIZE]) -> Option<Vec<u8>> {
     Some(said)
 }
 
-/// The same under another key, as somebody makes it who has that one.
-fn recast(raw: &[u8], from: &[u8; TOKEN_KEY_SIZE], to: &[u8; TOKEN_KEY_SIZE]) -> Vec<u8> {
-    let said = opened(raw, from).unwrap();
+/// A packet of that kind that says this under that key, as somebody makes it who
+/// has the key.
+fn made(kind: &[u8], said: &[u8], key: &[u8; TOKEN_KEY_SIZE]) -> Vec<u8> {
     let mut iv = [0; 16];
     OsRng.fill_bytes(&mut iv);
     let mut token = vec![0; token_len(said.len())];
-    encrypt_token(to, &iv, &said, &mut token).unwrap();
-    [&raw[..HEADER], &token].concat()
+    encrypt_token(key, &iv, said, &mut token).unwrap();
+    [&kind[..HEADER], &token].concat()
+}
+
+/// What a packet says under another key.
+fn recast(raw: &[u8], from: &[u8; TOKEN_KEY_SIZE], to: &[u8; TOKEN_KEY_SIZE]) -> Vec<u8> {
+    made(raw, &opened(raw, from).unwrap(), to)
 }
 
 fn file(size: u32) -> Vec<u8> {
@@ -246,15 +279,15 @@ fn is_nobodys_word(out: &TickOutput) -> bool {
 fn both_ends_go_over_to_the_hosts_key() {
     for (first, crossing) in [(0, false), (1, false), (0, true), (1, true)] {
         let mut net = Net::new();
-        assert_eq!(net.states(), [HostKeyState::None; 2]);
+        assert_eq!(net.states(), [None; 2]);
         net.give(first, 7);
         if !crossing {
             net.settle();
         }
-        assert_eq!(net.states()[first], Waiting);
+        assert_eq!(net.under(first), Some((7, Waiting)));
         net.give(first ^ 1, 7);
         net.settle();
-        assert_eq!(net.states(), [Holds; 2], "{first} {crossing}");
+        assert_eq!(net.states(), HOLDS, "{first} {crossing}");
         // The second finds the first one's sign there, seals at once and says
         // so. That one holds the key then, and says so too.
         assert_eq!(net.signs(), if crossing { 6 } else { 3 });
@@ -283,13 +316,41 @@ fn what_is_under_the_links_own_key_is_nobodys_word_then() {
     net.sent.clear();
     let mut seen = BTreeSet::new();
     let mut proofs = 0;
+    // The proof for a file as the reference says it, and which one gets lost.
+    let mut in_the_clear = Vec::new();
+    let mut lost = [2, 5].into_iter().peekable();
+    let mut files = 0;
     // Everything on the way arrives, and before each its forgery.
     let mut meet = |net: &mut Net| {
         while let Some((from, raw)) = net.way.first().cloned() {
             let kind = context(&raw);
-            let is_proof = is_proof(&raw);
             seen.insert(kind.to_byte());
-            let forged = if is_proof && kind == PacketContext::None {
+            // What the reference says in the clear is nobody's word either.
+            if matches!(
+                kind,
+                PacketContext::ResourcePrf | PacketContext::CacheRequest
+            ) {
+                let link = net.link(from);
+                let said = opened(&raw, &key).unwrap();
+                let clear = if kind == PacketContext::CacheRequest {
+                    let of = crate::packet::packet_hash(&in_the_clear);
+                    link.build_raw_data_packet(&of, kind)
+                } else {
+                    link.build_proof_packet_with_context(&said, kind)
+                };
+                let clear = clear.unwrap();
+                assert!(is_nobodys_word(&net.hand(from ^ 1, &clear)), "{kind:?}");
+                if kind == PacketContext::ResourcePrf {
+                    assert_eq!(said.len(), 64);
+                    in_the_clear = clear;
+                    files += 1;
+                    if lost.next_if_eq(&files).is_some() {
+                        net.way.remove(0);
+                        continue;
+                    }
+                }
+            }
+            let forged = if is_proof(&raw) {
                 // One that proves the same, as the peer signs it.
                 assert_eq!(raw.len(), HEADER + PROOF);
                 let of = raw[HEADER..][..16].to_vec();
@@ -303,8 +364,7 @@ fn what_is_under_the_links_own_key_is_nobodys_word_then() {
                 let signs = peer.proof_signing_key().unwrap();
                 peer.build_data_proof_packet_with_signing_key(&hash, signs)
                     .unwrap()
-            } else if is_proof || matches!(kind, PacketContext::Resource | PacketContext::Keepalive)
-            {
+            } else if matches!(kind, PacketContext::Resource | PacketContext::Keepalive) {
                 // Of a file, whose hash an advertisement brought; and one byte.
                 net.arrive(0);
                 continue;
@@ -326,10 +386,17 @@ fn what_is_under_the_links_own_key_is_nobodys_word_then() {
         let (_, out) = node.send_packet_on_link(&link, b"plain").unwrap();
         net.did(end, out);
         meet(&mut net);
-        let node = &mut net.rig.ends[end];
-        let (_, out) = node.send_resource(&link, &file, None, false).unwrap();
-        net.did(end, out);
-        meet(&mut net);
+        // Two files, and of the second one the proof gets lost and is asked for.
+        for _ in 0..2 {
+            let node = &mut net.rig.ends[end];
+            let (_, out) = node.send_resource(&link, &file, None, false).unwrap();
+            net.did(end, out);
+            meet(&mut net);
+            for _ in 0..300 {
+                net.wait(50);
+                meet(&mut net);
+            }
+        }
         // One that its sender takes back, and one that the other does not want.
         for by in [end, end ^ 1] {
             let node = &mut net.rig.ends[end];
@@ -379,7 +446,7 @@ fn what_is_under_the_links_own_key_is_nobodys_word_then() {
             ("LinkDatagramReceived", 1),
             ("LinkDataReceived", 1),
             ("LinkDeliveryConfirmed", 2),
-            ("ResourceCompleted", 2),
+            ("ResourceCompleted", 4),
             ("LinkClosed", 1),
         ] {
             assert_eq!(heard(end, name), times, "{name} at {end}");
@@ -390,18 +457,15 @@ fn what_is_under_the_links_own_key_is_nobodys_word_then() {
     assert_eq!(heard(0, "ResponseReceived"), 1);
     assert_eq!(proofs, 4);
     let kinds: Vec<_> = seen.iter().map(|kind| format!("{kind:02x}")).collect();
-    let all = "00 01 02 03 04 05 06 07 09 0a 0e f0 fb fc";
-    assert_eq!(
-        kinds.join(" "),
-        all,
-        "every kind of packet but signs and keepalives"
-    );
+    let all = "00 01 02 03 04 05 06 07 08 09 0a 0e f0 fa fb fc";
+    assert_eq!(kinds.join(" "), all, "every kind of packet but signs");
 }
 
 /// What the peer sent before it had the key may come after what it sent then.
-/// It is taken for a second, or for a round trip if that is longer, and then no
-/// more. A node that does without the link's own key takes nothing under that,
-/// and what is under an older one of the hosts' as any other does.
+/// It is taken for a second, or for a round trip if that is longer, but no more
+/// than ten seconds whatever the peer says of the round trip. And then no more. A
+/// node that does without the link's own key takes nothing under that, and what is
+/// under an older one of the hosts' as any other does.
 #[test]
 fn what_was_on_its_way_is_taken_for_a_second() {
     for (alone, first, rtt_ms, late_ms, taken) in [
@@ -409,6 +473,8 @@ fn what_was_on_its_way_is_taken_for_a_second() {
         (false, None, 40, 1_050, false),
         (false, None, 3_000, 2_950, true),
         (false, None, 3_000, 3_050, false),
+        (false, None, 3_600_000, 9_950, true),
+        (false, None, 3_600_000, 10_050, false),
         (true, None, 40, 0, false),
         (true, Some(6), 40, 950, true),
         (true, Some(6), 40, 1_050, false),
@@ -425,27 +491,30 @@ fn what_was_on_its_way_is_taken_for_a_second() {
         net.give(0, 7);
         net.give(1, 7);
         net.settle();
-        assert_eq!(net.states(), [Holds; 2]);
+        assert_eq!(net.states(), HOLDS);
+        net.datagram(0, b"in time");
+        net.settle();
         if late_ms > 0 {
             net.wait(late_ms);
         }
         net.way.clear();
-        net.way.extend(held);
+        net.way.extend(held.iter().cloned());
         net.arrive(0);
         net.arrive(0);
-        let datagrams = |net: &Net| {
-            let events = net.events[1].iter();
-            events
-                .filter(|event| matches!(event, NodeEvent::LinkDatagramReceived { .. }))
-                .count()
-        };
+        // Once, whatever IV it has the next time.
+        let before = net.key(first);
+        let again = recast(&held[0].1, &before, &before);
+        assert!(is_nobodys_word(&net.hand(1, &again)));
         let what = format!("{alone} {first:?} {rtt_ms} {late_ms}");
-        assert_eq!(datagrams(&net), usize::from(taken), "{what}");
+        let came = &[&b"in time"[..], b"late"][..1 + usize::from(taken)];
+        assert_eq!(net.datagrams(1), came, "{what}");
         assert_eq!(net.messages(1).len(), usize::from(taken), "{what}");
-        // A message is sealed anew when it is repeated.
-        net.go_on(500 * rtt_ms);
-        assert_eq!(net.messages(1), [b"late too".to_vec()]);
-        assert_eq!(datagrams(&net), usize::from(taken));
+        if rtt_ms < 10_000 {
+            // A message is sealed anew when it is repeated.
+            net.go_on(500 * rtt_ms);
+            assert_eq!(net.messages(1), [b"late too".to_vec()]);
+            assert_eq!(net.datagrams(1), came);
+        }
     }
 }
 
@@ -467,16 +536,11 @@ fn a_slow_ways_late_ones_are_taken_whatever_shows_the_key() {
     net.way.clear();
     net.datagram(0, b"under the new one");
     net.arrive(0);
-    assert_eq!(net.states()[1], Holds);
+    assert_eq!(net.states()[1], Some(Holds));
     net.wait(2_900);
     net.way = vec![late, sign];
     net.arrive(0);
-    let come = net.events[1].iter().filter_map(|event| match event {
-        NodeEvent::LinkDatagramReceived { data, .. } => Some(data.clone()),
-        _ => None,
-    });
-    let come: Vec<_> = come.collect();
-    assert_eq!(come, [b"under the new one".to_vec(), b"late".to_vec()]);
+    assert_eq!(net.datagrams(1), [&b"under the new one"[..], b"late"]);
 }
 
 /// The peer's host gives none, or its node is of a version that knows of none:
@@ -499,18 +563,21 @@ fn a_link_goes_on_without_the_other_ends_key() {
         assert_eq!([net.messages(0), net.messages(1)], [all.clone(), all]);
     };
     go_on(&mut net, 7_000);
-    assert_eq!(net.states(), [Waiting, HostKeyState::None]);
+    assert_eq!(net.states(), [Some(Waiting), None]);
     assert_eq!(net.told(0), []);
     go_on(&mut net, 1_000);
-    assert_eq!(net.states()[0], Unanswered);
+    assert_eq!(net.states()[0], Some(Unanswered));
     assert_eq!(net.told(0), [Unanswered]);
+    // Then it says so ever less often, but at least every six minutes.
     go_on(&mut net, 100_000);
-    assert_eq!(
-        (net.signs(), net.told(0).len()),
-        (8, 1),
-        "and then it is quiet"
-    );
-    assert!(net.link(0).sign_due_ms().is_none());
+    assert_eq!((net.signs(), net.told(0).len()), (8, 1));
+    for (minutes, signs) in [(12, 11), (30, 16)] {
+        for _ in 0..60 * minutes {
+            net.settle();
+            net.wait(1_000);
+        }
+        assert_eq!((net.signs(), net.told(0).len()), (signs, 1));
+    }
     for (_, raw) in &net.sent {
         let sealed = !is_proof(raw)
             && !matches!(
@@ -521,22 +588,24 @@ fn a_link_goes_on_without_the_other_ends_key() {
     }
     net.give(1, 7);
     net.settle();
-    assert_eq!(net.states(), [Holds; 2]);
+    assert_eq!(net.states(), HOLDS);
     assert_eq!(net.told(0), [Unanswered, Holds]);
     go_on(&mut net, 5_000);
 }
 
 /// An end asks again when an answer should have been there for a while, and its
 /// node wants to be woken up for that and not only when something else is due.
+/// It is the peer who says how long a round trip is, so that does not count for
+/// more than half a minute.
 #[test]
 fn an_end_asks_again_after_four_round_trips() {
-    for (rtt_ms, pause_ms) in [(40, 500), (137, 548), (3_000, 12_000)] {
+    for (rtt_ms, pause_ms) in [(40, 500), (137, 548), (3_000, 12_000), (3_600_000, 30_000)] {
         let mut net = Net::new();
         let node = &mut net.rig.ends[0];
         let link = node.links.get_mut(&net.rig.link).unwrap();
         link.set_rtt_ms(rtt_ms);
         let begins = node.transport().clock().now_ms();
-        let _ = node.set_host_key(&net.rig.link, &[7; 32]).unwrap();
+        let _ = node.set_host_key(&net.rig.link, 7, &[7; 32]).unwrap();
         let after_ms = loop {
             let now = node.transport().clock().now_ms();
             let next = node.next_deadline().unwrap().max(now + 1);
@@ -551,44 +620,58 @@ fn an_end_asks_again_after_four_round_trips() {
     }
 }
 
-/// One host may give key after key while the other gives none. An end does not
-/// keep them all, but always the one that it seals under and the one that the
-/// peer does.
+/// One host may give key after key while the other gives none. The peer may have
+/// gone over to any of them, so an end gives none up for another: it takes three,
+/// and says so when it takes no more. Once the peer shows one of them there is
+/// room again.
 #[test]
-fn many_keys_do_not_push_out_the_one_in_use() {
-    for seals_under_the_first in [false, true] {
+fn a_key_that_the_peer_may_have_is_not_given_up() {
+    use LinkError::{HostKeyNumberTaken, TooManyHostKeys};
+    for shown in 1..=3 {
         let mut net = Net::new();
-        if seals_under_the_first {
-            net.give(1, 1);
+        for number in 1..=3 {
+            assert!(net.give(0, number));
+        }
+        for (number, secret, why) in [
+            (4, 4, TooManyHostKeys),
+            (0, 4, TooManyHostKeys),
+            (2, 4, HostKeyNumberTaken),
+        ] {
+            assert_eq!(net.try_give(0, number, secret), Err(why));
+        }
+        net.way.clear();
+        for end in [0, 1] {
+            net.datagram(end, b"it goes on");
             net.settle();
-            net.give(0, 1);
-            assert_eq!(net.states(), [Sealing, Waiting]);
-            // The other one never hears of it.
-            net.way.clear();
+            assert_eq!(net.datagrams(end ^ 1), [b"it goes on"]);
         }
-        let mut bytes = Vec::new();
-        for (n, secret) in (2..=9).enumerate() {
-            net.give(0, secret);
-            net.way.clear();
-            bytes.push(net.link(0).content_heap_bytes());
-            net.datagram(1, b"it goes on");
-            net.arrive(0);
-            if !seals_under_the_first {
-                net.datagram(0, b"it goes on");
-                net.arrive(0);
-            }
-            let came = [0, 1].map(|end| {
-                let came = |event: &&NodeEvent| event.variant_name() == "LinkDatagramReceived";
-                net.events[end].iter().filter(came).count()
-            });
-            let both = usize::from(!seals_under_the_first);
-            assert_eq!(came, [n + 1, both * (n + 1)], "{secret}");
-        }
-        assert_eq!(bytes[3], bytes[7]);
-        // And the last one is as good as the first would have been.
-        net.give(1, 9);
+        assert_eq!(net.under(0), Some((3, Waiting)));
+        net.give(1, shown);
         net.settle();
-        assert_eq!(net.states(), [Holds; 2]);
+        assert_eq!(
+            [0, 1].map(|end| net.under(end)),
+            [Some((shown.into(), Holds)); 2]
+        );
+        assert_eq!(net.told_of(0).last(), Some(&(shown.into(), Holds)));
+        // What is older is still taken for a second.
+        net.wait(990);
+        assert_eq!(net.try_give(0, 4, 4), Err(TooManyHostKeys));
+        net.wait(20);
+        for number in 4..4 + shown {
+            assert!(net.give(0, number), "{shown} {number}");
+        }
+        let another = 4 + shown;
+        assert_eq!(
+            net.try_give(0, another.into(), another),
+            Err(TooManyHostKeys)
+        );
+        let last = another - 1;
+        net.give(1, last);
+        net.settle();
+        assert_eq!(
+            [0, 1].map(|end| net.under(end)),
+            [Some((last.into(), Holds)); 2]
+        );
     }
 }
 
@@ -614,7 +697,7 @@ fn a_lost_sign_is_said_again() {
                 }
                 net.wait(50);
             }
-            assert_eq!(net.states(), [Holds; 2], "{first} {lost:06b}");
+            assert_eq!(net.states(), HOLDS, "{first} {lost:06b}");
             assert!(
                 net.signs() <= 6 + lost.count_ones() as usize * 2,
                 "{lost:06b}"
@@ -637,7 +720,7 @@ fn whatever_the_peer_seals_says_as_much_as_a_sign() {
         net.settle();
         net.give(1, 7);
         // The second seals already, and its sign gets lost.
-        assert_eq!(net.states(), [Waiting, Sealing]);
+        assert_eq!(net.states(), [Some(Waiting), Some(Sealing)]);
         net.way.clear();
         match by {
             0 => assert!(net.say(1, b"a message")),
@@ -649,7 +732,7 @@ fn whatever_the_peer_seals_says_as_much_as_a_sign() {
             }
         }
         net.arrive(0);
-        assert_eq!(net.states()[0], Holds, "{by}");
+        assert_eq!(net.states()[0], Some(Holds), "{by}");
         assert_eq!(net.told(0), [Holds]);
         if by == 2 {
             let done = |event: &NodeEvent| matches!(event, NodeEvent::LinkDeliveryConfirmed { .. });
@@ -659,36 +742,31 @@ fn whatever_the_peer_seals_says_as_much_as_a_sign() {
 }
 
 /// The hosts' second key, as after a handshake that says more of who they are.
-/// It may come before both ends have the first, or before the peer has given
-/// its own; and no message is lost meanwhile.
+/// It may come before both ends have the first, before the peer has given its
+/// own, or before the first one: which is newer says the number. And no message
+/// is lost meanwhile.
 #[test]
 fn a_second_key_follows_the_first() {
-    // Who does what, and what then arrives of what is on the way.
-    let orders: [&[(usize, u8)]; 6] = [
+    // Who gives which, and what then arrives of what is on the way.
+    let orders: [&[(usize, u8)]; 10] = [
         &[(0, 7), (1, 7), (0, 8), (1, 8)],
         &[(0, 7), (0, 8), (1, 7), (1, 8)],
         &[(0, 7), (0, 8), (1, 8)],
         &[(1, 7), (0, 7), (1, 8), (0, 8)],
         &[(0, 7), (1, 7), (0, 8), (0, 9), (1, 8), (1, 9)],
-        &[
-            (0, 1),
-            (0, 2),
-            (0, 3),
-            (0, 4),
-            (0, 5),
-            (0, 9),
-            (1, 1),
-            (1, 9),
-        ],
+        &[(0, 1), (0, 2), (0, 9), (1, 1), (1, 9)],
+        // The other way round at the other end.
+        &[(0, 8), (1, 7), (0, 7), (1, 8)],
+        &[(1, 8), (1, 7), (0, 7), (0, 8)],
+        &[(0, 9), (1, 7), (0, 8), (1, 9), (0, 7), (1, 8)],
+        &[(1, 9), (0, 1), (1, 2), (0, 2), (1, 1), (0, 9)],
     ];
     for order in orders {
         for held in 0..4 {
             let mut net = Net::new();
             let mut said = [Vec::new(), Vec::new()];
-            let mut given = [0; 2];
-            for (n, (end, secret)) in order.iter().enumerate() {
-                given[*end] += 1;
-                assert_eq!(net.give(*end, *secret), given[*end]);
+            for (n, (end, number)) in order.iter().enumerate() {
+                net.give(*end, *number);
                 for end in [0, 1] {
                     if net.say(end, &[n as u8]) {
                         said[end].push(vec![n as u8]);
@@ -700,65 +778,319 @@ fn a_second_key_follows_the_first() {
                 net.wait(10);
             }
             net.go_on(20_000);
-            assert_eq!(net.states(), [Holds; 2], "{order:?} {held}");
+            assert_eq!(net.states(), HOLDS, "{order:?} {held}");
+            let last = order.iter().map(|(_, number)| *number).max().unwrap();
             for end in [0, 1] {
                 // Which of them it was, never an older one again, and the last.
                 let told = net.told_of(end);
                 let far = |(key, state): &(u32, HostKeyState)| (*key, *state == Holds);
                 assert!(told.is_sorted_by_key(far), "{order:?} {held}: {told:?}");
-                assert_eq!(told.last(), Some(&(given[end], Holds)));
+                assert_eq!(told.last(), Some(&(last.into(), Holds)));
+                assert_eq!(net.under(end), Some((last.into(), Holds)));
             }
             assert!(said[0].len() + said[1].len() > 5);
             assert_eq!([net.messages(1), net.messages(0)], said);
             // All is under the last one, and what is under another is refused.
-            let last = net.key(Some(order[order.len() - 1].1));
+            let key = net.key(Some(last));
             net.sent.clear();
             net.datagram(0, b"under the last");
             net.say(1, b"under the last");
             for (from, raw) in net.sent.clone() {
-                for secret in [None, Some(7), Some(1)] {
-                    let forged = recast(&raw, &last, &net.key(secret));
+                for number in [None, Some(7), Some(1)] {
+                    let forged = recast(&raw, &key, &net.key(number));
                     let out = net.hand(from ^ 1, &forged);
-                    assert!(is_nobodys_word(&out), "{order:?} {secret:?}");
+                    assert!(is_nobodys_word(&out), "{order:?} {number:?}");
                 }
             }
         }
     }
 }
 
-/// Hosts that gave different keys go on under the link's own, and once they
-/// agree they go over.
+/// Hosts that gave different keys, or the same one under different numbers, go on
+/// under the link's own. Once they agree they go over.
 #[test]
 fn different_keys_at_the_two_ends_change_nothing() {
-    let mut net = Net::new();
-    net.give(0, 7);
-    net.give(1, 8);
-    net.go_on(10_000);
-    assert_eq!(net.states(), [Unanswered; 2]);
-    for end in [0, 1] {
-        net.say(end, b"as before");
+    for (number, secret) in [(8, 8), (7, 8), (8, 7)] {
+        let mut net = Net::new();
+        net.give(0, 7);
+        net.try_give(1, number, secret).unwrap();
+        net.go_on(10_000);
+        assert_eq!(net.states(), [Some(Unanswered); 2]);
+        for end in [0, 1] {
+            net.say(end, b"as before");
+            net.settle();
+            assert_eq!(net.messages(end ^ 1), [b"as before".to_vec()]);
+        }
+        for end in [0, 1] {
+            net.give(end, 9);
+        }
         net.settle();
-        assert_eq!(net.messages(end ^ 1), [b"as before".to_vec()]);
+        assert_eq!(net.states(), HOLDS);
     }
-    net.give(0, 8);
-    net.settle();
-    assert_eq!(net.states(), [Holds; 2]);
 }
 
-/// The same key again is no new one, and one for a link that is not up is
-/// refused.
+/// The same key again is no new one. If the peer has not shown it, it is asked at
+/// once and not only when the next sign is due. Else nothing comes of it, nor of
+/// an older one than the link is under. Under a number there is one key, and a
+/// link that is not up takes none.
 #[test]
-fn a_key_is_given_once_and_to_a_link_that_is_up() {
-    let mut net = Net::keyed(7);
+fn a_key_given_again_is_asked_for_again() {
+    let mut net = Net::new();
+    net.give(0, 7);
+    net.go_on(100_000);
+    let signs = net.signs();
+    assert_eq!(net.under(0), Some((7, Unanswered)));
+    assert!(!net.give(0, 7));
+    assert_eq!((net.signs(), net.under(0)), (signs + 1, Some((7, Waiting))));
+    net.go_on(8_000);
+    assert_eq!((net.signs(), net.told(0)), (signs + 5, vec![Unanswered; 2]));
+    net.give(1, 7);
+    net.settle();
+    assert_eq!(net.states(), HOLDS);
     let sent = net.sent.len();
-    assert_eq!(net.give(0, 7), 1);
-    assert_eq!((net.sent.len(), net.states()), (sent, [Holds; 2]));
+    for number in [7, 6] {
+        assert!(!net.give(0, number));
+    }
+    assert_eq!((net.sent.len(), net.under(0)), (sent, Some((7, Holds))));
+    let taken = net.try_give(0, 7, 6);
+    assert_eq!(taken, Err(LinkError::HostKeyNumberTaken));
     let out = net.rig.ends[0].close_link(&net.rig.link);
     net.did(0, out);
-    assert!(net.rig.ends[0]
-        .set_host_key(&net.rig.link, &[7; 32])
-        .is_err());
-    assert_eq!(net.rig.ends[0].host_key_state(&net.rig.link), None);
+    assert!(net.try_give(0, 8, 8).is_err());
+    assert_eq!(net.under(0), None);
+}
+
+/// Whoever passes the packets on can hold back all that says that an end has the
+/// key, and let the rest through. The link goes on, and the hosts hear that
+/// something is wrong. And as soon as he stops, however long it was, the link goes
+/// over by itself.
+#[test]
+fn who_holds_the_signs_back_only_puts_the_key_off() {
+    fn pass(net: &mut Net, signs: bool, seconds: u64) {
+        for _ in 0..seconds {
+            while let Some((_, raw)) = net.way.first() {
+                if signs || context(raw) != PacketContext::LinkKey {
+                    net.arrive(0);
+                } else {
+                    net.way.remove(0);
+                }
+            }
+            net.wait(1_000);
+        }
+    }
+    for minutes in [1, 10, 90] {
+        let mut net = Net::new();
+        for end in [0, 1] {
+            net.give(end, 7);
+        }
+        pass(&mut net, false, 60 * minutes);
+        assert_eq!(net.states(), [Some(Unanswered); 2]);
+        assert_eq!([net.told(0), net.told(1)], [[Unanswered]; 2]);
+        net.say(0, b"it goes on");
+        pass(&mut net, false, 1);
+        assert_eq!(net.messages(1), [b"it goes on"]);
+        pass(&mut net, true, 361);
+        assert_eq!(net.states(), HOLDS, "{minutes}");
+    }
+}
+
+/// Or he holds back whatever one of them says under the key. That one seals under
+/// it, for it knows that the other has it, but never sees the other do so.
+#[test]
+fn an_end_hears_that_the_peer_does_not_go_over() {
+    let mut net = Net::new();
+    net.give(0, 7);
+    net.settle();
+    net.give(1, 7);
+    assert_eq!(net.states(), [Some(Waiting), Some(Sealing)]);
+    for _ in 0..200 {
+        while let Some((from, _)) = net.way.first() {
+            if *from == 0 {
+                net.arrive(0);
+            } else {
+                net.way.remove(0);
+            }
+        }
+        net.wait(50);
+    }
+    assert_eq!(net.states(), [Some(Unanswered); 2]);
+    assert_eq!(net.told(1), [Sealing, Unanswered]);
+    net.go_on(20_000);
+    assert_eq!(net.states(), HOLDS);
+    assert_eq!(net.told(1), [Sealing, Unanswered, Holds]);
+}
+
+/// Who has the link's own key can send messages in the peer's name, also some that
+/// are not due yet. Those wait, and would be handed on when the hosts have given
+/// their key, as if they were under that. A node that does without the link's own
+/// key drops them then. It has not told the peer that they are here, also of the
+/// true ones, and so the peer says those again.
+#[test]
+fn nothing_waits_under_the_links_own_key_for_the_hosts() {
+    for alone in [false, true] {
+        let mut net = Net::new();
+        net.rig.ends[1].set_links_need_host_key(alone);
+        let own = net.key(None);
+        let true_ones = [b"one", b"two", b"six"];
+        for message in true_ones {
+            assert!(net.say(0, message));
+        }
+        // The first gets lost, and there are others in the place of the rest.
+        let sent: Vec<_> = net.way.drain(..).collect();
+        let mut proven = 0;
+        for (_, raw) in &sent[1..] {
+            let mut said = opened(raw, &own).unwrap();
+            *said.last_mut().unwrap() ^= 1;
+            proven += packets(&net.hand(1, &made(raw, &said, &own))).len();
+        }
+        assert_eq!(proven, if alone { 0 } else { 2 });
+        for end in [0, 1] {
+            net.give(end, 7);
+        }
+        net.go_on(5_000);
+        assert_eq!(net.states(), HOLDS);
+        let came = net.messages(1);
+        assert_eq!((came.len(), came == true_ones), (3, alone));
+    }
+}
+
+/// As long as the hosts have not given their key, all that comes late or out of
+/// order at such a node is handed on once, in order, and proven then: also what
+/// waited for its host to have room.
+#[test]
+fn what_waits_under_the_links_own_key_is_proven_once_it_is_handed_on() {
+    for full in [false, true] {
+        let mut net = Net::new();
+        net.rig.ends[1].set_links_need_host_key(true);
+        let link = net.rig.link;
+        let said = [b"one", b"two", b"six"];
+        for message in said {
+            assert!(net.say(0, message));
+        }
+        let sent: Vec<_> = net.way.drain(..).map(|(_, raw)| raw).collect();
+        let proven = |net: &mut Net, out: TickOutput| {
+            let proofs = packets(&out).len();
+            net.did(1, out);
+            proofs
+        };
+        if full {
+            net.rig.ends[1].set_channel_delivery_budget(Some(0));
+            for raw in &sent {
+                let out = net.hand(1, raw);
+                assert_eq!(proven(&mut net, out), 0);
+            }
+            assert!(net.messages(1).is_empty());
+            net.rig.ends[1].set_channel_delivery_budget(None);
+            let out = net.rig.ends[1].handle_timeout();
+            assert_eq!(proven(&mut net, out), 3);
+        } else {
+            for (at, proofs) in [(2, 0), (1, 0), (0, 3)] {
+                let out = net.hand(1, &sent[at]);
+                assert_eq!(proven(&mut net, out), proofs);
+            }
+        }
+        net.settle();
+        assert_eq!(net.messages(1), said);
+        let waits = |net: &Net| net.link(0).channel().unwrap().outstanding();
+        assert_eq!(waits(&net), 0);
+        // What was proven is not dropped at the change.
+        for end in [0, 1] {
+            net.give(end, 7);
+        }
+        net.settle();
+        net.say(0, b"ten");
+        net.settle();
+        assert_eq!(net.messages(1).len(), 4);
+        assert_eq!(
+            net.rig.ends[1].link(&link).unwrap().state(),
+            LinkState::Active
+        );
+    }
+}
+
+/// Or a datagram with a number so high that all of the peer's look late from then
+/// on. Not those under a key of the hosts'.
+#[test]
+fn a_number_far_ahead_does_not_silence_the_peer_for_ever() {
+    let mut net = Net::new();
+    let own = net.key(None);
+    net.datagram(0, b"one");
+    let (_, raw) = net.way.pop().unwrap();
+    let mut said = opened(&raw, &own).unwrap();
+    said[..4].copy_from_slice(&(1u32 << 30).to_be_bytes());
+    let out = net.hand(1, &made(&raw, &said, &own));
+    net.did(1, out);
+    net.datagram(0, b"two");
+    net.settle();
+    assert_eq!(net.datagrams(1), [b"one"], "in the peer's name");
+    for (number, message) in [(7, b"six"), (8, b"ten")] {
+        for end in [0, 1] {
+            net.give(end, number);
+        }
+        net.settle();
+        net.datagram(0, message);
+        let (_, raw) = net.way[0].clone();
+        net.settle();
+        // Once, whatever IV it has the next time.
+        let key = net.key(Some(number));
+        assert!(is_nobodys_word(&net.hand(1, &recast(&raw, &key, &key))));
+    }
+    assert_eq!(net.datagrams(1), [b"one", b"six", b"ten"]);
+}
+
+/// The proof that a file came in can get lost. Its sender asks for it and hears it
+/// again: in the clear on a link that is under its own key, as the reference does,
+/// and sealed under one of the hosts'. The link may go over in between.
+#[test]
+fn a_lost_proof_of_a_file_is_asked_for() {
+    use PacketContext::{CacheRequest, ResourcePrf};
+    // The hosts have the key before the file, once its proof is lost, or not.
+    for when in 0..3 {
+        let mut net = if when == 0 { Net::keyed(7) } else { Net::new() };
+        let link = net.rig.link;
+        net.sent.clear();
+        let node = &mut net.rig.ends[0];
+        let (_, out) = node.send_resource(&link, b"a file", None, false).unwrap();
+        net.did(0, out);
+        while let Some((_, raw)) = net.way.first() {
+            if context(raw) == ResourcePrf {
+                net.way.remove(0);
+            } else {
+                net.arrive(0);
+            }
+        }
+        let done = |net: &Net| {
+            let done = |event: &&NodeEvent| event.variant_name() == "ResourceCompleted";
+            [0, 1].map(|end| net.events[end].iter().filter(done).count())
+        };
+        assert_eq!(done(&net), [0, 1]);
+        if when == 1 {
+            net.give(0, 7);
+            net.give(1, 7);
+            net.settle();
+        }
+        net.go_on(30_000);
+        assert_eq!(done(&net), [1, 1]);
+        let key = net.key(Some(7));
+        for (kind, clear) in [(CacheRequest, HEADER + 32), (ResourcePrf, HEADER + 64)] {
+            let sent = net.sent.iter().filter(|(_, raw)| context(raw) == kind);
+            let sealed: Vec<_> = sent.map(|(_, raw)| opened(raw, &key).is_some()).collect();
+            let first = net
+                .sent
+                .iter()
+                .find(|(_, raw)| context(raw) == kind)
+                .unwrap();
+            assert_eq!(first.1.len() == clear, !sealed[0]);
+            let expected: &[bool] = match (when, kind) {
+                (0, CacheRequest) | (1, CacheRequest) => &[true],
+                (0, _) => &[true, true],
+                (1, _) => &[false, true],
+                (_, CacheRequest) => &[false],
+                _ => &[false, false],
+            };
+            assert_eq!(sealed, expected, "{when} {kind:?}");
+        }
+    }
 }
 
 /// Who passes packets on can show a sign again, or its own to who sent it, and
@@ -772,7 +1104,7 @@ fn signs_shown_again_and_made_up_ones_say_nothing_new() {
     // Its own, handed back.
     let out = net.hand(0, &first);
     assert!(is_nobodys_word(&out));
-    assert_eq!(net.states()[0], Waiting);
+    assert_eq!(net.states()[0], Some(Waiting));
     // One that nobody made: there it stays, and does no harm to the true one.
     let mut junk = first.clone();
     OsRng.fill_bytes(&mut junk[HEADER..]);
@@ -782,7 +1114,7 @@ fn signs_shown_again_and_made_up_ones_say_nothing_new() {
     }
     net.give(1, 7);
     net.settle();
-    assert_eq!(net.states(), [Holds; 2]);
+    assert_eq!(net.states(), HOLDS);
     // Its own, that waits for a key as the peer's would.
     let mut net = Net::new();
     net.give(0, 7);
@@ -792,23 +1124,14 @@ fn signs_shown_again_and_made_up_ones_say_nothing_new() {
     let mut other = Net::new();
     std::mem::swap(&mut other.rig, &mut net.rig);
     let _ = other.hand(1, &own);
-    assert_eq!(other.states()[1], Sealing, "the first one's sign, not this");
+    let sealing = Some(Sealing);
+    assert_eq!(other.states()[1], sealing, "the first one's sign, not this");
     // Nor is anything else of its own a word of the peer's.
     other.way.clear();
     other.datagram(1, b"to the peer");
     let (_, own) = other.way.pop().unwrap();
     assert!(is_nobodys_word(&other.hand(1, &own)));
-    assert_eq!(other.states()[1], Sealing);
-    // Under a key that it has forgotten and is given again it is still its own.
-    let mut net = Net::new();
-    net.give(0, 1);
-    let own = net.way[0].1.clone();
-    for secret in 2..=5 {
-        net.give(0, secret);
-    }
-    assert!(is_nobodys_word(&net.hand(0, &own)));
-    assert_eq!(net.give(0, 1), 6);
-    assert_eq!(net.states()[0], Waiting);
+    assert_eq!(other.states()[1], sealing);
     // Who has only the link's own key can make none that is answered.
     let mut net = Net::new();
     net.give(0, 7);
@@ -816,7 +1139,7 @@ fn signs_shown_again_and_made_up_ones_say_nothing_new() {
     let (_, sign) = net.way.pop().unwrap();
     let forged = recast(&sign, &net.key(Some(8)), &net.key(None));
     assert!(is_nobodys_word(&net.hand(0, &forged)));
-    assert_eq!(net.states()[0], Waiting);
+    assert_eq!(net.states()[0], Some(Waiting));
     // All of them again, to both, after the change.
     let mut net = Net::keyed(7);
     let signs: Vec<_> = net.sent.clone();
@@ -827,47 +1150,59 @@ fn signs_shown_again_and_made_up_ones_say_nothing_new() {
             let _ = net.hand(end, raw);
         }
     }
-    assert_eq!(net.states(), [Holds; 2]);
+    assert_eq!(net.states(), HOLDS);
     assert_eq!([net.told(0), net.told(1)], told);
 }
 
 /// A file that is on its way arrives, however long it takes: it was sealed all
-/// at once, and its hash came in an advertisement that was taken in time. One
-/// that has not gone out yet is sealed anew.
+/// at once, and its hash came in an advertisement that was taken in time. Not so
+/// at a node that does without the link's own key: whoever has that could have
+/// begun it. One that has not gone out yet is sealed anew.
 #[test]
 fn a_file_arrives_across_the_change() {
-    let mut net = Net::new();
-    let link = net.rig.link;
-    let file = file(2_500_000);
-    let (_, out) = net.rig.ends[0]
-        .send_resource(&link, &file, None, false)
-        .unwrap();
-    net.did(0, out);
-    for _ in 0..200 {
-        net.arrive(0);
-    }
-    net.give(1, 7);
-    net.give(0, 7);
-    let mut late = false;
-    while !net.way.is_empty() {
-        net.arrive(0);
-        if net.states() == [Holds; 2] && !late {
-            // What was sent before the change now takes two seconds.
-            late = true;
-            net.wait(2_000);
+    for alone in [false, true] {
+        let mut net = Net::new();
+        net.rig.ends[1].set_links_need_host_key(alone);
+        let link = net.rig.link;
+        let file = file(2_500_000);
+        let send = |net: &mut Net| {
+            let node = &mut net.rig.ends[0];
+            let (_, out) = node.send_resource(&link, &file, None, false).unwrap();
+            net.did(0, out);
+        };
+        send(&mut net);
+        for _ in 0..200 {
+            net.arrive(0);
         }
+        net.give(1, 7);
+        net.give(0, 7);
+        let mut late = false;
+        while !net.way.is_empty() {
+            net.arrive(0);
+            if net.states() == HOLDS && !late {
+                // What was sent before the change now takes two seconds.
+                late = true;
+                net.wait(2_000);
+            }
+        }
+        net.go_on(5_000);
+        // In pieces of a megabyte.
+        let came = |net: &Net| {
+            let events = net.events[1].iter();
+            let files = events.filter_map(|event| match event {
+                NodeEvent::ResourceCompleted { data, .. } => Some(&data[..]),
+                _ => None,
+            });
+            files.collect::<Vec<_>>().concat()
+        };
+        assert!(late);
+        let before = if alone { Vec::new() } else { file.clone() };
+        assert!(came(&net) == before);
+        let _ = net.rig.ends[0].cancel_outgoing_resource(&link);
+        send(&mut net);
+        net.go_on(5_000);
+        assert!(came(&net) == [before, file.clone()].concat());
     }
-    net.go_on(5_000);
-    let came: Vec<u8> = net.events[1]
-        .iter()
-        .filter_map(|event| match event {
-            NodeEvent::ResourceCompleted { data, .. } => Some(data.clone()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    assert_eq!(came.len(), file.len());
-    assert!(came == file);
 }
 
 /// One that was built beside the node goes out if it is under a key of the
@@ -926,12 +1261,14 @@ fn a_proof_is_made_with_the_hosts_key_and_by_the_peer() {
         // By the end that asked for it, for another packet, or changed on the way.
         let own = of(&net, end);
         let truth = of(&net, end ^ 1);
-        let mut other = truth.clone();
-        *other.last_mut().unwrap() ^= 1;
-        for wrong in [&own, &other, &truth[..truth.len() - 1].to_vec()] {
-            for _ in 0..20 {
-                assert_eq!(confirmed(&net.hand(end, wrong)), 0);
-            }
+        for wrong in [&own[..], &truth[..truth.len() - 1]] {
+            assert_eq!(confirmed(&net.hand(end, wrong)), 0);
+        }
+        for n in 1..=600u32 {
+            let mut wrong = truth.clone();
+            let end_of = wrong.last_chunk_mut().unwrap();
+            *end_of = (u32::from_be_bytes(*end_of) ^ n).to_be_bytes();
+            assert_eq!(confirmed(&net.hand(end, &wrong)), 0);
         }
         // However many wrong ones came before it.
         assert_eq!(confirmed(&net.hand(end, &truth)), 1);
@@ -945,11 +1282,13 @@ fn a_proof_is_made_with_the_hosts_key_and_by_the_peer() {
         let hash = sent.unwrap().0;
         net.link(1).build_data_proof_packet(&hash).unwrap()
     });
-    let mut wrong = other.clone();
-    *wrong.last_mut().unwrap() ^= 1;
-    for _ in 0..600 {
-        assert_eq!(confirmed(&net.hand(0, &truth[..HEADER + PROOF])), 0);
-        assert_eq!(confirmed(&net.hand(0, &wrong)), 0);
+    for n in 1..=600u32 {
+        for (of, len) in [(&truth, HEADER + PROOF), (&other, other.len())] {
+            let mut wrong = of[..len].to_vec();
+            let end_of = wrong.last_chunk_mut().unwrap();
+            *end_of = (u32::from_be_bytes(*end_of) ^ n).to_be_bytes();
+            assert_eq!(confirmed(&net.hand(0, &wrong)), 0);
+        }
     }
     assert_eq!(confirmed(&net.hand(0, &other)), 0);
     assert_eq!(confirmed(&net.hand(0, &truth)), 1);
@@ -981,11 +1320,11 @@ fn how_dear_a_proof_is() {
 /// Every order in which a few hundred things can happen, by chance: messages,
 /// datagrams and files both ways, keys, time, losses and packets that overtake
 /// others. What the Channel carries comes once and in order, and in the end both
-/// hold the last key.
+/// hold the last key that both have.
 #[test]
 fn whatever_happens_on_the_way_no_message_is_lost() {
     let mut most = 0;
-    for seed in 0..150u64 {
+    for seed in 0..300u64 {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut dice = |below: u64| {
             state ^= state << 13;
@@ -994,24 +1333,52 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
             state % below
         };
         let mut net = Net::new();
+        let alone = dice(3) == 0;
         let lossy = dice(3);
         let mut said = [0u32; 2];
-        // Both hosts give the same keys in the same order, each in its own time.
-        let mut given = [0u8; 2];
+        // Both hosts give the same keys, each in its own time and order, and either
+        // may have a newer one that the other never gets.
         let keys = 1 + dice(3) as u8;
+        let has_more = dice(4) as u8;
+        let mut left = [1, 2].map(|end| {
+            let mut left: Vec<u8> = (1..=keys).collect();
+            if keys < 3 && has_more & end != 0 {
+                left.push(keys + end);
+            }
+            for n in (1..left.len()).rev() {
+                left.swap(n, dice(n as u64 + 1) as usize);
+            }
+            left
+        });
+        for node in &mut net.rig.ends {
+            node.set_links_need_host_key(alone);
+        }
+        let mut last = None;
         for _ in 0..300 {
             let end = dice(2) as usize;
-            match dice(20) {
+            match dice(21) {
                 0..=2 if said[end] < 60 => {
                     let message = said[end].to_be_bytes();
                     said[end] += u32::from(net.say(end, &message));
                 }
                 3 => net.datagram(end, b"by the way"),
-                4 if given[end] < keys => {
-                    given[end] += 1;
-                    net.give(end, given[end]);
+                4 => {
+                    if let Some(number) = left[end].pop() {
+                        assert!(net.give(end, number) || net.under(end).unwrap().0 > number.into());
+                        last = Some((end, number));
+                    }
                 }
-                5..=6 => net.wait(1 + dice(400)),
+                5..=6 => {
+                    // Nothing is on the way for long, or the Channel gives up.
+                    while net.way.len() > 3 {
+                        net.arrive(0);
+                    }
+                    net.wait(1 + dice(400));
+                }
+                20 if last.is_some() => {
+                    let (end, number) = last.unwrap();
+                    assert!(!net.give(end, number), "seed {seed}");
+                }
                 _ if net.way.is_empty() => {}
                 7 if lossy > 0 => {
                     let at = dice(net.way.len() as u64) as usize;
@@ -1022,20 +1389,20 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
             }
         }
         for end in [0, 1] {
-            while given[end] < keys {
-                given[end] += 1;
-                net.give(end, given[end]);
+            while let Some(number) = left[end].pop() {
+                net.give(end, number);
             }
         }
-        net.go_on(60_000);
+        net.go_on(120_000);
         for end in [0, 1] {
             assert_eq!(net.link(end).state(), LinkState::Active, "seed {seed}");
             let all: Vec<_> = (0..said[end ^ 1])
                 .map(|n| n.to_be_bytes().to_vec())
                 .collect();
             assert_eq!(net.messages(end), all, "seed {seed}");
+            let last = Some((keys.into(), Holds));
+            assert_eq!(net.under(end), last, "seed {seed}");
         }
-        assert_eq!(net.states(), [Holds; 2], "seed {seed}");
         most = most.max(net.signs());
         // And under the last one.
         net.sent.clear();
@@ -1045,5 +1412,5 @@ fn whatever_happens_on_the_way_no_message_is_lost() {
         let out = net.hand(1, &recast(&net.sent[0].1.clone(), &last, &own));
         assert!(is_nobodys_word(&out), "seed {seed}");
     }
-    assert!(most < 80, "{most} signs");
+    assert!(most < 100, "{most} signs");
 }

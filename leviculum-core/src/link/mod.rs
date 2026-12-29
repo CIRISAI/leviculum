@@ -254,6 +254,13 @@ pub enum LinkError {
         /// The slots the caller asked to leave free.
         keep_free: usize,
     },
+    /// The link has another key of the hosts' under that number
+    /// ([`crate::node::NodeCore::set_host_key`], +ciris).
+    HostKeyNumberTaken,
+    /// The link has several keys of the hosts' of which the peer has not shown
+    /// one yet. It may seal under any of them, so none can go for a new one
+    /// (+ciris).
+    TooManyHostKeys,
 }
 
 impl core::fmt::Display for LinkError {
@@ -293,6 +300,10 @@ impl core::fmt::Display for LinkError {
                 "dial held: {} of {} links taken, {} kept free for inbound",
                 links, max, keep_free
             ),
+            LinkError::HostKeyNumberTaken => f.write_str("the link has another key of that number"),
+            LinkError::TooManyHostKeys => {
+                f.write_str("the peer has not shown any of the last keys yet")
+            }
         }
     }
 }
@@ -634,7 +645,8 @@ const CONCLUDED_RESOURCES_MAX: usize = 16;
 struct ConcludedResource {
     resource_hash: [u8; 32],
     /// Our proof that it arrived, for a sender that missed it and asks for it
-    /// (`CacheRequest`) by the hash of that packet: the hash and the packet.
+    /// (`CacheRequest`), and the hash of the packet that it is in unless a key
+    /// of the hosts' seals it.
     proof: Option<([u8; 32], Vec<u8>)>,
 }
 
@@ -1213,13 +1225,13 @@ impl Link {
         self.cached_proof = Some(proof);
     }
 
-    /// +ciris: an incoming resource came to its end. `proof` if it arrived: the
-    /// hash of our proof packet and the packet, for re-send on CacheRequest.
-    pub(crate) fn conclude_resource(
-        &mut self,
-        resource_hash: [u8; 32],
-        proof: Option<([u8; 32], Vec<u8>)>,
-    ) {
+    /// +ciris: an incoming resource came to its end. `proof` if it arrived: ours
+    /// for it, for re-send on CacheRequest.
+    pub(crate) fn conclude_resource(&mut self, resource_hash: [u8; 32], proof: Option<Vec<u8>>) {
+        let proof = proof.map(|proof| {
+            let packet = self.encode_proof_packet(&proof, PacketContext::ResourcePrf);
+            (crate::packet::packet_hash(&packet), proof)
+        });
         let concluded = &mut self.concluded_resources;
         concluded.retain(|c| c.resource_hash != resource_hash);
         if concluded.len() >= CONCLUDED_RESOURCES_MAX {
@@ -1237,14 +1249,6 @@ impl Link {
         let mut concluded = self.concluded_resources.iter();
         let found = concluded.find(|c| c.resource_hash == *resource_hash)?;
         Some(found.proof.is_some())
-    }
-
-    /// Look up a cached resource proof by packet_hash.
-    pub(crate) fn get_cached_resource_proof(&self, packet_hash: &[u8; 32]) -> Option<&Vec<u8>> {
-        let mut proofs = self.concluded_resources.iter().flat_map(|c| &c.proof);
-        proofs
-            .find(|(hash, _)| hash == packet_hash)
-            .map(|(_, raw)| raw)
     }
 
     /// Check if compression is enabled for this link
@@ -2843,12 +2847,18 @@ impl Link {
     /// fail a valid transfer that the inline path, which builds the proof
     /// in the same locked step as the last part's Active check, never could.
     /// Same rule as [`Self::build_retransmit_packet_with_context`].
+    ///
+    /// +ciris: under a key of the hosts' it is sealed like all else.
     pub(crate) fn build_resource_proof_packet(
         &self,
         data: &[u8],
+        rng: &mut impl CryptoRngCore,
     ) -> Result<alloc::vec::Vec<u8>, LinkError> {
         if self.state != LinkState::Active && self.state != LinkState::Stale {
             return Err(LinkError::InvalidState);
+        }
+        if self.seals_under_a_hosts_key() {
+            return self.encode_data_packet(data, PacketContext::ResourcePrf, rng);
         }
         Ok(self.encode_proof_packet(data, PacketContext::ResourcePrf))
     }
@@ -5432,17 +5442,20 @@ mod tests {
         let ph = crate::packet::packet_hash(&proof_pkt);
 
         let resource = [1; 32];
-        responder.conclude_resource(resource, Some((ph, proof_pkt.clone())));
+        responder.conclude_resource(resource, Some(proof_data.clone()));
         assert_eq!(responder.resource_concluded(&resource), Some(true));
 
         // Matching hash returns cached proof
-        let cached = responder.get_cached_resource_proof(&ph);
-        assert!(cached.is_some());
-        assert_eq!(cached.unwrap(), &proof_pkt);
+        let cached = responder.resource_proof_asked_for(&ph).unwrap();
+        assert_eq!(cached, &proof_data);
+        let again = responder
+            .build_resource_proof_packet(cached, &mut OsRng)
+            .unwrap();
+        assert_eq!(again, proof_pkt);
 
         // Non-matching hash returns None
         let unknown = [0xFF; 32];
-        assert!(responder.get_cached_resource_proof(&unknown).is_none());
+        assert!(responder.resource_proof_asked_for(&unknown).is_none());
     }
 
     /// +ciris: a link that carries files for days keeps no more of them than
@@ -5452,7 +5465,7 @@ mod tests {
         let (_, mut link) = setup_active_link_pair();
         let hash = |n: u8| [n; 32];
         for n in 0..200 {
-            let proof = (n % 2 == 0).then(|| (hash(255 - n), vec![n; 100]));
+            let proof = (n % 2 == 0).then(|| vec![n; 64]);
             link.conclude_resource(hash(n), proof);
         }
         let last = 200 - CONCLUDED_RESOURCES_MAX as u8;
@@ -5460,8 +5473,12 @@ mod tests {
             let known = (n >= last).then_some(n % 2 == 0);
             assert_eq!(link.resource_concluded(&hash(n)), known, "{n}");
         }
-        assert!(link.get_cached_resource_proof(&hash(255 - 198)).is_some());
-        assert!(link.get_cached_resource_proof(&hash(255 - 2)).is_none());
+        let asked = |link: &Link, n: u8| {
+            let packet = link.encode_proof_packet(&[n; 64], PacketContext::ResourcePrf);
+            let hash = crate::packet::packet_hash(&packet);
+            link.resource_proof_asked_for(&hash).map(|proof| proof[0])
+        };
+        assert_eq!([198, 2].map(|n| asked(&link, n)), [Some(198), None]);
         // One that is there already takes no second place.
         link.conclude_resource(hash(last), None);
         assert_eq!(link.concluded_resources.len(), CONCLUDED_RESOURCES_MAX);

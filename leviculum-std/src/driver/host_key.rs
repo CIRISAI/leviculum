@@ -50,7 +50,13 @@ impl ReticulumNode {
     /// round trip before the other. Nothing stops for that and nothing is lost.
     /// The nodes tell each other that they have the key, and each goes over to it
     /// once the other has said so; [`NodeEvent::LinkKeyed`] tells the host, and
-    /// [`Self::host_key_state`]. A host can give another later in the same way.
+    /// [`Self::host_key_state`].
+    ///
+    /// A host can give another later in the same way. `number` says which is the
+    /// newer one: both hosts give a key the same number, and a later key a higher
+    /// one, from wherever they like. The link goes to the highest that both have,
+    /// in whatever order each got them, and never back. It keeps three that the
+    /// peer has not shown.
     ///
     /// The seal stays Reticulum's (AES-256 and HMAC-SHA256), under a key made of
     /// the link's and this one: who knows only one of them opens nothing and
@@ -64,30 +70,42 @@ impl ReticulumNode {
     ///
     /// A peer whose host gives it no such key, or whose version knows of none,
     /// notices nothing. The link goes on as before, and this host hears
-    /// [`HostKeyState::Unanswered`] after some seconds. One that would rather have
-    /// no link then closes it.
+    /// [`HostKeyState::Unanswered`] after some seconds. So it does if somebody on
+    /// the way holds back what the nodes tell each other about the key. One that
+    /// would rather have no link then closes it. This node goes on asking, ever
+    /// less often; given again, the key is asked for at once.
     ///
-    /// Returns the key's number, by which the events name it: 1 for the first that
-    /// this host gives the link. Fails with [`Error::Link`] if the link is not up.
-    /// Takes the core lock: never from a [`CoreProcessor`] hook.
+    /// Fails with [`Error::Link`] if the link is not up, has another key of that
+    /// number, or three already that the peer has not shown. A key older than the
+    /// one that the link is under has no effect. Takes the core lock: never from a
+    /// [`CoreProcessor`] hook.
     ///
     /// [`NodeEvent::LinkKeyed`]: crate::NodeEvent::LinkKeyed
     /// [`CoreProcessor`]: crate::driver::CoreProcessor
     /// [The book]: https://github.com/CIRISAI/leviculum/blob/main/docs/src/concepts/quantum-safe-links.md
-    pub async fn set_host_key(&self, link_id: &LinkId, key: &HostKey) -> Result<u32, Error> {
+    pub async fn set_host_key(
+        &self,
+        link_id: &LinkId,
+        number: u32,
+        key: &HostKey,
+    ) -> Result<(), Error> {
         dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
             let mut core = self.inner.lock_recover();
-            let (number, output) = core.set_host_key(link_id, &key.0).map_err(Error::Link)?;
-            // The streams have a cipher of their own. It finds the link there.
-            let _ = self.bulk.renew(&core, link_id, key, Some(number));
-            Ok((number, output))
+            let given = core.set_host_key(link_id, number, &key.0);
+            let (is_new, output) = given.map_err(Error::Link)?;
+            if is_new {
+                // The streams have a cipher of their own. It finds the link there.
+                let _ = self.bulk.renew(&core, link_id, key, Some(number));
+            }
+            Ok(((), output))
         })
         .await
     }
 
-    /// How far a link has got with the newest key that its host gave it. `None`:
-    /// there is no such link. Takes the core lock.
-    pub fn host_key_state(&self, link_id: &LinkId) -> Option<HostKeyState> {
+    /// Which key of its hosts' a link is under, by its number, and how far it has
+    /// got with that. If it is under none yet, the newest that its host gave it.
+    /// `None`: it gave none, or there is no such link. Takes the core lock.
+    pub fn host_key_state(&self, link_id: &LinkId) -> Option<(u32, HostKeyState)> {
         self.inner.lock_recover().host_key_state(link_id)
     }
 
@@ -110,7 +128,10 @@ impl ReticulumNodeBuilder {
     ///
     /// And the link's own key is out of use as soon as the peer seals under the
     /// hosts'. Without this it is taken for a second more, because packets
-    /// overtake each other; a datagram that does so just then is lost here.
+    /// overtake each other. Here a datagram that does so just then is lost, and
+    /// nothing that came under the link's own key is handed on later: whoever has
+    /// that key can have made it. The Channel repeats what it needs, and a file that
+    /// was on its way has to be sent again.
     ///
     /// What the host itself sends before that is its own business, for its
     /// handshake has to go somewhere. It should wait with all else until

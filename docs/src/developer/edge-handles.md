@@ -53,13 +53,18 @@ changes for it.
   seal: with a label of their own, and Edge's own link id as the salt.
 - **Give them to the node where the session keys are there**: `ResponderStep::Answer` at
   the end that was dialled, `InitiatorStep::Keyed` at the other. After a promotion give
-  the next one from phase 1. `node.set_host_key(&link_id, &HostKey::new(bytes)).await`
+  the next one from phase 1. The phase is the number that the node wants to have, the
+  same at both ends:
+  `node.set_host_key(&link_id, phase.into(), &HostKey::new(bytes)).await`
 - **Build the node with `links_need_host_key()`**, so that no stream and no address for a
   direct path is ever under X25519 alone. A direct path is then asked for after
   `NodeEvent::LinkKeyed` has said `seals()`; before that it is refused with `NoHostKey`.
 - **Close the link if the event says `Unanswered`**, once all peers have this. CC allows
   no way back to X25519 alone (rule 11). While older versions are about, that is what
   they look like.
+- **Leave out `set_bulk_key()`**. Streams are under this key too.
+- **Edge's own seal stays** for what Edge sends. It numbers its frames, so that one that
+  somebody has taken away is missed, and it is what CC asks for.
 
 What this does not cover is what Edge says before it has the keys. The first frame on a
 link, `CLNK`, has the destination of whoever dialled in it, so that somebody who breaks

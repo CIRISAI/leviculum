@@ -5063,7 +5063,7 @@ impl Channel {
 
 // Which lap a frame belongs to (+ciris, leviculum#118).
 mod lap;
-pub(super) use lap::HALF_A_LAP;
+pub(super) use lap::{sequence_of, HALF_A_LAP};
 
 // +ciris (leviculum#119, leviculum#113): the channel against a modelled
 // network, declared last so the fork moves no line an upstream citation

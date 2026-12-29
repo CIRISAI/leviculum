@@ -212,7 +212,7 @@ impl Lane {
     /// Open `packets` where they lie.
     pub(super) fn open<'a>(&self, packets: impl Iterator<Item = &'a mut Inbound>) {
         let now = Instant::now();
-        let keys = {
+        let mut keys = {
             let mut keys = self.keys.lock_recover();
             keys.forget(now);
             keys.clone()

@@ -210,7 +210,7 @@ impl PacketContext {
         use PacketContext::*;
         !matches!(
             self,
-            ResourcePrf | PathResponse | Command | CommandStatus | LinkProof | Lrproof | Unknown(_)
+            PathResponse | Command | CommandStatus | LinkProof | Lrproof | Unknown(_)
         )
     }
 

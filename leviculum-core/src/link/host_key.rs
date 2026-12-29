@@ -23,11 +23,23 @@
 //! - Once the peer is seen to seal under it, what comes under the one before is
 //!   taken for a second more, because packets overtake each other, and then no
 //!   longer.
-//! - A sign says whether its sender seals under the key by now, and whether it
-//!   has yet to see the same of the peer. That is answered, and said again for a
-//!   while if it is not.
+//! - A sign says whether its sender seals under the key or a newer one by now,
+//!   and whether it has yet to see the same of the peer. That is answered. An end
+//!   that has not seen it says so again, for every key that it has not seen it
+//!   of, after ever longer pauses, for as long as the link is there: whoever holds
+//!   the signs back only puts the key off.
 //! - A sign that no key opens comes from a peer whose host was faster. It is
 //!   kept for the key that this end's host gives next.
+//!
+//! What the reference says in the clear, the proof that a whole resource came in
+//! and the question for one that was lost, is sealed under such a key as well:
+//! it is made of the contents, and whoever has a guess at those could test it.
+//!
+//! Which key is newer the hosts say, by a number, and the number is in the key
+//! that is made of it. So two ends that have a key in common agree on its place
+//! among the others, in whatever order each was given them. An end that sees the
+//! peer seal under one can count on it that the peer never goes back to an older
+//! one, and give those up.
 //!
 //! So a link between two hosts of which only one gives it a key goes on as
 //! before, and its host can tell ([`HostKeyState`]).
@@ -35,13 +47,15 @@
 //! [`NodeCore::set_host_key`]: crate::node::NodeCore::set_host_key
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use rand_core::CryptoRngCore;
 
+use super::datagram::ReplayWindow;
 use super::{Link, LinkError, LinkId, LinkState};
 use crate::constants::{TOKEN_KEY_SIZE, TRUNCATED_HASHBYTES};
 use crate::crypto::{decrypt_token, derive_key, hmac_sha256, verify_hmac};
-use crate::packet::PacketContext;
+use crate::packet::{packet_hash, PacketContext};
 
 /// Bytes of the secret that the hosts at both ends of a link have for it.
 pub const HOST_KEY_LEN: usize = 32;
@@ -52,16 +66,21 @@ const PROOF_KEY_LEN: usize = 32;
 /// How many keys a link knows at once, its own among them.
 const MOST: usize = 4;
 /// How long the one before is still taken, once the peer seals under the new
-/// one (ms). Longer on a link whose round trip is.
-const LATE_MS: u64 = 1_000;
-/// How often an end says that it has a key, if it does not hear the same. The
-/// pause after the first is four round trips or this long, and doubles.
-const SIGNS: u8 = 8;
-const PAUSE_MIN_MS: u64 = 500;
+/// one (ms): a round trip, but no less and no more. It is the peer who says at
+/// first how long a round trip is, or somebody who breaks the link's own key.
+const LATE_MIN_MS: u64 = 1_000;
+const LATE_MAX_MS: u64 = 10_000;
+/// How long an end waits before it says again that it has a key, if it does not
+/// hear the same: at first four round trips, but no less and no more, and then
+/// twice as long each time.
+const FIRST_PAUSE_MIN_MS: u64 = 500;
+const FIRST_PAUSE_MAX_MS: u64 = 30_000;
+/// At last as often as a slow link's keepalive goes out.
+const PAUSE_MAX_MS: u64 = 360_000;
 /// After so many the host hears that nothing came back.
 const SIGNS_BEFORE_UNANSWERED: u8 = 5;
 
-/// Whoever sends the sign seals under its key.
+/// Whoever sends the sign seals under its key, or under a newer one.
 const SEALS: u8 = 1;
 /// It has not seen the peer do so, and asks for a sign.
 const ASKS: u8 = 2;
@@ -73,29 +92,37 @@ const SIGN_LEN: usize = 64;
 /// hash. No other proof is as long.
 pub(crate) const SEALED_PROOF_LEN: usize = TRUNCATED_HASHBYTES + 32;
 
-/// How far a link has got with the key its hosts give it.
+/// How far a link has got with a key its hosts give it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostKeyState {
-    /// The host has not given one.
-    None,
     /// The peer has not shown yet that it has it too. All goes on under the key
     /// before, at first the link's own.
     Waiting,
-    /// The same, and several signs went unanswered. The peer's host has given
-    /// its node no such key, the node's version does not know of them, or
-    /// somebody on the way holds the signs back. It may still come.
+    /// This end has said several times that it has it, and the peer has not
+    /// shown that it seals under it. The peer's host has given its node no such
+    /// key, the node's version does not know of them, or somebody on the way
+    /// holds the peer's word back, or this end's. It may still come: this end
+    /// goes on asking.
     Unanswered,
-    /// The peer has it: all that this end sends is under it.
+    /// The peer has it: all that this end sends is under it. The peer's packets
+    /// may still come under the one before, and who has that one may make some.
     Sealing,
     /// And all that the peer sends. What comes under an older one is refused.
     Holds,
 }
 
 impl HostKeyState {
-    /// Whether all that this end sends is under the key.
+    /// Whether all that this end sends is under the key, so that nobody reads
+    /// it who has only the link's own.
     pub const fn seals(self) -> bool {
         matches!(self, HostKeyState::Sealing | HostKeyState::Holds)
+    }
+
+    /// Whether all that comes from now on is under it too, so that nobody makes
+    /// a packet of the peer's who has only the link's own.
+    pub const fn holds(self) -> bool {
+        matches!(self, HostKeyState::Holds)
     }
 }
 
@@ -104,8 +131,8 @@ struct Key {
     token: [u8; TOKEN_KEY_SIZE],
     /// What proofs are made with. The link's own has none: they are signed.
     proof: Option<[u8; PROOF_KEY_LEN]>,
-    /// The first that the host gave is 1.
-    number: u32,
+    /// Its place among the hosts' keys. The link's own is older than any.
+    number: Option<u32>,
     /// Until then packets are taken under it.
     until_ms: Option<u64>,
     /// None is any more. A resource may still be: it was sealed before, all at
@@ -120,23 +147,35 @@ pub(crate) struct HostKeys {
     keys: Vec<Key>,
     /// Which of them this end seals under: the newest that the peer has shown.
     sealing: usize,
-    /// Which the peer does, as far as it has shown.
+    /// Which the peer does, as far as it has shown. Never a newer one: who seals
+    /// under a key has it.
     theirs: usize,
     /// How often this end has said that it has the newest, and when it does so
-    /// again.
+    /// again, of all that the peer may not have. `None` once the peer seals under
+    /// the newest.
     signs: u8,
     again_ms: Option<u64>,
     /// The link's own goes as soon as the peer seals under a key of the hosts'.
     alone: bool,
     /// The peer's last sign that no key opened.
     early: Option<[u8; SIGN_LEN]>,
+    /// The Channel messages that came under the link's own key at a node that
+    /// does without that, and wait for one before them. The peer does not know
+    /// that they are here.
+    unproven: Vec<u16>,
+    /// Which of the peer's datagrams have come under any of the hosts' keys.
+    /// Whoever has the link's own could have made one with a number so high that
+    /// all after it look late.
+    datagrams: ReplayWindow,
 }
 
 /// What comes of a word about a key.
 #[derive(Default)]
 pub(crate) struct KeyNews {
-    /// A packet for the peer.
-    pub(crate) sign: Option<Vec<u8>>,
+    /// The link did not have it before.
+    pub(crate) is_new: bool,
+    /// Packets for the peer.
+    pub(crate) signs: Vec<Vec<u8>>,
     /// To tell the host: how far the link has got with which of its keys.
     pub(crate) state: Option<(u32, HostKeyState)>,
 }
@@ -153,7 +192,9 @@ pub(crate) enum Under {
 }
 
 impl Key {
+    /// The one of that number that the hosts have, with the link's own in it.
     fn of(
+        number: u32,
         host_key: &[u8; HOST_KEY_LEN],
         link_key: &[u8; TOKEN_KEY_SIZE],
         wire_id: &LinkId,
@@ -161,26 +202,33 @@ impl Key {
         let mut both = [0; HOST_KEY_LEN + TOKEN_KEY_SIZE];
         both[..HOST_KEY_LEN].copy_from_slice(host_key);
         both[HOST_KEY_LEN..].copy_from_slice(link_key);
+        let mut info = [0; INFO.len() + 4];
+        info[..INFO.len()].copy_from_slice(INFO);
+        info[INFO.len()..].copy_from_slice(&number.to_be_bytes());
         let mut out = [0; TOKEN_KEY_SIZE + PROOF_KEY_LEN];
-        derive_key(&both, Some(wire_id.as_bytes()), Some(INFO), &mut out);
+        derive_key(&both, Some(wire_id.as_bytes()), Some(&info), &mut out);
         let (mut token, mut proof) = ([0; TOKEN_KEY_SIZE], [0; PROOF_KEY_LEN]);
         token.copy_from_slice(&out[..TOKEN_KEY_SIZE]);
         proof.copy_from_slice(&out[TOKEN_KEY_SIZE..]);
-        Self::new(token, Some(proof))
+        Key {
+            proof: Some(proof),
+            number: Some(number),
+            ..Self::the_links(token)
+        }
     }
 
-    fn new(token: [u8; TOKEN_KEY_SIZE], proof: Option<[u8; PROOF_KEY_LEN]>) -> Self {
+    fn the_links(token: [u8; TOKEN_KEY_SIZE]) -> Self {
         Key {
             token,
-            proof,
-            number: 0,
+            proof: None,
+            number: None,
             until_ms: None,
             gone: false,
         }
     }
 
     fn is_the_links(&self) -> bool {
-        self.proof.is_none()
+        self.number.is_none()
     }
 
     /// The proof that the packet of that hash came in, by the initiator or not.
@@ -199,37 +247,46 @@ fn proven(by_initiator: bool, packet_hash: &[u8; 32]) -> [u8; 33] {
 }
 
 impl HostKeys {
-    /// Those that packets are taken under, with their places.
+    /// Those that packets are taken under, with their places. The one that the
+    /// peer seals under comes first, for most fit there, and then the newer ones.
     fn taken(&self) -> impl Iterator<Item = (usize, &Key)> {
-        self.keys.iter().enumerate().filter(|(_, key)| !key.gone)
+        let (newer, rest) = self.keys.split_at(self.theirs.min(self.keys.len()));
+        let rest = (self.theirs..).zip(rest);
+        let (first, older) = (rest.clone().take(1), rest.skip(1));
+        let all = first.chain(newer.iter().enumerate()).chain(older);
+        all.filter(|(_, key)| !key.gone)
     }
 
-    /// The number of the newest.
-    fn given(&self) -> u32 {
-        self.keys.first().map_or(0, |newest| newest.number)
-    }
-
-    /// One more, before all others. `false` if it is the newest already.
-    fn add(&mut self, mut key: Key, links_own: &[u8; TOKEN_KEY_SIZE]) -> bool {
-        match self.keys.first() {
-            Some(newest) if newest.token == key.token => return false,
-            Some(_) => {}
-            None => self.keys.push(Key::new(*links_own, None)),
+    /// Put one where its number belongs, and say where that is and whether it is
+    /// new. `None` for one that is older than what the link is under by now: it
+    /// is good for nothing.
+    fn add(
+        &mut self,
+        key: Key,
+        links_own: &[u8; TOKEN_KEY_SIZE],
+    ) -> Result<Option<(usize, bool)>, LinkError> {
+        if self.keys.is_empty() {
+            self.keys.push(Key::the_links(*links_own));
         }
-        key.number = self.given().saturating_add(1);
-        self.keys.insert(0, key);
+        let is_older = |other: &Key| other.number <= key.number;
+        let at = self.keys.iter().position(is_older).unwrap_or(0);
+        if at > self.sealing {
+            return Ok(None);
+        }
+        if self.keys[at].number == key.number {
+            let same = self.keys[at].token == key.token;
+            let known = same.then_some(Some((at, false)));
+            return known.ok_or(LinkError::HostKeyNumberTaken);
+        }
+        if self.keys.len() >= MOST {
+            // The peer may have gone over to any of the others.
+            let gone = self.keys.iter().rposition(|key| key.gone);
+            self.keys.remove(gone.ok_or(LinkError::TooManyHostKeys)?);
+        }
+        self.keys.insert(at, key);
         self.sealing += 1;
         self.theirs += 1;
-        if self.keys.len() > MOST {
-            // The oldest that neither end still seals under.
-            let needed = [self.sealing, self.theirs];
-            if let Some(old) = (0..=MOST).rev().find(|at| !needed.contains(at)) {
-                self.keys.remove(old);
-                self.sealing -= usize::from(self.sealing > old);
-                self.theirs -= usize::from(self.theirs > old);
-            }
-        }
-        true
+        Ok(Some((at, true)))
     }
 
     /// The peer has the key at that place, and seals under it or not yet.
@@ -265,23 +322,25 @@ impl HostKeys {
         }
     }
 
-    /// How far the link has got with the key that this end seals under.
+    /// How far the link has got with the key that this end seals under, if that
+    /// is one of the hosts'.
     fn in_use(&self) -> Option<(u32, HostKeyState)> {
-        let key = self.keys.get(self.sealing)?;
+        let number = self.keys.get(self.sealing)?.number?;
         let state = match self.theirs <= self.sealing {
             true => HostKeyState::Holds,
             false => HostKeyState::Sealing,
         };
-        Some((key.number, state))
+        Some((number, state))
     }
 
-    /// And with the newest.
-    fn state(&self) -> HostKeyState {
-        match self.in_use() {
-            None => HostKeyState::None,
-            Some((_, state)) if self.sealing == 0 => state,
-            _ if self.signs >= SIGNS_BEFORE_UNANSWERED => HostKeyState::Unanswered,
-            _ => HostKeyState::Waiting,
+    /// The same, or if it is none of the hosts', how far with the newest.
+    fn state(&self) -> Option<(u32, HostKeyState)> {
+        let newest = self.keys.first()?.number?;
+        let unanswered = self.theirs > 0 && self.signs >= SIGNS_BEFORE_UNANSWERED;
+        match self.in_use().filter(|_| self.sealing > 0 || !unanswered) {
+            None if unanswered => Some((newest, HostKeyState::Unanswered)),
+            None => Some((newest, HostKeyState::Waiting)),
+            in_use => in_use,
         }
     }
 
@@ -297,15 +356,17 @@ impl HostKeys {
 
     /// What there is on the heap.
     pub(crate) fn heap_bytes(&self) -> usize {
-        core::mem::size_of::<Self>() + self.keys.capacity() * core::mem::size_of::<Key>()
+        core::mem::size_of::<Self>()
+            + self.keys.capacity() * core::mem::size_of::<Key>()
+            + self.unproven.capacity() * core::mem::size_of::<u16>()
     }
 }
 
 impl Link {
-    /// How far the link has got with the key its host gave it.
-    pub fn host_key_state(&self) -> HostKeyState {
-        let keys = self.host_keys.as_ref();
-        keys.map_or(HostKeyState::None, |keys| keys.state())
+    /// Which key of the hosts' the link is under and how far it has got with
+    /// that. If it is under none yet, the newest. `None`: the host gave none.
+    pub fn host_key_state(&self) -> Option<(u32, HostKeyState)> {
+        self.host_keys.as_ref()?.state()
     }
 
     /// The hosts' keys, if there are any.
@@ -327,7 +388,7 @@ impl Link {
         self.sealing().map(|key| key.token).or(self.link_key)
     }
 
-    /// What a token of the peer's may be under, the newest first.
+    /// What a token of the peer's may be under, the likeliest first.
     pub(super) fn token_keys_taken(&self) -> impl Iterator<Item = &[u8; TOKEN_KEY_SIZE]> {
         let given = self.given();
         let own = self.link_key.iter().filter(move |_| given.is_none());
@@ -335,12 +396,16 @@ impl Link {
         taken.map(|(_, key)| &key.token).chain(own)
     }
 
-    /// What a resource of the peer's may be under: all there ever was.
+    /// What a resource of the peer's may be under: also what no packet is any
+    /// more, for it was sealed all at once. Not the link's own, though, if the
+    /// host wants nothing under that alone.
     pub(crate) fn resource_keys(&self) -> Vec<[u8; TOKEN_KEY_SIZE]> {
-        match self.given() {
-            Some(keys) => keys.keys.iter().map(|key| key.token).collect(),
-            None => self.link_key.into_iter().collect(),
-        }
+        let Some(keys) = self.given() else {
+            return self.link_key.into_iter().collect();
+        };
+        let is_out = |key: &&Key| keys.alone && key.is_the_links() && key.gone;
+        let all = keys.keys.iter().filter(|key| !is_out(key));
+        all.map(|key| key.token).collect()
     }
 
     /// Whether a resource that was sealed under that key while the link went on
@@ -353,17 +418,67 @@ impl Link {
             && of_the_hosts != (self.link_key.as_ref() == Some(token_key))
     }
 
-    /// Whether the link's own key is out of use, at this end and for all that
-    /// the peer sends.
-    pub(crate) fn is_under_host_keys(&self) -> bool {
-        self.given().is_some() && !self.takes_signed_proofs()
+    /// Whether this end seals under a key of the hosts'.
+    pub(super) fn seals_under_a_hosts_key(&self) -> bool {
+        self.sealing().is_some_and(|key| !key.is_the_links())
+    }
+
+    /// Whether what the peer says with the link's own key alone, a signed proof
+    /// or something in the clear, is still good for anything. If not, all that
+    /// this end sends is under a key of the hosts' too.
+    pub(crate) fn takes_its_own_key(&self) -> bool {
+        self.given()
+            .is_none_or(|keys| keys.taken().any(|(_, key)| key.is_the_links()))
     }
 
     /// Give up the keys whose time is over.
     pub(crate) fn let_old_keys_go(&mut self, now_ms: u64) {
         if let Some(keys) = self.host_keys.as_mut() {
             keys.let_go(now_ms);
+            self.drop_unproven();
         }
+    }
+
+    /// The Channel has taken the message in that packed envelope. If it is
+    /// `unproven` it had to keep it for later, and the peer does not hear of it
+    /// before it is handed on ([`Self::hands_on`]). Once the link's own key is out
+    /// of use the Channel does not have it any more: whoever has that key may have
+    /// made it, and the peer says again what it has no proof of.
+    pub(crate) fn takes(&mut self, envelope: &[u8], unproven: bool) {
+        let Some(sequence) = super::channel::sequence_of(envelope) else {
+            return;
+        };
+        if unproven || self.host_keys.is_some() {
+            let kept = &mut self.host_keys.get_or_insert_default().unproven;
+            kept.retain(|other| *other != sequence);
+            kept.extend(unproven.then_some(sequence));
+        }
+    }
+
+    /// The Channel hands on one that it had kept. Whether to tell the peer now.
+    pub(crate) fn hands_on(&mut self, sequence: u16) -> bool {
+        let Some(keys) = self.host_keys.as_mut() else {
+            return false;
+        };
+        let at = keys.unproven.iter().position(|other| *other == sequence);
+        at.map(|at| keys.unproven.swap_remove(at)).is_some()
+    }
+
+    fn drop_unproven(&mut self) {
+        if self.takes_its_own_key() {
+            return;
+        }
+        if let (Some(keys), Some(channel)) = (&mut self.host_keys, &mut self.channel) {
+            channel.forget_kept(&core::mem::take(&mut keys.unproven));
+        }
+    }
+
+    /// The peer has the key at that place, and seals under it or not yet.
+    fn heard(&mut self, at: usize, seals: bool, now_ms: u64) -> Option<(u32, HostKeyState)> {
+        let late_ms = self.late_ms();
+        let news = self.host_keys.as_mut()?.heard(at, seals, now_ms, late_ms);
+        self.drop_unproven();
+        news
     }
 
     /// Which key a packet of the peer's with that payload is under.
@@ -384,6 +499,25 @@ impl Link {
         }
     }
 
+    /// Whether that is the link's own key.
+    pub(crate) fn is_its_own(&self, under: Under) -> bool {
+        match (self.given(), under) {
+            (None, _) => true,
+            (Some(keys), Under::Key(at)) => keys.keys.get(at).is_some_and(Key::is_the_links),
+            // The only one that is left, or none.
+            _ => false,
+        }
+    }
+
+    /// Which datagrams have come that were sealed as this one is.
+    pub(crate) fn datagrams_seen(&mut self, under: Under) -> &mut ReplayWindow {
+        let own = self.is_its_own(under);
+        match self.host_keys.as_mut().filter(|_| !own) {
+            Some(keys) => &mut keys.datagrams,
+            None => &mut self.datagrams.window,
+        }
+    }
+
     /// The token key that [`Self::key_of`] named.
     pub(super) fn token_key_at(&self, under: Under) -> Option<[u8; TOKEN_KEY_SIZE]> {
         match under {
@@ -396,45 +530,67 @@ impl Link {
     /// The peer sealed a packet under that key, and no sign.
     pub(crate) fn heard_under(&mut self, under: Under, now_ms: u64) -> Option<(u32, HostKeyState)> {
         let Under::Key(at) = under else { return None };
-        let late_ms = LATE_MS.max(self.rtt_ms());
-        self.host_keys.as_mut()?.heard(at, true, now_ms, late_ms)
+        self.heard(at, true, now_ms)
+    }
+
+    fn late_ms(&self) -> u64 {
+        self.rtt_ms().clamp(LATE_MIN_MS, LATE_MAX_MS)
+    }
+
+    /// How long after its last sign, one of so many, this end gives another.
+    fn pause_ms(&self, signs: u8) -> u64 {
+        let first = self.rtt_ms().saturating_mul(4);
+        let first = first.clamp(FIRST_PAUSE_MIN_MS, FIRST_PAUSE_MAX_MS);
+        let twice = u32::from(signs.saturating_sub(1)).min(16);
+        (first << twice).min(PAUSE_MAX_MS)
     }
 
     /// The host has agreed on this key with the host at the other end. `alone`:
-    /// the link's own goes as soon as it can. Returns the key's number too.
+    /// the link's own goes as soon as it can. Given again it is only said again,
+    /// if the peer does not seal under it. `None` for one that is older than what
+    /// the link is under by now.
     pub(crate) fn give_host_key(
         &mut self,
+        number: u32,
         host_key: &[u8; HOST_KEY_LEN],
         now_ms: u64,
         alone: bool,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<(u32, KeyNews), LinkError> {
+    ) -> Result<Option<KeyNews>, LinkError> {
         if !matches!(self.state, LinkState::Active | LinkState::Stale) {
             return Err(LinkError::InvalidState);
         }
         let own = self.link_key.ok_or(LinkError::InvalidState)?;
-        let key = Key::of(host_key, &own, &self.id);
-        let (late_ms, pause_ms) = (LATE_MS.max(self.rtt_ms()), self.first_pause_ms());
+        let key = Key::of(number, host_key, &own, &self.id);
+        let pause_ms = self.pause_ms(1);
         let keys = self.host_keys.get_or_insert_default();
         keys.alone = alone;
-        if !keys.add(key, &own) {
-            return Ok((keys.given(), KeyNews::default()));
+        keys.let_go(now_ms);
+        let Some((at, is_new)) = keys.add(key, &own)? else {
+            return Ok(None);
+        };
+        if at == 0 && keys.theirs > 0 {
+            keys.signs = 1;
+            keys.again_ms = Some(now_ms.saturating_add(pause_ms));
         }
-        let number = keys.given();
-        keys.signs = 1;
-        keys.again_ms = Some(now_ms.saturating_add(pause_ms));
-        let early = keys.early.filter(|early| keys.read(early).is_some());
         let mut state = None;
-        if let Some(early) = early {
-            let says = !self.is_out_of_place_under(Under::Key(0), PacketContext::LinkKey, &early);
+        if let Some(early) = keys.early.filter(|early| keys.read(early).is_some()) {
+            let under = Under::Key(at);
+            let says = !self.is_out_of_place_under(under, PacketContext::LinkKey, &early);
             let keys = self.host_keys.get_or_insert_default();
             keys.early = None;
             if let Some((at, said)) = keys.read(&early).filter(|_| says) {
-                state = keys.heard(at, said & SEALS != 0, now_ms, late_ms);
+                state = self.heard(at, said & SEALS != 0, now_ms);
             }
         }
-        let sign = self.build_sign(0, rng).ok();
-        Ok((number, KeyNews { sign, state }))
+        // One that the peer is known to seal under needs no word.
+        let open = self.given().is_some_and(|keys| keys.theirs > at);
+        let signs = self.build_signs(at..at + usize::from(open), rng);
+        Ok(Some(KeyNews {
+            is_new,
+            signs,
+            state,
+        }))
     }
 
     /// A sign of the peer's has come.
@@ -444,7 +600,6 @@ impl Link {
         now_ms: u64,
         rng: &mut impl CryptoRngCore,
     ) -> KeyNews {
-        let late_ms = LATE_MS.max(self.rtt_ms());
         let read = self.given().and_then(|keys| keys.read(sign));
         let Some((at, said)) = read else {
             if let Ok(sign) = sign.try_into() {
@@ -452,30 +607,37 @@ impl Link {
             }
             return KeyNews::default();
         };
-        let keys = self.host_keys.get_or_insert_default();
-        let state = keys.heard(at, said & SEALS != 0, now_ms, late_ms);
+        let state = self.heard(at, said & SEALS != 0, now_ms);
         let asked = said & ASKS != 0;
-        let sign = asked.then(|| self.build_sign(at, rng).ok()).flatten();
-        KeyNews { sign, state }
+        KeyNews {
+            signs: self.build_signs(at..at + usize::from(asked), rng),
+            state,
+            ..KeyNews::default()
+        }
     }
 
-    /// Say again that this end has the newest key, if it is time to.
+    /// Say again which keys this end has that the peer may not have, if it is
+    /// time to.
     pub(crate) fn sign_again(&mut self, now_ms: u64, rng: &mut impl CryptoRngCore) -> KeyNews {
-        let pause_ms = self.first_pause_ms();
-        let Some(keys) = self.host_keys.as_mut() else {
+        let due = |keys: &HostKeys| keys.again_ms.is_some_and(|again| now_ms >= again);
+        let Some(signs) = self.given().filter(|k| due(k)).map(|k| k.signs) else {
             return KeyNews::default();
         };
-        if keys.again_ms.is_none_or(|again| now_ms < again) {
-            return KeyNews::default();
+        let signs = signs.saturating_add(1);
+        let pause_ms = self.pause_ms(signs);
+        let keys = self.host_keys.get_or_insert_default();
+        keys.signs = signs;
+        keys.again_ms = Some(now_ms.saturating_add(pause_ms));
+        let newest = keys.keys.first().and_then(|key| key.number);
+        let theirs = keys.theirs;
+        let unanswered = signs == SIGNS_BEFORE_UNANSWERED;
+        KeyNews {
+            state: newest
+                .filter(|_| unanswered)
+                .map(|number| (number, HostKeyState::Unanswered)),
+            signs: self.build_signs(0..theirs, rng),
+            ..KeyNews::default()
         }
-        let before = keys.state();
-        let pause_ms = pause_ms.saturating_mul(1 << keys.signs);
-        keys.signs += 1;
-        keys.again_ms = (keys.signs < SIGNS).then(|| now_ms.saturating_add(pause_ms));
-        let state = Some(keys.state()).filter(|state| *state != before);
-        let state = state.map(|state| (keys.given(), state));
-        let sign = self.build_sign(0, rng).ok();
-        KeyNews { sign, state }
     }
 
     /// When [`Self::sign_again`] has something to do.
@@ -483,11 +645,11 @@ impl Link {
         self.host_keys.as_ref()?.again_ms
     }
 
-    fn first_pause_ms(&self) -> u64 {
-        PAUSE_MIN_MS.max(self.rtt_ms().saturating_mul(4))
+    /// Packets that say that this end has the keys at those places.
+    fn build_signs(&self, of: Range<usize>, rng: &mut impl CryptoRngCore) -> Vec<Vec<u8>> {
+        of.filter_map(|at| self.build_sign(at, rng).ok()).collect()
     }
 
-    /// A packet that says that this end has the key at that place.
     fn build_sign(&self, at: usize, rng: &mut impl CryptoRngCore) -> Result<Vec<u8>, LinkError> {
         if !matches!(self.state, LinkState::Active | LinkState::Stale) {
             return Err(LinkError::InvalidState);
@@ -498,7 +660,7 @@ impl Link {
         if keys.sealing <= at {
             says |= SEALS;
         }
-        if at == 0 && keys.theirs > 0 {
+        if keys.theirs > at {
             says |= ASKS;
         }
         self.encode_data_packet_under(&key.token, &[says], PacketContext::LinkKey, rng)
@@ -536,11 +698,43 @@ impl Link {
         }
     }
 
-    /// Whether a signed proof of the peer's is good for anything: as long as
-    /// the link's own key is.
-    pub(crate) fn takes_signed_proofs(&self) -> bool {
-        self.given()
-            .is_none_or(|keys| keys.taken().any(|(_, key)| key.is_the_links()))
+    /// The question for the proof that the peer has got a resource whole, whose
+    /// proof is `expected`: by the hash of the packet that it would be in
+    /// otherwise, as the reference asks, and sealed by that of the resource.
+    pub(crate) fn build_proof_request(
+        &self,
+        expected: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Vec<u8>, LinkError> {
+        if self.seals_under_a_hosts_key() {
+            let resource_hash = expected.get(..32).ok_or(LinkError::InvalidState)?;
+            let context = PacketContext::CacheRequest;
+            return self.build_data_packet_with_context(resource_hash, context, rng);
+        }
+        let proof = self.build_proof_packet_with_context(expected, PacketContext::ResourcePrf)?;
+        self.build_raw_data_packet(&packet_hash(&proof), PacketContext::CacheRequest)
+    }
+
+    /// The proof that the peer asks for in that request, if this end has it.
+    pub(crate) fn resource_proof_asked_for(&self, request: &[u8]) -> Option<&[u8]> {
+        let mut said = alloc::vec![0; request.len()];
+        let in_the_clear = request.len() == 32;
+        let asked = if in_the_clear {
+            Some(request).filter(|_| self.takes_its_own_key())?
+        } else {
+            let len = self.decrypt(request, &mut said).ok()?;
+            &said[..len]
+        };
+        let mut concluded = self.concluded_resources.iter();
+        concluded.find_map(|c| {
+            let (packet_hash, proof) = c.proof.as_ref()?;
+            let name = if in_the_clear {
+                packet_hash
+            } else {
+                &c.resource_hash
+            };
+            (name[..] == *asked).then_some(&proof[..])
+        })
     }
 }
 
@@ -550,17 +744,17 @@ mod tests {
 
     /// Both ends have to make the same of the two halves, whichever version of
     /// this each of them has. The sign and the proof are not from here: keys by
-    /// RFC 5869 out of the hosts' and the link's, with the link's id as the salt,
-    /// then AES-256-CBC and HMAC-SHA256, by Python's `hashlib` and
-    /// `cryptography`.
+    /// RFC 5869 out of the hosts' and the link's, with the link's id as the salt
+    /// and the number after what they are for, then AES-256-CBC and HMAC-SHA256, by
+    /// Python's `hashlib` and `cryptography`.
     #[test]
     fn a_sign_and_a_proof_are_as_others_make_them() {
         let sign = [
             0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5,
-            0xd6, 0xd7, 0xab, 0xc9, 0x27, 0x20, 0x7b, 0xf2, 0x08, 0x70, 0x72, 0x17, 0x50, 0x6f,
-            0x24, 0xc5, 0x2d, 0xce, 0xe7, 0xf7, 0x9e, 0x92, 0x3c, 0x5e, 0xbd, 0x57, 0x33, 0xd0,
-            0x33, 0x9b, 0xd4, 0x64, 0x72, 0xda, 0x90, 0xa3, 0x80, 0xb0, 0xc9, 0x78, 0x14, 0x6f,
-            0x7c, 0x5a, 0x38, 0x80, 0x3c, 0x3a, 0x41, 0xdd,
+            0xd6, 0xd7, 0x36, 0xf5, 0x2e, 0x0a, 0x6d, 0x72, 0xad, 0x30, 0x18, 0x57, 0xf7, 0xbd,
+            0xd3, 0xf9, 0x28, 0x09, 0x77, 0x16, 0x02, 0x60, 0x04, 0x92, 0x03, 0x3b, 0xef, 0x47,
+            0x74, 0xfd, 0x85, 0x15, 0x4b, 0x4b, 0x61, 0x57, 0xdd, 0xf6, 0xc5, 0xd7, 0x57, 0x29,
+            0xad, 0x35, 0x11, 0xa9, 0x0c, 0x3f, 0x3e, 0x1b,
         ];
         let packet_hash = [
             0x1c, 0x71, 0xdf, 0x3a, 0x28, 0xcc, 0x88, 0x57, 0x24, 0x67, 0xbb, 0x33, 0xcf, 0x06,
@@ -568,17 +762,19 @@ mod tests {
             0xae, 0x24, 0xa9, 0x72,
         ];
         let proof = [
-            0xdb, 0x26, 0x66, 0x53, 0xbb, 0x02, 0x62, 0xfb, 0x40, 0x9d, 0xe3, 0xba, 0x01, 0xd0,
-            0xaf, 0x57, 0xc1, 0xf2, 0x6b, 0x40, 0x69, 0xe5, 0xac, 0x2c, 0xb8, 0x4b, 0xea, 0xa9,
-            0x45, 0xa1, 0x1b, 0xb3,
+            0xc2, 0xb3, 0xa3, 0xb1, 0x1e, 0x5d, 0xcd, 0x30, 0x9f, 0xbd, 0xeb, 0x30, 0xec, 0x2f,
+            0x0c, 0x0d, 0x6e, 0x49, 0xbb, 0x16, 0xc8, 0x05, 0x2a, 0x23, 0x4b, 0x7e, 0x6e, 0x71,
+            0xc9, 0xf2, 0xa1, 0x83,
         ];
         let link_key = core::array::from_fn(|n| n as u8);
         let wire_id = LinkId::new(core::array::from_fn(|n| 100 + n as u8));
-        let key = Key::of(&[7; HOST_KEY_LEN], &link_key, &wire_id);
+        let key = Key::of(5, &[7; HOST_KEY_LEN], &link_key, &wire_id);
         let mut said = [0; SIGN_LEN];
         assert_eq!(decrypt_token(&key.token, &sign, &mut said), Ok(1));
         assert_eq!(said[0], SEALS | ASKS);
         assert_eq!(key.proves(true, &packet_hash), Some(proof));
         assert_ne!(key.proves(false, &packet_hash), Some(proof));
+        let other = Key::of(6, &[7; HOST_KEY_LEN], &link_key, &wire_id);
+        assert!(decrypt_token(&other.token, &sign, &mut said).is_err());
     }
 }

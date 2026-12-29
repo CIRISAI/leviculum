@@ -513,11 +513,11 @@ fn unsupported_is_asked_again_after_the_long_backoff() {
 /// +ciris: both ends give the link a key of their hosts'.
 fn give_host_key(pair: &mut Pair, ends: [bool; 2]) {
     if ends[0] {
-        let (_, out) = pair.a.set_host_key(&pair.link, &[7; 32]).unwrap();
+        let (_, out) = pair.a.set_host_key(&pair.link, 0, &[7; 32]).unwrap();
         pair.pump_from_a(packets(&out));
     }
     if ends[1] {
-        let (_, out) = pair.b.set_host_key(&pair.link, &[7; 32]).unwrap();
+        let (_, out) = pair.b.set_host_key(&pair.link, 0, &[7; 32]).unwrap();
         pair.pump_from_b(packets(&out));
     }
 }
@@ -543,7 +543,7 @@ fn addresses_wait_for_the_hosts_key() {
     pair.a.set_links_need_host_key(true);
     pair.b.set_links_need_host_key(true);
     give_host_key(&mut pair, [true, true]);
-    let _ = pair.a.set_host_key(&pair.link, &[8; 32]).unwrap();
+    let _ = pair.a.set_host_key(&pair.link, 1, &[8; 32]).unwrap();
     to_punch(&mut pair);
 }
 

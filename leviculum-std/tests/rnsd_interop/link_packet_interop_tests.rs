@@ -515,8 +515,9 @@ async fn test_python_notices_nothing_of_a_hosts_key() {
         .await
         .expect("set_proof_strategy");
 
-    let (key, output) = node.set_host_key(&link_id, &[7; 32]).expect("set_host_key");
-    assert_eq!(key, 1);
+    let given = node.set_host_key(&link_id, 1, &[7; 32]);
+    let (is_new, output) = given.expect("set_host_key");
+    assert!(is_new);
     dispatch_actions(&mut stream, &output).await;
 
     let mut given_up = false;
@@ -580,7 +581,7 @@ async fn test_python_notices_nothing_of_a_hosts_key() {
     assert!(given_up);
     assert_eq!(
         node.host_key_state(&link_id),
-        Some(HostKeyState::Unanswered)
+        Some((1, HostKeyState::Unanswered))
     );
 }
 
@@ -595,7 +596,7 @@ async fn test_python_takes_our_proof_on_a_link_with_a_hosts_key() {
         )
         .await;
     rust_node
-        .set_host_key(&link_id, &leviculum_std::HostKey::new([7; 32]))
+        .set_host_key(&link_id, 1, &leviculum_std::HostKey::new([7; 32]))
         .await
         .expect("set_host_key");
 
