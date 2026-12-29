@@ -949,12 +949,7 @@ mod tests {
             for flood in [&path_request(0)[..], &[], &[7; UDP_MTU + 1], &[7; 5_000]] {
                 let net = net(10).await;
                 let stranger = UdpSocket::bind("127.0.0.4:0").await.unwrap();
-                for _ in 0..200 {
-                    for _ in 0..20 {
-                        stranger.send_to(flood, net.to).await.unwrap();
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
+                let sent = 100 + floods(&stranger, flood, net.to).await;
                 let packet = path_request(0);
                 let before = net.read();
                 for _ in 0..100 {
@@ -966,7 +961,10 @@ mod tests {
                 // What the kernel drops is worked out from what it lets in.
                 let counts = &net.handle.counters.neighbour().unwrap().counts;
                 let refused = counts.refused.load(Ordering::Relaxed);
-                assert!((2_000..8_000).contains(&refused), "{refused} of 4,100");
+                assert!(
+                    (sent / 2..sent * 2).contains(&refused),
+                    "{refused} of {sent}"
+                );
             }
         }
 
@@ -979,14 +977,9 @@ mod tests {
             let stranger = UdpSocket::bind("127.0.0.4:0").await.unwrap();
             for sends in [false, true] {
                 let before = net.read();
-                for _ in 0..400 {
-                    for _ in 0..10 {
-                        stranger.send_to(&packet, net.to).await.unwrap();
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                let read = (net.read() - before) as usize / packet.len();
-                assert!(read < 2_000, "{read} of 4,000");
+                let sent = floods(&stranger, &packet, net.to).await;
+                let read = (net.read() - before) / packet.len() as u64;
+                assert!(read < sent / 2, "{read} of {sent}");
 
                 // This node may say something itself all the while.
                 for _ in 0..100 {
@@ -995,12 +988,17 @@ mod tests {
                     }
                     tokio::time::sleep(Sieve::PERIOD / 10).await;
                 }
-                let before = net.read();
+                let all = net.read() + 50 * packet.len() as u64;
                 for _ in 0..50 {
                     stranger.try_send_to(&packet, net.to).unwrap();
                 }
-                tokio::time::sleep(Sieve::PERIOD).await;
-                assert_eq!(net.read() - before, 50 * packet.len() as u64);
+                let read = async {
+                    while net.read() < all {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let read = tokio::time::timeout(SOON, read);
+                read.await.expect("the kernel drops none of them");
             }
             net.handle.incoming.close();
         }
@@ -1033,6 +1031,21 @@ mod tests {
         }
 
         const SOON: Duration = Duration::from_secs(5);
+
+        /// `from` sends as fast as it can, for so long that the kernel has been told
+        /// for most of it. How many that were.
+        async fn floods(from: &UdpSocket, packet: &[u8], to: SocketAddr) -> u64 {
+            let until = Instant::now() + 8 * Sieve::PERIOD;
+            let mut sent = 0;
+            while Instant::now() < until {
+                for _ in 0..20 {
+                    from.send_to(packet, to).await.unwrap();
+                }
+                sent += 20;
+                tokio::task::yield_now().await;
+            }
+            sent
+        }
 
         /// For long enough that a flood is over.
         async fn nothing_comes() {
