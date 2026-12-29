@@ -6,9 +6,11 @@
 // Each test crate includes this module and uses its own part of it.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Host-wide listener-port allocator, shared with the `mvr`, `rnsd_interop`
 /// and `discovery_autoconnect` suites. Included by path rather than copied:
@@ -150,6 +152,41 @@ impl PythonPeer {
 
     pub fn lxmf_announce(&self) {
         self.rpc("lxmf_announce", serde_json::json!({}));
+    }
+
+    /// Ask the propagation node for what it has, and once more each time the
+    /// reference loses the answer (+ciris). It sends a request before it notes
+    /// that it waits for one, and an answer that comes in between it drops
+    /// without a word: `drain_one_message` in the `rnsd_interop` suite says where.
+    /// Ends when the sync does, with whatever came of it, or after 45 seconds.
+    pub async fn sync(&self) {
+        // Those of an earlier sync stay in this list for good.
+        let mut lost = self.lost_answers();
+        let ask = || self.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
+        ask();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        while tokio::time::Instant::now() < deadline {
+            let state = self.rpc("lxmf_propagation_transfer_state", serde_json::json!({}));
+            match state["state"].as_u64() {
+                // PR_REQUEST_SENT.
+                Some(0x04) => {
+                    let known = lost.len();
+                    lost.extend(self.lost_answers());
+                    if lost.len() > known {
+                        ask();
+                    }
+                }
+                // PR_COMPLETE, and all the ways to fail.
+                Some(0x07..) => return,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn lost_answers(&self) -> BTreeSet<String> {
+        let lost = self.rpc("lxmf_propagation_stranded", serde_json::json!({}));
+        serde_json::from_value(lost).expect("a list of request ids")
     }
 
     pub fn received(&self) -> Vec<serde_json::Value> {

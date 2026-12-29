@@ -6344,7 +6344,7 @@ async fn a_message_collected_at_the_node_shows_collected_on_the_phone() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    recipient_peer.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
+    recipient_peer.sync().await;
     let content = hex(body.as_bytes());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !recipient_peer

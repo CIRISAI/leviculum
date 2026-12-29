@@ -1768,7 +1768,16 @@ async fn a_message_the_recipient_cannot_take_goes_to_a_propagation_node_and_arri
         node_peer.rpc("lxmf_announce_propagation_node", serde_json::json!({}));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    recipient_peer.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
+    // The reference may lose the first answer. Here it does (+ciris).
+    recipient_peer.rpc(
+        "lxmf_hold_request_registration",
+        serde_json::json!({ "count": 1 }),
+    );
+    recipient_peer.sync().await;
+    assert_eq!(
+        recipient_peer.rpc("lxmf_held_registrations", serde_json::json!({})),
+        serde_json::json!([true])
+    );
     received_by(&recipient_peer, body, 60, &node).await;
     let first = recipient_peer.received();
     let collected: Vec<_> = first
@@ -2047,7 +2056,7 @@ async fn a_message_to_an_announced_recipient_that_left_reaches_a_costly_local_no
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     leg.end();
-    recipient_peer.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
+    recipient_peer.sync().await;
     let mut leg = Leg::start(TEST, 5, "recipient_gets_it", Duration::from_secs(60));
     let got = received_within(&recipient_peer, body, 60).await;
     assert!(
@@ -2170,7 +2179,7 @@ async fn the_home_asks_its_node_what_became_of_a_message_across_a_restart() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    recipient_peer.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
+    recipient_peer.sync().await;
     received_by(&recipient_peer, body, 60, &node).await;
 
     // The node's word reaches the archive, once, and nothing is open.
@@ -2388,7 +2397,7 @@ async fn a_group_copy_for_an_offline_member_reaches_the_homes_node() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    recipient_peer.rpc("lxmf_request_from_propagation_node", serde_json::json!({}));
+    recipient_peer.sync().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let received = recipient_peer.received();
