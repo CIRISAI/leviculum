@@ -494,3 +494,128 @@ async fn test_python_raw_link_packet_to_rust_prove_none_receipt_fails() {
 
     rust_node.stop().await.expect("stop node");
 }
+
+/// A key that only our host has given a link (+ciris): Python does not know the
+/// packet that says so and drops it, and the link goes on as it was, for as long
+/// as we ask and after we have given up.
+#[tokio::test]
+async fn test_python_notices_nothing_of_a_hosts_key() {
+    use leviculum_core::link::host_key::HostKeyState;
+
+    let daemon = TestDaemon::start().await.expect("Failed to start daemon");
+    let mut stream = connect_to_daemon(&daemon).await;
+    let mut deframer = Deframer::new();
+    let mut node = NodeCoreBuilder::new().build(OsRng, TestClock, MemoryStorage::with_defaults());
+    let (link_id, dest_info) =
+        establish_initiator_link(&mut node, &daemon, &mut stream, &mut deframer, "hostkey")
+            .await
+            .expect("link establishment");
+    daemon
+        .set_proof_strategy(&dest_info.hash, "PROVE_ALL")
+        .await
+        .expect("set_proof_strategy");
+
+    let given = node.set_host_key(&link_id, 1, &[7; 32]);
+    let (is_new, output) = given.expect("set_host_key");
+    assert!(is_new);
+    dispatch_actions(&mut stream, &output).await;
+
+    let mut given_up = false;
+    for round in 0..12u8 {
+        let payload = [round; 40];
+        let (packet_hash, output) = node
+            .send_packet_on_link(&link_id, &payload)
+            .expect("send_packet_on_link");
+        dispatch_actions(&mut stream, &output).await;
+        let (mut proven, mut echoed) = (false, false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(proven && echoed) && std::time::Instant::now() < deadline {
+            let (_, events) = pump_until(
+                &mut node,
+                &mut stream,
+                &mut deframer,
+                Duration::from_millis(900),
+                |_| true,
+            )
+            .await;
+            for event in events {
+                match event {
+                    NodeEvent::LinkDeliveryConfirmed {
+                        packet_hash: hash, ..
+                    } => {
+                        proven |= hash == packet_hash;
+                    }
+                    NodeEvent::LinkDataReceived { data, .. } => echoed |= data == payload,
+                    NodeEvent::LinkKeyed { key, state, .. } => {
+                        assert_eq!((key, state), (1, HostKeyState::Unanswered));
+                        given_up = true;
+                    }
+                    NodeEvent::LinkClosed { reason, .. } => panic!("the link ended: {reason:?}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            proven && echoed,
+            "round {round}: proven {proven}, echoed {echoed}"
+        );
+        // Between the rounds the signs go on.
+        let _ = pump_until(
+            &mut node,
+            &mut stream,
+            &mut deframer,
+            Duration::from_millis(800),
+            |event| {
+                given_up |= matches!(
+                    event,
+                    NodeEvent::LinkKeyed {
+                        state: HostKeyState::Unanswered,
+                        ..
+                    }
+                );
+                false
+            },
+        )
+        .await;
+    }
+    assert!(given_up);
+    assert_eq!(
+        node.host_key_state(&link_id),
+        Some((1, HostKeyState::Unanswered))
+    );
+}
+
+/// And where Python dialled us, it takes our proof as before: we sign them for as
+/// long as the peer has not said that it has the key.
+#[tokio::test]
+async fn test_python_takes_our_proof_on_a_link_with_a_hosts_key() {
+    let (mut rust_node, mut event_rx, daemon, link_id, py_link_hash, _storage) =
+        setup_python_initiated_link(
+            ProofStrategy::All,
+            "test_python_takes_our_proof_on_a_link_with_a_hosts_key",
+        )
+        .await;
+    rust_node
+        .set_host_key(&link_id, 1, &leviculum_std::HostKey::new([7; 32]))
+        .await
+        .expect("set_host_key");
+
+    let payload = b"python knows nothing of the key";
+    let (receipt_id, _packet_hash) = daemon
+        .send_on_link_tracked(&py_link_hash, payload, Some(PROVE_ALL_RECEIPT_TIMEOUT_S))
+        .await
+        .expect("send_on_link_tracked");
+    let data = wait_for_data_event(&mut event_rx, &link_id, Duration::from_secs(10))
+        .await
+        .expect("LinkDataReceived should fire");
+    assert_eq!(data, payload);
+    let status = poll_receipt_status(
+        &daemon,
+        &receipt_id,
+        Duration::from_secs_f64(PROVE_ALL_RECEIPT_TIMEOUT_S + 5.0),
+    )
+    .await;
+    assert_eq!(status, "DELIVERED");
+
+    rust_node.stop().await.expect("stop node");
+}

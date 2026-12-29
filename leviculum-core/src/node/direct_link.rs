@@ -267,6 +267,12 @@ pub enum DirectLinkError {
     /// +ciris: no attempt runs on the link, or none whose address waits for
     /// the host's word.
     NoAttempt,
+    /// +ciris: the node does without the links' own keys
+    /// ([`NodeCoreBuilder::links_need_host_key`]), and this link has none of the
+    /// hosts' yet that both ends seal under.
+    ///
+    /// [`NodeCoreBuilder::links_need_host_key`]: super::NodeCoreBuilder::links_need_host_key
+    NoHostKey,
 }
 
 impl core::fmt::Display for DirectLinkError {
@@ -281,6 +287,7 @@ impl core::fmt::Display for DirectLinkError {
             DirectLinkError::NotDirect => "the link is not on a direct interface",
             DirectLinkError::PayloadTooLarge => "the host payload does not fit the proposal",
             DirectLinkError::NoAttempt => "no direct-link attempt is running on the link",
+            DirectLinkError::NoHostKey => "the link is not under a key of the hosts' yet",
         })
     }
 }
@@ -934,6 +941,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             ),
             _ => return Err(DirectLinkError::NoActiveLink),
         };
+        if self.waits_for_a_host_key(&link_id) {
+            return Err(DirectLinkError::NoHostKey);
+        }
         // The REQUEST's fixed fields take well under 256 bytes; the payload
         // has to fit beside them in one channel message.
         if let Some(payload) = &host_payload {
@@ -1774,6 +1784,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         let reject = if !allowed {
             Some(REJECT_POLICY)
+        } else if self.waits_for_a_host_key(&link_id) {
+            Some(REJECT_NOT_YET)
         } else if keep_ours {
             Some(REJECT_GLARE)
         } else if busy && !give_way {

@@ -6,13 +6,13 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Chunk, Event, Failure, Read, Session, LATE, REFUSED};
-use leviculum_core::node::{BulkCipher, BulkLane, BulkRoute, BULK_HEADER_LEN};
+use leviculum_core::node::{BulkLane, BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
 use tokio::sync::Notify;
 
 use super::hub::Share;
-use super::keys::Keys;
+use super::keys::{Keys, SharedKeys};
 use super::{BulkError, BulkOptions, BulkStats, BULK_META_MAX};
 use crate::sync_ext::MutexRecover;
 
@@ -23,7 +23,8 @@ const INBOX_MAX: usize = 8 << 20;
 /// the application stays small.
 const READ_MAX: usize = 256 * 1024;
 /// How long a peer that did not answer is not asked again. With a key of the
-/// hosts' not for long: the other one has it, or will have it soon.
+/// hosts' of which nothing is heard not for long: the other one has it, or will
+/// have it soon.
 const ASK_AGAIN_US: u64 = 60_000_000;
 const ASK_AGAIN_SOON_US: u64 = 1_000_000;
 
@@ -53,7 +54,7 @@ pub(super) struct Lane {
     /// And as its packets name it.
     pub(super) wire_id: LinkId,
     pub(super) header: [u8; BULK_HEADER_LEN],
-    keys: Mutex<Keys>,
+    pub(super) keys: SharedKeys,
     /// Where its packets went when the session began.
     pub(super) first_route: BulkRoute,
     /// The session's clock counts from here.
@@ -139,6 +140,7 @@ impl Lane {
     pub(super) fn new(
         number: u64,
         link: BulkLane,
+        keys: SharedKeys,
         first_route: BulkRoute,
         session: Session,
         share: Share,
@@ -149,7 +151,7 @@ impl Lane {
             link_id: link.link_id,
             wire_id: link.wire_id,
             header: link.header(),
-            keys: Mutex::new(Keys::new(link.cipher)),
+            keys,
             first_route,
             born: Instant::now(),
             answer_us: answer.as_micros() as u64,
@@ -193,15 +195,14 @@ impl Lane {
         self.state().session.stats()
     }
 
-    /// The host has given the link another key. A peer that did not answer may
-    /// have this one.
-    pub(super) fn renew(&self, cipher: BulkCipher, now: Instant) {
-        self.keys.lock_recover().renew(cipher, now);
+    /// The host has given the link another key, or the peer has one now. If it
+    /// did not answer before, it may.
+    pub(super) fn ask_again(&self) {
         self.state().ask_again_at = 0;
     }
 
     /// What to seal with. To be asked for when there is something to seal, so
-    /// that what was written after [`Self::renew`] never is under the old one.
+    /// that what was written after a key was given never is under the link's own.
     pub(super) fn keys(&self) -> Keys {
         self.keys.lock_recover().clone()
     }
@@ -211,7 +212,7 @@ impl Lane {
     /// Open `packets` where they lie.
     pub(super) fn open<'a>(&self, packets: impl Iterator<Item = &'a mut Inbound>) {
         let now = Instant::now();
-        let keys = {
+        let mut keys = {
             let mut keys = self.keys.lock_recover();
             keys.forget(now);
             keys.clone()
@@ -331,7 +332,7 @@ impl Lane {
             }
             if state.answer_by.is_none() {
                 state.answer_by = Some(now + self.answer_us);
-                let pause = match self.keys.lock_recover().are_the_hosts() {
+                let pause = match self.keys.lock_recover().may_come_unsaid() {
                     true => ASK_AGAIN_SOON_US,
                     false => ASK_AGAIN_US,
                 };

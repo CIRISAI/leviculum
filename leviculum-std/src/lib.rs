@@ -121,6 +121,8 @@ pub use file_propagation_store::{FilePropagationStore, StoreHeapCensus};
 pub use file_ratchet_store::dest_ratchet_keys_path;
 pub use reticulum::Reticulum;
 // ANCHOR_END: root-reexports
+pub use driver::HostKey; // +ciris
+pub use leviculum_core::link::host_key::HostKeyState; // +ciris
 /// Client for the shared-instance RPC socket (`rnstatus`/`rnpath` protocol).
 /// Used by `lnstest diag` to query a running `lnsd`/`rnsd`.
 pub use rpc::{

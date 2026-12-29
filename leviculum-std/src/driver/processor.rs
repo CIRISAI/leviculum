@@ -46,10 +46,10 @@
 //! channel has room, which is nearly always, such a call gets past the
 //! channel and deadlocks on the mutex.
 //!
-//! And no `block_on` is needed to get there. 115 public methods of this crate
-//! open by taking the core lock: 53 on [`super::ReticulumNode`] —
+//! And no `block_on` is needed to get there. 117 public methods of this crate
+//! open by taking the core lock: most on [`super::ReticulumNode`] —
 //! `has_path`, `hops_to`, `get_identity`, `transport_stats`,
-//! `link_is_established` and so on — and five on [`super::PacketSender`] and
+//! `link_is_established` and so on — and some on [`super::PacketSender`] and
 //! [`super::LinkHandle`], the two handles a processor is likeliest to have
 //! been given. A processor holding any of them deadlocks the entire node on
 //! its first `on_event`, in safe synchronous code, with no `.await`, no
@@ -57,7 +57,7 @@
 //! one instance of the rule, and not the instance a consumer is likely to
 //! hit.
 //!
-//! That 115 is a census, not an estimate: `scripts/check-core-lock-census.py`
+//! That 117 is a census, not an estimate: `scripts/check-core-lock-census.py`
 //! rebuilds the list from the sources and pins it in
 //! `scripts/core-lock-census.txt`, so the fifty-ninth arrives as a diff and
 //! its author is asked whether it has to be public at all. Two revisions of
@@ -237,9 +237,9 @@ pub const PROCESSOR_TICK_BUDGET: Duration = Duration::from_millis(5);
 /// **It may not own a handle to the node it runs inside.** Both methods are
 /// called with the core mutex held, and that mutex is not reentrant, so any
 /// call that re-locks it hangs the node. That is not confined to the async
-/// API: 115 public methods of this crate lock the core — `has_path`,
-/// `hops_to`, `get_identity`, `transport_stats` and 49 more on
-/// [`super::ReticulumNode`], plus five on [`super::PacketSender`] and
+/// API: 117 public methods of this crate lock the core — `has_path`,
+/// `hops_to`, `get_identity`, `transport_stats` and many more on
+/// [`super::ReticulumNode`], plus some on [`super::PacketSender`] and
 /// [`super::LinkHandle`] — and one of them in an `on_event` body is a
 /// deadlock in ordinary safe code. The full list is
 /// `scripts/core-lock-census.txt`, pinned by a gate so it cannot grow
@@ -253,7 +253,7 @@ pub const PROCESSOR_TICK_BUDGET: Duration = Duration::from_millis(5);
 ///
 /// # The one call on `core` that must not be made
 ///
-/// `NodeCore::send_resource` (`leviculum-core/src/node/mod.rs:2079`) is `pub`
+/// `NodeCore::send_resource` (`leviculum-core/src/node/mod.rs:2082`) is `pub`
 /// and reachable on the handle. It is the composed single call that
 /// `docs/src/concepts/core-lock-budget.md` was written about: 141 ms under the
 /// lock for a 1 MiB payload, a 32 % inbound-throughput stall (Codeberg #152).

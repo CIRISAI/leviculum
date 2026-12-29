@@ -18,6 +18,7 @@ use crate::due::pause_after_ms;
 use crate::event_scalar::MsOrNone;
 use crate::hex_fmt::{HexFmt, HexShort};
 use crate::link::channel::{ChannelAction, ChannelError, Message, ReceiveOutcome};
+use crate::link::host_key::{KeyNews, Under, SEALED_PROOF_LEN};
 use crate::link::{Link, LinkCloseReason, LinkError, LinkId, LinkPhase, LinkState};
 use crate::packet::{packet_hash, packet_hash_from_packet, Packet, PacketContext, PacketType};
 use crate::traits::{Clock, Storage};
@@ -1415,12 +1416,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     ) -> Result<crate::transport::TickOutput, LinkError> {
         let link_id = self.resolve_link_id(link_id);
         let link = self.links.get(&link_id).ok_or(LinkError::NotFound)?;
-        let signing_key = link
-            .proof_signing_key()
-            .ok_or(LinkError::NoIdentity)?
-            .clone();
-        let proof_packet =
-            link.build_data_proof_packet_with_signing_key(packet_hash, &signing_key)?;
+        let proof_packet = link.build_data_proof_packet(packet_hash)?;
 
         self.route_link_packet(&link_id, &proof_packet);
 
@@ -1709,7 +1705,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // link. A LINKPROOF proof on a link still pending is offered to the
         // receipts too, matches none and goes no further, which is what the
         // reference does with it: only LRPROOF reaches `pending_links`.
-        if proof_data.len() == PROOF_DATA_SIZE
+        //
+        // +ciris: one under a key of the hosts' has a length of its own.
+        if matches!(proof_data.len(), PROOF_DATA_SIZE | SEALED_PROOF_LEN)
             && !matches!(
                 packet.context,
                 PacketContext::Lrproof | PacketContext::ResourcePrf
@@ -1725,7 +1723,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             if self.refuse_off_link_interface(&link_id, packet, raw_hash, interface_index) {
                 return;
             }
-            self.handle_resource_proof(link_id, proof_data, now_ms);
+            // +ciris: under a key of the hosts' it comes as data.
+            if self.links.get_mut(&link_id).is_some_and(|link| {
+                link.let_old_keys_go(now_ms);
+                link.takes_its_own_key()
+            }) {
+                self.handle_resource_proof(link_id, proof_data, now_ms);
+            }
             return;
         }
 
@@ -1987,24 +1991,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Handle a data proof packet (PROVE_ALL response)
+    ///
+    /// Both kinds, a signed one and one under a key of the hosts', begin with
+    /// the hash of the packet, or as much of it as a receipt is found by.
     fn handle_data_proof(&mut self, link_id: &LinkId, proof_data: &[u8], context: PacketContext) {
-        if proof_data.len() != PROOF_DATA_SIZE {
-            crate::tracing::debug!(
-                len = proof_data.len(),
-                expected = PROOF_DATA_SIZE,
-                "link_mgr: data proof wrong size"
-            );
+        let Some(&truncated) = proof_data.first_chunk::<TRUNCATED_HASHBYTES>() else {
             return;
-        }
-        let proof_hash: [u8; 32] = match proof_data[..32].try_into() {
-            Ok(h) => h,
-            Err(_) => return,
         };
-
-        let mut truncated = [0u8; TRUNCATED_HASHBYTES];
-        truncated.copy_from_slice(&proof_hash[..TRUNCATED_HASHBYTES]);
         crate::tracing::debug!(
-            proof_hash = %HexFmt(&proof_hash),
             truncated = %HexFmt(&truncated),
             link = %HexFmt(link_id.as_bytes()),
             receipts = self.receipt_tracker.len(),
@@ -2027,20 +2021,30 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         }
 
-        // +ciris (leviculum#48): only so many wrong ones are looked at.
+        // +ciris (leviculum#48): only so many wrong ones are looked at, of
+        // those that take a signature check.
         let now_ms = self.transport.clock().now_ms();
+        let signed = proof_data.len() == PROOF_DATA_SIZE;
         let wrong = self.receipt_tracker.wrong_proofs(&truncated).map(|n| *n);
-        if !self.takes_proof(wrong.unwrap_or(0), now_ms) {
+        if signed && !self.takes_proof(wrong.unwrap_or(0), now_ms) {
             crate::tracing::trace!("link_mgr: data proof — too many wrong ones came before it");
             return;
         }
 
         // Validate the proof using the link
-        let is_valid = self
-            .links
-            .get(link_id)
-            .map(|l| l.validate_data_proof(proof_data, &receipt_full_hash))
-            .unwrap_or(false);
+        let mut news = KeyNews::default();
+        let link = self.links.get_mut(link_id);
+        let is_valid = link.is_some_and(|link| {
+            link.let_old_keys_go(now_ms);
+            if signed {
+                return link.takes_its_own_key()
+                    && link.validate_data_proof(proof_data, &receipt_full_hash);
+            }
+            let under = link.key_of_proof(proof_data, &receipt_full_hash);
+            news.state = link.heard_under(under, now_ms);
+            under != Under::Nothing
+        });
+        self.pass_on_key_news(*link_id, news);
 
         if is_valid {
             // A validated inbound proof is link activity: refresh the activity
@@ -2105,7 +2109,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 });
             }
         } else {
-            if let Some(wrong) = self.receipt_tracker.wrong_proofs(&truncated) {
+            let wrong = self.receipt_tracker.wrong_proofs(&truncated);
+            if let Some(wrong) = wrong.filter(|_| signed) {
                 *wrong = wrong.saturating_add(1);
             }
             crate::tracing::debug!("link_mgr: data proof — signature validation failed");
@@ -2209,22 +2214,31 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if self.refuse_off_link_interface(&link_id, packet, raw_hash, interface_index) {
             return;
         }
-        let rx = LinkRx {
+        let mut rx = LinkRx {
             raw_hash,
             interface_index,
+            under: Under::Nothing,
         };
 
         // +ciris (leviculum#48): it says itself that this end sealed it, or
         // the peer as another kind of packet or a lap ago (`link/label.rs`).
         // No word from the peer, and no sign that it is there.
-        if self
-            .links
-            .get_mut(&link_id)
-            .is_some_and(|link| link.is_out_of_place(packet.context, packet.data.as_slice()))
-        {
+        let (context, payload) = (packet.context, packet.data.as_slice());
+        let mut news = KeyNews::default();
+        if self.links.get_mut(&link_id).is_some_and(|link| {
+            link.let_old_keys_go(now_ms);
+            rx.under = link.key_of(context, payload);
+            let out_of_place = link.is_out_of_place_under(rx.under, context, payload);
+            // A sign is under the key that it speaks of.
+            if !out_of_place && context != PacketContext::LinkKey {
+                news.state = link.heard_under(rx.under, now_ms);
+            }
+            out_of_place
+        }) {
             self.drop_link_packet(packet, rx, DropReason::Duplicate);
             return;
         }
+        self.pass_on_key_news(link_id, news);
 
         // Recover stale links on any inbound traffic (Python Link.py:983-984).
         // A keepalive recovers only once its byte validates, in its handler.
@@ -2326,6 +2340,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             PacketContext::LinkIdentify => {
                 self.handle_link_identify(link_id, packet, now_ms);
             }
+            PacketContext::LinkKey => self.handle_key_sign(link_id, packet, now_ms),
             PacketContext::Request => {
                 self.handle_request_packet(link_id, packet, rx, now_ms);
             }
@@ -2334,6 +2349,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
             PacketContext::CacheRequest => {
                 self.handle_cache_request(link_id, packet, now_ms);
+            }
+            PacketContext::ResourcePrf => {
+                self.handle_sealed_resource_proof(link_id, packet, rx, now_ms);
             }
             // A context byte we assign no meaning to must NOT fall into the
             // plain-data arm below: that arm means "this is link payload for
@@ -2351,7 +2369,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 );
             }
             PacketContext::None
-            | PacketContext::ResourcePrf
             | PacketContext::PathResponse
             | PacketContext::Command
             | PacketContext::CommandStatus
@@ -2541,6 +2558,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         plaintext.truncate(decrypted_len);
 
+        // +ciris: a node that does without the link's own key may have to keep
+        // for later what came under that, but does not say so (`Link::may_prove`).
+        let is_exposed = self.links_need_host_key && link.is_its_own(rx.under);
+
         // 2. Channel receive + proof, link borrow scoped in this block so that
         // route_link_packet (which needs &mut self) can run afterward.
         //
@@ -2577,6 +2598,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             } else {
                 channel.receive(&plaintext, full_packet_hash)
             };
+            // +ciris
+            let is_exposed = is_exposed && matches!(received, Ok(ReceiveOutcome::Buffered));
+            let may_prove = link.may_prove(&plaintext, is_exposed);
             match received {
                 Ok(ReceiveOutcome::Delivered(envelope)) => {
                     advanced = true;
@@ -2646,6 +2670,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 }
             };
 
+            // +ciris
+            if !may_prove {
+                proofs.clear();
+            }
+            for hash in link.proves_now() {
+                proofs.extend(Self::build_channel_proof_from_hash(link, &link_id, &hash));
+            }
             proofs
         };
 
@@ -2767,33 +2798,25 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         link_id: &LinkId,
         full_packet_hash: &[u8; 32],
     ) -> Option<Vec<u8>> {
-        if let Some(signing_key) = link.proof_signing_key() {
-            match link.build_data_proof_packet_with_signing_key(full_packet_hash, signing_key) {
-                Ok(proof) => {
-                    crate::tracing::debug!(
-                        hash = %HexFmt(full_packet_hash),
-                        link = %HexFmt(link_id.as_bytes()),
-                        proof_len = proof.len(),
-                        "link_mgr: channel proof generated"
-                    );
-                    Some(proof)
-                }
-                Err(e) => {
-                    crate::tracing::warn!(
-                        hash = %HexFmt(full_packet_hash),
-                        link = %HexFmt(link_id.as_bytes()),
-                        error = %e,
-                        "link_mgr: channel proof build failed"
-                    );
-                    None
-                }
+        match link.build_data_proof_packet(full_packet_hash) {
+            Ok(proof) => {
+                crate::tracing::debug!(
+                    hash = %HexFmt(full_packet_hash),
+                    link = %HexFmt(link_id.as_bytes()),
+                    proof_len = proof.len(),
+                    "link_mgr: channel proof generated"
+                );
+                Some(proof)
             }
-        } else {
-            crate::tracing::warn!(
-                link = %HexFmt(link_id.as_bytes()),
-                "link_mgr: channel proof skipped — no signing key"
-            );
-            None
+            Err(e) => {
+                crate::tracing::warn!(
+                    hash = %HexFmt(full_packet_hash),
+                    link = %HexFmt(link_id.as_bytes()),
+                    error = %e,
+                    "link_mgr: channel proof build failed"
+                );
+                None
+            }
         }
     }
 
@@ -2872,13 +2895,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                             .raw_hash
                             .copied()
                             .unwrap_or_else(|| packet_hash_from_packet(packet));
-                        if let Some(signing_key) = link.proof_signing_key() {
-                            if let Ok(proof_packet) = link.build_data_proof_packet_with_signing_key(
-                                &full_packet_hash,
-                                signing_key,
-                            ) {
-                                self.answer_link_packet(&link_id, &proof_packet);
-                            }
+                        if let Ok(proof_packet) = link.build_data_proof_packet(&full_packet_hash) {
+                            self.answer_link_packet(&link_id, &proof_packet);
                         }
                     }
                     ProofStrategy::App => {
@@ -3373,28 +3391,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         link.record_inbound(now_ms);
 
-        let data = packet.data.as_slice();
-        if data.len() != 32 {
+        let proof = link
+            .resource_proof_asked_for(packet.data.as_slice())
+            .and_then(|proof| link.build_resource_proof_packet(proof, &mut self.rng).ok());
+        let Some(proof_bytes) = proof else {
             crate::tracing::debug!(
                 link = %HexShort(link_id.as_bytes()),
-                len = data.len(),
-                "CacheRequest with invalid length"
+                len = packet.data.as_slice().len(),
+                "CacheRequest for unknown hash"
             );
             return;
-        }
-        let mut requested_hash = [0u8; 32];
-        requested_hash.copy_from_slice(data);
-
-        let proof_bytes = match link.get_cached_resource_proof(&requested_hash) {
-            Some(bytes) => bytes.clone(),
-            None => {
-                crate::tracing::debug!(
-                    link = %HexShort(link_id.as_bytes()),
-                    hash = %HexShort(&requested_hash),
-                    "CacheRequest for unknown hash"
-                );
-                return;
-            }
         };
 
         link.record_outbound(now_ms);
@@ -3954,6 +3960,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             reason = reason,
             held = link.incoming_resource_count(),
         );
+        self.tell_resource_ended(link_id, resource_hash, now_ms);
+    }
+
+    /// Tell the sender of a resource that this end does not take it (RCL).
+    fn tell_resource_ended(&mut self, link_id: &LinkId, resource_hash: &[u8; 32], now_ms: u64) {
+        let Some(link) = self.links.get_mut(link_id) else {
+            return;
+        };
         match link.build_data_packet_with_context(
             resource_hash,
             PacketContext::ResourceRcl,
@@ -4242,9 +4256,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 // link went Stale (leviculum#71).
                 let proof_pkt = match incoming.build_proof() {
                     Ok(pd) => self.links.get_mut(&link_id).and_then(|link| {
-                        let pkt = link.build_resource_proof_packet(&pd).ok()?;
-                        let ph = crate::packet::packet_hash(&pkt);
-                        link.conclude_resource(resource_hash, Some((ph, pkt.clone())));
+                        let pkt = link.build_resource_proof_packet(&pd, &mut self.rng).ok()?;
+                        link.conclude_resource(resource_hash, Some(pd));
                         link.record_outbound(now_ms);
                         Some(pkt)
                     }),
@@ -4416,6 +4429,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
             Err(e) => {
                 crate::tracing::debug!("Resource assembly failed: {e}");
+                // +ciris: its sender would wait for the proof until it gives up.
+                self.tell_resource_ended(&link_id, &resource_hash, now_ms);
                 self.events.push(NodeEvent::ResourceFailed {
                     link_id,
                     resource_hash,
@@ -4550,6 +4565,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                     is_sender: true,
                 });
             }
+        }
+    }
+
+    /// +ciris: one under a key of the hosts'.
+    fn handle_sealed_resource_proof(
+        &mut self,
+        link_id: LinkId,
+        packet: &Packet,
+        rx: LinkRx<'_>,
+        now_ms: u64,
+    ) {
+        let sealed = packet.data.as_slice();
+        let mut proof = alloc::vec![0u8; sealed.len()];
+        let link = self.links.get(&link_id);
+        match link.and_then(|link| link.decrypt(sealed, &mut proof).ok()) {
+            Some(len) => self.handle_resource_proof(link_id, &proof[..len], now_ms),
+            None => self.drop_link_packet(packet, rx, DropReason::LinkDecryptFail),
         }
     }
 
@@ -5371,31 +5403,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         }
                     }
                     ResourcePollResult::RequestProof { proof_data } => {
-                        // Reconstruct expected proof packet to get deterministic packet_hash
-                        let packet_hash = if let Some(link) = self.links.get(&link_id) {
-                            link.build_proof_packet_with_context(
-                                &proof_data,
-                                PacketContext::ResourcePrf,
-                            )
-                            .ok()
-                            .map(|mock| crate::packet::packet_hash(&mock))
-                        } else {
-                            None
-                        };
-                        if let Some(ph) = packet_hash {
-                            // CacheRequest is NOT encrypted (Python Packet.py:210-212)
-                            let cache_req = if let Some(link) = self.links.get(&link_id) {
-                                link.build_raw_data_packet(&ph, PacketContext::CacheRequest)
-                                    .ok()
-                            } else {
-                                None
-                            };
-                            if let Some(pkt) = cache_req {
-                                if let Some(link) = self.links.get_mut(&link_id) {
-                                    link.record_outbound(now_ms);
-                                }
-                                self.route_link_packet(&link_id, &pkt);
-                            }
+                        // CacheRequest is NOT encrypted (Python Packet.py:210-212),
+                        // but for one under a key of the hosts' (+ciris).
+                        let cache_req = self.links.get_mut(&link_id).and_then(|link| {
+                            let pkt = link.build_proof_request(&proof_data, &mut self.rng).ok()?;
+                            link.record_outbound(now_ms);
+                            Some(pkt)
+                        });
+                        if let Some(pkt) = cache_req {
+                            self.route_link_packet(&link_id, &pkt);
                         }
                     }
                     ResourcePollResult::Nothing => {}
@@ -5521,7 +5537,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Those of `links` that are still there and `wanted`.
-    fn those_of(&self, links: &[LinkId], wanted: impl Fn(&Link) -> bool) -> Vec<LinkId> {
+    pub(super) fn those_of(&self, links: &[LinkId], wanted: impl Fn(&Link) -> bool) -> Vec<LinkId> {
         let wanted = |id: &&LinkId| self.links.get(id).is_some_and(|link| wanted(link));
         links.iter().filter(wanted).copied().collect()
     }
@@ -5600,6 +5616,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             {
                 update(deadline);
             }
+        }
+        if let Some(due) = link.sign_due_ms() {
+            update(due);
         }
 
         earliest
@@ -5895,6 +5914,8 @@ mod receipt_tracker_tests {
 pub(super) struct LinkRx<'a> {
     raw_hash: Option<&'a [u8; 32]>,
     pub(super) interface_index: usize,
+    /// +ciris: which of the link's keys it is under.
+    pub(super) under: Under,
 }
 
 /// What [`NodeCore::handle_request_payload`] did with a decrypted request,

@@ -60,11 +60,16 @@ impl ReticulumNode {
         self.open_bulk_with(link_id, meta, options).await
     }
 
-    /// Seal all packets of a link's streams under `key` as well from now on,
-    /// for a host that has agreed on one with the host at the other end in a
-    /// way that it trusts more than the link's own key exchange (X25519), such
-    /// as one that a quantum computer does not break. It has to be told there
-    /// too: until it is, neither end hears the other's streams.
+    /// Seal all packets of a link's streams under `key` as well from now on, and
+    /// nothing else of the link. [`Self::set_host_key`] does it for all of it,
+    /// and stops nothing meanwhile; this is for a host whose streams are not to
+    /// run at all without its key, on a node where other links may, and for a
+    /// peer of version 0.36.0+ciris.5, which knows only this.
+    ///
+    /// The host has agreed on the key with the one at the other end in a way that
+    /// it trusts more than the link's own key exchange (X25519), such as one that
+    /// a quantum computer does not break. The peer's node has to be told too:
+    /// until it is, neither end hears the other's streams.
     ///
     /// The seal stays Reticulum's (AES-256 and HMAC-SHA256), under a key made
     /// of the link's and this one: who knows only one of them opens nothing
@@ -84,6 +89,12 @@ impl ReticulumNode {
     /// one until the peer uses the new one, or for a second. It opens what comes
     /// under the old one until a second after the peer used the new one, for ten
     /// seconds at most, and knows three old ones at once.
+    ///
+    /// Nothing on the wire says which of two keys is the newer one, so both hosts
+    /// give them in the same order. The other way round each end goes over to the
+    /// one that the other gives up, and after ten seconds no stream gets through.
+    /// ([`Self::set_host_key`] has a number for that.) On a link that is under a
+    /// key for all of it, one given here changes nothing.
     ///
     /// Fails with [`BulkError::NoLink`] if there is no such link. Takes the
     /// core lock.
@@ -114,7 +125,8 @@ impl ReticulumNode {
 
 impl ReticulumNodeBuilder {
     /// No streams on a link before the host has given it a key of its own
-    /// ([`ReticulumNode::set_bulk_key`]): opening one fails with
+    /// ([`ReticulumNode::set_host_key`], or [`ReticulumNode::set_bulk_key`] for
+    /// the streams alone): opening one fails with
     /// [`BulkError::NoKey`], and to a peer that opens one it looks as if this
     /// node took none. So nothing of a stream is ever under the link's key
     /// alone.

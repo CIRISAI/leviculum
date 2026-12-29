@@ -17,7 +17,7 @@ that shows it is linked. What is said about others has its source.
 | A call through a relay that strangers flood | loses nothing | no figures found | ahead |
 | Limits for a peer, and blocking it | on by default | common | level |
 | A way through two NATs | also if one of them is hard | often a relay then | ahead, but only shown in a lab |
-| Keys that a quantum computer does not break | none in a link; for streams a host can give one | in TLS and in Tailscale | behind |
+| Keys that a quantum computer does not break | for all of a link once its hosts give one; leviculum makes none itself | in TLS and in Tailscale | level with a host that has a handshake for it, as CIRISEdge |
 | A browser as a node | no | WebRTC, WebTransport | behind |
 
 ## Speed
@@ -146,15 +146,18 @@ A link uses one path at a time. QUIC can use several at once since November 2026
 ## Keys
 
 A link has the cipher that Reticulum gives it: X25519, Ed25519, AES-256 and
-HMAC-SHA256, with new keys for each link. They stay the same until it ends. Nothing
-in it holds against a quantum computer, while TLS has a way since August 2026
+HMAC-SHA256, with new keys for each link. The exchange does not hold against a
+quantum computer. TLS has one that does since August 2026
 ([RFC 10024](https://datatracker.ietf.org/doc/rfc10024/)), and Tailscale has it on
 by default since December
-([blog](https://tailscale.com/blog/pqc-key-exchange)). A host can put its own
-encryption above the link, as CIRISEdge does, and give the streams of a link a key
-that it has agreed on in its own way
-([how](bulk-streams.md#a-key-of-the-hosts)). Datagrams and messages stay under the
-link's key.
+([blog](https://tailscale.com/blog/pqc-key-exchange)).
+
+leviculum has none of its own, because a link request has no room for one and other
+Reticulums would not know it. It takes the key from its host: two hosts that have
+agreed on a secret over the link, as CIRISEdge does with X25519 and ML-KEM-768, give
+it to their nodes, and from then on all that goes over the link is under it, the
+nodes' own packets too ([how](quantum-safe-links.md)). They can change it while the
+link runs. Without one the link's own key stays the same until it ends.
 
 No outside party has audited the code.
 

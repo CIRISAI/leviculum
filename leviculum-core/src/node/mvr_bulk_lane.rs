@@ -27,7 +27,7 @@ use crate::test_utils::{MockClock, MockInterface, TEST_TIME_MS};
 use crate::traits::Storage;
 use crate::transport::{Action, InterfaceId, TickOutput};
 
-type Node = NodeCore<OsRng, MockClock, MemoryStorage>;
+pub(super) type Node = NodeCore<OsRng, MockClock, MemoryStorage>;
 
 const MTU: u32 = 1400;
 
@@ -48,7 +48,7 @@ fn add_iface(node: &mut Node, name: &'static str) -> InterfaceId {
     InterfaceId(index)
 }
 
-fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
+pub(super) fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
     output
         .actions
         .iter()
@@ -60,16 +60,16 @@ fn packets(output: &TickOutput) -> Vec<Vec<u8>> {
 
 /// The initiator (0) and the responder (1) of a link, and the relay it runs
 /// through.
-struct Rig {
-    ends: [Node; 2],
-    relay: Node,
+pub(super) struct Rig {
+    pub(super) ends: [Node; 2],
+    pub(super) relay: Node,
     /// The relay's interface toward each end; the same one on a shared medium.
-    toward: [InterfaceId; 2],
-    link: LinkId,
+    pub(super) toward: [InterfaceId; 2],
+    pub(super) link: LinkId,
 }
 
 impl Rig {
-    fn new(shared: bool) -> Self {
+    pub(super) fn new(shared: bool) -> Self {
         let mut relay = node(true);
         let toward = if shared {
             [add_iface(&mut relay, "air"); 2]
@@ -138,7 +138,7 @@ impl Rig {
     }
 
     /// What the relay sends on of a packet from end `from`.
-    fn pass(&mut self, from: usize, raw: &[u8]) -> Vec<Vec<u8>> {
+    pub(super) fn pass(&mut self, from: usize, raw: &[u8]) -> Vec<Vec<u8>> {
         packets(&self.relay.handle_packet(self.toward[from], raw))
     }
 

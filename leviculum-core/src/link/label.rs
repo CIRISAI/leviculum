@@ -33,6 +33,7 @@
 use rand_core::CryptoRngCore;
 
 use super::channel::HALF_A_LAP;
+use super::host_key::Under;
 use super::{Link, LinkError};
 use crate::constants::{AES256_KEY_SIZE, AES_BLOCK_SIZE, TOKEN_KEY_SIZE};
 use crate::crypto::{encrypt_token, Aes256Dec, Aes256Enc};
@@ -118,6 +119,18 @@ impl Link {
         rng: &mut impl CryptoRngCore,
     ) -> Result<usize, LinkError> {
         let key = self.token_key().ok_or(LinkError::InvalidState)?;
+        self.encrypt_payload_under(&key, context, payload, output, rng)
+    }
+
+    /// [`Self::encrypt_payload`] under that of the link's keys.
+    pub(super) fn encrypt_payload_under(
+        &self,
+        key: &[u8; TOKEN_KEY_SIZE],
+        context: PacketContext,
+        payload: &[u8],
+        output: &mut [u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<usize, LinkError> {
         let channel = self.channel.as_ref();
         let number = channel
             .filter(|_| context == PacketContext::Channel)
@@ -126,16 +139,28 @@ impl Link {
             by_initiator: self.initiator,
             what: number.map_or(What::Other(context.to_byte()), What::Message),
         };
-        let iv = label.iv(&key, rng);
-        encrypt_token(&key, &iv, payload, output).map_err(|_| LinkError::KeyExchangeFailed)
+        let iv = label.iv(key, rng);
+        encrypt_token(key, &iv, payload, output).map_err(|_| LinkError::KeyExchangeFailed)
     }
 
     /// Whether a packet says that it is not one the peer sent, not of this
     /// kind, or a Channel message of an earlier lap. Such a packet is no word
     /// from the peer and no sign that it is there. Whether it is authentic is
     /// not asked: one with another IV than it was sealed with opens nowhere.
+    #[cfg(test)]
     pub(crate) fn is_out_of_place(&mut self, context: PacketContext, token: &[u8]) -> bool {
-        let (Some(key), Some(iv)) = (self.link_key, token.first_chunk::<AES_BLOCK_SIZE>()) else {
+        self.is_out_of_place_under(self.key_of(context, token), context, token)
+    }
+
+    /// [`Self::is_out_of_place`] for a token that is `under` that key.
+    pub(crate) fn is_out_of_place_under(
+        &mut self,
+        under: Under,
+        context: PacketContext,
+        token: &[u8],
+    ) -> bool {
+        let key = self.token_key_at(under);
+        let (Some(key), Some(iv)) = (key, token.first_chunk::<AES_BLOCK_SIZE>()) else {
             return false;
         };
         if context == PacketContext::Resource {

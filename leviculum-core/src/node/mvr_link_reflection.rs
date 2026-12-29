@@ -138,7 +138,7 @@ fn heard(out: &TickOutput) -> usize {
 }
 
 /// What a packet can be shown as: every kind whose payload is sealed.
-const SHOWN: [PacketContext; 13] = {
+const SHOWN: [PacketContext; 14] = {
     use PacketContext::*;
     [
         None,
@@ -154,6 +154,7 @@ const SHOWN: [PacketContext; 13] = {
         ResourceHmu,
         ResourceIcl,
         ResourceRcl,
+        LinkKey,
     ]
 };
 

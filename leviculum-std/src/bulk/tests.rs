@@ -13,6 +13,7 @@ use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
 
 use super::hub::{Hub, Share};
+use super::keys::Keys;
 use super::lane::{Happened, Inbound, Lane};
 use super::stream::{BulkReader, BulkWriter};
 use super::task::Served;
@@ -20,6 +21,7 @@ use super::{BulkError, BulkOptions};
 use crate::clock::SystemClock;
 use crate::egress::EgressScheduler;
 use crate::storage::Storage;
+use crate::sync_ext::MutexRecover;
 
 const MDU: usize = 1400;
 
@@ -51,6 +53,7 @@ fn lane_with(first: bool, config: Config, cipher: BulkCipher, answer: Duration) 
         rtt_us: Some(1000),
         cipher,
     };
+    let keys = Keys::new(link.cipher.clone()).shared();
     let route = BulkRoute {
         interface: None,
         mdu: MDU,
@@ -58,7 +61,12 @@ fn lane_with(first: bool, config: Config, cipher: BulkCipher, answer: Duration) 
     };
     let session = Session::new(first, config, MDU, 1 + u64::from(first));
     let share = Share::alone(session.promised());
-    Arc::new(Lane::new(1, link, route, session, share, answer))
+    Arc::new(Lane::new(1, link, keys, route, session, share, answer))
+}
+
+/// The host has given the link of a lane another key, for its streams alone.
+fn renew(lane: &Lane, cipher: BulkCipher, now: Instant) {
+    lane.keys.lock_recover().renew(cipher, None, false, now);
 }
 
 /// Pass what each has to say to the other, until neither has said anything
@@ -257,12 +265,12 @@ fn opened<const N: usize>(lane: &Lane, keys: [u8; N]) -> [usize; N] {
 fn a_lane_gives_an_old_key_up() {
     let began = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
     let lane = lane(false, Config::default());
-    lane.renew(cipher(8, false), began);
-    lane.renew(cipher(9, false), Instant::now());
+    renew(&lane, cipher(8, false), began);
+    renew(&lane, cipher(9, false), Instant::now());
     assert_eq!(opened(&lane, [8, 9]), [4, 4]);
     let lane = self::lane(false, Config::default());
-    lane.renew(cipher(8, false), began);
-    lane.renew(cipher(9, false), began + Duration::from_secs(1));
+    renew(&lane, cipher(8, false), began);
+    renew(&lane, cipher(9, false), began + Duration::from_secs(1));
     assert_eq!(opened(&lane, [8, 9]), [0, 4]);
 }
 
@@ -284,7 +292,8 @@ fn a_peer_that_may_get_the_key_yet_is_asked_again_soon() {
     }
     std::thread::sleep(Duration::from_millis(1_100));
     assert!(has_none(&without) && asks(&with).is_pending());
-    without.renew(cipher(8, true), Instant::now());
+    renew(&without, cipher(8, true), Instant::now());
+    without.ask_again();
     assert!(asks(&without).is_pending());
 }
 
@@ -293,14 +302,14 @@ fn a_peer_that_may_get_the_key_yet_is_asked_again_soon() {
 fn a_lane_forgets_no_key_that_came_meanwhile() {
     let lane = lane(false, Config::default());
     let now = Instant::now();
-    lane.renew(cipher(7, false), now);
-    lane.renew(cipher(8, false), now);
+    renew(&lane, cipher(7, false), now);
+    renew(&lane, cipher(8, false), now);
     // What the task opens at the moment when the next key comes.
     let mut first = Some(packet_under(8));
     let packets = std::iter::from_fn(|| {
         let next = first.take();
         if next.is_none() {
-            lane.renew(cipher(9, false), now);
+            renew(&lane, cipher(9, false), now);
         }
         next.map(|packet| &mut *Box::leak(Box::new(packet)))
     });

@@ -57,7 +57,7 @@ let mut stream = node.open_bulk_with(&link, &header, picture).await?;
 |---|---|
 | `BulkWriter::set_priority(p)` | Another priority, for what is not sent yet. `priority_handle()` gives a handle that does it while a `write` waits. |
 | `id()` of a writer and a reader | The stream's number, the same at both ends. No other stream of the link gets it. `open_bulk_numbered` says it before the metadata is made, for a host that seals each stream under its number. |
-| `set_bulk_key(&link, &key)` | A key that the hosts at both ends have, besides the link's own ([Security](#a-key-of-the-hosts)). |
+| `set_bulk_key(&link, &key)` | A key that the hosts at both ends have, besides the link's own, for the streams alone ([Security](#a-key-of-the-hosts)). |
 | `BulkWriter::reset(code)` | Give the stream up: what was not sent is not sent, and the reader gets `Reset(code)`. Dropping a writer before `finish` resets it with 0. |
 | `BulkReader::read_all(limit)` | The whole stream at once. One with more than `limit` bytes is stopped, and is `None`. |
 | `BulkReader::stop(code)` | The same as `reset` from the reading end; the writer gets `Stopped(code)`. |
@@ -288,13 +288,18 @@ byte that they are bulk.
 
 A link's key comes from X25519, which a quantum computer breaks. Hosts that have
 agreed on a key in another way, as CIRISEdge does with X25519 and ML-KEM-768
-together, can put it under the streams of a link:
+together, can put it under all of a link with `set_host_key()`, streams included.
+They go over while they run, and nothing stops
+([Quantum-safe links](quantum-safe-links.md)).
+
+There is also one for the streams alone, for a peer of `0.36.0+ciris.5`, or for a
+host that wants no streams without it on a node where direct paths need none:
 
 ```rust
 node.set_bulk_key(&link, &BulkKey::new(key))?;    // 32 bytes, at both ends
 ```
 
-From then on, at once and in both directions, every packet of a stream is sealed under
+With that, at once and in both directions, every packet of a stream is sealed under
 a key made of the link's and this one. Who knows only one of them opens nothing and forges
 nothing. It covers the names, offsets and lengths of streams, how much goes at which
 priority, and that a stream was given up, which a host cannot seal itself. It costs
@@ -311,8 +316,13 @@ nothing: there is one seal as before.
   the other end changes it within a second. An end goes on under the one before until
   the peer has used the new one, or for a second, and takes the old one for ten at the
   most.
+- **Both hosts give them in the same order.** They have no number, so with two the other
+  way round each end goes over to the one that the other gives up, and after ten seconds
+  no stream gets through. `set_host_key()` has a number.
+- On a link that is under a key of `set_host_key()` it changes nothing.
 - The key goes when the link closes. leviculum makes none and agrees on none.
-- Datagrams, messages and files of Reticulum's own stay under the link's key.
+- Datagrams, messages and files of Reticulum's own stay under the link's key. That is
+  what `set_host_key()` is for.
 
 ### What a session makes sure of
 

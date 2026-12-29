@@ -763,6 +763,8 @@ pub struct NodeCore<R: CryptoRngCore, C: Clock, S: Storage> {
     /// advertisement is refused with an RCL at once
     /// ([`NodeCoreBuilder::decompresses`]).
     decompresses: bool,
+    /// +ciris: [`NodeCoreBuilder::links_need_host_key`].
+    links_need_host_key: bool,
     /// Receive-window adaptation policy for incoming resources (Codeberg
     /// #85). Passed into every `IncomingResource` this node creates.
     resource_window_policy: crate::resource::WindowPolicy,
@@ -889,6 +891,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             max_incoming_resource_size,
             max_incoming_resources_per_link: crate::resource::RESOURCE_MAX_INCOMING_PER_LINK as u16,
             decompresses: cfg!(feature = "compression"),
+            links_need_host_key: false,
             resource_window_policy,
             announce_control: None,
             pending_single_dest_plaintext: None,
@@ -2133,11 +2136,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             {
                 continue;
             }
-            let token_key = link.resource_crypt_params().token_key;
+            let token_keys = link.resource_keys();
             let mut incoming = link
                 .take_incoming_resource(&resource_hash)
                 .expect("checked above");
-            match incoming.take_assembly_input(token_key) {
+            match incoming.take_assembly_input(token_keys) {
                 Ok(input) => {
                     jobs.push(crate::resource::AssemblyJob {
                         link_id,
@@ -2254,10 +2257,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// - link gone → [`crate::resource::ResourceError::InvalidRequest`]
     /// - a transfer started meanwhile →
     ///   [`crate::resource::ResourceError::TransferInProgress`]
-    /// - the link re-keyed (#66) →
+    /// - the link re-keyed (#66), or seals under a key of the hosts' now and
+    ///   did not then (+ciris) →
     ///   [`crate::resource::ResourceError::LinkStateChanged`] — the
     ///   ciphertext was built under the old key and the peer could never
-    ///   decrypt it; the caller should re-run the phases once.
+    ///   decrypt it, or somebody else could one day; the caller should re-run
+    ///   the phases once.
     pub fn commit_resource_send(
         &mut self,
         prepared: crate::resource::PreparedResourceSend,
@@ -2278,7 +2283,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         if link.has_outgoing_resource() {
             return Err(self.transfer_in_progress(&link_id));
         }
-        if link.link_key() != Some(&prepared.token_key) {
+        if !link.still_seals(&prepared.token_key) {
             return Err(ResourceError::LinkStateChanged);
         }
         match prepared.kind {
@@ -3262,6 +3267,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.check_channel_timeouts(now_ms, &links);
         self.drain_all_ready_channel_messages(&links);
         self.check_resource_timeouts(now_ms, &links);
+        self.repeat_key_signs(now_ms, &links); // +ciris
         self.check_request_timeouts(now_ms);
         self.check_direct_link_timeouts(now_ms);
 
@@ -15629,6 +15635,10 @@ pub use bulk::bulk_link_of;
 pub use bulk::{BulkCipher, BulkLane, BulkPacket, BulkRoute, BULK_HEADER_LEN, BULK_HOST_KEY_LEN};
 #[cfg(test)]
 mod mvr_bulk_lane;
+// A key that the hosts give a link (+ciris).
+mod host_key;
+#[cfg(test)]
+mod mvr_host_key;
 pub use event::FrameExpiry;
 #[cfg(test)]
 mod mvr_relay_route;

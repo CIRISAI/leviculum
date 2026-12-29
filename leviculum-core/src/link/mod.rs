@@ -39,8 +39,10 @@
 
 pub mod channel;
 pub mod datagram;
+pub mod host_key;
 pub(crate) mod label;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
@@ -252,6 +254,12 @@ pub enum LinkError {
         /// The slots the caller asked to leave free.
         keep_free: usize,
     },
+    /// The link has another key of the hosts' under that number
+    /// ([`crate::node::NodeCore::set_host_key`], +ciris).
+    HostKeyNumberTaken,
+    /// The link has no room for another key of the hosts': the peer may still seal
+    /// under any that it has (+ciris).
+    TooManyHostKeys,
 }
 
 impl core::fmt::Display for LinkError {
@@ -291,6 +299,10 @@ impl core::fmt::Display for LinkError {
                 "dial held: {} of {} links taken, {} kept free for inbound",
                 links, max, keep_free
             ),
+            LinkError::HostKeyNumberTaken => f.write_str("the link has another key of that number"),
+            LinkError::TooManyHostKeys => {
+                f.write_str("the peer may still seal under any of the keys that the link has")
+            }
         }
     }
 }
@@ -453,6 +465,10 @@ pub struct Link {
     peer_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     /// Derived link encryption key (64 bytes: 32 encrypt + 32 HMAC)
     link_key: Option<[u8; 64]>,
+    /// +ciris: what the hosts at both ends gave the link besides, and all is
+    /// sealed under then ([`host_key`]). Boxed: a board counts the bytes of a
+    /// `Link` (`leviculum_heap_budget::LINK_BYTES`), and few links have it.
+    host_keys: Option<Box<host_key::HostKeys>>,
     /// Destination hash this link connects to
     destination_hash: DestinationHash,
     /// Whether we initiated this link
@@ -628,7 +644,8 @@ const CONCLUDED_RESOURCES_MAX: usize = 16;
 struct ConcludedResource {
     resource_hash: [u8; 32],
     /// Our proof that it arrived, for a sender that missed it and asks for it
-    /// (`CacheRequest`) by the hash of that packet: the hash and the packet.
+    /// (`CacheRequest`), and the hash of the packet that it is in unless a key
+    /// of the hosts' seals it.
     proof: Option<([u8; 32], Vec<u8>)>,
 }
 
@@ -669,6 +686,7 @@ impl Link {
             peer_ephemeral_public: None,
             peer_verifying_key: None,
             link_key: None,
+            host_keys: None,
             destination_hash,
             initiator: true,
             hops: 0,
@@ -808,6 +826,7 @@ impl Link {
             peer_ephemeral_public: Some(peer_ephemeral_public),
             peer_verifying_key: Some(peer_verifying_key),
             link_key: None,
+            host_keys: None,
             destination_hash,
             initiator: false, // We are the responder
             hops: 0,
@@ -1069,10 +1088,11 @@ impl Link {
 
     /// Estimated heap bytes this link's non-resource state pins (#388
     /// census): channel rings, cached proofs, a pending resource
-    /// advertisement. The link struct itself is inline in the node's
-    /// link table and counted there.
+    /// advertisement, the hosts' keys. The link struct itself is inline in
+    /// the node's link table and counted there.
     pub(crate) fn content_heap_bytes(&self) -> usize {
         let mut bytes = self.channel.as_ref().map_or(0, |ch| ch.heap_bytes());
+        bytes += self.host_keys.as_ref().map_or(0, |keys| keys.heap_bytes());
         if let Some(proof) = &self.cached_proof {
             bytes += proof.capacity();
         }
@@ -1204,13 +1224,13 @@ impl Link {
         self.cached_proof = Some(proof);
     }
 
-    /// +ciris: an incoming resource came to its end. `proof` if it arrived: the
-    /// hash of our proof packet and the packet, for re-send on CacheRequest.
-    pub(crate) fn conclude_resource(
-        &mut self,
-        resource_hash: [u8; 32],
-        proof: Option<([u8; 32], Vec<u8>)>,
-    ) {
+    /// +ciris: an incoming resource came to its end. `proof` if it arrived: ours
+    /// for it, for re-send on CacheRequest.
+    pub(crate) fn conclude_resource(&mut self, resource_hash: [u8; 32], proof: Option<Vec<u8>>) {
+        let proof = proof.map(|proof| {
+            let packet = self.encode_proof_packet(&proof, PacketContext::ResourcePrf);
+            (crate::packet::packet_hash(&packet), proof)
+        });
         let concluded = &mut self.concluded_resources;
         concluded.retain(|c| c.resource_hash != resource_hash);
         if concluded.len() >= CONCLUDED_RESOURCES_MAX {
@@ -1228,14 +1248,6 @@ impl Link {
         let mut concluded = self.concluded_resources.iter();
         let found = concluded.find(|c| c.resource_hash == *resource_hash)?;
         Some(found.proof.is_some())
-    }
-
-    /// Look up a cached resource proof by packet_hash.
-    pub(crate) fn get_cached_resource_proof(&self, packet_hash: &[u8; 32]) -> Option<&Vec<u8>> {
-        let mut proofs = self.concluded_resources.iter().flat_map(|c| &c.proof);
-        proofs
-            .find(|(hash, _)| hash == packet_hash)
-            .map(|(_, raw)| raw)
     }
 
     /// Check if compression is enabled for this link
@@ -2461,7 +2473,10 @@ impl Link {
         self.link_key.as_ref().map(|k| &k[32..])
     }
 
-    /// Get the full link key (for token encryption)
+    /// The key that the link's two ends agreed on when it came up.
+    ///
+    /// +ciris: what goes over the link is under this one only until the hosts
+    /// have given it theirs ([`Self::host_key_state`]).
     pub fn link_key(&self) -> Option<&[u8; 64]> {
         self.link_key.as_ref()
     }
@@ -2474,7 +2489,7 @@ impl Link {
             active: self.is_active(),
             negotiated_mtu: self.negotiated_mtu(),
             mdu: self.mdu(),
-            token_key: self.link_key,
+            token_key: self.token_key(),
             by_initiator: self.initiator,
         }
     }
@@ -2617,14 +2632,6 @@ impl Link {
         packet
     }
 
-    /// Get the token key (same as link key, no conversion needed)
-    ///
-    /// Link key format matches Token format: [hmac/signing (32)][encryption (32)]
-    /// This matches Python Reticulum's Token class expectations.
-    fn token_key(&self) -> Option<[u8; 64]> {
-        self.link_key
-    }
-
     /// Encrypt data for transmission over this link
     ///
     /// Returns the encrypted token: \[IV (16)\]\[ciphertext\]\[HMAC (32)\]
@@ -2649,17 +2656,18 @@ impl Link {
     ///
     /// Returns the plaintext length written to output.
     pub fn decrypt(&self, token: &[u8], output: &mut [u8]) -> Result<usize, LinkError> {
-        use crate::crypto::decrypt_token;
+        use crate::crypto::{decrypt_token, TokenError};
 
-        let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
-
-        decrypt_token(&token_key, token, output).map_err(|e| {
-            use crate::crypto::TokenError;
-            match e {
-                TokenError::HmacVerificationFailed => LinkError::InvalidProof,
-                _ => LinkError::KeyExchangeFailed,
+        // +ciris: more than one only while the ends go over to a new one.
+        let mut failed = LinkError::InvalidState;
+        for token_key in self.token_keys_taken() {
+            match decrypt_token(token_key, token, output) {
+                Ok(len) => return Ok(len),
+                Err(TokenError::HmacVerificationFailed) => failed = LinkError::InvalidProof,
+                Err(_) => return Err(LinkError::KeyExchangeFailed),
             }
-        })
+        }
+        Err(failed)
     }
 
     /// Calculate the required output buffer size for encrypting data
@@ -2735,13 +2743,26 @@ impl Link {
         packet_context: PacketContext,
         rng: &mut impl CryptoRngCore,
     ) -> Result<alloc::vec::Vec<u8>, LinkError> {
+        let key = self.token_key().ok_or(LinkError::InvalidState)?;
+        self.encode_data_packet_under(&key, plaintext, packet_context, rng)
+    }
+
+    /// [`Self::encode_data_packet`] under that of the link's keys.
+    fn encode_data_packet_under(
+        &self,
+        key: &[u8; 64],
+        plaintext: &[u8],
+        packet_context: PacketContext,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<alloc::vec::Vec<u8>, LinkError> {
         use crate::destination::DestinationType;
         use crate::packet::{HeaderType, PacketFlags, PacketType, TransportType};
 
         // Encrypt the data
         let encrypted_len = Self::encrypted_size(plaintext.len());
         let mut encrypted = alloc::vec![0u8; encrypted_len];
-        let enc_len = self.encrypt_payload(packet_context, plaintext, &mut encrypted, rng)?;
+        let enc_len =
+            self.encrypt_payload_under(key, packet_context, plaintext, &mut encrypted, rng)?;
 
         // Build flags for link data packet
         let flags = PacketFlags {
@@ -2825,12 +2846,18 @@ impl Link {
     /// fail a valid transfer that the inline path, which builds the proof
     /// in the same locked step as the last part's Active check, never could.
     /// Same rule as [`Self::build_retransmit_packet_with_context`].
+    ///
+    /// +ciris: under a key of the hosts' it is sealed like all else.
     pub(crate) fn build_resource_proof_packet(
         &self,
         data: &[u8],
+        rng: &mut impl CryptoRngCore,
     ) -> Result<alloc::vec::Vec<u8>, LinkError> {
         if self.state != LinkState::Active && self.state != LinkState::Stale {
             return Err(LinkError::InvalidState);
+        }
+        if self.seals_under_a_hosts_key() {
+            return self.encode_data_packet(data, PacketContext::ResourcePrf, rng);
         }
         Ok(self.encode_proof_packet(data, PacketContext::ResourcePrf))
     }
@@ -2888,7 +2915,7 @@ impl Link {
     /// Assemble a data proof into a complete PROOF packet
     fn assemble_data_proof_packet(
         &self,
-        proof_data: &[u8; PROOF_DATA_SIZE],
+        proof_data: &[u8],
     ) -> Result<alloc::vec::Vec<u8>, LinkError> {
         use crate::destination::DestinationType;
         use crate::packet::{HeaderType, PacketContext, PacketFlags, PacketType, TransportType};
@@ -2906,7 +2933,7 @@ impl Link {
 
         // Packet format: [flags (1)] [hops (1)] [link_id (16)] [context (1)] [proof_data]
         let mut packet =
-            alloc::vec::Vec::with_capacity(1 + 1 + TRUNCATED_HASHBYTES + 1 + PROOF_DATA_SIZE);
+            alloc::vec::Vec::with_capacity(1 + 1 + TRUNCATED_HASHBYTES + 1 + proof_data.len());
         packet.push(flags.to_byte());
         packet.push(0); // hops = 0
         packet.extend_from_slice(self.id.as_bytes());
@@ -5414,17 +5441,20 @@ mod tests {
         let ph = crate::packet::packet_hash(&proof_pkt);
 
         let resource = [1; 32];
-        responder.conclude_resource(resource, Some((ph, proof_pkt.clone())));
+        responder.conclude_resource(resource, Some(proof_data.clone()));
         assert_eq!(responder.resource_concluded(&resource), Some(true));
 
         // Matching hash returns cached proof
-        let cached = responder.get_cached_resource_proof(&ph);
-        assert!(cached.is_some());
-        assert_eq!(cached.unwrap(), &proof_pkt);
+        let cached = responder.resource_proof_asked_for(&ph).unwrap();
+        assert_eq!(cached, &proof_data);
+        let again = responder
+            .build_resource_proof_packet(cached, &mut OsRng)
+            .unwrap();
+        assert_eq!(again, proof_pkt);
 
         // Non-matching hash returns None
         let unknown = [0xFF; 32];
-        assert!(responder.get_cached_resource_proof(&unknown).is_none());
+        assert!(responder.resource_proof_asked_for(&unknown).is_none());
     }
 
     /// +ciris: a link that carries files for days keeps no more of them than
@@ -5434,7 +5464,7 @@ mod tests {
         let (_, mut link) = setup_active_link_pair();
         let hash = |n: u8| [n; 32];
         for n in 0..200 {
-            let proof = (n % 2 == 0).then(|| (hash(255 - n), vec![n; 100]));
+            let proof = (n % 2 == 0).then(|| vec![n; 64]);
             link.conclude_resource(hash(n), proof);
         }
         let last = 200 - CONCLUDED_RESOURCES_MAX as u8;
@@ -5442,8 +5472,12 @@ mod tests {
             let known = (n >= last).then_some(n % 2 == 0);
             assert_eq!(link.resource_concluded(&hash(n)), known, "{n}");
         }
-        assert!(link.get_cached_resource_proof(&hash(255 - 198)).is_some());
-        assert!(link.get_cached_resource_proof(&hash(255 - 2)).is_none());
+        let asked = |link: &Link, n: u8| {
+            let packet = link.encode_proof_packet(&[n; 64], PacketContext::ResourcePrf);
+            let hash = crate::packet::packet_hash(&packet);
+            link.resource_proof_asked_for(&hash).map(|proof| proof[0])
+        };
+        assert_eq!([198, 2].map(|n| asked(&link, n)), [Some(198), None]);
         // One that is there already takes no second place.
         link.conclude_resource(hash(last), None);
         assert_eq!(link.concluded_resources.len(), CONCLUDED_RESOURCES_MAX);

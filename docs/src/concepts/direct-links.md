@@ -29,6 +29,11 @@ peer.
   that happens only toward a peer that is trusted
   (`set_direct_link_escalation`; see "Who may escalate" below).
 
+The addresses go over the link, sealed. A node that is built with
+`links_need_host_key()` gives none away before the link is under
+[a key of the hosts'](quantum-safe-links.md): proposing fails with
+`DirectLinkError::NoHostKey`, and who proposes to it hears "not yet" and asks again.
+
 The keys are in [Configuration](../guide/configuration.md).
 
 ## In detail

@@ -129,7 +129,7 @@ plane and a droppable data plane (Codeberg #71), draining control first.
 | `fn try_recv(&mut self) -> Result<NodeEvent, TryRecvError>` — `leviculum-std/src/driver/mod.rs#EventReceiver::try_recv` | Non-blocking receive |
 
 `NodeEvent` is the event enum, defined in core at
-`leviculum-core/src/node/event.rs:46` and re-exported as
+`leviculum-core/src/node/event.rs:47` and re-exported as
 `leviculum_std::NodeEvent`. It is `#[non_exhaustive]`, so always include a
 catch-all arm. The variants most applications match (field names verbatim from
 source):
@@ -161,6 +161,7 @@ about needs no arm for them:
 | `ChannelMessageExpired` | a message sent with `try_send_timed` was not delivered in its time |
 | `PeerCongested` | an interface takes no more for now |
 | `PortMappingChanged`, `NatTypeChanged` | what the router and the NAT do |
+| `LinkKeyed` | a link got further with [the key that its host gave it](../concepts/quantum-safe-links.md), or the peer does not answer |
 | `PeerBlocked` | an address flooded a server of the node and is [blocked](../concepts/traffic-rules.md#what-one-neighbour-may-send) |
 
 `PathFound` also comes when a link's direct path ended and it is back on its relay.
@@ -175,7 +176,8 @@ without a word from the host.
 |------|-----|------|
 | builder `add_websocket_server(addr)`, `add_websocket_interface(url)` | listen for WebSocket and dial it | [WebSocket](../concepts/websocket-interface.md) |
 | `async open_bulk(&LinkId, meta: &[u8]) -> Result<BulkWriter, BulkError>`, `open_bulk_with(…, BulkOptions)`, `open_bulk_numbered(…, BulkOptions, impl FnOnce(u64) -> Vec<u8>)`, `bulk_incoming() -> BulkIncoming`, `bulk_stats(&LinkId)`, `set_bulk_memory(bytes)`; `BulkWriter::id()`, `priority_handle() -> BulkPriority`, `BulkReader::id()` | files and pictures as streams | [Bulk streams](../concepts/bulk-streams.md) |
-| `set_bulk_key(&LinkId, &BulkKey) -> Result<(), BulkError>`; builder `bulk_needs_key()` | a key of the host's for them, besides the link's | [Bulk streams](../concepts/bulk-streams.md#a-key-of-the-hosts) |
+| `set_bulk_key(&LinkId, &BulkKey) -> Result<(), BulkError>`; builder `bulk_needs_key()` | a key of the host's for them alone, besides the link's | [Bulk streams](../concepts/bulk-streams.md#a-key-of-the-hosts) |
+| `async set_host_key(&LinkId, number: u32, &HostKey) -> Result<(), Error>`, `host_key_state(&LinkId) -> Option<(u32, HostKeyState)>`; builder `links_need_host_key()` | a key of the host's for all of a link | [Quantum-safe links](../concepts/quantum-safe-links.md) |
 | `LinkHandle`: `async send_unordered(&[u8]) -> Result<u32, Error>`, `try_send_unordered`, and with a `MediaKind` `send_unordered_as`, `try_send_unordered_as`; node: `link_datagram_mdu(&LinkId)`, `link_datagram_stats(&LinkId)` | one packet that is sent once and not put in order | [Datagrams](../concepts/datagrams.md) |
 | `LinkHandle`: `async try_send_timed(&[u8], ttl)` | a message that is worthless after `ttl` | |
 | `async propose_direct_link(&LinkId)`, `propose_direct_link_with(…, host_payload)`, `propose_direct_link_via(…, facilitator, host_payload)`; `accept_direct_link`, `reject_direct_link`, `reject_direct_link_as`, `show_direct_link_address`, `end_direct_link_attempt`, `retire_direct_link` | move a link onto a direct path, answer who proposes one, and go back | [Direct links](../concepts/direct-links.md) |
@@ -222,16 +224,16 @@ caller must dispatch.
 
 | Signature | Purpose |
 |-----------|---------|
-| `fn new(identity: Identity, config: TransportConfig, proof_strategy: ProofStrategy, max_incoming_resource_size: usize, resource_window_policy: WindowPolicy, rng: R, clock: C, storage: S) -> Self` — `node/mod.rs:835` | Construct directly |
-| `fn register_destination(&mut self, dest: Destination)` — `node/mod.rs:930` | Register a local destination |
-| `fn announce_destination(&mut self, dest_hash: &DestinationHash, app_data: Option<&[u8]>) -> Result<TickOutput, AnnounceError>` — `node/mod.rs:1189` | Build and queue an announce |
-| `fn send_single_packet(&mut self, dest_hash: &DestinationHash, data: &[u8]) -> Result<([u8; TRUNCATED_HASHBYTES], TickOutput), SendError>` — `node/mod.rs:1406` | Build an unreliable data packet |
-| `fn connect(&mut self, dest_hash: DestinationHash, dest_signing_key: &[u8; 32]) -> Result<(LinkId, bool, TickOutput), LinkError>` — `node/link_management.rs:534` | Build a link request |
+| `fn new(identity: Identity, config: TransportConfig, proof_strategy: ProofStrategy, max_incoming_resource_size: usize, resource_window_policy: WindowPolicy, rng: R, clock: C, storage: S) -> Self` — `node/mod.rs:837` | Construct directly |
+| `fn register_destination(&mut self, dest: Destination)` — `node/mod.rs:933` | Register a local destination |
+| `fn announce_destination(&mut self, dest_hash: &DestinationHash, app_data: Option<&[u8]>) -> Result<TickOutput, AnnounceError>` — `node/mod.rs:1192` | Build and queue an announce |
+| `fn send_single_packet(&mut self, dest_hash: &DestinationHash, data: &[u8]) -> Result<([u8; TRUNCATED_HASHBYTES], TickOutput), SendError>` — `node/mod.rs:1409` | Build an unreliable data packet |
+| `fn connect(&mut self, dest_hash: DestinationHash, dest_signing_key: &[u8; 32]) -> Result<(LinkId, bool, TickOutput), LinkError>` — `node/link_management.rs:535` | Build a link request |
 | `fn send_on_link(&mut self, link_id: &LinkId, data: &[u8]) -> Result<TickOutput, SendError>` — `leviculum-core/src/node/link_management.rs#NodeCore::send_on_link` | Send on an established link |
 | `fn close_link(&mut self, link_id: &LinkId) -> TickOutput` — `leviculum-core/src/node/link_management.rs#NodeCore::close_link` | Close a link |
-| `fn handle_packet(&mut self, iface: InterfaceId, data: &[u8]) -> TickOutput` — `node/mod.rs:2975` | Feed received bytes from an interface |
-| `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:3250` | Run periodic maintenance (call at the next deadline) |
-| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:3283` | Earliest timer deadline (ms); when to call `handle_timeout` |
+| `fn handle_packet(&mut self, iface: InterfaceId, data: &[u8]) -> TickOutput` — `node/mod.rs:2980` | Feed received bytes from an interface |
+| `fn handle_timeout(&mut self) -> TickOutput` — `node/mod.rs:3255` | Run periodic maintenance (call at the next deadline) |
+| `fn next_deadline(&self) -> Option<u64>` — `node/mod.rs:3289` | Earliest timer deadline (ms); when to call `handle_timeout` |
 
 A node is more often built with `NodeCoreBuilder` (`node/builder.rs:40`), whose
 `fn build<R, Clk, S>(self, rng: R, clock: Clk, storage: S) -> NodeCore<R, Clk, S>`

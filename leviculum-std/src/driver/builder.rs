@@ -39,7 +39,7 @@ use super::{CoreProcessor, ReticulumNode};
 /// # }
 /// ```
 pub struct ReticulumNodeBuilder {
-    core_builder: NodeCoreBuilder,
+    pub(super) core_builder: NodeCoreBuilder,
     /// Pre-loaded config (takes priority over config_path)
     loaded_config: Option<Config>,
     config_path: Option<PathBuf>,

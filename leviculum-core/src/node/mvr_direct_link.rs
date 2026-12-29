@@ -510,6 +510,68 @@ fn unsupported_is_asked_again_after_the_long_backoff() {
     );
 }
 
+/// +ciris: both ends give the link a key of their hosts'.
+fn give_host_key(pair: &mut Pair, ends: [bool; 2]) {
+    if ends[0] {
+        let (_, out) = pair.a.set_host_key(&pair.link, 0, &[7; 32]).unwrap();
+        pair.pump_from_a(packets(&out));
+    }
+    if ends[1] {
+        let (_, out) = pair.b.set_host_key(&pair.link, 0, &[7; 32]).unwrap();
+        pair.pump_from_b(packets(&out));
+    }
+}
+
+/// +ciris: a node that does without the links' own keys lets no address onto a
+/// link before both its ends seal under a key of their hosts'.
+#[test]
+fn addresses_wait_for_the_hosts_key() {
+    let mut pair = Pair::new();
+    pair.configure(DirectLinkPolicy::AcceptAll);
+    pair.a.links_need_host_key = true;
+    let refused = |pair: &mut Pair| {
+        let e = pair.a.propose_direct_link(&pair.link).unwrap_err();
+        e == DirectLinkError::NoHostKey && pair.a.take_direct_link_jobs().is_empty()
+    };
+    assert!(refused(&mut pair));
+    give_host_key(&mut pair, [true, false]);
+    assert!(refused(&mut pair), "the peer has none");
+    give_host_key(&mut pair, [false, true]);
+    to_punch(&mut pair);
+    // A second key takes nothing back.
+    let mut pair = Pair::new();
+    pair.a.links_need_host_key = true;
+    pair.b.links_need_host_key = true;
+    give_host_key(&mut pair, [true, true]);
+    let _ = pair.a.set_host_key(&pair.link, 1, &[8; 32]).unwrap();
+    to_punch(&mut pair);
+}
+
+/// +ciris: nor does it take one. The peer hears that it is too soon, and can
+/// ask again at once.
+#[test]
+fn a_request_from_before_the_hosts_key_is_answered_with_not_yet() {
+    let mut pair = Pair::new();
+    pair.configure(DirectLinkPolicy::AcceptAll);
+    pair.b.links_need_host_key = true;
+    pair.propose();
+    let session = only_probe(&pair.a.take_direct_link_jobs());
+    let out = pair.a.direct_link_probed(&session, Some(a_public()));
+    pair.pump_from_a(packets(&out));
+    assert!(pair.b.take_direct_link_jobs().is_empty());
+    let too_soon = Failure::Rejected(wire::REJECT_NOT_YET);
+    assert!(pair.a_events.iter().any(|event| {
+        matches!(event, NodeEvent::DirectLinkFailed { failure, .. } if *failure == too_soon)
+    }));
+    let _ = pair.a.take_direct_link_jobs();
+    give_host_key(&mut pair, [true, true]);
+    pair.propose();
+    let session = only_probe(&pair.a.take_direct_link_jobs());
+    let out = pair.a.direct_link_probed(&session, Some(a_public()));
+    pair.pump_from_a(packets(&out));
+    assert_eq!(only_probe(&pair.b.take_direct_link_jobs()), session);
+}
+
 #[test]
 fn the_default_policy_refuses_and_leaves_the_link_alone() {
     let mut pair = Pair::new();

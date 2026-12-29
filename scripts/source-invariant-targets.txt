@@ -403,6 +403,7 @@ skip  leviculum-std   bulk_streams               # nodes over loopback sockets u
 skip  leviculum-std   connect_toward             # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   direct_link_upgrade        # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   high_rate_bench            # a benchmark over loopback sockets, #[ignore]d
+skip  leviculum-std   host_key                   # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   host_rules                 # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   link_admission             # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   multi_segment_resource     # nodes over loopback sockets under a tokio runtime

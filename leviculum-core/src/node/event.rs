@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use crate::announce::ReceivedAnnounce;
 use crate::constants::TRUNCATED_HASHBYTES;
 use crate::destination::DestinationHash;
+use crate::link::host_key::HostKeyState;
 use crate::link::{LinkCloseReason, LinkId};
 use crate::packet::HeaderType;
 use crate::transport::{
@@ -864,6 +865,19 @@ pub enum NodeEvent {
         /// For how long it is blocked.
         seconds: u64,
     },
+
+    /// +ciris: a link got further with the key that this host gave it
+    /// ([`NodeCore::set_host_key`](crate::node::NodeCore::set_host_key)), or its
+    /// peer has not answered for some time.
+    LinkKeyed {
+        /// The link ID
+        link_id: LinkId,
+        /// Which key, by the number that the host gave it. After it has given
+        /// another this can still be the one before.
+        key: u32,
+        /// How far it has got.
+        state: HostKeyState,
+    },
 }
 
 /// Delivery plane a [`NodeEvent`] belongs to.
@@ -895,6 +909,7 @@ impl NodeEvent {
     pub(crate) fn link_id_mut(&mut self) -> Option<&mut crate::link::LinkId> {
         match self {
             NodeEvent::LinkEstablished { link_id, .. }
+            | NodeEvent::LinkKeyed { link_id, .. }
             | NodeEvent::MessageReceived { link_id, .. }
             | NodeEvent::LinkDataReceived { link_id, .. }
             | NodeEvent::LinkDatagramReceived { link_id, .. }
@@ -1038,6 +1053,7 @@ impl NodeEvent {
             // that never came to exist: at most one per refused request, and
             // it is the only trace the request leaves.
             NodeEvent::LinkEstablished { .. }
+            | NodeEvent::LinkKeyed { .. }
             | NodeEvent::LinkStale { .. }
             | NodeEvent::LinkRecovered { .. }
             | NodeEvent::LinkIdentified { .. }
@@ -1157,6 +1173,7 @@ impl NodeEvent {
             NodeEvent::PacketDeliveryConfirmed { .. } => "PacketDeliveryConfirmed",
             NodeEvent::DeliveryFailed { .. } => "DeliveryFailed",
             NodeEvent::LinkEstablished { .. } => "LinkEstablished",
+            NodeEvent::LinkKeyed { .. } => "LinkKeyed",
             NodeEvent::MessageReceived { .. } => "MessageReceived",
             NodeEvent::ChannelMessageExpired { .. } => "ChannelMessageExpired",
             NodeEvent::LinkDataReceived { .. } => "LinkDataReceived",

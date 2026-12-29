@@ -9,8 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
-
 ## [Unreleased]
+
+### Added
+
+- **Quantum-safe links**: `set_host_key(&link, number, &key)`, 32 bytes that the hosts at
+  both ends have agreed on, for example with ML-KEM-768 and X25519 together. From then on
+  everything on the link is sealed under a key made of the link's and this one: messages,
+  datagrams, requests, resources and streams, and what the nodes say to each other, the
+  addresses for a direct path among it. The proof that a packet has arrived is an HMAC
+  under it and no longer an Ed25519 signature, and the one for a whole resource is sealed
+  too.
+  - Nothing stops and nothing is lost while the ends go over. They tell each other when
+    they have the key, in a new kind of link packet (context `0xF2`), and go on asking for
+    as long as the link is there. A host can give another at any time. The number, the
+    same at both ends, says which is the newer one, in whatever order they come.
+  - `NodeEvent::LinkKeyed` and `host_key_state()` say how far a link has got, also that
+    the peer does not go over (`Unanswered`).
+  - `links_need_host_key()` of the builder: no streams and no addresses for a direct path
+    on a link without one (`DirectLinkError::NoHostKey`), and the link's own key is out of
+    use as soon as the peer goes over. What came under it out of order is dropped then
+    and comes again, and a file that was on its way has to.
+  - Peers that know nothing of it, Python's Reticulum among them, notice nothing
+    ([Quantum-safe links](docs/src/concepts/quantum-safe-links.md)).
+
+### Changed
+
+- `BulkKey` is another name for the new `HostKey`. `set_bulk_key()` works as before and
+  is for a link's streams alone. Both hosts have to give such keys in the same order,
+  which its documentation did not say: they have no number.
+- More than three new keys for streams within a second no longer push out the one that
+  the peer still uses.
+- The sender of a file that cannot be put together at the other end hears that at once
+  (`ResourceFailed`). Up to now it waited for its proof until its time was over.
 
 ### Fixed
 

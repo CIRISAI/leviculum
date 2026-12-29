@@ -6,17 +6,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bulk::{Company, Config, Session, Traffic};
-use leviculum_core::node::{bulk_link_of, BulkCipher, BulkLane, BulkRoute, BULK_HEADER_LEN};
+use leviculum_core::link::host_key::HostKeyState;
+use leviculum_core::node::{bulk_link_of, BulkLane, BulkRoute, BULK_HEADER_LEN};
 use leviculum_core::traits::InterfaceKind;
 use leviculum_core::transport::InterfaceId;
 use leviculum_core::LinkId;
 use rand_core::RngCore;
 use tokio::sync::mpsc;
 
+use super::keys::{Keys, SharedKeys};
 use super::lane::{Inbound, Lane};
 use super::stream::{BulkIncoming, BulkReader, BulkWriter};
-use super::{task, BulkError, BulkKey, BulkOptions, BulkStats};
-use crate::driver::{ActionTx, StdNodeCore};
+use super::{task, BulkError, BulkOptions, BulkStats};
+use crate::driver::{ActionTx, HostKey, StdNodeCore};
 use crate::egress::{exempt, EgressScheduler};
 use crate::interfaces::IncomingPacket;
 use crate::sync_ext::MutexRecover;
@@ -59,7 +61,7 @@ pub(crate) struct Hub {
     lanes: Mutex<HashMap<LinkId, Arc<Lane>>>,
     /// What the host gave links a key of its own for, by the link's id as the
     /// host knows it; and whether there are no streams on any other.
-    keyed: Mutex<HashMap<LinkId, BulkCipher>>,
+    keyed: Mutex<HashMap<LinkId, SharedKeys>>,
     only_keyed: AtomicBool,
     run: Mutex<Run>,
     /// Where incoming streams go; `None` while the application takes none.
@@ -334,38 +336,73 @@ impl Hub {
         }
         let mut core = self.core.lock_recover();
         let link = core.bulk_lane(link_id).ok_or(BulkError::NoLink)?;
-        let link = self.under_its_key(link).ok_or(BulkError::NoKey)?;
+        let keys = self.keys_of(&link).ok_or(BulkError::NoKey)?;
         let route = Self::route(&core, link_id).ok_or(BulkError::Unsupported)?;
         // The answer may come over an interface with an access code, which
         // only the node can take off.
         core.set_bulk_intake(true);
-        self.adopt(link, route)
+        self.adopt(link, keys, route)
     }
 
-    /// The link with the key that the host gave it, if it did. `None` if it
-    /// has to and did not. The core lock is held here, as wherever a key comes
+    /// The keys that the host gave a link, if it did, or else its own. `None` if
+    /// it has to and did not. The core lock is held here, as wherever a key comes
     /// or goes.
-    fn under_its_key(&self, mut link: BulkLane) -> Option<BulkLane> {
+    fn keys_of(&self, link: &BulkLane) -> Option<SharedKeys> {
         match self.keyed.lock_recover().get(&link.link_id) {
-            Some(cipher) => link.cipher = cipher.clone(),
-            None if self.only_keyed.load(Ordering::Relaxed) => return None,
-            None => {}
+            Some(keys) => Some(Arc::clone(keys)),
+            None if self.only_keyed.load(Ordering::Relaxed) => None,
+            None => Some(Keys::new(link.cipher.clone()).shared()),
         }
-        Some(link)
     }
 
-    /// The hosts at both ends of a link have a secret of their own for it.
-    pub(crate) fn set_key(&self, link_id: &LinkId, key: &BulkKey) -> Result<(), BulkError> {
-        let core = self.core.lock_recover();
-        let link = core.bulk_lane_under(link_id, &key.0);
-        let link = link.ok_or(BulkError::NoLink)?;
+    /// The hosts at both ends of a link have a secret of their own for its
+    /// streams.
+    pub(crate) fn set_key(&self, link_id: &LinkId, key: &HostKey) -> Result<(), BulkError> {
+        self.renew(&self.core.lock_recover(), link_id, key, None)
+    }
+
+    /// They have one for all of the link, which calls it by `number`, or for its
+    /// streams alone.
+    pub(crate) fn renew(
+        &self,
+        core: &StdNodeCore,
+        link_id: &LinkId,
+        key: &HostKey,
+        number: Option<u32>,
+    ) -> Result<(), BulkError> {
+        let own = core.bulk_lane(link_id).ok_or(BulkError::NoLink)?;
+        let under = core.bulk_lane_under(link_id, &key.0);
+        let under = under.ok_or(BulkError::NoLink)?;
         let lanes = self.lanes.lock_recover();
         let mut keyed = self.keyed.lock_recover();
-        if let Some(lane) = lanes.get(&link.wire_id) {
-            lane.renew(link.cipher.clone(), Instant::now());
+        let lane = lanes.get(&own.wire_id);
+        let keys = keyed.entry(own.link_id).or_insert_with(|| match lane {
+            Some(lane) => Arc::clone(&lane.keys),
+            None => Keys::new(own.cipher).shared(),
+        });
+        let goes_on = number.is_some() && !self.only_keyed.load(Ordering::Relaxed);
+        let now = Instant::now();
+        keys.lock_recover()
+            .renew(under.cipher, number, goes_on, now);
+        if let Some(lane) = lane {
+            lane.ask_again();
         }
-        keyed.insert(link.link_id, link.cipher);
         Ok(())
+    }
+
+    /// The link says that the peer has a key, or uses it.
+    pub(crate) fn link_keyed(&self, link_id: &LinkId, number: u32, state: HostKeyState) {
+        if !state.seals() {
+            return;
+        }
+        let lanes = self.lanes.lock_recover();
+        if let Some(keys) = self.keyed.lock_recover().get(link_id) {
+            let used = state == HostKeyState::Holds;
+            keys.lock_recover().is_there(number, used, Instant::now());
+        }
+        if let Some(lane) = lanes.values().find(|lane| lane.link_id == *link_id) {
+            lane.ask_again();
+        }
     }
 
     /// No streams on a link that the host has given no key.
@@ -375,7 +412,12 @@ impl Hub {
 
     /// The core lock is held here, so that a link that closes now finds its
     /// lane when the news comes by ([`Self::link_closed`]).
-    fn adopt(self: &Arc<Self>, link: BulkLane, route: BulkRoute) -> Result<Arc<Lane>, BulkError> {
+    fn adopt(
+        self: &Arc<Self>,
+        link: BulkLane,
+        keys: SharedKeys,
+        route: BulkRoute,
+    ) -> Result<Arc<Lane>, BulkError> {
         let mut lanes = self.lanes.lock_recover();
         if let Some(lane) = lanes.get(&link.wire_id) {
             return Ok(Arc::clone(lane));
@@ -403,7 +445,8 @@ impl Hub {
         }
         let answer = answer.clamp(ANSWER_MIN, ANSWER_MAX);
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let lane = Arc::new(Lane::new(number, link, route, session, share, answer));
+        let lane = Lane::new(number, link, keys, route, session, share, answer);
+        let lane = Arc::new(lane);
         lanes.insert(lane.wire_id, Arc::clone(&lane));
         drop(lanes);
         self.spawn(&lane);
@@ -458,12 +501,15 @@ impl Hub {
                 if !self.accepts() {
                     return None;
                 }
-                let link = self.under_its_key(core.bulk_lane(&packet.wire_id)?)?;
+                let link = core.bulk_lane(&packet.wire_id)?;
+                let keys = self.keys_of(&link)?;
                 let route = Self::route(core, &packet.wire_id)?;
                 // Anybody on the way knows a link's id. Only the peer begins
                 // a session.
-                link.cipher.open(&mut packet.token.clone())?;
-                self.adopt(link, route).ok()
+                let token = &mut packet.token.clone();
+                let opened = keys.lock_recover().open(token, Instant::now());
+                (opened > 0).then_some(())?;
+                self.adopt(link, keys, route).ok()
             });
             if let Some(lane) = lane {
                 lane.push(Inbound {
@@ -596,6 +642,8 @@ impl Share {
 mod tests {
     use leviculum_core::packet::PacketContext;
 
+    use leviculum_core::node::BulkCipher;
+
     use super::*;
     use crate::egress::EgressClass;
 
@@ -673,8 +721,8 @@ mod tests {
         let (_storage, hub) = super::super::tests::hub();
         let [gone, other] = [1, 2].map(|n| LinkId::new([n; 16]));
         for link in [gone, other] {
-            let cipher = BulkCipher::new(&[1; 64], true);
-            hub.keyed.lock_recover().insert(link, cipher);
+            let keys = Keys::new(BulkCipher::new(&[1; 64], true)).shared();
+            hub.keyed.lock_recover().insert(link, keys);
         }
         hub.link_closed(&gone);
         let left: Vec<_> = hub.keyed.lock_recover().keys().copied().collect();

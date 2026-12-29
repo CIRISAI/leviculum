@@ -154,7 +154,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         };
         // A replay is authentic ciphertext; the window stops it before it
         // counts as liveness or as the peer speaking on this interface.
-        match link.datagrams_mut().window.check(sequence) {
+        match link.datagrams_seen(rx.under).check(sequence) {
             datagram::WindowVerdict::Fresh => {}
             verdict => {
                 let stats = &mut link.datagrams_mut().stats;

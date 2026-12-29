@@ -21,7 +21,7 @@ packets in and what sends them asks there, and a test holds this page to it.
 | `LinkProof` | the destination's answer to that | whoever was asked | a key, so it waits | 1 |
 | `Sealed` | data sealed for a destination, without a link | anybody | a key, so it waits | 1, 4 passing by |
 | `Proof` | says that a packet has arrived | whoever was asked | little | 1 |
-| `LinkUpkeep` | round trip, identity, keepalive and end of a link | the ends of a link | little | 2 |
+| `LinkUpkeep` | round trip, identity, [key of the hosts](quantum-safe-links.md), keepalive and end of a link | the ends of a link | little | 2 |
 | `Message` | channel messages, requests and responses | the ends of a link | little | 1 |
 | `Resource` | a resource, and what its two ends say about it | the ends of a link | little | 5 |
 | `Datagram` | live audio and video | the ends of a link | little | 3 |

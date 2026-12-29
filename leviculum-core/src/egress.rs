@@ -194,7 +194,7 @@ mod tests {
             (PacketType::Data, C::ResourceAdv, Bulk),
             (PacketType::Data, C::ResourceReq, Bulk),
             (PacketType::Data, C::ResourceHmu, Bulk),
-            (PacketType::Data, C::ResourcePrf, Bulk),
+            (PacketType::Data, C::ResourcePrf, Control),
             (PacketType::Data, C::ResourceIcl, Bulk),
             (PacketType::Data, C::ResourceRcl, Bulk),
             (PacketType::Data, C::Bulk, Bulk),
