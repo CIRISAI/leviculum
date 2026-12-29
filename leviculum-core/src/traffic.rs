@@ -127,6 +127,7 @@ impl Traffic {
                     Context::Keepalive
                     | Context::LinkIdentify
                     | Context::LinkClose
+                    | Context::LinkKey
                     | Context::Lrrtt => Traffic::LinkUpkeep,
                     Context::Datagram => Traffic::Datagram,
                     Context::Bulk => Traffic::Stream,
@@ -234,7 +235,7 @@ mod tests {
                 0x01..=0x07 => Traffic::Resource,
                 0xf0 => Traffic::Datagram,
                 0xf1 => Traffic::Stream,
-                0xfa..=0xfc | 0xfe => Traffic::LinkUpkeep,
+                0xf2 | 0xfa..=0xfc | 0xfe => Traffic::LinkUpkeep,
                 _ => Traffic::Message,
             };
             assert_eq!(data(To::Link), expected, "{context:#04x}");

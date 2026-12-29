@@ -233,7 +233,7 @@ const TYPES: [PacketType; 4] = [
     PacketType::LinkRequest,
     PacketType::Proof,
 ];
-const CONTEXTS: [PacketContext; 16] = [
+const CONTEXTS: [PacketContext; 17] = [
     PacketContext::None,
     PacketContext::Resource,
     PacketContext::ResourceReq,
@@ -249,6 +249,7 @@ const CONTEXTS: [PacketContext; 16] = [
     PacketContext::Lrproof,
     PacketContext::Datagram,
     PacketContext::Bulk,
+    PacketContext::LinkKey,
     PacketContext::Unknown(0x42),
 ];
 

@@ -18,6 +18,7 @@ use crate::due::pause_after_ms;
 use crate::event_scalar::MsOrNone;
 use crate::hex_fmt::{HexFmt, HexShort};
 use crate::link::channel::{ChannelAction, ChannelError, Message, ReceiveOutcome};
+use crate::link::host_key::{KeyNews, Under, SEALED_PROOF_LEN};
 use crate::link::{Link, LinkCloseReason, LinkError, LinkId, LinkPhase, LinkState};
 use crate::packet::{packet_hash, packet_hash_from_packet, Packet, PacketContext, PacketType};
 use crate::traits::{Clock, Storage};
@@ -1415,12 +1416,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     ) -> Result<crate::transport::TickOutput, LinkError> {
         let link_id = self.resolve_link_id(link_id);
         let link = self.links.get(&link_id).ok_or(LinkError::NotFound)?;
-        let signing_key = link
-            .proof_signing_key()
-            .ok_or(LinkError::NoIdentity)?
-            .clone();
-        let proof_packet =
-            link.build_data_proof_packet_with_signing_key(packet_hash, &signing_key)?;
+        let proof_packet = link.build_data_proof_packet(packet_hash)?;
 
         self.route_link_packet(&link_id, &proof_packet);
 
@@ -1709,7 +1705,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // link. A LINKPROOF proof on a link still pending is offered to the
         // receipts too, matches none and goes no further, which is what the
         // reference does with it: only LRPROOF reaches `pending_links`.
-        if proof_data.len() == PROOF_DATA_SIZE
+        //
+        // +ciris: one under a key of the hosts' has a length of its own.
+        if matches!(proof_data.len(), PROOF_DATA_SIZE | SEALED_PROOF_LEN)
             && !matches!(
                 packet.context,
                 PacketContext::Lrproof | PacketContext::ResourcePrf
@@ -1987,24 +1985,14 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Handle a data proof packet (PROVE_ALL response)
+    ///
+    /// Both kinds, a signed one and one under a key of the hosts', begin with
+    /// the hash of the packet, or as much of it as a receipt is found by.
     fn handle_data_proof(&mut self, link_id: &LinkId, proof_data: &[u8], context: PacketContext) {
-        if proof_data.len() != PROOF_DATA_SIZE {
-            crate::tracing::debug!(
-                len = proof_data.len(),
-                expected = PROOF_DATA_SIZE,
-                "link_mgr: data proof wrong size"
-            );
+        let Some(&truncated) = proof_data.first_chunk::<TRUNCATED_HASHBYTES>() else {
             return;
-        }
-        let proof_hash: [u8; 32] = match proof_data[..32].try_into() {
-            Ok(h) => h,
-            Err(_) => return,
         };
-
-        let mut truncated = [0u8; TRUNCATED_HASHBYTES];
-        truncated.copy_from_slice(&proof_hash[..TRUNCATED_HASHBYTES]);
         crate::tracing::debug!(
-            proof_hash = %HexFmt(&proof_hash),
             truncated = %HexFmt(&truncated),
             link = %HexFmt(link_id.as_bytes()),
             receipts = self.receipt_tracker.len(),
@@ -2027,20 +2015,30 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             return;
         }
 
-        // +ciris (leviculum#48): only so many wrong ones are looked at.
+        // +ciris (leviculum#48): only so many wrong ones are looked at, of
+        // those that take a signature check.
         let now_ms = self.transport.clock().now_ms();
+        let signed = proof_data.len() == PROOF_DATA_SIZE;
         let wrong = self.receipt_tracker.wrong_proofs(&truncated).map(|n| *n);
-        if !self.takes_proof(wrong.unwrap_or(0), now_ms) {
+        if signed && !self.takes_proof(wrong.unwrap_or(0), now_ms) {
             crate::tracing::trace!("link_mgr: data proof — too many wrong ones came before it");
             return;
         }
 
         // Validate the proof using the link
-        let is_valid = self
-            .links
-            .get(link_id)
-            .map(|l| l.validate_data_proof(proof_data, &receipt_full_hash))
-            .unwrap_or(false);
+        let mut news = KeyNews::default();
+        let link = self.links.get_mut(link_id);
+        let is_valid = link.is_some_and(|link| {
+            link.let_old_keys_go(now_ms);
+            if signed {
+                return link.takes_signed_proofs()
+                    && link.validate_data_proof(proof_data, &receipt_full_hash);
+            }
+            let under = link.key_of_proof(proof_data, &receipt_full_hash);
+            news.state = link.heard_under(under, now_ms);
+            under != Under::Nothing
+        });
+        self.pass_on_key_news(*link_id, news);
 
         if is_valid {
             // A validated inbound proof is link activity: refresh the activity
@@ -2105,7 +2103,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 });
             }
         } else {
-            if let Some(wrong) = self.receipt_tracker.wrong_proofs(&truncated) {
+            let wrong = self.receipt_tracker.wrong_proofs(&truncated);
+            if let Some(wrong) = wrong.filter(|_| signed) {
                 *wrong = wrong.saturating_add(1);
             }
             crate::tracing::debug!("link_mgr: data proof — signature validation failed");
@@ -2217,14 +2216,22 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // +ciris (leviculum#48): it says itself that this end sealed it, or
         // the peer as another kind of packet or a lap ago (`link/label.rs`).
         // No word from the peer, and no sign that it is there.
-        if self
-            .links
-            .get_mut(&link_id)
-            .is_some_and(|link| link.is_out_of_place(packet.context, packet.data.as_slice()))
-        {
+        let (context, payload) = (packet.context, packet.data.as_slice());
+        let mut news = KeyNews::default();
+        if self.links.get_mut(&link_id).is_some_and(|link| {
+            link.let_old_keys_go(now_ms);
+            let under = link.key_of(context, payload);
+            let out_of_place = link.is_out_of_place_under(under, context, payload);
+            // A sign is under the key that it speaks of.
+            if !out_of_place && context != PacketContext::LinkKey {
+                news.state = link.heard_under(under, now_ms);
+            }
+            out_of_place
+        }) {
             self.drop_link_packet(packet, rx, DropReason::Duplicate);
             return;
         }
+        self.pass_on_key_news(link_id, news);
 
         // Recover stale links on any inbound traffic (Python Link.py:983-984).
         // A keepalive recovers only once its byte validates, in its handler.
@@ -2326,6 +2333,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             PacketContext::LinkIdentify => {
                 self.handle_link_identify(link_id, packet, now_ms);
             }
+            PacketContext::LinkKey => self.handle_key_sign(link_id, packet, now_ms),
             PacketContext::Request => {
                 self.handle_request_packet(link_id, packet, rx, now_ms);
             }
@@ -2767,33 +2775,25 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         link_id: &LinkId,
         full_packet_hash: &[u8; 32],
     ) -> Option<Vec<u8>> {
-        if let Some(signing_key) = link.proof_signing_key() {
-            match link.build_data_proof_packet_with_signing_key(full_packet_hash, signing_key) {
-                Ok(proof) => {
-                    crate::tracing::debug!(
-                        hash = %HexFmt(full_packet_hash),
-                        link = %HexFmt(link_id.as_bytes()),
-                        proof_len = proof.len(),
-                        "link_mgr: channel proof generated"
-                    );
-                    Some(proof)
-                }
-                Err(e) => {
-                    crate::tracing::warn!(
-                        hash = %HexFmt(full_packet_hash),
-                        link = %HexFmt(link_id.as_bytes()),
-                        error = %e,
-                        "link_mgr: channel proof build failed"
-                    );
-                    None
-                }
+        match link.build_data_proof_packet(full_packet_hash) {
+            Ok(proof) => {
+                crate::tracing::debug!(
+                    hash = %HexFmt(full_packet_hash),
+                    link = %HexFmt(link_id.as_bytes()),
+                    proof_len = proof.len(),
+                    "link_mgr: channel proof generated"
+                );
+                Some(proof)
             }
-        } else {
-            crate::tracing::warn!(
-                link = %HexFmt(link_id.as_bytes()),
-                "link_mgr: channel proof skipped — no signing key"
-            );
-            None
+            Err(e) => {
+                crate::tracing::warn!(
+                    hash = %HexFmt(full_packet_hash),
+                    link = %HexFmt(link_id.as_bytes()),
+                    error = %e,
+                    "link_mgr: channel proof build failed"
+                );
+                None
+            }
         }
     }
 
@@ -2872,13 +2872,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                             .raw_hash
                             .copied()
                             .unwrap_or_else(|| packet_hash_from_packet(packet));
-                        if let Some(signing_key) = link.proof_signing_key() {
-                            if let Ok(proof_packet) = link.build_data_proof_packet_with_signing_key(
-                                &full_packet_hash,
-                                signing_key,
-                            ) {
-                                self.answer_link_packet(&link_id, &proof_packet);
-                            }
+                        if let Ok(proof_packet) = link.build_data_proof_packet(&full_packet_hash) {
+                            self.answer_link_packet(&link_id, &proof_packet);
                         }
                     }
                     ProofStrategy::App => {
@@ -5600,6 +5595,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             {
                 update(deadline);
             }
+        }
+        if let Some(due) = link.sign_due_ms() {
+            update(due);
         }
 
         earliest

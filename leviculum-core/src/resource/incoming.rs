@@ -862,7 +862,7 @@ impl IncomingResource {
         // One path for every caller: the inline form is the three phases run
         // back to back under the caller's borrow (no_std, FFI). The std driver
         // runs the middle phase off the node lock instead (leviculum#71).
-        let input = self.take_assembly_input(link.resource_crypt_params().token_key)?;
+        let input = self.take_assembly_input(link.resource_keys())?;
         let outcome = run_assembly(input);
         self.apply_assembly(outcome)
     }
@@ -883,9 +883,10 @@ impl IncomingResource {
         self.status == ResourceStatus::Assembling
     }
 
+    /// It is under one of `token_keys`.
     pub(crate) fn take_assembly_input(
         &mut self,
-        token_key: Option<[u8; 64]>,
+        token_keys: Vec<[u8; 64]>,
     ) -> Result<AssemblyInput, ResourceError> {
         if self.status != ResourceStatus::Assembling {
             return Err(ResourceError::InvalidRequest);
@@ -905,7 +906,7 @@ impl IncomingResource {
         }
         Ok(AssemblyInput {
             stream,
-            token_key,
+            token_keys,
             compressed: self.flags.compressed,
             data_size: self.data_size,
             random_hash: self.random_hash,
@@ -1266,7 +1267,7 @@ impl IncomingResource {
 /// owns everything [`run_assembly`] reads, so it can move to another thread.
 pub(crate) struct AssemblyInput {
     stream: Vec<u8>,
-    token_key: Option<[u8; 64]>,
+    token_keys: Vec<[u8; 64]>,
     compressed: bool,
     // Read only by the bz2 path; a build without `compression` refuses a
     // compressed resource before it would be.
@@ -1332,9 +1333,14 @@ pub(crate) fn run_assembly(input: AssemblyInput) -> Result<Assembled, AssemblyFa
     // whole copies of the transfer are live, and `stream` has no reader
     // after it.
     let mut decrypted = vec![0u8; stream.len()];
-    let token_key = input.token_key.ok_or(fail(ResourceError::CryptoError))?;
-    let plaintext_len = crate::crypto::decrypt_token(&token_key, &stream, &mut decrypted)
-        .map_err(|_| fail(ResourceError::CryptoError))?;
+    let mut opened = input
+        .token_keys
+        .iter()
+        .map(|key| crate::crypto::decrypt_token(key, &stream, &mut decrypted));
+    let plaintext_len = opened
+        .find_map(Result::ok)
+        .ok_or(fail(ResourceError::CryptoError))?;
+    drop(opened);
     drop(stream);
     decrypted.truncate(plaintext_len);
 

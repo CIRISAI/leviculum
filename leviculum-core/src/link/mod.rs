@@ -39,8 +39,10 @@
 
 pub mod channel;
 pub mod datagram;
+pub mod host_key;
 pub(crate) mod label;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
@@ -453,6 +455,10 @@ pub struct Link {
     peer_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     /// Derived link encryption key (64 bytes: 32 encrypt + 32 HMAC)
     link_key: Option<[u8; 64]>,
+    /// +ciris: what the hosts at both ends gave the link besides, and all is
+    /// sealed under then ([`host_key`]). Boxed: a board counts the bytes of a
+    /// `Link` (`leviculum_heap_budget::LINK_BYTES`), and few links have it.
+    host_keys: Option<Box<host_key::HostKeys>>,
     /// Destination hash this link connects to
     destination_hash: DestinationHash,
     /// Whether we initiated this link
@@ -669,6 +675,7 @@ impl Link {
             peer_ephemeral_public: None,
             peer_verifying_key: None,
             link_key: None,
+            host_keys: None,
             destination_hash,
             initiator: true,
             hops: 0,
@@ -808,6 +815,7 @@ impl Link {
             peer_ephemeral_public: Some(peer_ephemeral_public),
             peer_verifying_key: Some(peer_verifying_key),
             link_key: None,
+            host_keys: None,
             destination_hash,
             initiator: false, // We are the responder
             hops: 0,
@@ -1069,10 +1077,11 @@ impl Link {
 
     /// Estimated heap bytes this link's non-resource state pins (#388
     /// census): channel rings, cached proofs, a pending resource
-    /// advertisement. The link struct itself is inline in the node's
-    /// link table and counted there.
+    /// advertisement, the hosts' keys. The link struct itself is inline in
+    /// the node's link table and counted there.
     pub(crate) fn content_heap_bytes(&self) -> usize {
         let mut bytes = self.channel.as_ref().map_or(0, |ch| ch.heap_bytes());
+        bytes += self.host_keys.as_ref().map_or(0, |keys| keys.heap_bytes());
         if let Some(proof) = &self.cached_proof {
             bytes += proof.capacity();
         }
@@ -2461,7 +2470,10 @@ impl Link {
         self.link_key.as_ref().map(|k| &k[32..])
     }
 
-    /// Get the full link key (for token encryption)
+    /// The key that the link's two ends agreed on when it came up.
+    ///
+    /// +ciris: what goes over the link is under this one only until the hosts
+    /// have given it theirs ([`Self::host_key_state`]).
     pub fn link_key(&self) -> Option<&[u8; 64]> {
         self.link_key.as_ref()
     }
@@ -2474,7 +2486,7 @@ impl Link {
             active: self.is_active(),
             negotiated_mtu: self.negotiated_mtu(),
             mdu: self.mdu(),
-            token_key: self.link_key,
+            token_key: self.token_key(),
             by_initiator: self.initiator,
         }
     }
@@ -2617,14 +2629,6 @@ impl Link {
         packet
     }
 
-    /// Get the token key (same as link key, no conversion needed)
-    ///
-    /// Link key format matches Token format: [hmac/signing (32)][encryption (32)]
-    /// This matches Python Reticulum's Token class expectations.
-    fn token_key(&self) -> Option<[u8; 64]> {
-        self.link_key
-    }
-
     /// Encrypt data for transmission over this link
     ///
     /// Returns the encrypted token: \[IV (16)\]\[ciphertext\]\[HMAC (32)\]
@@ -2649,17 +2653,18 @@ impl Link {
     ///
     /// Returns the plaintext length written to output.
     pub fn decrypt(&self, token: &[u8], output: &mut [u8]) -> Result<usize, LinkError> {
-        use crate::crypto::decrypt_token;
+        use crate::crypto::{decrypt_token, TokenError};
 
-        let token_key = self.token_key().ok_or(LinkError::InvalidState)?;
-
-        decrypt_token(&token_key, token, output).map_err(|e| {
-            use crate::crypto::TokenError;
-            match e {
-                TokenError::HmacVerificationFailed => LinkError::InvalidProof,
-                _ => LinkError::KeyExchangeFailed,
+        // +ciris: more than one only while the ends go over to a new one.
+        let mut failed = LinkError::InvalidState;
+        for token_key in self.token_keys_taken() {
+            match decrypt_token(token_key, token, output) {
+                Ok(len) => return Ok(len),
+                Err(TokenError::HmacVerificationFailed) => failed = LinkError::InvalidProof,
+                Err(_) => return Err(LinkError::KeyExchangeFailed),
             }
-        })
+        }
+        Err(failed)
     }
 
     /// Calculate the required output buffer size for encrypting data
@@ -2735,13 +2740,26 @@ impl Link {
         packet_context: PacketContext,
         rng: &mut impl CryptoRngCore,
     ) -> Result<alloc::vec::Vec<u8>, LinkError> {
+        let key = self.token_key().ok_or(LinkError::InvalidState)?;
+        self.encode_data_packet_under(&key, plaintext, packet_context, rng)
+    }
+
+    /// [`Self::encode_data_packet`] under that of the link's keys.
+    fn encode_data_packet_under(
+        &self,
+        key: &[u8; 64],
+        plaintext: &[u8],
+        packet_context: PacketContext,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<alloc::vec::Vec<u8>, LinkError> {
         use crate::destination::DestinationType;
         use crate::packet::{HeaderType, PacketFlags, PacketType, TransportType};
 
         // Encrypt the data
         let encrypted_len = Self::encrypted_size(plaintext.len());
         let mut encrypted = alloc::vec![0u8; encrypted_len];
-        let enc_len = self.encrypt_payload(packet_context, plaintext, &mut encrypted, rng)?;
+        let enc_len =
+            self.encrypt_payload_under(key, packet_context, plaintext, &mut encrypted, rng)?;
 
         // Build flags for link data packet
         let flags = PacketFlags {
@@ -2888,7 +2906,7 @@ impl Link {
     /// Assemble a data proof into a complete PROOF packet
     fn assemble_data_proof_packet(
         &self,
-        proof_data: &[u8; PROOF_DATA_SIZE],
+        proof_data: &[u8],
     ) -> Result<alloc::vec::Vec<u8>, LinkError> {
         use crate::destination::DestinationType;
         use crate::packet::{HeaderType, PacketContext, PacketFlags, PacketType, TransportType};
@@ -2906,7 +2924,7 @@ impl Link {
 
         // Packet format: [flags (1)] [hops (1)] [link_id (16)] [context (1)] [proof_data]
         let mut packet =
-            alloc::vec::Vec::with_capacity(1 + 1 + TRUNCATED_HASHBYTES + 1 + PROOF_DATA_SIZE);
+            alloc::vec::Vec::with_capacity(1 + 1 + TRUNCATED_HASHBYTES + 1 + proof_data.len());
         packet.push(flags.to_byte());
         packet.push(0); // hops = 0
         packet.extend_from_slice(self.id.as_bytes());

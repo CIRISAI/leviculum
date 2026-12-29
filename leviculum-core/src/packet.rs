@@ -121,6 +121,9 @@ pub enum PacketContext {
     /// +ciris: a packet of a link's bulk streams ([`crate::bulk`]). `0xF1`,
     /// a byte the reference does not assign either.
     Bulk,
+    /// +ciris: an end of a link has a key that its host gave it
+    /// ([`crate::link::host_key`]). `0xF2`, likewise.
+    LinkKey,
     /// A context byte this implementation does not assign a meaning to.
     ///
     /// Carries the byte verbatim so the packet re-packs bit-identically and
@@ -157,6 +160,7 @@ impl PacketContext {
             0xFF => PacketContext::Lrproof,
             0xF0 => PacketContext::Datagram,
             0xF1 => PacketContext::Bulk,
+            0xF2 => PacketContext::LinkKey,
             other => PacketContext::Unknown(other),
         }
     }
@@ -188,6 +192,7 @@ impl PacketContext {
             PacketContext::Lrproof => 0xFF,
             PacketContext::Datagram => 0xF0,
             PacketContext::Bulk => 0xF1,
+            PacketContext::LinkKey => 0xF2,
             PacketContext::Unknown(byte) => byte,
         }
     }
