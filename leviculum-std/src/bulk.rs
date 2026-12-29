@@ -47,8 +47,6 @@
 
 use std::time::Duration;
 
-use leviculum_core::node::BULK_HOST_KEY_LEN;
-
 mod hub;
 mod keys;
 mod lane;
@@ -155,27 +153,10 @@ impl Default for BulkOptions {
     }
 }
 
-/// A secret that the hosts at both ends of a link have for it, and nobody else
-/// ([`ReticulumNode::set_bulk_key`]).
+/// A key for a link's streams alone ([`ReticulumNode::set_bulk_key`]).
 ///
 /// [`ReticulumNode::set_bulk_key`]: crate::ReticulumNode::set_bulk_key
-#[derive(Clone)]
-pub struct BulkKey(pub(crate) [u8; BULK_HOST_KEY_LEN]);
-
-impl BulkKey {
-    /// Of 32 bytes that nobody can guess: what a key exchange gave, or was
-    /// derived from that, and no password.
-    pub const fn new(secret: [u8; 32]) -> Self {
-        BulkKey(secret)
-    }
-}
-
-impl std::fmt::Debug for BulkKey {
-    /// Names the type and nothing of the key.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BulkKey")
-    }
-}
+pub type BulkKey = crate::HostKey;
 
 /// Why a bulk stream cannot go on, or could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -189,7 +170,8 @@ pub enum BulkError {
     #[error("this link takes no bulk streams")]
     Unsupported,
     /// The host has not given this link the key that its streams need
-    /// ([`ReticulumNodeBuilder::bulk_needs_key`]).
+    /// ([`ReticulumNodeBuilder::bulk_needs_key`],
+    /// [`links_need_host_key`](crate::ReticulumNodeBuilder::links_need_host_key)).
     ///
     /// [`ReticulumNodeBuilder::bulk_needs_key`]: crate::ReticulumNodeBuilder::bulk_needs_key
     #[error("the link has no key for its streams")]

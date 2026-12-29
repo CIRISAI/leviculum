@@ -5516,7 +5516,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     /// Those of `links` that are still there and `wanted`.
-    fn those_of(&self, links: &[LinkId], wanted: impl Fn(&Link) -> bool) -> Vec<LinkId> {
+    pub(super) fn those_of(&self, links: &[LinkId], wanted: impl Fn(&Link) -> bool) -> Vec<LinkId> {
         let wanted = |id: &&LinkId| self.links.get(id).is_some_and(|link| wanted(link));
         links.iter().filter(wanted).copied().collect()
     }

@@ -6,7 +6,7 @@ use rand_core::CryptoRngCore;
 use super::{NodeCore, NodeEvent};
 use crate::hex_fmt::HexShort;
 use crate::link::host_key::{HostKeyState, KeyNews, HOST_KEY_LEN};
-use crate::link::{LinkError, LinkId};
+use crate::link::{Link, LinkError, LinkId};
 use crate::packet::Packet;
 use crate::traits::{Clock, Storage};
 use crate::transport::TickOutput;
@@ -85,13 +85,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
     /// Say again on `links` that this end has a key, where nothing came back.
     pub(super) fn repeat_key_signs(&mut self, now_ms: u64, links: &[LinkId]) {
-        for link_id in links {
-            let link = self.links.get_mut(link_id);
-            let Some(link) = link.filter(|link| link.sign_due_ms() <= Some(now_ms)) else {
-                continue;
-            };
-            let news = link.sign_again(now_ms, &mut self.rng);
-            self.pass_on_key_news(*link_id, news);
+        let is_due = |link: &Link| link.sign_due_ms().is_some_and(|due| due <= now_ms);
+        for link_id in self.those_of(links, is_due) {
+            if let Some(link) = self.links.get_mut(&link_id) {
+                let news = link.sign_again(now_ms, &mut self.rng);
+                self.pass_on_key_news(link_id, news);
+            }
         }
     }
 

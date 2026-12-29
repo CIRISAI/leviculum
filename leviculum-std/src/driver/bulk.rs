@@ -2,6 +2,7 @@
 
 use leviculum_core::LinkId;
 
+use super::host_key::Needed;
 use super::{ReticulumNode, ReticulumNodeBuilder};
 use crate::bulk::BULK_META_MAX;
 use crate::bulk::{BulkError, BulkIncoming, BulkKey, BulkOptions, BulkStats, BulkWriter};
@@ -60,11 +61,16 @@ impl ReticulumNode {
         self.open_bulk_with(link_id, meta, options).await
     }
 
-    /// Seal all packets of a link's streams under `key` as well from now on,
-    /// for a host that has agreed on one with the host at the other end in a
-    /// way that it trusts more than the link's own key exchange (X25519), such
-    /// as one that a quantum computer does not break. It has to be told there
-    /// too: until it is, neither end hears the other's streams.
+    /// Seal all packets of a link's streams under `key` as well from now on, and
+    /// nothing else of the link. [`Self::set_host_key`] does it for all of it,
+    /// and stops nothing meanwhile; this is for a host whose streams are not to
+    /// run at all without its key, on a node where other links may, and for a
+    /// peer of version 0.36.0+ciris.5, which knows only this.
+    ///
+    /// The host has agreed on the key with the one at the other end in a way that
+    /// it trusts more than the link's own key exchange (X25519), such as one that
+    /// a quantum computer does not break. The peer's node has to be told too:
+    /// until it is, neither end hears the other's streams.
     ///
     /// The seal stays Reticulum's (AES-256 and HMAC-SHA256), under a key made
     /// of the link's and this one: who knows only one of them opens nothing
@@ -114,12 +120,13 @@ impl ReticulumNode {
 
 impl ReticulumNodeBuilder {
     /// No streams on a link before the host has given it a key of its own
-    /// ([`ReticulumNode::set_bulk_key`]): opening one fails with
+    /// ([`ReticulumNode::set_host_key`], or [`ReticulumNode::set_bulk_key`] for
+    /// the streams alone): opening one fails with
     /// [`BulkError::NoKey`], and to a peer that opens one it looks as if this
     /// node took none. So nothing of a stream is ever under the link's key
     /// alone.
     pub fn bulk_needs_key(mut self) -> Self {
-        self.bulk_needs_key = true;
+        self.needs_host_key = self.needs_host_key.max(Needed::ForStreams);
         self
     }
 }

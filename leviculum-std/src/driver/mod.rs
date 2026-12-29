@@ -8303,6 +8303,14 @@ fn dispatch_output(
                 (NodeEvent::LinkDatagramReceived { data, .. }, Some(bulk)) => {
                     bulk.heard_call(data.len())
                 }
+                (
+                    NodeEvent::LinkKeyed {
+                        link_id,
+                        key,
+                        state,
+                    },
+                    Some(bulk),
+                ) => bulk.link_keyed(link_id, *key, *state),
                 _ => {}
             }
         }
@@ -16793,3 +16801,6 @@ mod planes; // +ciris leviculum#48, own file so no cited line moves
 
 #[cfg(test)]
 mod what_is_on; // +ciris
+
+mod host_key; // +ciris, own file so no cited line moves
+pub use host_key::HostKey;
