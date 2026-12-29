@@ -1263,6 +1263,12 @@ pub struct InterfaceConfig {
     /// dropped (`TCP_USER_TIMEOUT`, 1176). Absent is 24, `0` leaves the
     /// kernel default. No reference key.
     pub tcp_user_timeout_secs: Option<u64>,
+    /// +ciris: how TCP finds out how fast it may send, by the kernel's name for
+    /// it, for every connection of a TCP or WebSocket client or server. Absent
+    /// is what the system does. `cubic` is better for calls than `bbr`. Linux
+    /// only; one that the kernel does not have, or not for this user, is
+    /// left out with a warning.
+    pub tcp_congestion_control: Option<String>,
     /// A TCP server's listener, bound by the caller and handed over instead
     /// of an address (`ReticulumNodeBuilder::add_tcp_server_listener`). Never
     /// a config-file key: a bound socket is not representable there, which is
@@ -1472,6 +1478,7 @@ impl Default for InterfaceConfig {
             tcp_keepalive_interval_secs: None,
             tcp_keepalive_probes: None,
             tcp_user_timeout_secs: None,
+            tcp_congestion_control: None,
             prebound_tcp_listener: None,
             server_slot: None,
             websocket_path: None,

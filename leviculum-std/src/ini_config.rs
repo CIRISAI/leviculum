@@ -1064,6 +1064,7 @@ fn apply_interface_key(iface: &mut InterfaceConfig, key: &str, value: &str) -> R
         "tcp_keepalive_interval_secs" => iface.tcp_keepalive_interval_secs = value.parse().ok(),
         "tcp_keepalive_probes" => iface.tcp_keepalive_probes = value.parse().ok(),
         "tcp_user_timeout_secs" => iface.tcp_user_timeout_secs = value.parse().ok(),
+        "tcp_congestion_control" => iface.tcp_congestion_control = Some(value.to_string()),
         // +ciris (#109): a WebSocket client's handshake path and TLS.
         "path" => iface.websocket_path = Some(value.to_string()),
         "tls" => iface.websocket_tls = Some(parse_bool(key, value)?),

@@ -35,7 +35,7 @@ mod rnode_multi;
 #[cfg(feature = "serial")]
 mod serial;
 mod tcp;
-pub(super) use tcp::{hw_mtu_config, takes_hw_mtu};
+pub(super) use tcp::{congestion_named, hw_mtu_config, takes_hw_mtu};
 mod udp;
 
 /// Shared wiring the per-type builders need, so they do not depend on the

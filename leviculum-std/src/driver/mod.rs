@@ -1338,6 +1338,7 @@ struct AutoConnectWiring {
     next_id: Arc<AtomicUsize>,
     corrupt_every: Option<u64>,
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
+    liveness: TcpLiveness,
     /// `bootstrap_only` sections, if any (Codeberg #416). `None` when the
     /// config has none, which is the usual case.
     bootstrap: Option<BootstrapWiring>,
@@ -1845,6 +1846,8 @@ pub struct ReticulumNode {
     corrupt_every: Option<u64>,
     /// Outbound-socket hook applied to each TCP client's connect socket.
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
+    /// +ciris: the options of each TCP connection that no config names.
+    tcp_liveness: TcpLiveness,
     /// Resolver for TCP client target names; `None` is the system resolver.
     host_resolver: Option<crate::resolver::HostResolver>,
     /// Interval between periodic storage flushes (seconds).
@@ -2069,6 +2072,7 @@ impl ReticulumNode {
             path_self_repair_beat_ms: crate::path_self_repair::PATH_SELF_REPAIR_BEAT_MS,
             corrupt_every,
             outbound_socket_hook: None,
+            tcp_liveness: TcpLiveness::default(),
             host_resolver: None,
             flush_interval_secs,
             ifac_rotation: IfacRotation::default(),
@@ -2594,6 +2598,7 @@ impl ReticulumNode {
         let autoconnect_next_id = Arc::clone(&next_id);
         let autoconnect_corrupt_every = self.corrupt_every;
         let autoconnect_socket_hook = self.outbound_socket_hook.clone();
+        let autoconnect_liveness = self.tcp_liveness;
 
         // Bootstrap-only sections (Codeberg #416). Only a section that
         // registered a leaf interface under its own config index can be
@@ -2689,6 +2694,7 @@ impl ReticulumNode {
                     next_id: autoconnect_next_id,
                     corrupt_every: autoconnect_corrupt_every,
                     outbound_socket_hook: autoconnect_socket_hook,
+                    liveness: autoconnect_liveness,
                     bootstrap,
                     guard,
                 },
@@ -3517,7 +3523,7 @@ impl ReticulumNode {
                 socks_target,
                 shutdown: Some(shutdown_rx),
                 outbound_socket_hook: self.outbound_socket_hook.clone(),
-                liveness: TcpLiveness::default(),
+                liveness: self.tcp_liveness,
                 failover: None,
             })
         };
@@ -7477,6 +7483,7 @@ async fn run_event_loop(
                         reconnect_tx: &autoconnect_wiring.reconnect_tx,
                         corrupt_every: autoconnect_wiring.corrupt_every,
                         outbound_socket_hook: autoconnect_wiring.outbound_socket_hook.clone(),
+                        liveness: autoconnect_wiring.liveness,
                         stats: &iface_stats_map,
                         teardown_ids: Vec::new(),
                         heard_ifac: &discovery_heard_ifac,
@@ -7687,6 +7694,7 @@ struct AutoConnectLiveSpawner<'a> {
     reconnect_tx: &'a mpsc::Sender<InterfaceId>,
     corrupt_every: Option<u64>,
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
+    liveness: TcpLiveness,
     /// Shared counters per registered interface; carries the live online
     /// state the spawned client tasks maintain (L-0020).
     stats: &'a InterfaceStatsMap,
@@ -7771,7 +7779,7 @@ impl crate::autoconnect::AutoConnectSpawner for AutoConnectLiveSpawner<'_> {
             socks_target: None,
             shutdown: None,
             outbound_socket_hook: self.outbound_socket_hook.clone(),
-            liveness: TcpLiveness::default(),
+            liveness: self.liveness,
             failover: None,
         });
         // A discovered peer we dialled ourselves comes up as a gateway while
@@ -10197,6 +10205,7 @@ mod tests {
                 reconnect_tx: &self.reconnect_tx,
                 corrupt_every: None,
                 outbound_socket_hook: None,
+                liveness: TcpLiveness::default(),
                 stats: &self.stats,
                 teardown_ids: Vec::new(),
                 heard_ifac: &self.heard_ifac,
@@ -13438,6 +13447,7 @@ mod tests {
                 next_id: Arc::new(AtomicUsize::new(1)),
                 corrupt_every: None,
                 outbound_socket_hook: None,
+                liveness: TcpLiveness::default(),
                 bootstrap: None,
                 guard: crate::interfaces::guard::Guard::quiet(),
             },

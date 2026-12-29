@@ -473,6 +473,7 @@ accepted connection inherits the listener's mode, as in the reference
 | `tcp_keepalive_interval_secs` | u64 (sec) | `2` | Time between unanswered probes (`TCP_KEEPINTVL`), 1 to 32767. (`tcp_keepalive_interval_secs` (`ini_config.rs:1064`); `InterfaceConfig::tcp_keepalive_interval_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_interval_secs`)) |
 | `tcp_keepalive_probes` | u32 | `12` | Unanswered probes before the kernel drops the connection (`TCP_KEEPCNT`), 1 to 127. (`tcp_keepalive_probes` (`ini_config.rs:1065`); `InterfaceConfig::tcp_keepalive_probes` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_keepalive_probes`)) |
 | `tcp_user_timeout_secs` | u64 (sec) | `24` | Longest time sent data may stay unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`, Linux and Android). `0` leaves the kernel default. (`tcp_user_timeout_secs` (`ini_config.rs:1066`); `InterfaceConfig::tcp_user_timeout_secs` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_user_timeout_secs`)) |
+| `tcp_congestion_control` | string | the system's | How TCP finds out how fast it may send, as on a server (+ciris, Linux). (`InterfaceConfig::tcp_congestion_control` (`leviculum-std/src/config.rs#InterfaceConfig::tcp_congestion_control`)) |
 | `fixed_mtu` | u32 (bytes) | `16384` | Largest packet the interface carries, 500 to 524288; see [below](#the-mtu-of-a-tcp-interface-ciris-leviculum81). (`fixed_mtu` (`leviculum-std/src/ini_config.rs#apply_interface_key`); `InterfaceConfig::hw_mtu` (`leviculum-std/src/config.rs#InterfaceConfig::hw_mtu`)) |
 
 ```ini
@@ -483,6 +484,21 @@ accepted connection inherits the listener's mode, as in the reference
     target_host = 193.26.158.230
     target_port = 4965
 ```
+
+#### Calls and the system's TCP (+ciris)
+
+Under a TCP or WebSocket connection it is the kernel that decides how fast it sends.
+Most systems use `cubic`. Some servers and cloud images use `bbr`, and
+`sysctl net.ipv4.tcp_congestion_control` says which it is. For calls `bbr` is worse:
+
+- about every ten seconds a connection is nearly still for 0.2 s;
+- beside somebody else's upload on the same line it gets little, and half of a call's
+  pictures are late where `cubic` brings nearly all in time.
+
+A file over a long line that loses packets is far faster with `bbr`.
+`tcp_congestion_control = cubic` in an interface's section changes it for that
+interface, and `ReticulumNodeBuilder::tcp_congestion_control("cubic")` for all that
+were not told one. It says how this end sends. What comes in goes by the other end's.
 
 #### The MTU of a TCP interface (+ciris, leviculum#81)
 

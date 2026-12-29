@@ -118,6 +118,8 @@ pub struct ReticulumNodeBuilder {
     pub(super) peer_limits_explicit: Option<crate::PeerLimits>,
     /// +ciris (leviculum#48): the method is in `peer_limits.rs`.
     pub(super) connections_per_source: Option<usize>,
+    /// +ciris: the method is in `egress.rs`.
+    pub(super) tcp_congestion_control: Option<String>,
 }
 
 impl Default for ReticulumNodeBuilder {
@@ -168,6 +170,7 @@ impl ReticulumNodeBuilder {
             port_map_cfg: None,
             peer_limits_explicit: None,
             connections_per_source: None,
+            tcp_congestion_control: None,
         }
     }
 
@@ -1279,6 +1282,9 @@ impl ReticulumNodeBuilder {
         for interface in &mut interfaces {
             let own = &mut interface.max_connections_per_source;
             *own = own.or(self.connections_per_source);
+            if interface.tcp_congestion_control.is_none() {
+                interface.tcp_congestion_control = self.tcp_congestion_control.clone();
+            }
         }
         // +ciris (leviculum#81): refused here, before the start. A client of a
         // shared instance starts none of them.
@@ -1478,6 +1484,11 @@ impl ReticulumNodeBuilder {
             self.peer_limits_explicit
                 .unwrap_or(crate::PeerLimits::of(&config.reticulum)),
         );
+        // +ciris: the interfaces above have it from their configs.
+        if let Some(name) = &self.tcp_congestion_control {
+            let named = super::interface_build::congestion_named(name).map_err(Error::Config)?;
+            node.tcp_liveness.congestion = named.if_there("connections made later");
+        }
         node.outbound_socket_hook = self.outbound_socket_hook.clone();
         node.host_resolver = self.host_resolver.clone();
         // Where both shared-instance channels live (D2 of the 2026-10-11

@@ -85,6 +85,7 @@ stream, so the resource window's by-medium policy treats it as it treats TCP.
 | `framing` | client | `raw` | `raw` asks for `rns.raw`, `hdlc` for `rns.hdlc`. Any other value is a config error. |
 | `reconnect_interval`, `max_reconnect_tries` | client | 5, never give up | Redial pacing, as on a [TCP client](../guide/configuration.md#tcpclientinterface). (In TOML and in `InterfaceConfig` the first is `reconnect_interval_secs`.) |
 | `tcp_keepalive_*`, `tcp_user_timeout_secs` | both | TCP's | Keepalive and user timeout of the TCP socket underneath. |
+| `tcp_congestion_control` | both | the system's | How the TCP connection underneath finds out how fast it may send. [For calls `cubic` is better than `bbr`](../guide/configuration.md#calls-and-the-systems-tcp-ciris). |
 | `fixed_mtu` | both | 16384 | The largest packet, as on a [TCP interface](../guide/configuration.md#the-mtu-of-a-tcp-interface-ciris-leviculum81). To raise it, set it on both ends. |
 | `mode`, `transit`, `ingress_control`, `networkname`/`passphrase`, `announce_rate_*`, `buffer_size` | both | as TCP | Every accepted connection inherits the listener's values, as a TCP server's do. |
 
@@ -153,7 +154,8 @@ A connection has the limits of [Traffic rules](traffic-rules.md#what-one-neighbo
 (+ciris, leviculum#48), and an address that sends far more is blocked, at the
 TCP servers of the node too. A proxy inside the network never is. For one with a
 public address say `block_peers = no`; without a cap for each address nobody is
-blocked anyway.
+blocked anyway. Nor is anybody let in there for being known: the address is the
+proxy's, so `vouch_for_link()` says `false`.
 
 ## TLS
 

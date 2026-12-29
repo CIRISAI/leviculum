@@ -5,9 +5,30 @@ use std::time::Duration;
 
 use leviculum_core::LinkId;
 
-use super::ReticulumNode;
+use super::{ReticulumNode, ReticulumNodeBuilder};
 use crate::egress::{EgressClass, EgressDepth, EgressFloor, EgressStats, MediaKind};
 use crate::sync_ext::MutexRecover;
+
+impl ReticulumNodeBuilder {
+    /// How TCP finds out how fast it may send, on every TCP and WebSocket
+    /// connection of the node that was not told otherwise
+    /// ([`InterfaceConfig::tcp_congestion_control`]), by the kernel's name for
+    /// it. Unless said, it is what the system does.
+    ///
+    /// For calls `cubic` is better than `bbr`, which is the system's on some
+    /// servers. With `bbr` a connection is nearly still for 0.2 s about every
+    /// ten seconds, and beside somebody else's upload it gets little. A file
+    /// over a long line that loses packets is far faster with `bbr`.
+    ///
+    /// On Linux only. One that the kernel does not have, or not for this user,
+    /// is left out, and the log has a warning.
+    ///
+    /// [`InterfaceConfig::tcp_congestion_control`]: crate::config::InterfaceConfig::tcp_congestion_control
+    pub fn tcp_congestion_control(mut self, name: impl Into<String>) -> Self {
+        self.tcp_congestion_control = Some(name.into());
+        self
+    }
+}
 
 impl ReticulumNode {
     /// Pace everything this node sends on its network interfaces at

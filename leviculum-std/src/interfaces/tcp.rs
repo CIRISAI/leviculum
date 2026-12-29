@@ -112,6 +112,8 @@ pub(crate) struct TcpLiveness {
     /// Longest time sent data may stay unacknowledged (`TCP_USER_TIMEOUT`);
     /// `None` leaves the kernel default.
     pub user_timeout: Option<Duration>,
+    /// +ciris: how it finds its rate, if not as the system does.
+    pub congestion: Option<Congestion>,
 }
 
 impl Default for TcpLiveness {
@@ -121,6 +123,7 @@ impl Default for TcpLiveness {
             interval: Duration::from_secs(DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS),
             probes: DEFAULT_TCP_KEEPALIVE_PROBES,
             user_timeout: Some(Duration::from_secs(DEFAULT_TCP_USER_TIMEOUT_SECS)),
+            congestion: None,
         }
     }
 }
@@ -182,6 +185,7 @@ impl TcpLiveness {
                 Some(0) => None,
                 Some(v) => Some(Duration::from_secs(v)),
             },
+            congestion: defaults.congestion,
         })
     }
 }
@@ -198,6 +202,69 @@ impl TcpLiveness {
             Some(user_timeout) => self.idle.max(user_timeout) + self.interval,
             None => self.idle + self.interval * self.probes,
         }
+    }
+}
+
+/// How a connection finds out how fast it may send, by the name that the kernel
+/// has for it (`TCP_CONGESTION`), such as `cubic` (+ciris).
+///
+/// A machine whose kernel does it by `bbr` leaves a connection nearly still for
+/// 0.2 s about every ten seconds, to see how short the way is, and gives it
+/// little beside somebody else's upload. Neither is any good for a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Congestion([u8; Congestion::LONGEST]);
+
+impl Congestion {
+    /// Linux's `TCP_CA_NAME_MAX`, without the zero at the end.
+    const LONGEST: usize = 15;
+
+    /// `None` for what no kernel can have as a name.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        let mut padded = [0; Self::LONGEST];
+        let to = padded.get_mut(..name.len()).filter(|to| !to.is_empty())?;
+        to.copy_from_slice(name.as_bytes());
+        name.bytes()
+            .all(|b| b.is_ascii_graphic())
+            .then_some(Congestion(padded))
+    }
+
+    fn name(&self) -> &str {
+        let name = std::str::from_utf8(&self.0).unwrap_or_default();
+        name.trim_end_matches('\0')
+    }
+
+    /// The same if this process may use it here. If not, the log says so, and
+    /// the connections of `whose` go on as the system would have them.
+    pub(crate) fn if_there(self, whose: &str) -> Option<Self> {
+        use socket2::{Domain, Socket, Type};
+        let tried = Socket::new(Domain::IPV4, Type::STREAM, None)
+            .and_then(|socket| self.apply(&socket2::SockRef::from(&socket)));
+        match tried {
+            Ok(()) => Some(self),
+            Err(e) => {
+                tracing::warn!(
+                    "{whose}: tcp_congestion_control = {}: not to be had here ({e}), so its connections keep the system's",
+                    self.name()
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply(&self, socket: &socket2::SockRef<'_>) -> io::Result<()> {
+        socket.set_tcp_congestion(self.name().as_bytes())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn apply(&self, _: &socket2::SockRef<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl std::fmt::Debug for Congestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Congestion({})", self.name())
     }
 }
 
@@ -329,7 +396,11 @@ fn apply_liveness_sockref(sock: socket2::SockRef<'_>, liveness: &TcpLiveness) ->
         windows
     )))]
     sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(liveness.idle))?;
-    Ok(())
+    // The last one: a kernel that has it no more takes the others.
+    match liveness.congestion {
+        Some(congestion) => congestion.apply(&sock),
+        None => Ok(()),
+    }
 }
 
 /// Process-global gate for fault injection (`--corrupt-every`).
@@ -2126,9 +2197,24 @@ mod tests {
             interval: Duration::from_secs(30),
             probes: 4,
             user_timeout: Some(Duration::from_secs(90)),
+            congestion: None,
         };
         apply_liveness_options(&stream, &liveness).expect("apply");
-        let sock = socket2::SockRef::from(&stream);
+        // One that the kernel has no more keeps the rest from nobody.
+        let liveness = TcpLiveness {
+            congestion: Congestion::named("nonesuch"),
+            ..liveness
+        };
+        let other = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(apply_liveness_options(&other, &liveness).is_err());
+        for stream in [stream, other] {
+            has_the_values(&socket2::SockRef::from(&stream));
+        }
+    }
+
+    /// Those of the test above.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn has_the_values(sock: &socket2::SockRef<'_>) {
         assert!(sock.keepalive().unwrap());
         assert_eq!(sock.tcp_keepalive_time().unwrap(), Duration::from_secs(600));
         assert_eq!(
@@ -2199,6 +2285,7 @@ mod tests {
                 interval: Duration::from_secs(60),
                 probes: 3,
                 user_timeout: None,
+                congestion: None,
             },
             failover: None,
         });

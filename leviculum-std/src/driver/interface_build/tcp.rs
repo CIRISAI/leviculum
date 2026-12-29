@@ -8,7 +8,7 @@ use crate::config::InterfaceConfig;
 use crate::error::Error;
 use crate::interfaces::inventory::{self, InterfaceIdentity};
 use crate::interfaces::tcp::{
-    spawn_tcp_client_with_mtu, spawn_tcp_server_with_mtu, TcpClientConfig, TcpLiveness,
+    spawn_tcp_client_with_mtu, spawn_tcp_server_with_mtu, Congestion, TcpClientConfig, TcpLiveness,
     TcpServerConfig, TcpTarget, DEFAULT_RECONNECT_MAX_INTERVAL, DEFAULT_TCP_CONNECT_TIMEOUT,
     MAX_TCP_HW_MTU, TCP_DEFAULT_BUFFER_SIZE, TCP_HW_MTU,
 };
@@ -231,13 +231,27 @@ pub(super) fn admission_config(config: &InterfaceConfig) -> Result<AdmissionConf
 /// defaults for every key the section leaves out. A value the kernel would
 /// refuse is an error here: at the socket it would fail silently.
 pub(super) fn liveness_config(config: &InterfaceConfig) -> Result<TcpLiveness, Error> {
+    let refused = |detail| Error::Config(format!("interface '{}': {detail}", config.name));
+    let congestion = config.tcp_congestion_control.as_deref();
+    let congestion = congestion.map(congestion_named).transpose();
+    let congestion = congestion.map_err(refused)?;
     TcpLiveness::from_keys(
         config.tcp_keepalive_idle_secs,
         config.tcp_keepalive_interval_secs,
         config.tcp_keepalive_probes,
         config.tcp_user_timeout_secs,
     )
-    .map_err(|detail| Error::Config(format!("interface '{}': {detail}", config.name)))
+    .map(|liveness| TcpLiveness {
+        congestion: congestion.and_then(|c| c.if_there(&config.name)),
+        ..liveness
+    })
+    .map_err(refused)
+}
+
+/// +ciris: the way of finding its rate that a config or a builder names.
+pub(in crate::driver) fn congestion_named(name: &str) -> Result<Congestion, String> {
+    Congestion::named(name)
+        .ok_or_else(|| format!("tcp_congestion_control: no kernel knows one by the name '{name}'"))
 }
 
 /// +ciris (leviculum#81): whether `fixed_mtu` sets this interface's MTU.
@@ -310,12 +324,32 @@ mod tests {
                 interval: Duration::from_secs(30),
                 probes: 4,
                 user_timeout: Some(Duration::from_secs(90)),
+                congestion: None,
             }
         );
         assert_eq!(
             liveness_config(&parsed("")).expect("defaults"),
             TcpLiveness::default()
         );
+    }
+
+    /// +ciris: how the connections find their rate comes from the config file.
+    /// What the kernel does not have is left out, and what cannot be a name of
+    /// one stops the node.
+    #[test]
+    fn a_section_says_how_its_connections_find_their_rate() {
+        let named = |name: &str| {
+            liveness_config(&parsed(&format!("    tcp_congestion_control = {name}\n")))
+        };
+        // Every Linux kernel has it, and lets anybody use it.
+        let reno = congestion_named("reno").unwrap();
+        let there = cfg!(target_os = "linux").then_some(reno);
+        assert_eq!(named("reno").unwrap().congestion, there);
+        assert_eq!(named("ciris").unwrap(), TcpLiveness::default());
+        assert!(matches!(named("two words"), Err(Error::Config(_))));
+        assert_eq!(congestion_named("sixteen_letters_").ok(), None);
+        assert!(congestion_named("fifteen_letters").is_ok());
+        assert_eq!(congestion_named("").ok(), None);
     }
 
     /// 1346: a silent peer is noticed after the probe idle plus one probe
