@@ -120,13 +120,18 @@ Core daemon settings. Every key below is parsed in
 | `shared_instance_socket` | path | unset | Explicit AF_UNIX socket path (RNS 1.3.x). Parsed for compatibility; cleared when `shared_instance_type = tcp`. (`leviculum-std/src/config.rs#ReticulumConfig::shared_instance_socket`; `ini_config.rs:459-461`) |
 | `respond_to_probes` | bool | `false` | Answer `rnprobe` requests by signing a proof for each probe packet. (`leviculum-std/src/config.rs#ReticulumConfig::respond_to_probes`; `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
 | `remote_management_enabled` | bool | `false` | Enable remote management. (`leviculum-std/src/config.rs#ReticulumConfig::remote_management_enabled`; `ini_config.rs:500-502`) |
-| `storage_path` | path | unset | Where identity, known destinations and packet hashlist live. Relative values resolve against the config dir. (`leviculum-std/src/config.rs#ReticulumConfig::storage_path`; `storage_path` (`ini_config.rs:654-659`)) |
+| `remote_management_allowed` | list | empty | Who may ask for this node's status from elsewhere when `remote_management_enabled` (`rnsd` calls it `enable_remote_management`, which works too) is on: identity hashes of 32 hex digits, separated by commas. As long as nobody is on the list, nobody is answered. (`leviculum-std/src/config.rs#ReticulumConfig::remote_management_allowed`) |
+| `discover_interfaces` | bool | `true` | Collect what other nodes announce about interfaces that can be connected to; `lnstatus -d` shows it. Nothing goes out for that. In `rnsd` it is off by default. (`leviculum-std/src/config.rs#ReticulumConfig::discover_interfaces`) |
+| `autoconnect_discovered_interfaces` | integer | `0` | Connect to so many of those at once, without a section for them. `0` connects to none. (`leviculum-std/src/config.rs#ReticulumConfig::autoconnect_discovered_interfaces`) |
+| `network_identity` | path | unset | Identity file of a closed group whose interfaces only the group can find: announces of theirs that are encrypted for it are read, and an interface with `discovery_encrypt` seals its own for it. (`leviculum-std/src/config.rs#ReticulumConfig::network_identity`) |
+| `storage_path` | path | unset | Where identity, known destinations and packet hashlist live. Relative values resolve against the config dir. (`leviculum-std/src/config.rs#ReticulumConfig::storage_path`; `storage_path` in `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
 | `flush_interval` | u64 (sec) | `3600` | Seconds between periodic storage flushes. Crash protection only — normal shutdown always flushes. (`leviculum-std/src/config.rs#ReticulumConfig::flush_interval_secs`; `ini_config.rs:512-516`) |
 | `control_channel_capacity` | usize | `256` | Capacity of the lossless control-plane event channel (announces, paths, link/resource lifecycle). Raise on servers under heavy announce load. Half as much again is kept for what no stranger's packet raises, so announces and path requests never take the place of a link's own events (+ciris, leviculum#48). (`leviculum-std/src/config.rs#ReticulumConfig::control_channel_capacity`) |
 | `data_channel_capacity` | usize | `128` | Capacity of the droppable data-plane event channel; full means normal backpressure (silent drop). What a relay passes on or drops for others has half of it at the most (+ciris, leviculum#48). Reliable channel messages are exempt: the node stops proofing them to the sender instead of dropping them, so this value also bounds how far a slow reader lets a channel run ahead. (`leviculum-std/src/config.rs#ReticulumConfig::data_channel_capacity`) |
 | `keepalive_interval` | u64 (sec) | unset | Override link keepalive interval. When set, every link uses this interval and the stale-link timeout scales with it (stale after twice the keepalive). Local timing only, no wire change. Useful for slow links. (`leviculum-std/src/config.rs#ReticulumConfig::keepalive_interval`; `ini_config.rs:517-521`) |
-| `link_establishment_timeout_ms` | u32 (ms) | unset | TEST ONLY, no deployment sets it. Replaces the establishment timeout of every pending link (before its jitter) with this value, so a test about a link's death does not wait out three attempts of about 13 s each. Absent or `0` keeps the reference formula. Leviculum-only; `lxmf-node` reads it from the same file. (`leviculum-std/src/config.rs#ReticulumConfig::link_establishment_timeout_ms`; `ini_config.rs:524-527`) |
-| `mgmt_announce_interval_secs` | u64 (sec) | `7200` | Seconds between this node's management announces, its `rnstransport.probe` and remote-management destinations. Leviculum-only; for test rooms that need a probe destination to re-announce within minutes, a field node keeps the default. Below `5` the config is refused with the key named. (`leviculum-std/src/config.rs#ReticulumConfig::mgmt_announce_interval_secs`; `ini_config.rs:613-619`) |
+| `link_establishment_timeout_ms` | u32 (ms) | unset | TEST ONLY, no deployment sets it. Replaces the establishment timeout of every pending link (before its jitter) with this value, so a test about a link's death does not wait out three attempts of about 13 s each. Absent or `0` keeps the reference formula. Leviculum-only; `lxmf-node` reads it from the same file. (`leviculum-std/src/config.rs#ReticulumConfig::link_establishment_timeout_ms`; `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
+| `mgmt_announce_interval_secs` | u64 (sec) | `7200` | Seconds between this node's management announces, its `rnstransport.probe` and remote-management destinations. Leviculum-only; for test rooms that need a probe destination to re-announce within minutes, a field node keeps the default. Below `5` the config is refused with the key named. (`leviculum-std/src/config.rs#ReticulumConfig::mgmt_announce_interval_secs`; `leviculum-std/src/ini_config.rs#apply_reticulum_key`) |
+| `path_entries_dump` | bool | `false` | Write a line for every known path into the event log every five minutes. For finding a fault: with 20,000 paths that is more than all other events together. (`leviculum-std/src/config.rs#ReticulumConfig::path_entries_dump`) |
 | `path_choice` | `hops`/`hops_and_loss` | per medium | How competing copies of one announce emission are ranked (Codeberg #230). Absent, each interface runs its medium's default: `hops_and_loss` on the radio interfaces (RNode, its multi vports and hot-plugged radios, BLE), where the direct link is priced at the bidirectional ETX its announce re-hear ratio implies, so a clean two-hop route beats a direct link that loses more than about 29 % of announces; `hops`, fewest hops wins as in `rnsd`, on TCP, UDP, I2P, local IPC, serial, KISS, pipe and AutoInterface. Set, the value applies to every interface. An unrecognised value keeps the medium defaults. Leviculum-only, `rnsd` ignores it. Measured on the emulated three-node room with 50 % loss on the direct pair and a clean relay: 8 of 8 probes with the evidence rule against 5 of 8 with hop count, whose route flapped between one and two hops (2026-10-06, periculum `pathchoice_loss50_announce_{lnsd,etx}`). See [Path choice and Python neighbours](#path-choice-and-python-neighbours). |
 | `storage_profile` | `desktop`/`compact` | `desktop` | Transport-table sizing profile (Codeberg #421). `compact` is sized to leave a Raspberry Pi Zero 2W (512 MB shared with the GPU, no swap) usable. Whichever profile, its ceilings are fitted to an eighth of the memory the process may use (`MemTotal`, or the smallest cgroup v2 `memory.max` or `memory.high` on its path when that is lower, LV-1014), all by one factor and none below 256, priced per entry at an upper bound of what it costs; a ceiling set by one of the keys below is kept as written, with a warning at start when the result asks for more than that share (order 1586). A node attached to a shared instance, such as lnpnd or Loquax, keeps `TableCaps::local_client()` at most whatever this file says (2 048 identities and destinations, 1 024 paths, order 1585): a path it no longer holds is one path request the instance answers from its own table. An unrecognised value keeps `desktop`. (`leviculum-std/src/table_budget.rs`; `config.rs`, `profile_caps`; `ini_config.rs`, `storage_profile`) |
 | `path_table_cap` | usize | profile | Maximum `path_table` entries, and with them `path_states`, `path_requests` and `discovery_path_requests`. Desktop `32768`, compact `8192`. The path table expires after seven days, so on a node up less than a week this is its only bound. (`leviculum-std/src/config.rs#ReticulumConfig::path_table_cap`; `ini_config.rs:552-554`) |
@@ -358,8 +363,8 @@ parse time, as Python does (`normalize_backbone_interface`
 (`leviculum-std/src/ini_config.rs#normalize_backbone_interface`)). An
 interface of any other type is skipped with a log line, not an error.
 
-The per-type tables below cover the seven types most deployments use. All
-interface keys are parsed in `apply_interface_key`
+The per-type tables below cover every type but the two for WebSockets, and
+`RNodeMultiInterface`. All interface keys are parsed in `apply_interface_key`
 (`leviculum-std/src/ini_config.rs#apply_interface_key`); the struct they
 land in, with its defaults,
 is `InterfaceConfig` (`leviculum-std/src/config.rs#InterfaceConfig`).
@@ -374,6 +379,49 @@ is `InterfaceConfig` (`leviculum-std/src/config.rs#InterfaceConfig`).
 | `transit` (+ciris, leviculum#51) | bool | `true` | Pass on through this interface what is for others. `no` makes it a leaf: only what starts or ends at this node crosses it, and no announce of another is repeated on it, so nobody finds a path through it. A node that must not relay at all says `enable_transport = false`. (`InterfaceConfig::transit`) |
 | `bitrate` | u64 (bps) | per type | Override the interface's own bitrate figure, which feeds announce bandwidth capping and timing. Values below `MINIMUM_BITRATE` (`leviculum-core/src/constants.rs#MINIMUM_BITRATE`), 5 bps, are ignored. (`bitrate` (`ini_config.rs:865-871`); `InterfaceConfig::bitrate` (`leviculum-std/src/config.rs#InterfaceConfig::bitrate`)) |
 | `buffer_size` | usize | per type | Channel buffer size. (`buffer_size` (`ini_config.rs:909`); `InterfaceConfig::buffer_size` (`leviculum-std/src/config.rs#InterfaceConfig::buffer_size`)) |
+| `mode` / `interface_mode` | string | `full` | What repeats of announces go out here, and how paths learned here are kept: see [below](#the-mode-of-an-interface). (`leviculum-std/src/config.rs#InterfaceConfig::mode`) |
+| `announce_cap` | float (%) | `2` | The share of the bitrate that repeated announces may take, above 0 and at the most 100; rounded to whole per cent. (`leviculum-std/src/config.rs#InterfaceConfig::announce_cap`) |
+| `announce_rate_target` | u32 (sec) | the node's | How far apart the announces of one destination should be that come in here. Each one that comes sooner counts against the destination, each one in time takes one off. A node that relays has `default_ar_target` where this is unset, others have none. (`leviculum-std/src/config.rs#InterfaceConfig::announce_rate_target`) |
+| `announce_rate_grace` | u32 | the node's | How many may count against it. With one more its announces are not repeated for a while. `0` where only the target is set. (`leviculum-std/src/config.rs#InterfaceConfig::announce_rate_grace`) |
+| `announce_rate_penalty` | u32 (sec) | the node's | How much longer than the target that takes. `0` where only the target is set. (`leviculum-std/src/config.rs#InterfaceConfig::announce_rate_penalty`) |
+| `ingress_control` | bool | per type | Hold back announces and path requests that come in a burst. On for servers, radio and `AutoInterface`; off for what this node dials and for UDP. What a server accepts has the server's. (`leviculum-std/src/config.rs#InterfaceConfig::ingress_control`) |
+| `egress_control` | bool | the node's | Do not pass on path requests here while many go out. (`leviculum-std/src/config.rs#InterfaceConfig::egress_control`) |
+| `bootstrap_only` | bool | `false` | Only for getting into the network: it is taken down as soon as `autoconnect_discovered_interfaces` connections to found ones are up, and comes back when none is left. (`leviculum-std/src/config.rs#InterfaceConfig::bootstrap_only`) |
+
+#### The mode of an interface
+
+| `mode` | also | Announces of others go out here | Paths learned here |
+|--------|------|---------------------------------|--------------------|
+| `full` | | yes | as long as any |
+| `pointtopoint` | `ptp` | yes | as long as any |
+| `gateway` | `gw` | yes, and the node looks for a destination that it does not know when somebody asks for it here | as long as any |
+| `access_point` | `accesspoint`, `ap` | no. The node looks for unknown destinations as a `gateway` does | for a day |
+| `roaming` | | only of destinations of this node's own programs, or whose way leads over an interface that is neither `roaming` nor `boundary`. The node looks for unknown destinations | for six hours |
+| `boundary` | | unless the way leads over a `roaming` interface | as long as any |
+
+Any other word is `full`, with a warning. (`leviculum-core/src/traits.rs#InterfaceMode`)
+
+#### An interface that others can find
+
+A node announces an interface with `discoverable = yes`, and nodes with
+`discover_interfaces` collect that. It goes for `TCPServerInterface`,
+`RNodeInterface`, `KISSInterface` and `I2PInterface` (with its address if it is
+`connectable`); any other type is left out with a warning. One without a `mode` of its own gets one: a
+radio `access_point`, the others `gateway`
+(`leviculum-std/src/ini_config.rs#promote_discoverable_modes`).
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `discoverable` | bool | `false` | Announce this interface. (`leviculum-std/src/config.rs#InterfaceConfig::discoverable`) |
+| `discovery_name` | string | unset | The name others see. Without one they see `Discovered` and the type. (`leviculum-std/src/config.rs#InterfaceConfig::discovery_name`) |
+| `reachable_on` | string | `listen_ip` | The address others connect to, for a TCP server. Behind a router that is the router's. (`leviculum-std/src/config.rs#InterfaceConfig::reachable_on`) |
+| `announce_interval` | u64 (min) | `360` | Minutes between two announces, 5 at the least. (`leviculum-std/src/config.rs#InterfaceConfig::announce_interval`) |
+| `discovery_encrypt` | bool | `false` | Seal the announce for the group of `network_identity`. Without one the interface is not announced. (`leviculum-std/src/config.rs#InterfaceConfig::discovery_encrypt`) |
+| `publish_ifac` | bool | `false` | Put the interface's own `networkname` and `passphrase` into the announce, so that whoever finds it can use it. Everybody can read them unless `discovery_encrypt` is on. (`leviculum-std/src/config.rs#InterfaceConfig::publish_ifac`) |
+| `latitude`, `longitude`, `height` | float | unset | Where it is, in degrees and metres. (`leviculum-std/src/config.rs#InterfaceConfig::latitude`) |
+| `discovery_stamp_value` | u32 | `14` | How much work the announce has to show before others take it. (`leviculum-std/src/config.rs#InterfaceConfig::discovery_stamp_value`) |
+| `discovery_frequency`, `discovery_bandwidth`, `discovery_modulation` | u64 | unset | For a `KISSInterface`: what its modem is set to, which the node cannot ask it. (`leviculum-std/src/config.rs#InterfaceConfig::discovery_frequency`) |
+| `discovery_announce_interval_secs` | u64 (sec) | unset | For tests: seconds instead of `announce_interval`, without a least. (`leviculum-std/src/config.rs#InterfaceConfig::discovery_announce_interval_secs`) |
 
 ### TCP server (`TCPServerInterface`)
 
@@ -381,8 +429,10 @@ is `InterfaceConfig` (`leviculum-std/src/config.rs#InterfaceConfig`).
 |-----|------|---------|---------|
 | `listen_ip` | string | unset | Address to bind. (`listen_ip` (`ini_config.rs:815`)) |
 | `listen_port` | u16 | unset | Port to listen on. (`listen_port` (`ini_config.rs:816`)) |
-| `max_connections_per_source` | usize | `16` | Most connections one source holds at once; a source is an IPv4 address, or the /64 an IPv6 address sits in. A new connection past it is closed right after accept and logged as `TCP_SOURCE_CAPPED source=<tag> held=<n>` (the source's daily pseudonym, see the `[logging]` section), once per source per minute. `0` turns the cap off. A high value is lawful where many clients share one address by design: the TCP hub load test (`loadtest_tcp_hub_tests.rs`) runs every client from 127.0.0.1 and sets 1024. (`max_connections_per_source` (`ini_config.rs:1054`); `InterfaceConfig::max_connections_per_source` (`leviculum-std/src/config.rs#InterfaceConfig::max_connections_per_source`); `DEFAULT_MAX_CONNECTIONS_PER_SOURCE` (`interfaces/tcp_admission.rs:28-31`)) |
-| `max_connections` | usize | `4096` | Most connections the server holds at once, lowered at start to the free file descriptors minus 64. At the cap a newcomer closes the oldest silent connection of the source holding the most; with no silent connection left it is refused and logged as `TCP_TOTAL_CAPPED`. `0` leaves only the descriptor bound. The same key is the BLE link cap below. (`max_connections` (`ini_config.rs:1011`); `DEFAULT_MAX_CONNECTIONS` (`interfaces/tcp_admission.rs:32-34`)) |
+| `device` | string | unset | Name of a network card, whose address is used instead of `listen_ip`. (`leviculum-std/src/config.rs#InterfaceConfig::device`) |
+| `prefer_ipv6` | bool | `no` | With `device`: its IPv6 address, if it has one. (`leviculum-std/src/config.rs#InterfaceConfig::prefer_ipv6`) |
+| `max_connections_per_source` | usize | `16` | Most connections one source holds at once; a source is an IPv4 address, or the /64 an IPv6 address sits in. A new connection past it is closed right after accept and logged as `TCP_SOURCE_CAPPED source=<tag> held=<n>` (the source's daily pseudonym, see the `[logging]` section), once per source per minute. `0` turns the cap off. A high value is lawful where many clients share one address by design: the TCP hub load test (`loadtest_tcp_hub_tests.rs`) runs every client from 127.0.0.1 and sets 1024. (`max_connections_per_source` in `leviculum-std/src/ini_config.rs#apply_interface_key`; `InterfaceConfig::max_connections_per_source` (`leviculum-std/src/config.rs#InterfaceConfig::max_connections_per_source`); `leviculum-std/src/interfaces/tcp_admission.rs#DEFAULT_MAX_CONNECTIONS_PER_SOURCE`) |
+| `max_connections` | usize | `4096` | Most connections the server holds at once, lowered at start to the free file descriptors minus 64. At the cap a newcomer closes the oldest silent connection of the source holding the most; with no silent connection left it is refused and logged as `TCP_TOTAL_CAPPED`. `0` leaves only the descriptor bound. The same key is the BLE link cap below. (`max_connections` (`ini_config.rs:1011`); `leviculum-std/src/interfaces/tcp_admission.rs#DEFAULT_MAX_CONNECTIONS`) |
 | `silent_timeout_secs` | u64 (sec) | `120` | A connection that has not delivered one valid HDLC frame within this is closed (`TCP_SILENT_CLOSED`). A client that has spoken is never closed by it. `0` never closes a silent connection. (`silent_timeout_secs` (`ini_config.rs:1055`); `InterfaceConfig::silent_timeout_secs` (`leviculum-std/src/config.rs#InterfaceConfig::silent_timeout_secs`)) |
 | `silent_timeout_pressure_secs` | u64 (sec) | `10` | The silent timeout while the server holds more than `pressure_fraction` of `max_connections`. (`silent_timeout_pressure_secs` (`ini_config.rs:1056`); `InterfaceConfig::silent_timeout_pressure_secs` (`leviculum-std/src/config.rs#InterfaceConfig::silent_timeout_pressure_secs`)) |
 | `pressure_fraction` | float | `0.8` | Share of `max_connections` above which the server is under pressure. Outside `(0, 1]` is refused at startup. (`pressure_fraction` (`ini_config.rs:1057`); `InterfaceConfig::pressure_fraction` (`leviculum-std/src/config.rs#InterfaceConfig::pressure_fraction`)) |
@@ -769,6 +819,32 @@ and nothing on the air changes, so this is a test-harness affordance,
 not a wire or semantic deviation. Supported on `RNodeInterface` and
 `SerialInterface`; incompatible with IFAC (which prepends material
 before the flags byte), and that combination is refused at startup.
+
+### Pipe (`PipeInterface`)
+
+Another program's standard input and output as an interface.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `command` | string | unset | The program and its arguments, split as a shell would. (`leviculum-std/src/config.rs#InterfaceConfig::command`) |
+| `respawn_delay` | float (sec) | `5` | How long to wait before it is started again after it ended. (`leviculum-std/src/config.rs#InterfaceConfig::respawn_delay`) |
+
+### KISS and AX.25 (`KISSInterface`, `AX25KISSInterface`)
+
+A modem on a serial port, with `port`, `speed`, `databits`, `parity` and `stopbits` as
+[above](#rnode-and-serial-rnodeinterface-serialinterface).
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `preamble` | u32 (ms) | `350` | How long the modem sends before the data. (`leviculum-std/src/config.rs#InterfaceConfig::preamble`) |
+| `txtail` | u32 (ms) | `20` | And after it. (`leviculum-std/src/config.rs#InterfaceConfig::txtail`) |
+| `persistence` | u32 | `64` | How eagerly it takes a free channel, up to 255. (`leviculum-std/src/config.rs#InterfaceConfig::persistence`) |
+| `slottime` | u32 (ms) | `20` | How long it waits before it tries again. (`leviculum-std/src/config.rs#InterfaceConfig::slottime`) |
+| `flow_control` | bool | `no` | Send the next packet when the modem says that it is ready. (`leviculum-std/src/config.rs#InterfaceConfig::flow_control`) |
+| `id_interval` | u32 (sec) | unset | How often to send `id_callsign`, for stations that have to identify themselves. (`leviculum-std/src/config.rs#InterfaceConfig::id_interval`) |
+| `id_callsign` | string | unset | What is sent then. (`leviculum-std/src/config.rs#InterfaceConfig::id_callsign`) |
+| `callsign` | string | unset | `AX25KISSInterface` only: the sender's call sign, 3 to 6 characters. (`leviculum-std/src/config.rs#InterfaceConfig::callsign`) |
+| `ssid` | u8 | unset | And its number, 0 to 15. (`leviculum-std/src/config.rs#InterfaceConfig::ssid`) |
 
 ### IFAC (Interface Access Codes)
 
