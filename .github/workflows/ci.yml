@@ -233,12 +233,15 @@ jobs:
           fetch-depth: 0
       - name: init reference submodules (Reticulum peer + LXMF 1.1.0)
         run: git submodule update --init reference/Reticulum reference/LXMF
-      - name: install musl-tools + python3
-        run: sudo apt-get update && sudo apt-get install -y musl-tools python3
+      - name: install musl-tools + python3 + socat
+        run: sudo apt-get update && sudo apt-get install -y musl-tools python3 socat
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+      # Some tests start these. Which ones there are says the Justfile alone.
+      - name: the released programs
+        run: bash -exc "$(sed -n '/^build-integ-bins:/,/^$/{//!p}' Justfile)"
       # One of these reads the line tables of its own program.
       - name: cargo test -p leviculum-core --tests
         env:
