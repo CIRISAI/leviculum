@@ -6,11 +6,9 @@ is where it asks Edge or takes its word. Edge's files are named as in Edge 47.10
 The rebuilt Edge does much of this already. What it asked for on top is
 [answered next](#edges-list-answered).
 
-**Pin** `tag = "v0.36.0+ciris.5", version = "0.36"` for `leviculum-core` and
-`leviculum-std`; everything on this page is in it. No line of Edge 47.10.0 has to
-change for the pin itself. In the rebuilt Edge a test makes a `LinkRequest` of its own
-(`src/mesh/rns/strangers.rs`), which now needs `dialled`. What comes later comes as
-additions.
+**Pin** `tag = "v0.36.0+ciris.6", version = "0.36"` for `leviculum-core` and
+`leviculum-std`; everything on this page is in it. No line of Edge 47.10.1 has to
+change for the pin itself. What comes later comes as additions.
 
 **Then read**
 - [Edge: pictures and files on streams](streams-in-edge.md), for calls and files;
@@ -42,7 +40,7 @@ New besides, without a word from Edge:
 
 ### Quantum-safe links
 
-New after `0.36.0+ciris.5`. Edge's seal (CC 5.3.3.10, E1) covers what Edge sends. Under
+New in `0.36.0+ciris.6`. Edge's seal (CC 5.3.3.10, E1) covers what Edge sends. Under
 X25519 alone stays what leviculum sends by itself on the same link: the addresses for a
 direct path, the numbers and lengths of messages and streams, the end of the link, and
 every proof that a packet came in. The key that Edge's handshake makes can cover all of

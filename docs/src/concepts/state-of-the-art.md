@@ -1,7 +1,7 @@
 # Compared with the state of the art
 
 Where this fork stands next to other libraries that connect nodes directly, and
-next to what calls are made with. As of 29 December 2026 and `0.36.0+ciris.5`
+next to what calls are made with. As of 29 December 2026 and `0.36.0+ciris.6`
 (`+ciris`). What is said about the fork was measured or is tested, and the page
 that shows it is linked. What is said about others has its source.
 

@@ -9,7 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
-## [Unreleased]
+## [0.36.0+ciris.6] — CIRIS fork
+
+Edge moves its pin and changes nothing. For quantum-safe links it has to give its key
+([what Edge does for them](docs/src/developer/edge-handles.md#quantum-safe-links)).
 
 ### Added
 

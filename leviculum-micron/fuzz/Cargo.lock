@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-micron"
-version = "0.36.0+ciris.5"
+version = "0.36.0+ciris.6"
 
 [[package]]
 name = "leviculum-micron-fuzz"

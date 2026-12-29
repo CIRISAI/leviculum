@@ -33,7 +33,7 @@ Signatures stay as they are. The seal does not: see 2.
 ## 1. Move the pin
 
 For both `leviculum-core` and `leviculum-std`, write
-`tag = "v0.36.0+ciris.5", version = "0.36"` and run
+`tag = "v0.36.0+ciris.6", version = "0.36"` and run
 `cargo update leviculum-core leviculum-std`. Edge builds with it as it is: no
 source line has to change. The other end may still have an older one, from
 `0.35.0+ciris.8` on. The two exchange streams as they are, and pictures come
@@ -44,7 +44,7 @@ only after the same `cargo update` with the same patch. Until then `Cargo.lock`
 still names the old commit, and Cargo leaves the patch unused with no more than
 a warning.
 
-What else comes with it is in the changelog under `0.36.0+ciris.5` and the versions
+What else comes with it is in the changelog under `0.36.0+ciris.6` and the versions
 before it, down to `0.35.0+ciris.8`.
 
 ## 2. The seal comes first
@@ -60,9 +60,8 @@ There is a part of it below Edge: a key of the host's for all of a link
 (`set_host_key`), so that also ids, lengths, priorities and codes are under more than
 X25519, and what leviculum says there itself
 ([what it covers](../concepts/quantum-safe-links.md), and
-[what Edge does for it](edge-handles.md#quantum-safe-links)). In `0.36.0+ciris.5` it is
-for the streams alone (`set_bulk_key`). Whether the contents then still need a seal of
-Edge's own is for Edge to say. If they do:
+[what Edge does for it](edge-handles.md#quantum-safe-links)). Whether the contents then
+still need a seal of Edge's own is for Edge to say. If they do:
 
 The seal as it is does not fit streams. It counts the frames of a lane and refuses
 one that is more than 128 behind. Streams overtake each other: that is what ranks
