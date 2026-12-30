@@ -25,6 +25,8 @@ git tag, not the version string. -->
     What has to be measured before it can be on by default is in leviculum#138.
 - `egress_rate()` says the rate that was found, also while the node tries another one for
   a moment.
+- `zbus` 5.19.2 and `zvariant` 5.15.2, which only upstream's desktop programs use. They
+  fix RUSTSEC-2026-0724, -0740 and -0741.
 
 ### Fixed
 

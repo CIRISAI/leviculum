@@ -53,14 +53,6 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; only via upstream iced GUI, no fix exists" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; only via upstream iced GUI, no fix exists" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; only via upstream iced GUI, no fix exists" },
-    # zbus 5: a message whose header has a field it doesn't know ends the
-    # connection to D-Bus. Only 6.x is fixed, and mundy, the theme reader of
-    # upstream's iced GUI, has no release that takes it. Beside mundy only
-    # loquax uses it, for one notification or file dialog at a time. Neither
-    # offers a service, and on the user's own session bus only that user's
-    # programs could do it. No fork crate uses it. Drop this when mundy moves,
-    # and loquax with it.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5 only as a client on the user's session bus, via upstream's GUI; mundy has no release for 6.x" },
     # Unmaintained, not a vulnerability, and no successor release exists. It
     # reaches the graph only through rustls-acme in lblogd (upstream's log
     # daemon); no node or core crate uses it. Drop it when rustls-acme moves.
