@@ -48,7 +48,7 @@ pub use company::{Company, Flows, Traffic};
 pub use session::{
     Chunk, Config, Event, Failure, HomeRoom, Packet, Read, Session, SessionStats, Taken,
 };
-pub use uplink::{Through, Uplink};
+pub use uplink::{Through, Uplink, Waits};
 
 /// Bytes a stream, and a session, may send before the peer has said how much
 /// it takes: a small message goes out with the first packet.

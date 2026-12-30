@@ -33,25 +33,28 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use leviculum_core::bounded_map::BoundedMap;
-use leviculum_core::bulk::Uplink;
+use leviculum_core::bulk::{Uplink, Waits};
 use leviculum_core::egress::{classify_frame, FrameClass, FrameHint};
 use leviculum_core::traits::{InterfaceError, InterfaceKind};
 use leviculum_core::transport::InterfaceId;
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::Notify;
 
 use crate::interfaces::OutgoingPacket;
-use crate::sync_ext::MutexRecover;
+use crate::sync_ext::{MutexRecover, TrackedGuard};
 
 mod found;
 mod lanes;
 pub(crate) mod ports;
 mod room;
-pub(crate) use lanes::{Desk, Left, StreamPacket};
+mod wire;
+pub(crate) use lanes::{Desk, StreamPacket, Told};
 use lanes::{LaneQueue, Rank, Tiers};
 pub(crate) use ports::{Offered, Port};
 use room::Gate;
 pub(crate) use room::Wants;
+pub(crate) use wire::Given;
+use wire::Wire;
 
 /// How many classes there are; the length of every per-class array here.
 pub const EGRESS_CLASSES: usize = 7;
@@ -258,6 +261,8 @@ pub const DEFAULT_FLOOR_MIN_BPS: u64 = 4_000;
 pub const DEFAULT_MEDIA_AGE_BOUND: Duration = Duration::from_millis(800);
 /// The lowest pacing rate taken; a smaller one is raised to it.
 pub const MIN_RATE_BPS: u64 = 1_000;
+/// Whether a node finds out what its uplink takes that was told nothing.
+pub(crate) const FINDS_RATE: bool = false;
 
 /// First tier the floor protects (Announce).
 const LOW_TIER: usize = 5;
@@ -334,8 +339,7 @@ struct Entry {
 }
 
 struct IfaceQueue {
-    id: InterfaceId,
-    tx: mpsc::Sender<OutgoingPacket>,
+    port: Port,
     q: [VecDeque<Entry>; EGRESS_CLASSES],
     bytes: [usize; EGRESS_CLASSES],
     /// The bulk sessions that have packets here, and their bytes by tier.
@@ -361,10 +365,9 @@ struct Head {
 }
 
 impl IfaceQueue {
-    fn new(id: InterfaceId, tx: mpsc::Sender<OutgoingPacket>) -> Self {
+    fn new(port: Port) -> Self {
         Self {
-            id,
-            tx,
+            port,
             q: Default::default(),
             bytes: [0; EGRESS_CLASSES],
             lanes: Vec::new(),
@@ -418,8 +421,14 @@ struct State {
     rate_bps: Option<u64>,
     /// How it does. `None`: the host said the rate, or wants none.
     finds: Option<Uplink>,
+    /// When what the interfaces were given is looked at again.
+    look_at: Instant,
     /// Whether it is to while the host says none.
     may_find: bool,
+    /// By whose way a stream's packets last left and when, and when they last did
+    /// by another one.
+    way: Option<(u64, Instant)>,
+    other: Option<Instant>,
     born: Instant,
     /// Token bucket, bytes; negative is debt (a frame larger than the
     /// balance went out and the bucket pays it back before the next).
@@ -439,6 +448,7 @@ struct State {
     /// Bytes handed to the interfaces, of all classes. While the node finds out
     /// what its uplink takes, those that go through that.
     sent: u64,
+    wire: Arc<Wire>,
     depth_pkts: [u64; EGRESS_CLASSES],
     depth_bytes: [u64; EGRESS_CLASSES],
     stats: EgressStats,
@@ -455,6 +465,7 @@ struct State {
 pub(crate) struct EgressScheduler {
     state: Mutex<State>,
     ports: ports::Ports,
+    wire: Arc<Wire>,
     born: Instant,
     /// The audio and the video datagrams that came by.
     media: [Media; 2],
@@ -488,11 +499,15 @@ pub(crate) struct RunOutcome {
 
 impl EgressScheduler {
     pub(crate) fn new() -> Arc<Self> {
+        let wire: Arc<Wire> = Default::default();
         Arc::new_cyclic(|me| Self {
             state: Mutex::new(State {
                 rate_bps: None,
                 finds: None,
-                may_find: false,
+                look_at: Instant::now(),
+                may_find: FINDS_RATE,
+                way: None,
+                other: None,
                 born: Instant::now(),
                 tokens: BURST_MIN_BYTES,
                 last_refill: None,
@@ -505,6 +520,7 @@ impl EgressScheduler {
                 tiers: [0; TIERS],
                 gate: Gate::default(),
                 sent: 0,
+                wire: Arc::clone(&wire),
                 depth_pkts: [0; EGRESS_CLASSES],
                 depth_bytes: [0; EGRESS_CLASSES],
                 stats: EgressStats::default(),
@@ -513,6 +529,7 @@ impl EgressScheduler {
                 next_seq: 0,
             }),
             ports: Default::default(),
+            wire,
             born: Instant::now(),
             media: Default::default(),
             pump_running: AtomicBool::new(false),
@@ -533,14 +550,17 @@ impl EgressScheduler {
     /// it may ([`Self::may_find_rate`]), and paces nothing until then. A rate
     /// below [`MIN_RATE_BPS`] is raised to it.
     pub(crate) fn set_rate(&self, rate_bps: Option<u64>) {
-        let mut st = self.state.lock_recover();
+        let st = self.state.lock_recover();
+        if rate_bps.is_some() || st.finds.is_none() {
+            self.goes_by(st, rate_bps);
+        }
+    }
+
+    /// This is the rate from now on, and the node finds out none.
+    fn goes_by(&self, mut st: TrackedGuard<'_, State>, rate_bps: Option<u64>) {
         let now = Instant::now();
         st.refill(now);
-        let begins = rate_bps.is_none() && st.may_find;
-        if begins && st.finds.is_some() {
-            return;
-        }
-        st.finds = begins.then(Uplink::default);
+        st.finds = None;
         st.rate_bps = rate_bps.map(|r| r.max(MIN_RATE_BPS));
         let cap = st.bucket_cap();
         st.tokens = st.tokens.min(cap);
@@ -551,7 +571,7 @@ impl EgressScheduler {
     }
 
     pub(crate) fn rate(&self) -> Option<u64> {
-        self.state.lock_recover().rate_bps
+        self.state.lock_recover().rate()
     }
 
     pub(crate) fn set_floor(&self, floor: EgressFloor) {
@@ -653,14 +673,14 @@ impl EgressScheduler {
     pub(crate) fn forget(&self, id: InterfaceId) {
         self.abandon(id);
         let mut st = self.state.lock_recover();
-        if let Some(i) = st.ifaces.iter().position(|q| q.id == id) {
+        if let Some(i) = st.ifaces.iter().position(|q| q.port.id == id) {
             let now = Instant::now();
             st.discard(i, now);
             st.call(now);
         }
     }
 
-    /// Hand one frame on its way to interface `id` (whose channel is `tx`).
+    /// Hand one frame on its way to the interface behind `port`.
     ///
     /// Straight to the channel when nothing of its class or above is queued
     /// for that interface and the rate allows; queued otherwise. With no
@@ -674,22 +694,18 @@ impl EgressScheduler {
     /// then opens for its links as well.
     pub(crate) fn submit(
         &self,
-        id: InterfaceId,
-        tx: &mpsc::Sender<OutgoingPacket>,
+        port: &Port,
         hint: Option<FrameHint>,
-        near: bool,
         pkt: OutgoingPacket,
     ) -> Result<(), InterfaceError> {
-        self.submit_at(Instant::now(), id, tx, hint, near, pkt)
+        self.submit_at(Instant::now(), port, hint, pkt)
     }
 
     pub(crate) fn submit_at(
         &self,
         now: Instant,
-        id: InterfaceId,
-        tx: &mpsc::Sender<OutgoingPacket>,
+        port: &Port,
         hint: Option<FrameHint>,
-        near: bool,
         pkt: OutgoingPacket,
     ) -> Result<(), InterfaceError> {
         let mut st = self.state.lock_recover();
@@ -698,17 +714,17 @@ impl EgressScheduler {
         let len = pkt.data.len();
         self.note_media(class, len, now);
         st.refill(now);
-        let idx = st.ifaces.iter().position(|q| q.id == id);
+        let idx = st.ifaces.iter().position(|q| q.port.id == port.id);
         let ahead = idx.is_some_and(|i| st.ifaces[i].queued_at_or_above(class.tier()));
-        let apart = st.is_apart(near);
+        let apart = st.is_apart(port.is_near());
         let paced = st.rate_bps.is_some() && !apart;
         let rate_ok =
             !paced || (!st.queued_at_or_above(class.tier()) && st.tokens >= 0.0 && !st.floor_due());
         if passing {
             let much = !st.lets_pass(len, now);
             let waits = st.queued_at_or_above(TIERS - 1) || paced && st.tokens < 0.0;
-            let keep = tx.max_capacity() / 4 * if much { 3 } else { 1 };
-            if much && waits || tx.capacity() <= keep {
+            let keep = port.max_capacity() / 4 * if much { 3 } else { 1 };
+            if much && waits || port.capacity() <= keep {
                 st.shed(class, len);
                 return Ok(());
             }
@@ -716,7 +732,8 @@ impl EgressScheduler {
         let mut pkt = pkt;
         let mut was_full = false;
         if !ahead && rate_ok {
-            match tx.try_send(pkt) {
+            let sent = port.send(&mut st.line_of(port), pkt, None);
+            match sent {
                 Ok(()) => {
                     if let Some(i) = idx {
                         st.ifaces[i].blocked_until = None;
@@ -738,7 +755,7 @@ impl EgressScheduler {
                 }
             }
         }
-        let i = idx.unwrap_or_else(|| st.queue_for(id, tx));
+        let i = idx.unwrap_or_else(|| st.queue_for(port));
         let c = class.index();
         if st.ifaces[i].bytes[c] + len > class_bound_bytes(class, st.rate_bps) {
             if st.ifaces[i].is_empty() {
@@ -845,7 +862,21 @@ fn without_it<T>(e: TrySendError<T>) -> TrySendError<()> {
     }
 }
 
+/// Bytes a second as bits.
+fn in_bits(rate: f64) -> u64 {
+    ((rate * 8.0) as u64).max(MIN_RATE_BPS)
+}
+
 impl State {
+    /// What the host is told, who plans by it: a rate that was found out is above
+    /// that for some moments, to try whether the uplink takes more.
+    fn rate(&self) -> Option<u64> {
+        match &self.finds {
+            Some(uplink) => uplink.usual_limit().map(in_bits),
+            None => self.rate_bps,
+        }
+    }
+
     fn bucket_cap(&self) -> f64 {
         let window = match (self.anybody_waits(), &self.finds) {
             (false, _) => BURST_IDLE,
@@ -869,9 +900,9 @@ impl State {
             None => 0.0,
         };
         let now_us = self.us(now);
+        self.ends(now);
         if let Some(uplink) = &mut self.finds {
-            let rate = uplink.limit(now_us);
-            self.rate_bps = rate.map(|r| ((r * 8.0) as u64).max(MIN_RATE_BPS));
+            self.rate_bps = uplink.limit(now_us).map(in_bits);
         }
         // An Instant earlier than the last one adds nothing and does not move
         // the clock back.
@@ -899,6 +930,23 @@ impl State {
         self.tiers[..=tier].iter().any(|n| *n > 0)
     }
 
+    /// What waits for its turn, here or with the sessions: the most urgent of it.
+    /// What waits for an interface that takes nothing does not count.
+    fn waits(&self) -> Waits {
+        let first = self.first_in_line().unwrap_or(TIERS);
+        let queued = |tier: usize| {
+            let turns = |q: &IfaceQueue| !q.is_stuck() && q.queued_at_or_above(tier);
+            self.queued_at_or_above(tier) && self.ifaces.iter().any(turns)
+        };
+        if first < LOW_TIER || queued(LOW_TIER - 1) {
+            Waits::Calls
+        } else if first < TIERS || queued(TIERS - 1) {
+            Waits::Files
+        } else {
+            Waits::Nothing
+        }
+    }
+
     /// The low classes have earned a turn ahead of everything else.
     fn floor_due(&self) -> bool {
         self.low_queued()
@@ -907,11 +955,11 @@ impl State {
                 .is_some_and(|head| self.low_credit >= head.len as f64)
     }
 
-    /// The queue of an interface whose channel is `tx`.
-    fn queue_for(&mut self, id: InterfaceId, tx: &mpsc::Sender<OutgoingPacket>) -> usize {
-        let there = self.ifaces.iter().position(|q| q.id == id);
+    /// The queue of the interface behind `port`.
+    fn queue_for(&mut self, port: &Port) -> usize {
+        let there = self.ifaces.iter().position(|q| q.port.id == port.id);
         there.unwrap_or_else(|| {
-            self.ifaces.push(IfaceQueue::new(id, tx.clone()));
+            self.ifaces.push(IfaceQueue::new(port.clone()));
             self.ifaces.len() - 1
         })
     }
@@ -997,6 +1045,12 @@ impl State {
         c.dropped_bytes += len as u64;
     }
 
+    /// How much the node has sent through its uplink in all, and no interface
+    /// holds back.
+    fn on_the_line(&self) -> u64 {
+        self.sent.saturating_sub(self.wire.held())
+    }
+
     /// `apart`: not through the uplink, [`Self::is_apart`].
     fn on_sent(&mut self, class: EgressClass, tier: usize, len: usize, apart: bool, now: Instant) {
         let c = &mut self.stats.classes[class.index()];
@@ -1005,9 +1059,9 @@ impl State {
         if apart {
             return;
         }
-        let (before, now_us) = (self.sent, self.us(now));
+        let (before, now_us) = (self.on_the_line(), self.us(now));
         self.sent += len as u64;
-        let waits = self.queued_at_or_above(TIERS - 1) || self.gate.anybody_waits();
+        let waits = self.waits();
         if let Some(uplink) = &mut self.finds {
             uplink.on_sent(before, len, waits, now_us);
         }
@@ -1074,29 +1128,29 @@ impl State {
     /// Hand `head` to its interface.
     fn send(&mut self, head: &Head, now: Instant) -> Result<(), TrySendError<()>> {
         let i = head.iface;
+        let IfaceQueue { port, q, lanes, .. } = &self.ifaces[i];
+        let (class, tier, pkt, asks) = match head.source {
+            Source::Class(class) => match q[class.index()].front() {
+                Some(entry) => (class, class.tier(), entry.pkt.clone(), None),
+                None => return Ok(()),
+            },
+            Source::Lane(l) => match lanes[l].head() {
+                Some(((tier, _), _, data)) => {
+                    let pkt = ports::outgoing(Arc::clone(data));
+                    (EgressClass::Bulk, tier, pkt, lanes[l].asks())
+                }
+                None => return Ok(()),
+            },
+        };
+        let apart = self.is_apart(port.is_near());
+        let sent = port.send(&mut self.line_of(port), pkt, asks);
+        sent.map_err(without_it)?;
+        self.ifaces[i].blocked_until = None;
         match head.source {
-            Source::Class(class) => {
-                let c = class.index();
-                let Some(entry) = self.ifaces[i].q[c].front() else {
-                    return Ok(());
-                };
-                let pkt = entry.pkt.clone();
-                self.ifaces[i].tx.try_send(pkt).map_err(without_it)?;
-                self.ifaces[i].blocked_until = None;
-                self.pop(i, class);
-                self.on_sent(class, class.tier(), head.len, false, now);
-            }
-            Source::Lane(l) => {
-                let Some(((tier, _), _, data)) = self.ifaces[i].lanes[l].head() else {
-                    return Ok(());
-                };
-                let pkt = ports::outgoing(Arc::clone(data));
-                self.ifaces[i].tx.try_send(pkt).map_err(without_it)?;
-                self.ifaces[i].blocked_until = None;
-                self.pop_stream(i, l, now);
-                self.on_sent(EgressClass::Bulk, tier, head.len, false, now);
-            }
+            Source::Class(class) => drop(self.pop(i, class)),
+            Source::Lane(l) => self.pop_stream(i, l, now),
         }
+        self.on_sent(class, tier, head.len, apart, now);
         Ok(())
     }
 
@@ -1236,7 +1290,7 @@ impl State {
 
     fn depth(&self, now: Instant) -> EgressDepth {
         let mut d = EgressDepth {
-            rate_bps: self.rate_bps,
+            rate_bps: self.rate(),
             ..Default::default()
         };
         for class in EgressClass::ALL {
@@ -1264,6 +1318,7 @@ impl State {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use tokio::sync::mpsc;
 
     const DST: [u8; 16] = [0x42; 16];
 
@@ -1303,7 +1358,7 @@ mod tests {
 
     struct Rig {
         s: Arc<EgressScheduler>,
-        tx: mpsc::Sender<OutgoingPacket>,
+        port: Port,
         rx: mpsc::Receiver<OutgoingPacket>,
         t0: Instant,
     }
@@ -1312,7 +1367,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(cap);
         Rig {
             s: EgressScheduler::new(),
-            tx,
+            port: Port::to(0, tx),
             rx,
             t0: Instant::now(),
         }
@@ -1324,8 +1379,7 @@ mod tests {
         }
         fn submit(&self, ms: u64, data: Vec<u8>) -> Result<(), InterfaceError> {
             let h = hint(&data);
-            self.s
-                .submit_at(self.at(ms), InterfaceId(0), &self.tx, h, false, pkt(data))
+            self.s.submit_at(self.at(ms), &self.port, h, pkt(data))
         }
         /// Submit a `class` frame, tagged audio as an owner would when the
         /// class is Audio; returns its bytes.
@@ -1436,7 +1490,7 @@ mod tests {
         flood(&r, 0);
         assert_eq!(r.drain().len(), 192);
         flood(&r, 0);
-        assert_eq!(r.tx.capacity(), 192);
+        assert_eq!(r.port.capacity(), 192);
 
         // A call takes the rest, and then the channel is full, as it always was.
         for n in 0..192 {
@@ -1466,7 +1520,7 @@ mod tests {
     fn a_call_begins_beside_a_file() {
         let mut r = rig(256);
         let mut asks = |ms| {
-            while r.tx.capacity() > 128 {
+            while r.port.capacity() > 128 {
                 r.submit(ms, frame_of(EgressClass::Bulk, 500, 0)).unwrap();
             }
             r.submit(ms, of_a_stranger()).unwrap();
@@ -1798,6 +1852,7 @@ mod tests {
     fn a_call_shows_while_its_datagrams_come_by() {
         let s = EgressScheduler::new();
         let (tx, _rx) = mpsc::channel(8);
+        let port = Port::to(1, tx);
         let send = |class: EgressClass, ms: u64| {
             let frame = pkt(frame_of(class, 100, ms as u8));
             let hint = hint(&frame.data);
@@ -1805,8 +1860,7 @@ mod tests {
                 s.hint_media(hint.fingerprint, MediaKind::Audio);
             }
             let at = s.born + Duration::from_millis(ms);
-            s.submit_at(at, InterfaceId(1), &tx, hint, false, frame)
-                .unwrap();
+            s.submit_at(at, &port, hint, frame).unwrap();
         };
         let long = Duration::from_secs(3600);
         send(EgressClass::Bulk, 0);
@@ -1898,7 +1952,7 @@ mod tests {
         r.s.forget(InterfaceId(0));
         assert_eq!(r.s.stats().class(EgressClass::Bulk).dropped_packets, 1);
         assert_eq!(r.s.depth_at(r.at(0)).total_bytes(), 0);
-        drop(std::mem::replace(&mut r.tx, mpsc::channel(1).0));
+        drop(r.port);
         assert!(matches!(
             r.rx.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
@@ -1910,6 +1964,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_pump_drains_a_paced_backlog() {
         let (tx, mut rx) = mpsc::channel(256);
+        let port = Port::to(0, tx);
         let s = EgressScheduler::new();
         s.set_rate(Some(400_000));
         let frames: Vec<Vec<u8>> = (0..12u8)
@@ -1917,8 +1972,7 @@ mod tests {
             .collect();
         let t0 = Instant::now();
         for f in &frames {
-            s.submit(InterfaceId(0), &tx, hint(f), false, pkt(f.clone()))
-                .unwrap();
+            s.submit(&port, hint(f), pkt(f.clone())).unwrap();
         }
         let mut got = Vec::new();
         while got.len() < frames.len() {

@@ -5,12 +5,17 @@
 //! through on every kind of path a link takes, what an application is told,
 //! and what is left when a link, a node or a path goes away.
 
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use leviculum_std::bulk::{
     BulkError, BulkIncoming, BulkKey, BulkOptions, BulkReader, BulkStats, BULK_META_MAX,
 };
+use leviculum_std::driver::ReticulumNodeBuilder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
 
 #[path = "support/port_alloc.rs"]
 #[allow(dead_code)]
@@ -656,6 +661,108 @@ async fn a_stream_can_change_its_place_in_line() {
         of_a < LEN / 2,
         "{of_a} bytes of the last when the first is through"
     );
+}
+
+/// Stands on the way from the node at `own` to the one at `other`, and passes on
+/// what both send, after 15 ms. What `own` sends goes through a line that takes
+/// `rate` bits a second, `free` says when it has nothing more to do, and there may
+/// be more ways that go through the same.
+async fn a_slow_line(
+    own: SocketAddr,
+    other: SocketAddr,
+    rate: u64,
+    free: Arc<Mutex<Instant>>,
+) -> SocketAddr {
+    const WAY: Duration = Duration::from_millis(15);
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"));
+    let at = socket.local_addr().unwrap();
+    let goes_to = |to: SocketAddr| {
+        let socket = Arc::clone(&socket);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        tokio::spawn(async move {
+            while let Some((when, packet)) = rx.recv().await {
+                tokio::time::sleep_until(when.into()).await;
+                let _ = socket.send_to(&packet, to).await;
+            }
+        });
+        tx
+    };
+    let (there, back) = (goes_to(other), goes_to(own));
+    tokio::spawn(async move {
+        let mut packet = [0; 2_048];
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut packet).await else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let now = Instant::now();
+            let (way, through) = match from == own {
+                true => {
+                    let mut free = free.lock().unwrap();
+                    let takes = Duration::from_nanos(len as u64 * 8 * 1_000_000_000 / rate);
+                    *free = now.max(*free) + takes;
+                    (&there, *free)
+                }
+                false => (&back, now),
+            };
+            if way.send((through + WAY, packet[..len].to_vec())).is_err() {
+                return;
+            }
+        }
+    });
+    at
+}
+
+/// A node that is asked to finds out how much its line takes when it sends files
+/// to several others, and sends a little less than that from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_finds_out_what_its_uplink_takes() {
+    const RATE: u64 = 8_000_000;
+    let end = || ReticulumNodeBuilder::new().enable_transport(false);
+    let free = Arc::new(Mutex::new(Instant::now()));
+    let mut middle = end();
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        // port-handoff: whoever stands between has to know both.
+        let port = || port_alloc::try_free_udp_port().expect("a free UDP port");
+        let [own, other] = [(); 2].map(|()| SocketAddr::from(([127, 0, 0, 1], port())));
+        let line = a_slow_line(own, other, RATE, Arc::clone(&free)).await;
+        middle = middle.add_udp_interface(own, line);
+        nodes.push(pairs::start(end().add_udp_interface(other, line)).await);
+    }
+    let mut middle = pairs::start(middle).await;
+    let mut links = Vec::new();
+    for node in &nodes {
+        links.push(*pairs::join(node, &mut middle).await.0.link_id());
+    }
+    let node = &middle.node;
+    assert_eq!(node.egress_rate(), None);
+    node.find_egress_rate(true);
+    let send = links.iter().map(|link| async move {
+        let mut file = node.open_bulk(link, b"").await.expect("open");
+        while file.write(vec![7; 20_000]).await.is_ok() {}
+    });
+    let take = nodes.iter().map(|other| async {
+        let mut file = other.node.bulk_incoming().next().await.unwrap();
+        while file.chunk().await.unwrap().is_some() {}
+    });
+    let found = async {
+        let is_found = |rate: u64| (RATE * 7 / 10..RATE).contains(&rate);
+        while !node.egress_rate().is_some_and(is_found) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let files = futures::future::join(
+        futures::future::join_all(send),
+        futures::future::join_all(take),
+    );
+    within(
+        "the rate",
+        futures::future::select(pin!(found), pin!(files)),
+    )
+    .await;
+    node.find_egress_rate(false);
+    assert_eq!(node.egress_rate(), None);
 }
 
 /// A node sends one peer a file and another peer pictures. They share its

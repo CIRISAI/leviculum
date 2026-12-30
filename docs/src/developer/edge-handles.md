@@ -109,7 +109,7 @@ the node. On a real one that half stood in the router's queue, and a sound behin
 | **What goes first** | | |
 | Which picture, before what, until when | `open_bulk_with()` with `priority`, `group` and `within`; `set_priority()` or a `priority_handle()` later | `LinkLayer::open_stream` is there, nothing calls it |
 | Sound before pictures | `try_send_unordered_as(…, MediaKind::Audio)` | not used: a datagram has no rank |
-| What the uplink takes | `set_egress_rate()`, nine tenths of it; or `find_egress_rate(true)`, and the node looks for it. That is off by default, because it costs a call more than it gains where somebody else uses the same line (`docs/egress-scheduler.md` has how it works) | in effect never set, so nothing below has an order: packets wait in the kernel or the router as they came |
+| What the uplink takes | `set_egress_rate()`, nine tenths of it; or `find_egress_rate(true)`, and the node looks for it once its streams go to several peers (`docs/egress-scheduler.md` has how). That is off by default until it has been measured to the end (leviculum#138) | in effect never set, so nothing below has an order: packets wait in the kernel or the router as they came |
 | How the system's TCP sends, under a call | `tcp_congestion_control("cubic")` of the builder, or in one interface's config. For a server whose system uses BBR, [which is bad for calls](../guide/configuration.md#calls-and-the-systems-tcp-ciris) | new |
 | **Under which key** | | |
 | What seals all of a link besides its own key, against a quantum computer | [`set_host_key()`, `links_need_host_key()`](#quantum-safe-links) | new |

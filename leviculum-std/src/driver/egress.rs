@@ -33,8 +33,8 @@ impl ReticulumNodeBuilder {
 impl ReticulumNode {
     /// Pace everything this node sends on its network interfaces at
     /// `rate_bps` bits per second. `None`, as in the beginning: packets leave
-    /// as fast as the interfaces take them, unless the node is to find out what
-    /// its uplink takes ([`Self::find_egress_rate`]).
+    /// as fast as the interfaces take them, unless the node finds out what its
+    /// uplink takes ([`Self::find_egress_rate`]).
     ///
     /// The rate counts the frames as handed to the interfaces (IFAC
     /// included; HDLC, IP, UDP and TCP overhead not), so nine tenths of what
@@ -46,8 +46,8 @@ impl ReticulumNode {
     }
 
     /// Whether the node finds out what its uplink takes while nobody says it
-    /// ([`Self::set_egress_rate`]). It does not unless this is called with
-    /// `true`.
+    /// ([`Self::set_egress_rate`]). It does not unless this is called with `true`
+    /// (leviculum#138).
     ///
     /// Bulk streams show how long their packets stood in a queue on the way.
     /// Where those to several peers did at once, that was the uplink, and what
@@ -56,15 +56,16 @@ impl ReticulumNode {
     /// tries now and then whether it takes more. Peers in the same network are
     /// left out: what goes to them does not go through the uplink.
     ///
-    /// That is worth it where nothing else uses the line. Where somebody else's
-    /// upload fills it, the node takes up to half a second to see that the
-    /// queue is not its own, and holds the pictures of a call back until then.
+    /// If somebody else sends through the same line, the node sees that by a
+    /// burst of packets, and gives way to them no more than without a rate.
     pub fn find_egress_rate(&self, find: bool) {
         self.egress.may_find_rate(find);
     }
 
-    /// The pacing rate in force, bits per second, said or found out; `None` =
-    /// unpaced.
+    /// The pacing rate, bits per second, said or found out; `None` = unpaced.
+    /// One that was found out is the usual one: for moments the node sends more
+    /// than that, to try whether the uplink takes it, or less, until a queue is
+    /// gone.
     pub fn egress_rate(&self) -> Option<u64> {
         self.egress.rate()
     }

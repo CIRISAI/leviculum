@@ -82,6 +82,7 @@ fn the_page_says_what_a_node_does_that_nobody_told_anything() {
             "How long a datagram waits",
             format!("{} ms", crate::egress::DEFAULT_MEDIA_AGE_BOUND.as_millis()),
         ),
+        ("Finding that out", on(crate::egress::FINDS_RATE).into()),
     ] {
         assert_eq!(default_of(row), default, "{row}");
     }

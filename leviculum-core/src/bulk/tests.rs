@@ -2121,7 +2121,7 @@ fn a_host_without_room_is_left_alone() {
     // The peer has to hear of this end once.
     let (first, _) = poll_all(&mut a, 0);
     assert_eq!(first.len(), 1);
-    a.left(first[0], 0, 0, None);
+    a.left(first[0], 0, 0);
     acknowledge(&mut a, 0, 0, 100_000);
     for now in [200_000, 400_000, 90 * SEC] {
         a.on_timeout(now);
@@ -2270,7 +2270,7 @@ fn a_packet_that_waits_at_home_is_not_on_its_way() {
     let mut now = 0;
     for number in &numbers {
         now += SEC;
-        a.left(*number, now, 0, None);
+        a.left(*number, now, 0);
     }
     assert!(a.stats().in_flight > 4_000);
     assert!(a.next_timeout().unwrap() > now);
@@ -2287,7 +2287,7 @@ fn a_packet_that_waits_at_home_is_not_on_its_way() {
 fn what_waited_at_home_is_missing_when_the_queue_is_gone() {
     let mut a = at_home(5_000, 60_000);
     let (numbers, bytes) = poll_all(&mut a, 0);
-    a.left(numbers[0], 1_000, 0, None);
+    a.left(numbers[0], 1_000, 0);
     assert_eq!(a.next_timeout(), None);
     a.queue_is_gone(SEC);
     assert_eq!(a.stats().in_flight, bytes as u64);
@@ -2306,10 +2306,10 @@ fn a_rate_is_not_measured_over_no_time() {
     let (numbers, bytes) = poll_all(&mut a, 0);
     // Others have all of it but the last tenth of a millisecond.
     let mut now = 100_000;
-    a.left(numbers[0], now, now, None);
+    a.left(numbers[0], now, now);
     for number in &numbers[1..] {
         now += 1_000;
-        a.left(*number, now, 1_000, None);
+        a.left(*number, now, 1_000);
     }
     acknowledge(&mut a, 0, *numbers.last().unwrap(), now + 100);
     let rate = a.stats().rate;
@@ -2327,8 +2327,8 @@ fn who_waits_for_others_is_not_idle() {
     let first = a.poll(0, &mut buf).unwrap();
     a.set_room_at_home(Some([PACKET; 4]));
     let second = a.poll(40_000, &mut buf).unwrap();
-    a.left(first.number, 50_000, 50_000, None);
-    a.left(second.number, 50_100, 0, None);
+    a.left(first.number, 50_000, 50_000);
+    a.left(second.number, 50_100, 0);
     acknowledge(&mut a, 0, second.number, 60_000);
     // Both in the ten milliseconds that they were on their way.
     let rate = a.stats().rate;
@@ -2435,7 +2435,7 @@ fn what_others_leave_is_no_measure_of_the_path() {
             for number in at_home {
                 now += others + own;
                 answers(&mut a, None, now);
-                a.left(number, now, others, None);
+                a.left(number, now, others);
                 answers(&mut a, Some(number), now);
             }
             let window = a.stats().window;
@@ -2479,13 +2479,9 @@ fn what_waits_at_home_is_not_lost() {
         assert_eq!(a.handle(p, now), Taken::Fresh);
         a.stats().lost_bytes
     };
-    numbers[..5]
-        .iter()
-        .for_each(|n| a.left(*n, 100_000, 0, None));
+    numbers[..5].iter().for_each(|n| a.left(*n, 100_000, 0));
     assert_eq!(answer(&mut a, 0, (15, 15), 110_000), 0);
-    numbers[5..]
-        .iter()
-        .for_each(|n| a.left(*n, 120_000, 0, None));
+    numbers[5..].iter().for_each(|n| a.left(*n, 120_000, 0));
     let lost = answer(&mut a, 1, (15, last), 130_000);
     assert!(lost > 9 * PACKET as u64, "{lost} bytes in 10 packets");
 }
@@ -2535,7 +2531,7 @@ fn a_host_with_much_room_does_not_widen_the_path() {
     a.set_room_at_home(Some([1 << 20; 4]));
     assert_eq!(poll_all(&mut a, 100_000).1, 0);
     for number in numbers {
-        a.left(number, 200_000, 0, None);
+        a.left(number, 200_000, 0);
     }
     assert_eq!(poll_all(&mut a, 200_000).1, 0);
 }
@@ -2554,10 +2550,10 @@ fn an_answer_may_come_before_the_host_says_that_it_left() {
             a.path_changed(PACKET, 106_000);
         }
         for number in &numbers {
-            a.left(*number, 110_000, 0, None);
-            a.left(*number, 110_000, 0, None);
+            a.left(*number, 110_000, 0);
+            a.left(*number, 110_000, 0);
         }
-        a.left(1000, 110_000, 0, None);
+        a.left(1000, 110_000, 0);
         acknowledge(&mut a, 1, *numbers.last().unwrap(), 115_000);
         assert_eq!(a.stats().in_flight, 0);
         assert!(!a.has_unanswered());

@@ -64,8 +64,8 @@ WebTransport a group of streams belongs to one connection
 ([W3C](https://www.w3.org/TR/webtransport)). The order is exact only when the node
 is told what its uplink takes (`set_egress_rate`). Without that the streams share by
 rules that take a round trip or two. A node can look for the rate itself
-(`docs/egress-scheduler.md` has how). That works on a line which nobody
-else uses, costs a call pictures on one that somebody does, and is off for that.
+(`docs/egress-scheduler.md` has how). That is off by default until it has been measured
+to the end beside other traffic (leviculum#138).
 
 **Ahead: a call beside somebody else's upload.** A TCP upload on the same line fills
 the router's queue and takes what others leave. A call here does not leave it what it
@@ -163,7 +163,7 @@ No outside party has audited the code.
 
 ## What is missing, in one list
 
-- An uplink limit that a node finds by itself also where somebody else uses the line.
+- An uplink limit that a node finds by itself without being asked to (leviculum#138).
 - A receiver that says what it needs first, and how much its line takes.
 - A node that passes a picture on to many viewers, to each what its line takes.
 - A browser. The core builds for WebAssembly, and the server speaks WebSocket. The

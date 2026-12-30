@@ -1864,6 +1864,11 @@ impl Outbox {
             taken: VecDeque::new(),
         }
     }
+
+    /// How many bytes it took that wait here still.
+    pub(super) fn not_handed_over(&self) -> usize {
+        self.taken.iter().map(|packet| packet.data.len()).sum()
+    }
 }
 
 /// The frames one connection is writing.
@@ -1927,6 +1932,15 @@ impl Writing {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+impl Writing {
+    /// How many bytes of what `outbox` has taken are not written yet.
+    fn unwritten(&self, outbox: &Outbox) -> usize {
+        let later = outbox.taken.iter().skip(self.starts.len());
+        let later: usize = later.map(|packet| packet.data.len()).sum();
+        self.frames.len() - self.at + later
     }
 }
 
@@ -2034,13 +2048,18 @@ async fn tcp_interface_task(
     // +ciris (leviculum#48): when this task last gave its thread away. Whoever it
     // wakes waits for that thread, and a flood leaves it no other pause.
     let mut turn = std::time::Instant::now();
+    // +ciris: what of that which is written has left.
+    let mut unsent = super::unsent::Unsent::new(&counters);
 
     loop {
+        unsent.look(writer.as_ref(), || writing.unwritten(outbox));
         if turn.elapsed() >= super::udp_batch::TURN {
             tokio::task::yield_now().await;
             turn = std::time::Instant::now();
         }
         tokio::select! {
+            _ = unsent.again() => {}
+
             // The host's "reconnect now" (leviculum#84). Returning drops both
             // halves of the stream, which closes the socket.
             _ = counters.reconnect_kicked(), if honour_kick => {
@@ -2123,8 +2142,8 @@ async fn tcp_interface_task(
                     tracing::debug!("TCP interface {} outgoing channel closed", name);
                     return ServeEnd::Lost("node stopping".into());
                 }
+                counters.made_room(&batch);
                 outbox.taken.extend(batch.drain(..));
-                counters.made_room();
                 match writing.go_on(&writer, outbox, &mut framed) {
                     Ok(done) => idle = done,
                     Err(e) => {

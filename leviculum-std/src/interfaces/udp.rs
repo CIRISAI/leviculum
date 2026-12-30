@@ -720,7 +720,7 @@ async fn udp_io_task(
             }
 
             msg = outgoing_rx.recv() => {
-                counters.made_room();
+                counters.made_room(msg.as_slice());
                 match msg {
                     Some(pkt) => {
                         if let Some(senders) = &mut senders {

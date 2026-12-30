@@ -21,7 +21,7 @@ use super::lane::{Happened, Inbound, Lane};
 use super::stream::BulkReader;
 use super::BulkError;
 use crate::driver::{dispatch_committed, ActionTx};
-use crate::egress::{Desk, Left, Offered, Port, StreamPacket, Wants};
+use crate::egress::{Desk, Offered, Port, StreamPacket, Told, Wants};
 use crate::sync_ext::MutexRecover;
 
 /// A token begins with its IV.
@@ -101,7 +101,7 @@ struct Worker {
     /// What the queue for the node's uplink says, and what it said that the
     /// session was not told of yet.
     desk: Arc<Desk>,
-    left: Vec<Left>,
+    told: Told,
     /// It looked what room there is in that queue, and has to say when it is
     /// done; and what it would put there if there were more.
     looked: bool,
@@ -130,7 +130,7 @@ impl Worker {
             route_at: None,
             port: None,
             desk: Desk::new(Arc::clone(&lane.wake)),
-            left: Vec::new(),
+            told: Told::default(),
             looked: false,
             wants: None,
             arrived: VecDeque::new(),
@@ -209,7 +209,7 @@ impl Worker {
             &self.desk,
             next,
             BATCH * stride,
-            &mut self.left,
+            &mut self.told,
         );
         self.looked = room.is_some();
 
@@ -220,10 +220,13 @@ impl Worker {
         let next = {
             let mut state = self.lane.state();
             let now = self.lane.now_us();
-            for left in self.left.drain(..) {
+            for left in self.told.left.drain(..) {
                 let yielded = left.yielded.as_micros() as u64;
                 let at = self.lane.us(left.at);
-                state.session.left(left.number, at, yielded, left.before);
+                state.session.left(left.number, at, yielded);
+            }
+            for (number, before) in self.told.placed.drain(..) {
+                state.session.placed(number, before);
             }
             state
                 .session
@@ -344,7 +347,7 @@ impl Worker {
         let keys = self.lane.keys();
         let cipher = keys.sealing(std::time::Instant::now());
         cipher.seal(&mut tokens, &mut rand_core::OsRng);
-        // The queue says of one of them how much the node had sent before it.
+        // One of them is told its place on the wire at the least.
         let marked = self.lens.iter().rfind(|packet| !packet.quiet);
         let marked = marked.map(|packet| packet.number);
         for (room, packet) in plain.chunks_exact(stride).zip(self.lens.drain(..)) {
@@ -399,8 +402,7 @@ impl Worker {
     /// Take what is sealed past the queue. The session does not wait for any
     /// of it to leave.
     fn take_sealed(&mut self) -> Vec<Vec<u8>> {
-        self.desk
-            .pass(std::time::Instant::now(), &self.leaving, None);
+        self.desk.pass(std::time::Instant::now(), &self.leaving);
         let sealed = self.answers.drain(..).chain(self.leaving.drain(..));
         sealed.map(|packet| packet.data.to_vec()).collect()
     }
@@ -563,7 +565,7 @@ mod tests {
         let room = || {
             let desk = Desk::new(Arc::default());
             let egress = &hub.egress;
-            let room = egress.look(port.as_ref(), &desk, None, 0, &mut Vec::new());
+            let room = egress.look(port.as_ref(), &desk, None, 0, &mut Told::default());
             room.map(|room| room.streams)
         };
         assert_eq!(room(), Some([2_500; 4]));
@@ -652,11 +654,11 @@ mod tests {
             assert_eq!(blocked == Blocked::Gone, lost);
             assert_eq!(node.try_recv().is_ok(), !lost);
             assert!(worker.leaving.is_empty());
-            let mut left = Vec::new();
+            let mut told = Told::default();
             let egress = &worker.hub.egress;
-            egress.look(None, &worker.desk, None, 0, &mut left);
-            let told: Vec<_> = left.iter().map(|left| left.number).collect();
-            assert_eq!(told, [number]);
+            egress.look(None, &worker.desk, None, 0, &mut told);
+            let left: Vec<_> = told.left.iter().map(|left| left.number).collect();
+            assert_eq!(left, [number]);
         }
     }
 }

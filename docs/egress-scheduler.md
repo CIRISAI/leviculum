@@ -1,19 +1,20 @@
 # The egress scheduler (+ciris)
 
 One queue per node between the core's `dispatch_actions` and the interface
-channels. It gives what a node sends a priority order, an optional pacing
-rate set by the owner, and a staleness bound for live media. It is always
-on, and has no runtime off switch. Instead it has a property, held by unit
-witnesses: with nothing queued it adds no delay and no reordering, and with
-no rate set it never queues.
+channels. It gives what a node sends a priority order, a pacing rate that the
+owner sets or the node [finds out](#finding-the-rate), and a staleness bound for
+live media. It is always on, and has no runtime off switch. Instead it has a
+property, held by unit witnesses: with nothing queued it adds no delay and no
+reordering, and without a rate it never queues.
 
 Code: `leviculum-core/src/egress.rs` (the class read from the header),
 `leviculum-std/src/egress.rs` (the queue, the pacer, the pump),
 `leviculum-std/src/egress/lanes.rs` (the streams in the queue),
 `leviculum-std/src/egress/ports.rs` (how their packets get there),
 `leviculum-std/src/egress/room.rs` (how much of them waits there),
-`leviculum-std/src/egress/found.rs` and `leviculum-core/src/bulk/uplink.rs`
-([finding the rate](#finding-the-rate)),
+`leviculum-std/src/egress/found.rs`, `leviculum-std/src/egress/wire.rs`,
+`leviculum-std/src/interfaces/unsent.rs`, `leviculum-core/src/bulk/uplink.rs` and
+`leviculum-core/src/bulk/uplink/fit.rs` ([finding the rate](#finding-the-rate)),
 `leviculum-std/src/driver/egress.rs` (the node API), and
 `LinkHandle::send_unordered_as` in `leviculum-std/src/driver/stream/datagram.rs`.
 
@@ -166,42 +167,88 @@ floor is a share, not a burst. `ReticulumNode::set_egress_floor`.
 ## Pacing
 
 `ReticulumNode::set_egress_rate(Some(bits_per_second))` paces everything
-the node's network interfaces send; `None` (the default) paces nothing, and
-takes a rate back at any time. A token bucket lets a frame go when its balance
-is not negative; a frame larger than the balance goes and the debt is paid
+the node's network interfaces send; `None` (the default) takes a rate back at any
+time, and then the node paces nothing, unless it [finds one](#finding-the-rate). A token
+bucket lets a frame go when its balance is not negative; a frame larger than the balance goes and the debt is paid
 before the next. While nothing waits it holds 1 ms of the rate (at least 1500
 bytes): what goes at once stands at the line, in the way of whatever comes
 next. While something waits it holds 10 ms, so that a pump that the timer woke
-late can catch up. The rate counts the frames as handed to the interfaces: IFAC
+late can catch up, and 2.5 ms of a rate that was found out, which is nearer to what
+the line takes. The rate counts the frames as handed to the interfaces: IFAC
 included, HDLC/IP/UDP/TCP overhead not. So nine tenths of the uplink is right.
 A frame that has to wait is sent by a pump task, one per node, on the node's own
 runtime, alive only while something is queued.
 
 ## Finding the rate
 
-`ReticulumNode::find_egress_rate(true)` lets a node that was told no rate find
-one. **It is off unless a host asks for it.**
+`ReticulumNode::find_egress_rate(true)` lets a node that was told no rate look for one.
+**It is off unless a host asks for it**: what it brings beside other traffic has not been
+measured to the end (leviculum#138). `egress_rate()` says what it found. A rate that the
+host sets goes first, and `set_egress_rate(None)` leaves a found one as it is.
 
-Each session of streams knows how long its packets stood in queues on the way,
-and the node how much it had sent before each of them. Packets to several peers
-that stood in one queue at the same time stood at the uplink, and what that let
-through meanwhile is how much it takes. The node then sends 2 % less, and less
-than that while a queue is left, and tries now and then with a few packets
-whether the line takes more. Peers in the same network are left out: what goes to
-them does not go through the uplink.
+**What it goes by.** Each session of streams knows how long its packets stood in
+queues on the way. The node knows how much it had put on the wire before each of
+them, over all its interfaces and in the order in which they really left
+(`leviculum-std/src/egress/wire.rs`). Packets to several peers that stood in one queue
+at the same time stood at the uplink.
 
-It helps where a node with several peers has a line to itself. Where it does not:
+A packet is through there when all is that came before it: what the node had sent by
+then, and what others had until it left. So how long it was on its way goes up in a
+straight line with the one and down with the other, and the lines that come closest to
+what all these packets say tell two things: how much the uplink takes, and which part
+of that the node has (`leviculum-core/src/bulk/uplink/fit.rs`). It takes 50 to 300 ms
+of a queue for that, and a node that sends now more and now less, as a call does. A
+packet that waited somewhere else as well, as on its peer's own line, is far off the
+lines and does not count. So one peer that is slow, or lies, misleads nobody.
 
-- **Somebody else's upload on the same line.** The node takes up to half a second
-  to see that the queue is not its own, and holds pictures back until then. A call
-  loses more by that than it gains. This is why it is off.
-- One peer alone shows nothing, and neither do datagrams: only streams are looked
-  at.
-- When a line falls to less than half at once, or takes more than twice as much
-  as before, the node goes on without a rate for some seconds.
-- Several peers that lie together can make a node send too little.
+From then on the node sends 2 % less than that, and less while a queue is left, and
+tries now and then with a few packets whether the line takes more.
 
-`egress_rate()` says what was found. A rate that the host sets goes first.
+**When somebody else uses the same line.** A queue that lets less through than the
+line took before has one of two reasons. Either the line has become slower: then the
+node has to send less. Or somebody else sends through it as well: then it must not, for
+what it leaves they take, and a call beside a large upload would starve.
+
+If all packets of the last 300 ms together say that nobody else is there, that holds,
+and the limit follows at once. Beside others they rarely say anything for certain, and
+then the node asks with a burst: as many packets as the line takes in 12 ms, all at
+once. Between packets that go one by one those of others come in, and between these
+none do. If the burst comes through more than 8 % faster than what went before it,
+somebody else is there, and as fast as it came is what the line takes. The node keeps
+to that, and asks again every two seconds.
+
+One burst can be wrong: a TCP connection may have held it back for a moment, and packets
+that were lost look as if they had come through at once. So if it says that the line
+takes clearly more than was known, or that nobody else is there and it takes less, the
+next one has to say so too. Beside others a limit never goes down for good because of a
+burst.
+
+Until it has the answer the node sends as much as came through lately, for a quarter of
+a second at the most, and no less at all if others were there a moment ago. If in doubt
+it goes by the higher figure. One that is too high costs what having no rate costs. One
+that is too low starves a call.
+
+**What a TCP connection holds back.** A connection whose window is full keeps what it was
+given in the system, and that has not left. On Linux and Android the node asks the
+system how much that is, for TCP and WebSocket, and such a packet counts when it goes
+(`leviculum-std/src/interfaces/unsent.rs`). Elsewhere it counts when it is written, which
+is less exact.
+
+**Where it does nothing.**
+
+- With one peer alone, or several behind one address: the queue may be on their line.
+  The node only begins to count when its sessions send to a second one, so a relay, or a
+  single transfer, has no work with it.
+- To peers in the same network, for that does not go through the uplink.
+- With datagrams alone: only streams are looked at.
+- Over serial lines, radio, pipes and local sockets.
+- On a line that takes more than 2 Gbit/s.
+- When the rate has held up nothing for three seconds. It is dropped then, and looked
+  for again when a queue shows.
+
+**Where it does harm.** On a line that wavers, sounds and pictures wait longer than
+without it. And a call that needs more than nine tenths of the line, headers included,
+has its pictures wait, because a tenth belongs to files (`set_egress_floor`).
 
 ## Head-drop by age
 
@@ -229,7 +276,7 @@ Packets of streams count as Bulk in both, whatever their priority.
   a rate) nothing queued anywhere at its class or above, the bucket not in
   debt and the floor not due: the frame goes to the interface channel on the
   same call, in order. Witness: `idle_adds_no_delay_and_no_reordering`.
-- No rate: nothing is ever queued. A full interface channel refuses the
+- No rate, neither told nor found: nothing is ever queued. A full interface channel refuses the
   frame with `BufferFull` exactly as before, so the driver's retry queue,
   the datagram shed (leviculum#102) and the per-peer circuit breaker
   (leviculum#66) see what they saw. Witness:

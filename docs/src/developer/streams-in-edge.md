@@ -184,7 +184,11 @@ do not. To use it:
 - **The rate holds for everything**, streams and files too. Set nine tenths of what
   the uplink takes, because it counts neither TCP's headers nor IP's: a server is
   told that number, elsewhere the pacer's budget is the best there is.
-- `None` takes it back.
+- `None` takes it back. Pass it on wherever nobody told the host what the uplink takes: a
+  pacer's budget, or 10 Gbit/s that is meant as "no limit", does not say it either.
+- **Or let the node find it out**: `find_egress_rate(true)`, once its streams go to several
+  peers (`docs/egress-scheduler.md` has how). It is off by default, and a rate that the
+  host sets goes first.
 - **Do not charge streams against `R`**, and leave them out of the pacer. Each
   link's session measures its path and paces itself.
 - `egress_age_ms` does not count streams. They wait with their session, not in the

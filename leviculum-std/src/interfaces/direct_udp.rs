@@ -347,7 +347,7 @@ async fn direct_io_task(
                     // The loop dropped the handle: the interface was removed.
                     return;
                 }
-                counters.made_room();
+                counters.made_room(&leaving);
                 let refused = sender
                     .send_all(&socket, send_to, &leaving, |n| {
                         counters.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);

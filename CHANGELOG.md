@@ -11,13 +11,28 @@ git tag, not the version string. -->
 
 ## [Unreleased]
 
+### Changed
+
+- **Looking for what the uplink takes** (`find_egress_rate(true)`, off by default as
+  before) works beside somebody else's upload too. Up to `0.36.0+ciris.6` a node took a
+  line that others use for a slow one and gave way, and a call lost about a third of its
+  pictures. Now it works out from how long packets waited both how much the line takes
+  and which part of that is its own.
+  - It counts a packet when that leaves, over all its interfaces together. On Linux and
+    Android that is when the system has sent it, also over TCP and WebSocket.
+  - A peer that is slow, or lies about when packets came, does not mislead it.
+  - How it works, and where it does nothing or harm, is in `docs/egress-scheduler.md`.
+    What has to be measured before it can be on by default is in leviculum#138.
+- `egress_rate()` says the rate that was found, also while the node tries another one for
+  a moment.
+
 ### Fixed
 
-- **A facilitator on a server with several addresses.** It answered from the address
-  that the kernel likes best, also where another one was asked, such as a floating IP
-  that the server's name leads to. The one who asks takes no answer from elsewhere, and
-  few routers let it in, so no direct link came about. On Linux and Android it now
-  answers from the address that was asked.
+- **A facilitator on a server with several addresses** (leviculum#139). It answered from
+  the address that the kernel likes best, also where another one was asked, such as a
+  floating IP that the server's name leads to. The one who asks takes no answer from
+  elsewhere, and few routers let it in, so no direct link came about. On Linux and
+  Android it now answers from the address that was asked.
 
 ## [0.36.0+ciris.6] — CIRIS fork
 

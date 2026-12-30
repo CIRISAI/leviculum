@@ -1085,7 +1085,7 @@ async fn peer_send_task(
     counters: Arc<InterfaceCounters>,
 ) {
     while let Some(pkt) = outgoing_rx.recv().await {
-        counters.made_room();
+        counters.made_room(std::slice::from_ref(&pkt));
         match socket.send_to(&pkt.data, peer_addr).await {
             Ok(n) => {
                 counters

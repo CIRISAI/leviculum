@@ -84,7 +84,7 @@ pub(super) async fn run<R, W>(
             }
 
             msg = outgoing_rx.recv(), if !out.is_under_way() => {
-                counters.made_room();
+                counters.made_room(msg.as_slice());
                 match msg {
                     Some(pkt) => {
                         let len = out.begin(&pkt.data);

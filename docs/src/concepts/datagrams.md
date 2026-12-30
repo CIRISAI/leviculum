@@ -51,8 +51,10 @@ None arrives twice. One that is 64 or more behind the newest is not delivered.
 
 Sound goes ahead of pictures, both ahead of files, and only the most important
 streams (priority 0) come between the two. That holds in the node's own queue,
-and so only once the node knows what its uplink takes (`set_egress_rate`, nine
-tenths of it; how the queue works is in `docs/egress-scheduler.md`).
+and so only once the node knows what its uplink takes. It is told
+(`set_egress_rate`, nine tenths of it), or asked to find it out (`find_egress_rate`),
+which needs streams to several peers. Datagrams alone do not show it. How the queue
+works is in `docs/egress-scheduler.md`.
 Streams count the datagrams of all links and leave them their room, with that rate
 or without.
 

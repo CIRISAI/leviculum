@@ -2887,7 +2887,7 @@ where
 
             // Branch 2: Outgoing packet from driver → enqueue with jitter
             recv = outgoing_rx.recv() => {
-                counters.made_room();
+                counters.made_room(recv.as_slice());
                 match recv {
                     Some(pkt) => {
                         let frame = rnode::build_data_frame(&pkt.data);
@@ -4870,7 +4870,7 @@ pub(crate) fn spawn_rnode_multi_interface(
         let taken = Arc::clone(&counters);
         tokio::spawn(async move {
             while let Some(pkt) = outgoing_rx.recv().await {
-                taken.made_room();
+                taken.made_room(std::slice::from_ref(&pkt));
                 if relay_tx
                     .send(TaggedOutgoing {
                         subint,

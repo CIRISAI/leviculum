@@ -47,11 +47,12 @@ use std::time::{Duration, Instant};
 
 use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message};
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::guard::{Guard, Neighbour, Next};
 use super::inventory::{InterfaceIdentity, ListenerRow, SharedInventory};
@@ -65,6 +66,7 @@ use super::tcp_admission::{
     AdmissionConfig, ConnTracker, MIN_SERVER_FDS,
 };
 use super::udp_batch::TURN;
+use super::unsent::{OnTcp, Unsent};
 use super::{
     deframer, max_frame, IncomingPacket, InterfaceCounters, InterfaceHandle, InterfaceInfo,
     OutgoingPacket, ReadySignal,
@@ -315,6 +317,16 @@ enum ServeEnd {
     Kicked,
 }
 
+impl OnTcp for MaybeTlsStream<TcpStream> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        match self {
+            MaybeTlsStream::Plain(tcp) => Some(tcp),
+            MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
+            _ => None,
+        }
+    }
+}
+
 /// How far writing may get ahead of reading. An end whose writes never wait
 /// would else never read. It does not look after every write either: with
 /// nothing there, a look costs as much as a full read ([`READ_BUFFER`]).
@@ -339,6 +351,8 @@ struct Conn<S> {
     writing: bool,
     /// By how many bytes writing is ahead of reading.
     ahead: usize,
+    /// How much of what it was handed may not be written yet.
+    unwritten: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
@@ -347,6 +361,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             ws,
             writing: false,
             ahead: 0,
+            unwritten: 0,
         }
     }
 
@@ -363,8 +378,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 }
             }
             if self.writing {
-                if let Poll::Ready(done) = self.ws.poll_flush_unpin(cx) {
-                    self.writing = false;
+                if let Poll::Ready(done) = self.poll_write(cx) {
                     return Poll::Ready(Io::Written(done));
                 }
             }
@@ -374,6 +388,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             self.poll_read(cx)
         })
         .await
+    }
+
+    /// Write as much of what it holds as the connection takes at once.
+    async fn write(&mut self) -> Result<(), WsError> {
+        match std::future::poll_fn(|cx| Poll::Ready(self.poll_write(cx))).await {
+            Poll::Ready(done) => done,
+            Poll::Pending => Ok(()),
+        }
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        let written = self.ws.poll_flush_unpin(cx);
+        if written.is_ready() {
+            (self.writing, self.unwritten) = (false, 0);
+        }
+        written
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Io> {
@@ -390,6 +420,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     fn send(&mut self, message: Message) -> Result<(), WsError> {
         self.writing = true;
         self.ahead += message.len();
+        self.unwritten += message.len();
         self.ws.start_send_unpin(message)
     }
 
@@ -473,9 +504,11 @@ async fn ws_interface_task<S>(
     hw_mtu: u32,
 ) -> ServeEnd
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + OnTcp,
 {
     let mut conn = Conn::new(ws);
+    // What of that which is written has left, as on TCP.
+    let mut unsent = Unsent::new(&counters);
     // What the other end may send, and until when nothing it sends is read.
     let mut watch = lease.as_mut().and_then(ConnLease::take_watch);
     let mut paused: Option<tokio::time::Instant> = None;
@@ -494,16 +527,24 @@ where
     let mut turn = Instant::now();
 
     loop {
-        if turn.elapsed() >= TURN {
-            tokio::task::yield_now().await;
-            turn = Instant::now();
-        }
         // At first this is what an earlier connection left behind.
-        if !conn.writing && !outbox.taken.is_empty() {
-            if let Err(e) = conn.send_packets(outbox, framing, &counters) {
+        while !conn.writing && !outbox.taken.is_empty() {
+            let handed = conn.send_packets(outbox, framing, &counters);
+            let written = match handed {
+                Ok(()) => conn.write().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
                 tracing::debug!("WebSocket interface {} write error: {}", name, e);
                 return ServeEnd::Lost;
             }
+        }
+        unsent.look(conn.ws.get_ref(), || {
+            conn.unwritten + outbox.not_handed_over()
+        });
+        if turn.elapsed() >= TURN {
+            tokio::task::yield_now().await;
+            turn = Instant::now();
         }
         tokio::select! {
             _ = counters.reconnect_kicked(), if honour_kick => {
@@ -529,6 +570,7 @@ where
                 }
             }
             _ = pause(paused), if paused.is_some() => paused = None,
+            _ = unsent.again() => {}
             io = conn.go_on(paused.is_none()) => {
                 let message = match io {
                     Io::Written(Ok(())) => continue,
@@ -619,8 +661,8 @@ where
                     conn.close_now();
                     return ServeEnd::Lost;
                 }
+                counters.made_room(&batch);
                 outbox.taken.extend(batch.drain(..));
-                counters.made_room();
             }
         }
     }
@@ -1017,10 +1059,7 @@ pub(crate) fn spawn_ws_client_with_reconnect(config: WsClientConfig) -> Interfac
 async fn ws_dial(
     config: &WsClientConfig,
     connector: &tokio_tungstenite::Connector,
-) -> io::Result<(
-    WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    SocketAddr,
-)> {
+) -> io::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, SocketAddr)> {
     let target = &config.target;
     let host = target.host.trim_start_matches('[').trim_end_matches(']');
     let addrs = tokio::time::timeout(
@@ -1250,6 +1289,12 @@ mod tests {
         assert_eq!(WsFraming::from_config("kiss"), None);
     }
 
+    impl OnTcp for tokio::io::DuplexStream {
+        fn tcp(&self) -> Option<&TcpStream> {
+            None
+        }
+    }
+
     /// One end of a connection over `io`: its task, what goes in, and what
     /// comes out.
     async fn end(
@@ -1263,7 +1308,7 @@ mod tests {
     }
 
     async fn end_that_counts(
-        io: tokio::io::DuplexStream,
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + OnTcp + 'static,
         role: tokio_tungstenite::tungstenite::protocol::Role,
         framing: WsFraming,
         hw_mtu: u32,
@@ -1290,6 +1335,32 @@ mod tests {
             .await;
         });
         (out_tx, in_rx)
+    }
+
+    /// What waits in the WebSocket or its connection's socket has not left. What need
+    /// not wait there has.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn what_waits_for_the_window_has_not_left() {
+        use super::super::unsent::tests::{
+            connected, what_has_left_has_come, what_need_not_wait_has_a_place,
+        };
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        for framing in [WsFraming::Raw, WsFraming::Hdlc] {
+            for waits in [true, false] {
+                let (ours, theirs) = connected().await;
+                let counters = Arc::new(InterfaceCounters::new());
+                let end = end_that_counts(ours, Role::Client, framing, 16_384, &counters).await;
+                if !waits {
+                    what_need_not_wait_has_a_place(&counters, &end.0, theirs).await;
+                    continue;
+                }
+                // One write's worth, for the WebSocket says only when all of it is
+                // written.
+                let short_by = WRITE_BUFFER_LEN + 2_000;
+                what_has_left_has_come(&counters, &end.0, theirs, short_by).await;
+            }
+        }
     }
 
     /// Both ends have much more to send than the connection holds, before

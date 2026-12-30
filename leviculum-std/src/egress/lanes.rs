@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
+use super::wire::Asks;
 use super::{EgressClass, Wants, TIERS};
 use crate::sync_ext::MutexRecover;
 
@@ -55,8 +56,15 @@ pub(crate) struct Left {
     pub(crate) at: Instant,
     /// How long, while it was the first of its session, others were sent.
     pub(crate) yielded: Duration,
-    /// What the node had sent in all before it. `None`: it was not sent.
-    pub(crate) before: Option<u64>,
+}
+
+/// What a session has not heard yet of its packets.
+#[derive(Debug, Default)]
+pub(crate) struct Told {
+    pub(crate) left: Vec<Left>,
+    /// Where some of them stand on the wire: the number, and how many bytes went
+    /// before it ([`super::wire`]).
+    pub(crate) placed: Vec<(u64, u64)>,
 }
 
 /// Where a session hears of its packets in the queue. Used with the
@@ -72,7 +80,7 @@ pub(crate) struct Desk {
 struct AtDesk {
     /// Bytes that wait.
     bytes: usize,
-    left: Vec<Left>,
+    told: Told,
     /// None do for want of room, and what the node had sent when that began.
     waits_since: Option<u64>,
     /// Since when it has had a stream of each priority that there is no room
@@ -89,25 +97,20 @@ impl Desk {
     }
 
     /// `packets` go, or are lost, at `at` without having waited in the queue.
-    /// `before`: what the node had sent before the first of them, if they went
-    /// that way.
     pub(crate) fn pass<'a>(
         &self,
         at: Instant,
         packets: impl IntoIterator<Item = &'a StreamPacket>,
-        mut before: Option<u64>,
     ) {
         let mut waits = false;
         let mut state = self.state.lock_recover();
         for packet in packets {
             waits |= packet.waits;
-            state.left.extend(packet.number.map(|number| Left {
+            state.told.left.extend(packet.number.map(|number| Left {
                 number,
                 at,
                 yielded: Duration::ZERO,
-                before,
             }));
-            before = before.map(|before| before + packet.data.len() as u64);
         }
         if waits {
             // It thinks that they do.
@@ -115,12 +118,19 @@ impl Desk {
         }
     }
 
-    /// Give what was told since the last time to `left`. Says whether any of
+    /// Give what was told since the last time to `told`. Says whether any of
     /// its packets still wait.
-    pub(super) fn take(&self, left: &mut Vec<Left>) -> bool {
+    pub(crate) fn take(&self, told: &mut Told) -> bool {
         let mut state = self.state.lock_recover();
-        left.append(&mut state.left);
+        told.left.append(&mut state.told.left);
+        told.placed.append(&mut state.told.placed);
         state.bytes > 0
+    }
+
+    /// Its packet `number` goes out after `before` bytes.
+    pub(super) fn placed(&self, number: u64, before: u64) {
+        let mut state = self.state.lock_recover();
+        state.told.placed.push((number, before));
     }
 
     /// Its session `wants` room for a packet, or does not. The node has sent
@@ -170,7 +180,7 @@ impl Desk {
     fn leaves(&self, len: usize, left: Option<Left>) {
         let mut state = self.state.lock_recover();
         state.bytes -= len;
-        state.left.extend(left);
+        state.told.left.extend(left);
         if state.bytes == 0 {
             self.wake.notify_one();
         }
@@ -257,6 +267,11 @@ impl LaneQueue {
         Some((head.rank, head.seq, &head.data))
     }
 
+    /// Who is to hear of the first packet's place.
+    pub(super) fn asks(&self) -> Asks<'_> {
+        Some(&self.desk).zip(self.packets.front()?.number)
+    }
+
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
         self.packets.iter().map(|packet| packet.data.len()).sum()
@@ -289,7 +304,6 @@ impl LaneQueue {
             number,
             at: now,
             yielded: Duration::from_secs_f64(yielded),
-            before: Some(sent),
         });
         self.desk.leaves(len, left);
     }
@@ -388,9 +402,8 @@ pub(super) mod tests {
                 fingerprint: 0,
                 passing: false,
             };
-            let tx = &self.ports[0].channel();
             self.egress
-                .submit_at(self.t0, InterfaceId(0), tx, Some(control), false, packet)
+                .submit_at(self.t0, &self.ports[0], Some(control), packet)
                 .unwrap();
             assert_eq!(drain(&mut self.rx[0]).len(), 1);
         }
@@ -398,11 +411,11 @@ pub(super) mod tests {
         /// What room there is for a session that has nothing in mind, and what
         /// left.
         fn look(&self, port: usize, desk: &Arc<Desk>) -> (Option<HomeRoom>, Vec<Left>) {
-            let mut left = vec![];
+            let mut told = Told::default();
             let port = Some(&self.ports[port]);
-            let room = self.egress.look_at(self.t0, port, desk, None, 0, &mut left);
+            let room = self.egress.look_at(self.t0, port, desk, None, 0, &mut told);
             let room = room.map(|room| room.streams);
-            (room, left)
+            (room, told.left)
         }
 
         pub(crate) fn desk(&self) -> Arc<Desk> {
@@ -448,11 +461,8 @@ pub(super) mod tests {
                 data: data.into(),
                 ..Default::default()
             };
-            let tx = &w.ports[0].channel();
             let at = w.t0 + Duration::from_millis(ms);
-            let sent = w
-                .egress
-                .submit_at(at, InterfaceId(0), tx, Some(hint), false, packet);
+            let sent = w.egress.submit_at(at, &w.ports[0], Some(hint), packet);
             sent.unwrap();
         };
         submit(8, 0x0C, 0x01, 7); // a Resource's part

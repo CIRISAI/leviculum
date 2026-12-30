@@ -189,7 +189,7 @@ without a word from the host.
 | `set_forward_admission(Option<AdmissionHook>)`, `set_forwarded_link(&LinkId, ForwardDecision) -> bool`, `forwarded_links()`, `forward_refusals()` | what the node passes on for others | [What a relay does for others](../concepts/relaying.md) |
 | `async connect_via(&dest, &key, relay, timeout)`, `relay_routes(&dest)`, `request_path_on(&dest, interface)`, `set_relay_route_bounds(…)` | a link through a chosen relay | |
 | `async connect_toward(&dest, &key, NextHop, timeout)`; `Destination::never_announced()` | a destination that nobody hears of | [Private destinations](../concepts/private-destinations.md) |
-| `set_egress_rate(Option<u64>)` in bits a second, `find_egress_rate(bool)`, `egress_rate()`, `set_link_egress_class(&LinkId, Option<EgressClass>)`, `egress_depth()`, `egress_stats()`; `LinkHandle::send_as(data, EgressClass)` | what the uplink takes, and what goes first | |
+| `set_egress_rate(Option<u64>)` in bits a second, `find_egress_rate(bool)`, `egress_rate()`, `set_link_egress_class(&LinkId, Option<EgressClass>)`, `egress_depth()`, `egress_stats()`; `LinkHandle::send_as(data, EgressClass)` | what the uplink takes, said by the host or found out by the node, and what goes first | `docs/egress-scheduler.md` |
 | builder `tcp_congestion_control(name)` | how the system's TCP sends on the node's connections | [Calls and the system's TCP](../guide/configuration.md#calls-and-the-systems-tcp-ciris) |
 | `publish_metrics()`, `plane_stats()`, `link_lifecycle()`, `wire_totals()` | counters; `telemetry::METRIC_CATALOG` has the metrics | |
 | `reconnect_interface(InterfaceId) -> bool`, `reconnect_all_clients() -> usize` | dial again at once, after a change of network | |

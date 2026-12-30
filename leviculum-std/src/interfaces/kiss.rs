@@ -373,7 +373,7 @@ where
 
             // Write path: enqueue; the flush at the top of the loop sends it.
             msg = outgoing_rx.recv() => {
-                counters.made_room();
+                counters.made_room(msg.as_slice());
                 match msg {
                     Some(pkt) => {
                         if send_queue.len() >= FLOW_CONTROL_QUEUE_LIMIT {

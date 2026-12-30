@@ -80,7 +80,7 @@ takes.
 | Memory for streams under way | 256 MiB | `set_bulk_memory()` |
 | [Datagrams](datagrams.md) | by call | `send_unordered()`, `send_unordered_as()` |
 | What the uplink takes | not known, and **without it the queue puts nothing in order** | `set_egress_rate()`, nine tenths of it |
-| Looking for what the uplink takes (`docs/egress-scheduler.md`) | off: where somebody else uses the same line, a call loses more by it than it gains | `find_egress_rate(true)` |
+| Finding that out, once streams go to several peers (`docs/egress-scheduler.md`) | off | `find_egress_rate(true)` |
 | How TCP finds out how fast it may send | as the system does; `bbr` is [bad for calls](../guide/configuration.md#calls-and-the-systems-tcp-ciris) | `tcp_congestion_control("cubic")` of the builder |
 | How long a datagram waits in that queue | 800 ms | `set_egress_media_age_bound()` |
 | A message with a time after which it is worthless | by call | `try_send_timed()` |

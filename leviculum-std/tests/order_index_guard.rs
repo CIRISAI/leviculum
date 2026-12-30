@@ -75,11 +75,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "leviculum-core/src/bulk/sim.rs",
-        "waiting",
-        "what a connection of the test network has not sent yet, in order",
-    ),
-    (
-        "leviculum-core/src/bulk/sim.rs",
         "own_line",
         "the lines of the test network's peers by their number",
     ),

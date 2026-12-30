@@ -256,6 +256,8 @@ pub(crate) struct InterfaceCounters {
     /// +ciris: said by the owning task whenever it has taken packets off its
     /// outgoing channel ([`crate::egress::Port::room`]).
     room: Notify,
+    /// What the scheduler gave it and it has not taken yet (+ciris).
+    pub given: crate::egress::Given,
     /// The address at the other end, where there is one (+ciris, leviculum#79).
     pub remote: remote_addr::RemoteAddr,
     /// Whoever connected to a server of this node, if that is what this is
@@ -311,6 +313,7 @@ impl InterfaceCounters {
             reconnectable: AtomicBool::new(false),
             reconnect_kick: Notify::new(),
             room: Notify::new(),
+            given: Default::default(),
             remote: Default::default(),
             neighbour: OnceLock::new(),
             masked: AtomicU8::new(0),
@@ -344,10 +347,12 @@ impl InterfaceCounters {
         self.neighbour().map_or(0, refused)
     }
 
-    /// The owning task has taken packets off its outgoing channel. Every
-    /// interface says so: who found it full waits for that.
-    pub(crate) fn made_room(&self) {
+    /// The owning task has taken `packets` off its outgoing channel. Every
+    /// interface says so before it sends them: who found it full waits for that,
+    /// and their places on the wire follow from it.
+    pub(crate) fn made_room(&self, packets: &[OutgoingPacket]) {
         self.room.notify_waiters();
+        self.given.takes(packets);
     }
 
     /// Resolves at the next [`made_room`](Self::made_room).
@@ -1016,8 +1021,9 @@ pub(crate) struct InterfaceHandle {
 /// An interface handle's way into the node's egress scheduler (+ciris).
 #[derive(Default)]
 pub(crate) struct EgressPort {
-    /// Set by [`InterfaceRegistry::register`].
+    /// Set by [`InterfaceRegistry::register`], as is what it calls this interface.
     pub scheduler: Option<Arc<crate::egress::EgressScheduler>>,
+    pub port: Option<crate::egress::Port>,
     /// The class `dispatch_actions` read for the frame it is about to send
     /// ([`leviculum_core::traits::Interface::hint_next_frame`]), taken by
     /// the next enqueue like [`InterfaceHandle::next_tag`].
@@ -1159,10 +1165,9 @@ impl InterfaceHandle {
         };
         // +ciris: a network interface's frame goes through the node's egress
         // scheduler, which hands it straight on when nothing is queued.
-        if let Some(scheduler) = &self.egress.scheduler {
+        if let (Some(scheduler), Some(port)) = (&self.egress.scheduler, &self.egress.port) {
             if !crate::egress::exempt(self.info.kind) {
-                let near = self.counters.remote.is_near();
-                return scheduler.submit(self.info.id, &self.outgoing, hint, near, packet);
+                return scheduler.submit(port, hint, packet);
             }
         }
         match self.outgoing.try_send(packet) {
@@ -1243,7 +1248,8 @@ impl InterfaceRegistry {
             handle.egress.scheduler = self.egress.clone();
         }
         if let Some(scheduler) = &handle.egress.scheduler {
-            scheduler.adopt(&handle);
+            let port = scheduler.adopt(&handle);
+            handle.egress.port = Some(port);
         }
         self.handles.push(handle);
     }
@@ -1460,7 +1466,7 @@ mod tests {
                 interfaces += 1;
                 let mut next = std::iter::from_fn(|| lines.next()).take(8);
                 assert!(
-                    next.any(|line| line.contains(".made_room()")),
+                    next.any(|line| line.contains(".made_room(")),
                     "{} takes a packet and does not say so: {line}",
                     path.display()
                 );
@@ -1890,3 +1896,5 @@ pub(crate) mod lines; // +ciris leviculum#48, last so no cited line moves
 mod udp_filter; // +ciris leviculum#48, last so no cited line moves
 
 mod udp_senders; // +ciris leviculum#48, last so no cited line moves
+
+mod unsent; // +ciris, last so no cited line moves

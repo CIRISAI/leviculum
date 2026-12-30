@@ -23,7 +23,8 @@ use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use super::room::Room;
-use super::{exempt, Desk, EgressClass, EgressScheduler, Left, State, StreamPacket, Wants};
+use super::wire::{Asks, Giving};
+use super::{exempt, Desk, EgressClass, EgressScheduler, State, StreamPacket, Told, Wants};
 use crate::interfaces::{InterfaceCounters, InterfaceHandle, OutgoingPacket};
 use crate::sync_ext::MutexRecover;
 
@@ -34,10 +35,10 @@ pub(super) type Ports = Mutex<HashMap<InterfaceId, Port>>;
 /// longer than the packets in hand take.
 #[derive(Clone)]
 pub(crate) struct Port {
-    id: InterfaceId,
+    pub(super) id: InterfaceId,
     kind: InterfaceKind,
     tx: mpsc::Sender<OutgoingPacket>,
-    counters: Arc<InterfaceCounters>,
+    pub(super) counters: Arc<InterfaceCounters>,
 }
 
 /// What became of packets offered to an interface.
@@ -52,13 +53,28 @@ pub(crate) enum Offered {
 }
 
 impl Port {
-    pub(crate) fn kind(&self) -> InterfaceKind {
-        self.kind
+    pub(crate) fn new(handle: &InterfaceHandle) -> Self {
+        Port {
+            id: handle.info.id,
+            kind: handle.info.kind,
+            tx: handle.outgoing.clone(),
+            counters: Arc::clone(&handle.counters),
+        }
     }
 
+    /// Of an interface of which there is only the channel.
     #[cfg(test)]
-    pub(super) fn channel(&self) -> mpsc::Sender<OutgoingPacket> {
-        self.tx.clone()
+    pub(super) fn to(id: usize, tx: mpsc::Sender<OutgoingPacket>) -> Self {
+        Port {
+            id: InterfaceId(id),
+            kind: InterfaceKind::Udp,
+            tx,
+            counters: Arc::new(InterfaceCounters::new()),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> InterfaceKind {
+        self.kind
     }
 
     /// Whether what goes there does not go through the node's uplink.
@@ -92,14 +108,43 @@ impl Port {
         self.counters.room()
     }
 
+    pub(super) fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    pub(super) fn max_capacity(&self) -> usize {
+        self.tx.max_capacity()
+    }
+
+    /// Put `packet` into the channel, and into the `line` of what was if there is
+    /// one.
+    pub(super) fn send(
+        &self,
+        line: &mut Option<Giving<'_>>,
+        packet: OutgoingPacket,
+        asks: Asks<'_>,
+    ) -> Result<(), TrySendError<OutgoingPacket>> {
+        match line {
+            Some(line) => line.send(&self.tx, packet, asks),
+            None => self.tx.try_send(packet),
+        }
+    }
+
     /// Send of `packets`, in their order, what the channel takes until it has
     /// room for `keep` only. Says how many went, and leaves them there.
-    fn fill(&self, keep: usize, packets: &VecDeque<StreamPacket>) -> (Offered, usize) {
+    fn fill(
+        &self,
+        keep: usize,
+        packets: &VecDeque<StreamPacket>,
+        mut line: Option<Giving<'_>>,
+        desk: Option<&Arc<Desk>>,
+    ) -> (Offered, usize) {
         for (sent, packet) in packets.iter().enumerate() {
             if self.tx.capacity() <= keep {
                 return (Offered::Some, sent);
             }
-            match self.tx.try_send(outgoing(Arc::clone(&packet.data))) {
+            let asks = desk.zip(packet.number);
+            match self.send(&mut line, outgoing(Arc::clone(&packet.data)), asks) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => return (Offered::Some, sent),
                 Err(TrySendError::Closed(_)) => return (Offered::Gone, sent),
@@ -120,18 +165,33 @@ pub(super) fn outgoing(data: Arc<[u8]>) -> OutgoingPacket {
 
 impl EgressScheduler {
     /// An interface was registered.
-    pub(crate) fn adopt(&self, handle: &InterfaceHandle) {
-        let port = Port {
-            id: handle.info.id,
-            kind: handle.info.kind,
-            tx: handle.outgoing.clone(),
-            counters: Arc::clone(&handle.counters),
-        };
-        self.ports.lock_recover().insert(port.id, port);
+    pub(crate) fn adopt(&self, handle: &InterfaceHandle) -> Port {
+        let port = Port::new(handle);
+        port.counters.given.belongs_to(&self.wire);
+        self.ports.lock_recover().insert(port.id, port.clone());
+        port
     }
 
     pub(super) fn abandon(&self, id: InterfaceId) {
-        self.ports.lock_recover().remove(&id);
+        let port = self.ports.lock_recover().remove(&id);
+        if let Some(port) = port {
+            port.counters.given.end();
+        }
+    }
+
+    /// The node has sent `sent` bytes in all, and counts what goes through its
+    /// uplink from now on.
+    pub(super) fn counts_from(&self, sent: u64) {
+        let ports = self.ports.lock_recover();
+        ports.values().for_each(|port| port.counters.given.begin());
+        self.wire.begin(sent);
+    }
+
+    /// Called every now and then: what some interface does not take is not in the
+    /// uplink's queue.
+    pub(super) fn looks_who_takes(&self) {
+        let ports = self.ports.lock_recover();
+        ports.values().for_each(|port| port.counters.given.look());
     }
 
     /// The channel of a registered interface.
@@ -140,19 +200,19 @@ impl EgressScheduler {
     }
 
     /// For the session at `desk`, once it has what arrived and before it
-    /// looks at that: hand it what of its packets left, and say how much the
-    /// queue takes from it, which would send `next` and no more than `batch`
-    /// bytes at a time. `None`: nothing waits, what is offered goes on to the
-    /// interface. After [`Self::offer`] it says that it is done.
+    /// looks at that: hand it what there is to tell of its packets, and say how
+    /// much the queue takes from it, which would send `next` and no more than
+    /// `batch` bytes at a time. `None`: nothing waits, what is offered goes on to
+    /// the interface. After [`Self::offer`] it says that it is done.
     pub(crate) fn look(
         &self,
         port: Option<&Port>,
         desk: &Arc<Desk>,
         next: Option<Wants>,
         batch: usize,
-        left: &mut Vec<Left>,
+        told: &mut Told,
     ) -> Option<Room> {
-        self.look_at(Instant::now(), port, desk, next, batch, left)
+        self.look_at(Instant::now(), port, desk, next, batch, told)
     }
 
     pub(super) fn look_at(
@@ -162,10 +222,10 @@ impl EgressScheduler {
         desk: &Arc<Desk>,
         next: Option<Wants>,
         batch: usize,
-        left: &mut Vec<Left>,
+        told: &mut Told,
     ) -> Option<Room> {
         let mut st = self.state.lock_recover();
-        let waits = desk.take(left);
+        let waits = desk.take(told);
         let rate = port.and_then(|port| Some((port.id, st.rate_for(port)?)));
         let Some((interface, rate)) = rate else {
             st.is_done(desk, None, now);
@@ -223,24 +283,26 @@ impl EgressScheduler {
             return Offered::All;
         }
         if exempt(port.kind) {
-            let (offered, sent) = port.fill(port.half(), packets);
-            desk.pass(now, packets.range(..sent), None);
+            let (offered, sent) = port.fill(port.half(), packets, None, None);
+            desk.pass(now, packets.range(..sent));
             packets.drain(..sent);
             return offered;
         }
         let mut st = self.state.lock_recover();
+        self.sends_to(&mut st, port, now);
         st.refill(now);
         if st.goes_straight(port) {
-            let (offered, sent) = port.fill(port.half(), packets);
-            let before = st.passed(EgressClass::Bulk, port, packets.range(..sent), now);
-            desk.pass(now, packets.range(..sent), before);
+            let line = st.line_of(port);
+            let (offered, sent) = port.fill(port.half(), packets, line, Some(desk));
+            st.passed(EgressClass::Bulk, port, packets.range(..sent), now);
+            desk.pass(now, packets.range(..sent));
             packets.drain(..sent);
             return offered;
         }
         if port.tx.is_closed() {
             return Offered::Gone;
         }
-        let i = st.queue_for(port.id, &port.tx);
+        let i = st.queue_for(port);
         for packet in packets.drain(..) {
             st.push_stream(i, desk, packet, now);
         }
@@ -259,12 +321,12 @@ impl EgressScheduler {
     pub(crate) fn answer(&self, port: &Port, packets: &mut VecDeque<StreamPacket>) -> Offered {
         let answers = std::mem::take(packets);
         if exempt(port.kind) {
-            return port.fill(0, &answers).0;
+            return port.fill(0, &answers, None, None).0;
         }
         {
             let mut st = self.state.lock_recover();
             if st.goes_straight(port) {
-                let (offered, sent) = port.fill(0, &answers);
+                let (offered, sent) = port.fill(0, &answers, st.line_of(port), None);
                 st.passed(
                     EgressClass::Proof,
                     port,
@@ -281,10 +343,8 @@ impl EgressScheduler {
             passing: false,
         };
         for packet in answers {
-            let packet = outgoing(packet.data);
-            let near = port.is_near();
             if self
-                .submit(port.id, &port.tx, Some(hint), near, packet)
+                .submit(port, Some(hint), outgoing(packet.data))
                 .is_err()
             {
                 break;
@@ -307,25 +367,29 @@ impl State {
 
     /// Whether what is for `port` need not wait here for anything.
     fn goes_straight(&self, port: &Port) -> bool {
-        self.rate_for(port).is_none() && !self.ifaces.iter().any(|q| q.id == port.id)
+        self.rate_for(port).is_none() && !self.ifaces.iter().any(|q| q.port.id == port.id)
     }
 
-    /// `packets` went straight to `port`. Says what the node had sent before
-    /// them, if it finds out what its uplink takes and they go through that.
+    /// Where what `port` is given is put down, if the node finds out what its
+    /// uplink takes and that goes through it.
+    pub(super) fn line_of<'a>(&self, port: &'a Port) -> Option<Giving<'a>> {
+        let counts = self.finds.is_some() && !self.is_apart(port.is_near());
+        counts.then(|| port.counters.given.open()).flatten()
+    }
+
+    /// `packets` went straight to `port`.
     fn passed<'a>(
         &mut self,
         class: EgressClass,
         port: &Port,
         packets: impl IntoIterator<Item = &'a StreamPacket>,
         now: Instant,
-    ) -> Option<u64> {
+    ) {
         let apart = self.is_apart(port.is_near());
-        let before = self.sent;
         for packet in packets {
             self.on_sent(class, class.tier(), packet.data.len(), apart, now);
             self.stats.direct_packets += 1;
         }
-        (self.finds.is_some() && !apart).then_some(before)
     }
 }
 
@@ -393,6 +457,19 @@ pub(crate) mod tests {
             .collect()
     }
 
+    impl Port {
+        /// Take what its interface was given, as that would.
+        pub(crate) fn takes(&self, rx: &mut mpsc::Receiver<OutgoingPacket>) -> usize {
+            let packets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            self.counters.made_room(&packets);
+            packets.len()
+        }
+
+        pub(crate) fn leads_to(&self, addr: &str) {
+            self.counters.remote.set(addr.parse().unwrap());
+        }
+    }
+
     /// Bulk leaves half a channel to everybody else; an acknowledgement may
     /// have all of it. Nothing is lost or reordered at the limit.
     #[test]
@@ -417,13 +494,13 @@ pub(crate) mod tests {
             assert_eq!((offered, left.len()), (Offered::All, 0));
             assert_eq!(drain(&mut rx), [4, 5]);
             // Without a rate nothing waits, and all have left.
-            let mut left = Vec::new();
-            assert_eq!(egress.look(Some(&port), &desk, None, 0, &mut left), None);
-            let left: Vec<u64> = left.iter().map(|left| left.number).collect();
+            let mut told = Told::default();
+            assert_eq!(egress.look(Some(&port), &desk, None, 0, &mut told), None);
+            let left: Vec<u64> = told.left.iter().map(|left| left.number).collect();
             assert_eq!(left, [0, 1, 2, 3, 4, 5]);
             // With one they do, unless they never go through the uplink.
             egress.set_rate(Some(8_000_000));
-            let room = egress.look(Some(&port), &desk, None, 0, &mut Vec::new());
+            let room = egress.look(Some(&port), &desk, None, 0, &mut told);
             assert_eq!(room.is_some(), kind == InterfaceKind::Tcp);
             if kind == InterfaceKind::Tcp {
                 let stats = egress.stats();
@@ -455,11 +532,11 @@ pub(crate) mod tests {
         assert_eq!(depth.queued_packets, 100 - sent);
         assert_eq!(egress.stats().class(EgressClass::Bulk).refused_packets, 0);
         // More would only wait.
-        let mut left = Vec::new();
-        let room = egress.look(Some(&port), &desk, None, 0, &mut left);
+        let mut told = Told::default();
+        let room = egress.look(Some(&port), &desk, None, 0, &mut told);
         let streams = room.map(|room| room.streams);
         assert_eq!(streams, Some([1, 1, 0, 0]), "of files");
-        assert_eq!(left.len() as u64, sent);
+        assert_eq!(told.left.len() as u64, sent);
     }
 
     /// A removed interface is gone from here too, its channel with it.

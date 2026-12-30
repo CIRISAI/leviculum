@@ -342,7 +342,7 @@ struct Sent {
     /// How long, of all the time until then, the host sent others' packets
     /// while the session had some waiting.
     yielded: u64,
-    /// What the host had sent in all before it, if it says so.
+    /// What the host had put on the wire in all before it, if it says so.
     host_sent: Option<u64>,
     items: Items,
     mark: Mark,
@@ -2477,14 +2477,12 @@ impl Session {
     /// host says so in the order of the packets, and before it hands over
     /// what arrived since. `yielded_us`: how long, while it was the first of
     /// the session's packets in line, the host sent others.
-    /// `before`: what the host had sent in all before this packet.
-    pub fn left(&mut self, number: u64, at_us: u64, yielded_us: u64, before: Option<u64>) {
+    pub fn left(&mut self, number: u64, at_us: u64, yielded_us: u64) {
         self.yielded += yielded_us;
-        let at = self.log.partition_point(|sent| sent.number < number);
-        let Some(sent) = self.log.get_mut(at).filter(|s| s.number == number) else {
+        let Some(at) = self.logged(number) else {
             return;
         };
-        sent.host_sent = before;
+        let sent = &mut self.log[at];
         match sent.fate {
             Fate::AtHome => {
                 if yielded_us > 0 && self.in_flight == 0 {
@@ -2500,6 +2498,22 @@ impl Session {
             }
             Fate::Acked | Fate::Lost => {}
         }
+    }
+
+    /// Before packet `number` the host had put `before` bytes on the wire in all,
+    /// those of other sessions among them. It says so if it finds out from
+    /// [`Self::through`] what its uplink takes, and before it hands over the answer.
+    pub fn placed(&mut self, number: u64, before: u64) {
+        if let Some(at) = self.logged(number) {
+            self.log[at].host_sent = Some(before);
+        }
+    }
+
+    /// Where packet `number` is in the log, if it is there.
+    fn logged(&self, number: u64) -> Option<usize> {
+        let at = self.log.partition_point(|sent| sent.number < number);
+        let is_it = self.log.get(at).is_some_and(|sent| sent.number == number);
+        is_it.then_some(at)
     }
 
     /// The host's queue is gone, as when a node stops and starts again, and with

@@ -76,13 +76,23 @@ struct Tcp {
     doubles_to: f64,
     under_way: f64,
     /// What it was given and has not sent, and what is left of the first.
-    waiting: VecDeque<(usize, Vec<u8>)>,
+    waiting: VecDeque<Given>,
     rest: f64,
     /// When all is there that it has sent, and until when a full buffer is no
     /// news.
     there_at: f64,
     heeded_until: f64,
     cubic: Option<Cubic>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Given {
+    to: usize,
+    packet: Vec<u8>,
+    /// Its session is to hear of its place on the wire, by this number.
+    number: Option<u64>,
+    /// It did not leave at once.
+    held: bool,
 }
 
 /// How the window of nearly every kernel's TCP grows today (RFC 9438 and
@@ -231,11 +241,14 @@ pub(super) struct Host {
     wake_at: Option<u64>,
     /// Bytes of its own that wait for the node's uplink ([`World::ranked`]),
     /// how long that had sent when the first of them became the first, and
-    /// what left since the host last looked: which packet, when, for how long
-    /// others had gone before it, and what the node had sent before it.
+    /// what left since the host last looked: which packet, when, and for how long
+    /// others had gone before it.
     at_home: usize,
     first_since: u64,
-    left: Vec<(u64, u64, u64, u64)>,
+    left: Vec<(u64, u64, u64)>,
+    /// Which of its packets went out since then, and what the node had put on the
+    /// wire before it.
+    placed: Vec<(u64, u64)>,
     /// It waits for room there, and since the node had sent so long.
     wants_since: Option<u64>,
     /// When its socket has sent all it was given.
@@ -327,6 +340,10 @@ pub(super) struct World {
     tcp: Option<(f64, bool)>,
     /// By the way and the peer.
     tcps: BTreeMap<(usize, u64), Tcp>,
+    /// How much the first node has put on the wire in all, and how much it let go
+    /// that its connections hold back.
+    wire: u64,
+    held: u64,
     pub(super) dropped: [u64; 2],
     pub(super) entered: [u64; 2],
     /// Two for each session: the end that opened the link and the other.
@@ -369,6 +386,9 @@ pub(super) struct World {
     pattern: Arc<Vec<u8>>,
 }
 
+/// How long a tick of a driver's clock is, nanoseconds.
+const TICK: u64 = 1_000_000;
+
 /// What waits for a node's own uplink ([`World::ranked`]).
 #[derive(Default)]
 struct Line {
@@ -378,6 +398,12 @@ struct Line {
     /// How long it has sent, nanoseconds, and how much.
     sent: u64,
     bytes_sent: u64,
+    /// Bytes that may go by now, when that was reckoned and when it is looked at
+    /// again, and what of files may go first ([`World::leave_by_ticks`]).
+    tokens: f64,
+    reckoned: u64,
+    tick: Option<u64>,
+    credit: f64,
     /// The hosts that wait for room.
     waiters: Vec<Waiter>,
     /// What those may still put in that are looking at it at the moment, and
@@ -423,8 +449,21 @@ struct Waiting {
     number: u64,
 }
 
-/// The rank of what only acknowledges; the streams' are higher by one.
+/// The rank of what only acknowledges; the streams' are higher by one, and those
+/// from there on are files.
 const QUIET: u8 = 0;
+const FILES: u8 = 3;
+
+impl Line {
+    /// Which goes next of those that rank so low or lower. Those of one session
+    /// keep their order: the first of them goes when the most important is due.
+    fn next(&self, rank: u8) -> Option<usize> {
+        let waiting = self.waiting.iter().filter(|w| w.rank >= rank);
+        let due = waiting.min_by_key(|w| (w.rank, w.since, w.to))?;
+        let first = |w: &Waiting| w.to == due.to && (due.rank == QUIET) == (w.rank == QUIET);
+        self.waiting.iter().position(first)
+    }
+}
 
 /// How much may wait for a node's uplink, of what goes before a packet: as much
 /// as leaves in this many milliseconds, and nothing in any case.
@@ -444,6 +483,8 @@ impl World {
             free_at: [0.0; 2],
             tcp: None,
             tcps: BTreeMap::new(),
+            wire: 0,
+            held: 0,
             dropped: [0; 2],
             entered: [0; 2],
             hosts: Vec::new(),
@@ -500,6 +541,7 @@ impl World {
                 at_home: 0,
                 first_since: 0,
                 left: Vec::new(),
+                placed: Vec::new(),
                 wants_since: None,
                 socket_at: 0,
             });
@@ -620,14 +662,16 @@ impl World {
                     self.call(way);
                 }
                 What::Free { way } => {
-                    self.lines[way].busy = false;
+                    let line = &mut self.lines[way];
+                    line.busy = false;
+                    line.tick.take_if(|at| *at <= self.now);
                     self.leave(way);
                 }
                 What::Next { way } => {
                     self.turns[way].busy = false;
                     self.next_turn(way);
                 }
-                What::Sent { way, to, packet } => self.pass(way, to, packet),
+                What::Sent { way, to, packet } => self.pass(way, to, packet, None),
                 What::Arrive { to, packet } => {
                     let host = &mut self.hosts[to];
                     if host.inbox_bytes + packet.len() > host.socket {
@@ -677,6 +721,7 @@ impl World {
         let way = 1 - to % 2;
         self.entered[way] += 1;
         if self.is_ranked(way) {
+            self.reckon(way);
             let line = &mut self.lines[way];
             if !line.waiting.iter().any(|w| w.to == to && w.rank != QUIET) {
                 let host = &mut self.hosts[to ^ 1];
@@ -693,7 +738,7 @@ impl World {
             self.leave(way);
             return;
         }
-        self.pass(way, to, packet);
+        self.pass(way, to, packet, None);
     }
 
     /// Whether what goes that way waits in the node, by its rank.
@@ -809,67 +854,160 @@ impl World {
     }
 
     /// Send the next of those that wait for a node's own uplink, if that is
-    /// free. Those of one session keep their order: the first of them goes
-    /// when the most important is due.
+    /// free.
     fn leave(&mut self, way: usize) {
-        loop {
+        if way == 0 && self.finds.is_some() {
+            self.leave_by_ticks();
+            return;
+        }
+        while !self.lines[way].busy {
+            let Some(at) = self.lines[way].next(QUIET) else {
+                return;
+            };
             let rate = self.uplink(way);
-            let line = &mut self.lines[way];
-            if line.busy || line.waiting.is_empty() {
-                return;
-            }
-            let due = line.waiting.iter().min_by_key(|w| (w.rank, w.since, w.to));
-            let Some((best, to)) = due.map(|w| (w.rank, w.to)) else {
-                return;
-            };
-            let first = |w: &Waiting| w.to == to && (best == QUIET) == (w.rank == QUIET);
-            let Some(at) = line.waiting.iter().position(first) else {
-                return;
-            };
-            let next = line.waiting.remove(at);
-            let size = (next.packet.len() + self.headers) as f64;
-            line.bytes -= size;
-            line.busy = rate.is_some();
-            let before = line.sent;
-            let takes = rate.map_or(0.0, |rate| size * 1e9 / rate);
-            line.sent += takes as u64;
-            line.bytes_sent += size as u64;
-            let (sent, now) = (line.bytes_sent - size as u64, self.now);
-            if let Some(uplink) = self.finds.as_mut().filter(|_| way == 0) {
-                let waits = !line.waiting.is_empty() || !line.waiters.is_empty();
-                uplink.on_sent(sent, size as usize, waits, now / 1000);
-            }
-            if next.rank != QUIET {
-                let from = next.to ^ 1;
-                let host = &mut self.hosts[from];
-                let yielded = before - host.first_since;
-                host.first_since = self.lines[way].sent;
-                host.left.push((next.number, now, yielded, sent));
-                host.at_home -= next.packet.len();
-                if host.at_home == 0 {
-                    // Now it waits for answers.
-                    self.wake(from, now + 50_000);
-                }
-                self.call(way);
-            }
-            if self.ways[way].socket_us > 0.0 {
-                let after = self.random() * self.ways[way].socket_us * 1e3;
-                let host = &mut self.hosts[next.to ^ 1];
-                host.socket_at = host.socket_at.max(now + after as u64);
-                let (at, to, packet) = (host.socket_at, next.to, next.packet);
-                self.at(at, What::Sent { way, to, packet });
-            } else {
-                self.pass(way, next.to, next.packet);
-            }
+            let (next, takes) = self.let_go(way, at, rate);
+            self.go_out(way, next);
             if rate.is_some() {
-                let free = match self.finds {
-                    Some(_) if way == 0 => now as f64 + takes,
-                    _ if self.told < 1.0 => now as f64 + takes,
-                    _ => self.free_at[way],
+                self.lines[way].busy = true;
+                let free = match self.told < 1.0 {
+                    true => self.now as f64 + takes,
+                    false => self.free_at[way],
                 };
                 self.at(free as u64, What::Free { way });
-                return;
             }
+        }
+    }
+
+    /// The same at a node that finds out what its uplink takes, as its driver does
+    /// it. It lets go what may by now, and looks again when somebody has more or its
+    /// clock ticks. What goes at one moment leaves connection by connection, in
+    /// whatever order those have their turns. A tenth is for files.
+    fn leave_by_ticks(&mut self) {
+        let mut go = Vec::new();
+        loop {
+            self.reckon(0);
+            let rate = self.uplink(0);
+            let line = &mut self.lines[0];
+            if let Some(rate) = rate.filter(|_| line.tokens < 0.0 && !line.waiting.is_empty()) {
+                let due = self.now as f64 - line.tokens * 1e9 / rate;
+                let at = (due as u64 / TICK + 1) * TICK;
+                if line.tick.is_none_or(|tick| at < tick) {
+                    line.tick = Some(at);
+                    self.at(at, What::Free { way: 0 });
+                }
+                break;
+            }
+            let size = |at: usize| (line.waiting[at].packet.len() + self.headers) as f64;
+            let of_files = line.next(FILES).map(|at| (at, size(at)));
+            let first = of_files.filter(|(_, size)| line.credit >= *size);
+            let Some((at, size)) = first.or(line.next(QUIET).map(|at| (at, size(at)))) else {
+                break;
+            };
+            match of_files {
+                Some(file) if file.0 == at => line.credit = (line.credit - size).max(0.0),
+                Some((_, file)) => {
+                    line.credit = (line.credit + size / 9.0).min(file.max(1_500.0));
+                }
+                None => line.credit = line.credit.min(1_500.0),
+            }
+            line.tokens -= rate.map_or(0.0, |_| size);
+            go.push(self.let_go(0, at, rate).0);
+        }
+        while !go.is_empty() {
+            let to = go[(self.random() * go.len() as f64) as usize].to;
+            let (now, rest): (Vec<_>, Vec<_>) = go.into_iter().partition(|w| w.to == to);
+            for next in now {
+                if self.tcp.is_none() {
+                    let number = (next.rank != QUIET).then_some(next.number);
+                    self.is_out(to, number, next.packet.len());
+                }
+                self.go_out(0, next);
+            }
+            for tcp in self.tcps.iter_mut().filter(|(of, _)| of.0 == 0) {
+                for given in tcp.1.waiting.iter_mut().filter(|given| !given.held) {
+                    given.held = true;
+                    self.held += (given.packet.len() + self.headers) as u64;
+                }
+            }
+            go = rest;
+        }
+    }
+
+    /// A packet for `to` leaves the first node, and its session hears of its place.
+    fn is_out(&mut self, to: usize, number: Option<u64>, len: usize) {
+        let place = number.map(|number| (number, self.wire));
+        self.hosts[to ^ 1].placed.extend(place);
+        self.wire += (len + self.headers) as u64;
+    }
+
+    /// What may go by now. While nothing waits there is no more to come than in a
+    /// millisecond.
+    fn reckon(&mut self, way: usize) {
+        if way != 0 || self.finds.is_none() {
+            return;
+        }
+        let rate = self.uplink(way);
+        let line = &mut self.lines[way];
+        let passed = (self.now - line.reckoned) as f64 / 1e9;
+        line.reckoned = self.now;
+        if let Some(rate) = rate {
+            let idle = line.waiting.is_empty() && line.waiters.is_empty();
+            let most = rate * if idle { 1e-3 } else { 2.5e-3 };
+            line.tokens = (line.tokens + rate * passed).min(most.max(1_500.0));
+        }
+    }
+
+    /// The packet there goes. Says how long that takes.
+    fn let_go(&mut self, way: usize, at: usize, rate: Option<f64>) -> (Waiting, f64) {
+        let line = &mut self.lines[way];
+        let next = line.waiting.remove(at);
+        let size = (next.packet.len() + self.headers) as f64;
+        line.bytes -= size;
+        let before = line.sent;
+        let takes = rate.map_or(0.0, |rate| size * 1e9 / rate);
+        line.sent += takes as u64;
+        line.bytes_sent += size as u64;
+        let (sent, now) = (line.bytes_sent - size as u64 - self.held, self.now);
+        if let Some(uplink) = self.finds.as_mut().filter(|_| way == 0) {
+            let of_a_call = line.waiting.iter().any(|w| (1..FILES).contains(&w.rank))
+                || line.waiters.iter().any(|w| w.rank.0 < 2);
+            let waits = if of_a_call {
+                Waits::Calls
+            } else if line.waiting.is_empty() && line.waiters.is_empty() {
+                Waits::Nothing
+            } else {
+                Waits::Files
+            };
+            uplink.on_sent(sent, size as usize, waits, now / 1000);
+        }
+        if next.rank != QUIET {
+            let from = next.to ^ 1;
+            let host = &mut self.hosts[from];
+            let yielded = before - host.first_since;
+            host.first_since = self.lines[way].sent;
+            host.left.push((next.number, now, yielded));
+            host.at_home -= next.packet.len();
+            if host.at_home == 0 {
+                // Now it waits for answers.
+                self.wake(from, now + 50_000);
+            }
+            self.call(way);
+        }
+        (next, takes)
+    }
+
+    /// It leaves the node, now or when its socket comes to it.
+    fn go_out(&mut self, way: usize, next: Waiting) {
+        let number = (next.rank != QUIET).then_some(next.number);
+        let Waiting { to, packet, .. } = next;
+        if self.ways[way].socket_us > 0.0 {
+            let after = self.random() * self.ways[way].socket_us * 1e3;
+            let host = &mut self.hosts[to ^ 1];
+            host.socket_at = host.socket_at.max(self.now + after as u64);
+            let at = host.socket_at;
+            self.at(at, What::Sent { way, to, packet });
+        } else {
+            self.pass(way, to, packet, number);
         }
     }
 
@@ -900,9 +1038,9 @@ impl World {
         let Some(mut tcp) = self.tcps.remove(&of) else {
             return;
         };
-        while let Some((_, packet)) = tcp.waiting.front() {
+        while let Some(given) = tcp.waiting.front() {
             if tcp.rest <= 0.0 {
-                tcp.rest = (packet.len() + self.headers) as f64;
+                tcp.rest = (given.packet.len() + self.headers) as f64;
             }
             let size = tcp.rest.min(SEGMENT);
             if tcp.under_way + size > tcp.window.max(SEGMENT) {
@@ -929,7 +1067,14 @@ impl World {
             let (bytes, waited) = (size, start - now);
             self.at(back as u64, What::Acked { of, bytes, waited });
             if tcp.rest <= 0.0 {
-                if let Some((to, packet)) = tcp.waiting.pop_front() {
+                if let Some(given) = tcp.waiting.pop_front() {
+                    let Given { to, packet, .. } = given;
+                    if way == 0 {
+                        let held = (packet.len() + self.headers) as u64;
+                        self.held -= if given.held { held } else { 0 };
+                        let number = given.number.filter(|_| !given.held);
+                        self.is_out(to, number, packet.len());
+                    }
                     self.at(tcp.there_at as u64, What::Arrive { to, packet });
                 }
             }
@@ -943,7 +1088,7 @@ impl World {
         self.others_until = until_us * 1000;
         for _ in 0..many {
             let mut tcp = Tcp::new(10.0 * SEGMENT, self.cubic);
-            tcp.waiting.push_back((0, Vec::new()));
+            tcp.waiting.push_back(Given::default());
             self.others.push(tcp);
             self.other_sends(self.others.len() - 1);
         }
@@ -979,13 +1124,18 @@ impl World {
     }
 
     /// Through the narrow place, behind what is there.
-    fn pass(&mut self, way: usize, to: usize, packet: Vec<u8>) {
+    fn pass(&mut self, way: usize, to: usize, packet: Vec<u8>, number: Option<u64>) {
         if let Some((window, each)) = self.tcp {
             let of = (way, if each { self.peer[to] } else { 0 });
             let cubic = self.cubic;
             let tcp = self.tcps.entry(of);
             let tcp = tcp.or_insert_with(|| Tcp::new(window, cubic));
-            tcp.waiting.push_back((to, packet));
+            tcp.waiting.push_back(Given {
+                to,
+                packet,
+                number,
+                held: false,
+            });
             self.tcp_sends(of);
             return;
         }
@@ -1090,9 +1240,12 @@ impl World {
         let room = self.look(h, next);
         let most = room.and(self.most_at_home(h % 2));
         let host = &mut self.hosts[h];
-        for (number, at, yielded, before) in core::mem::take(&mut host.left) {
+        for (number, at, yielded) in core::mem::take(&mut host.left) {
             let at = host.clock(at);
-            host.session.left(number, at, yielded / 1000, Some(before));
+            host.session.left(number, at, yielded / 1000);
+        }
+        for (number, before) in core::mem::take(&mut host.placed) {
+            host.session.placed(number, before);
         }
         host.session.set_room_at_home(room);
         host.session.set_most_at_home(most);

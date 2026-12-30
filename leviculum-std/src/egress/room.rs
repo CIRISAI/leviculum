@@ -128,7 +128,7 @@ impl State {
     fn room_for(&self, interface: InterfaceId, rate: f64) -> HomeRoom {
         let mut waits = [0; TIERS];
         for queue in &self.ifaces {
-            if queue.id == interface || !queue.is_stuck() {
+            if queue.port.id == interface || !queue.is_stuck() {
                 for (all, bytes) in waits.iter_mut().zip(queue.streams) {
                     *all += bytes;
                 }
@@ -143,12 +143,20 @@ impl State {
         before.map(|before| most.saturating_sub(before))
     }
 
+    /// The tier of whoever is first in line, but for those whose interface takes
+    /// nothing.
+    pub(super) fn first_in_line(&self) -> Option<usize> {
+        let is_stuck = |id| self.ifaces.iter().any(|q| q.port.id == id && q.is_stuck());
+        let mut line = self.gate.waiting.iter().filter(|w| !is_stuck(w.interface));
+        line.next().map(|waiter| waiter.rank.0)
+    }
+
     /// The interfaces that take nothing, though something waits for them.
     /// Whoever waits for room on one of them could do nothing with it, and
     /// nobody waits for that one.
     fn stuck(&self) -> HashSet<InterfaceId> {
         let stuck = self.ifaces.iter().filter(|queue| queue.is_stuck());
-        stuck.map(|queue| queue.id).collect()
+        stuck.map(|queue| queue.port.id).collect()
     }
 
     /// The session at `desk`, which would send this next on `interface`, looks
@@ -273,7 +281,7 @@ impl super::EgressScheduler {
 mod tests {
     use super::super::lanes::tests::{rig, woken, Rig, RATE};
     use super::super::ports::tests::{drain, packet};
-    use super::super::{LaneQueue, StreamPacket};
+    use super::super::{LaneQueue, StreamPacket, Told, Waits};
     use super::*;
     use crate::interfaces::OutgoingPacket;
     use leviculum_core::egress::{FrameClass, FrameHint};
@@ -306,7 +314,7 @@ mod tests {
             let port = self.ports.get(peer.port);
             let at = self.at(ms);
             self.egress
-                .look_at(at, port, &peer.desk, next, 64_000, &mut vec![])
+                .look_at(at, port, &peer.desk, next, 64_000, &mut Told::default())
                 .map(|room| room.streams)
         }
 
@@ -326,6 +334,48 @@ mod tests {
     /// `n` packets of 500 bytes: half a millisecond each.
     fn some(n: u8, priority: u8) -> Vec<StreamPacket> {
         (0..n).map(|mark| packet(mark, 500, priority)).collect()
+    }
+
+    /// What waits for the uplink is the most urgent of what is in the queue and of
+    /// what the sessions have. What waits for an interface that takes nothing would
+    /// not leave sooner if there were more of the uplink.
+    #[tokio::test]
+    async fn it_is_known_what_waits_for_the_uplink() {
+        let waits = |w: &Rig| w.egress.state.lock_recover().waits();
+        // In the queue.
+        for (priority, what) in [Waits::Calls, Waits::Calls, Waits::Files, Waits::Files]
+            .into_iter()
+            .enumerate()
+        {
+            let mut w = rig(2, RATE);
+            w.add(1);
+            assert_eq!(waits(&w), Waits::Nothing);
+            w.fill(20, RATE);
+            w.puts(1, &w.peer(0), some(1, priority as u8));
+            assert_eq!(waits(&w), what, "{priority}");
+            w.puts(1, &w.peer(1), some(1, 3));
+            assert_eq!(waits(&w), what, "{priority}");
+        }
+        // With the sessions, and one of them at an interface that is stuck.
+        for (priority, what) in [Waits::Calls, Waits::Calls, Waits::Files, Waits::Files]
+            .into_iter()
+            .enumerate()
+        {
+            let mut w = rig(1, RATE);
+            w.add(1);
+            let (one, other) = (w.peer(0), w.peer(1));
+            w.done(1, &one, Some(wants(priority as u8)));
+            assert_eq!(waits(&w), what, "{priority}");
+            w.done(1, &one, None);
+            assert_eq!(waits(&w), Waits::Nothing);
+
+            w.puts(1, &other, some(2, 0));
+            w.egress.run(w.at(1));
+            w.done(1, &other, Some(wants(0)));
+            assert_eq!(waits(&w), Waits::Nothing, "it is stuck");
+            w.done(1, &one, Some(wants(priority as u8)));
+            assert_eq!(waits(&w), what, "{priority}");
+        }
     }
 
     /// All sessions together have as much in the queue as leaves in a few
@@ -382,9 +432,14 @@ mod tests {
 
         // No more than it puts in at a time.
         let (port, next) = (w.ports.get(other.port), Some(wants(1)));
-        let room = w
-            .egress
-            .look_at(w.at(2), port, &other.desk, next, 1_000, &mut vec![]);
+        let room = w.egress.look_at(
+            w.at(2),
+            port,
+            &other.desk,
+            next,
+            1_000,
+            &mut Told::default(),
+        );
         let (streams, most) = ([2_500; 4], Some(2_500));
         assert_eq!(room, Some(Room { streams, most }));
         assert_eq!(w.looks(2, &one, None), Some([2_500, 1_500, 2_500, 2_500]));
@@ -752,9 +807,8 @@ mod tests {
                 fingerprint: 0,
                 passing: false,
             };
-            let (id, tx) = (InterfaceId(1), w.ports[1].channel());
             w.egress
-                .submit_at(w.at(20), id, &tx, Some(control), false, large)
+                .submit_at(w.at(20), &w.ports[1], Some(control), large)
                 .unwrap();
             assert_eq!(drain(&mut w.rx[1]).len(), usize::from(at_once));
             w.egress.run(w.at(30));

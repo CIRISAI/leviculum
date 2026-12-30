@@ -416,6 +416,7 @@ skip  leviculum-std   relay_steering             # nodes over loopback sockets u
 skip  leviculum-std   request_response_contract  # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   scoped_transit             # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   send_seq                   # nodes over loopback sockets under a tokio runtime
+skip  leviculum-std   slow_uplink                # measures over TUN devices in network namespaces, #[ignore]d
 skip  leviculum-std   telemetry_publish          # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   transport_fanout_bench     # load benchmarks over loopback sockets, #[ignore]d
 skip  leviculum-std   udp_flood                  # a benchmark over loopback sockets, #[ignore]d

@@ -126,12 +126,13 @@ of 24 such lines.
 
 With 120 % at least 36 % of the fine ones have to be late.
 
-**With a rate set, order replaces courtesy.** Sending less takes a round trip or
-two to show. If the node was told what its uplink takes (`set_egress_rate`, in
-**bits** a second, nine tenths of it), packets wait with their sessions and in the
-node's own queue instead of the router's, and there the most important goes first,
-whichever peer it is for and on whichever link. How that queue works, and how a node
-can look for the rate itself, is in `docs/egress-scheduler.md`.
+**With a rate, order replaces courtesy.** Sending less takes a round trip or two to
+show. If the node knows what its uplink takes, packets wait with their sessions and in
+the node's own queue instead of the router's, and there the most important goes first,
+whichever peer it is for and on whichever link. It is told (`set_egress_rate`, in
+**bits** a second, nine tenths of it), or asked to find it out (`find_egress_rate`), for
+which it needs about half a second once its streams go to several peers. How that queue
+works, and how the rate is found, is in `docs/egress-scheduler.md`.
 
 Real nodes over TCP on one machine, the uplink at 60 % with the pictures of a
 call, each moment's together 20 ms long, and a file for one more peer beside
