@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -97,6 +97,35 @@ pub(crate) fn recv_for_a_turn(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// +ciris: have the kernel say to which of the host's addresses each datagram came,
+/// for [`recv_asked`]. Linux and Android do, for a socket on IPv4.
+pub(crate) fn say_who_was_asked(socket: &UdpSocket) {
+    sys::say_who_was_asked(socket);
+}
+
+/// +ciris: one datagram, where it came from, and to which of the host's addresses, if
+/// the kernel says that ([`say_who_was_asked`]).
+pub(crate) async fn recv_asked(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<Ipv4Addr>)> {
+    sys::recv_asked(socket, buf).await
+}
+
+/// +ciris: send from this address of the host. Without one the kernel takes that which
+/// it likes best for the way to `to`.
+pub(crate) async fn send_as(
+    socket: &UdpSocket,
+    from: Option<Ipv4Addr>,
+    data: &[u8],
+    to: SocketAddr,
+) -> io::Result<()> {
+    match from {
+        Some(from) => sys::send_as(socket, from, data, to).await,
+        None => socket.send_to(data, to).await.map(drop),
     }
 }
 
@@ -187,7 +216,7 @@ fn run_len<F: AsRef<[u8]>>(frames: &[F]) -> usize {
 mod sys {
     use std::io;
     use std::mem;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::os::fd::AsRawFd;
 
     use socket2::{SockAddr, SockAddrStorage};
@@ -212,19 +241,83 @@ mod sys {
         const EMPTY: Control = Control { bytes: [0; 64] };
     }
 
-    pub(super) fn receive_runs(socket: &UdpSocket) {
+    /// Turn an option on. A refusal (an older kernel) is the plain behaviour.
+    fn turn_on(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) {
         let on: libc::c_int = 1;
-        // SAFETY: `on` is valid for reads of the length given. A refusal
-        // (an older kernel) is the plain behaviour.
+        // SAFETY: `on` is valid for reads of the length given.
         unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
-                SOL_UDP,
-                UDP_GRO,
+                level,
+                option,
                 (&raw const on).cast(),
                 mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
+    }
+
+    pub(super) fn receive_runs(socket: &UdpSocket) {
+        turn_on(socket, SOL_UDP, UDP_GRO);
+    }
+
+    pub(super) fn say_who_was_asked(socket: &UdpSocket) {
+        turn_on(socket, libc::IPPROTO_IP, libc::IP_PKTINFO);
+    }
+
+    /// One `recvmsg`: the bytes read, the source, and what `beside` finds of what the
+    /// kernel put beside them.
+    fn receive<T>(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+        beside: impl FnOnce(&libc::msghdr) -> T,
+    ) -> io::Result<(usize, SocketAddr, T)> {
+        let mut from = SockAddrStorage::zeroed();
+        let mut control = Control::EMPTY;
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: all-zero is a valid `msghdr`, padding fields included.
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_name = (&raw mut from).cast();
+        msg.msg_namelen = from.size_of();
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = (&raw mut control).cast();
+        msg.msg_controllen = mem::size_of::<Control>() as _;
+        // SAFETY: every pointer in `msg` is to a local or to `buf`, valid
+        // for writes of the length given beside it for the whole call.
+        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut msg, libc::MSG_DONTWAIT) };
+        let len = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+        // SAFETY: the kernel wrote `msg_namelen` bytes of an address.
+        let from = unsafe { SockAddr::new(from, msg.msg_namelen) }
+            .as_socket()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
+        Ok((len, from, beside(&msg)))
+    }
+
+    /// The control message of this kind that the kernel put beside a datagram, if it
+    /// put one.
+    ///
+    /// # Safety
+    /// The kernel puts a `T` into those of this kind.
+    unsafe fn control<T: Copy>(
+        msg: &libc::msghdr,
+        level: libc::c_int,
+        kind: libc::c_int,
+    ) -> Option<T> {
+        // SAFETY: the kernel set `msg_controllen` to what it wrote, and the
+        // two macros stay inside it.
+        unsafe {
+            let mut at = libc::CMSG_FIRSTHDR(msg);
+            while let Some(header) = at.as_ref() {
+                if header.cmsg_level == level && header.cmsg_type == kind {
+                    return Some(libc::CMSG_DATA(at).cast::<T>().read_unaligned());
+                }
+                at = libc::CMSG_NXTHDR(msg, at);
+            }
+        }
+        None
     }
 
     /// One `recvmsg`: the bytes read, the length of each datagram in them
@@ -233,48 +326,45 @@ mod sys {
         socket: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, Option<usize>, SocketAddr)> {
-        socket.try_io(Interest::READABLE, || {
-            let mut from = SockAddrStorage::zeroed();
-            let mut control = Control::EMPTY;
-            let mut iov = libc::iovec {
-                iov_base: buf.as_mut_ptr().cast(),
-                iov_len: buf.len(),
-            };
-            // SAFETY: all-zero is a valid `msghdr`, padding fields included.
-            let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-            msg.msg_name = (&raw mut from).cast();
-            msg.msg_namelen = from.size_of();
-            msg.msg_iov = &raw mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = (&raw mut control).cast();
-            msg.msg_controllen = mem::size_of::<Control>() as _;
-            // SAFETY: every pointer in `msg` is to a local or to `buf`, valid
-            // for writes of the length given beside it for the whole call.
-            let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut msg, libc::MSG_DONTWAIT) };
-            let len = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-            // SAFETY: the kernel wrote `msg_namelen` bytes of an address.
-            let from = unsafe { SockAddr::new(from, msg.msg_namelen) }
-                .as_socket()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
-            Ok((len, segment_of(&msg), from))
-        })
+        let segment = |msg: &libc::msghdr| {
+            // SAFETY: that is what it holds.
+            let segment = unsafe { control::<libc::c_int>(msg, SOL_UDP, UDP_GRO) };
+            segment.and_then(|s| usize::try_from(s).ok().filter(|s| *s > 0))
+        };
+        let (len, from, segment) =
+            socket.try_io(Interest::READABLE, || receive(socket, buf, segment))?;
+        Ok((len, segment, from))
     }
 
-    /// The datagram length the kernel put beside a run, if it put one.
-    fn segment_of(msg: &libc::msghdr) -> Option<usize> {
-        // SAFETY: the kernel set `msg_controllen` to what it wrote, and the
-        // two macros stay inside it.
-        unsafe {
-            let mut at = libc::CMSG_FIRSTHDR(msg);
-            while let Some(header) = at.as_ref() {
-                if header.cmsg_level == SOL_UDP && header.cmsg_type == UDP_GRO {
-                    let segment = libc::CMSG_DATA(at).cast::<libc::c_int>().read_unaligned();
-                    return usize::try_from(segment).ok().filter(|s| *s > 0);
-                }
-                at = libc::CMSG_NXTHDR(msg, at);
-            }
-        }
-        None
+    pub(super) async fn recv_asked(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<Ipv4Addr>)> {
+        let asked = |msg: &libc::msghdr| {
+            // SAFETY: that is what it holds.
+            let info: Option<libc::in_pktinfo> =
+                unsafe { control(msg, libc::IPPROTO_IP, libc::IP_PKTINFO) };
+            info.map(|info| Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()))
+        };
+        let receive = || receive(socket, buf, asked);
+        socket.async_io(Interest::READABLE, receive).await
+    }
+
+    pub(super) async fn send_as(
+        socket: &UdpSocket,
+        from: Ipv4Addr,
+        data: &[u8],
+        to: SocketAddr,
+    ) -> io::Result<()> {
+        let address = |s_addr| libc::in_addr { s_addr };
+        let info = libc::in_pktinfo {
+            ipi_ifindex: 0,
+            ipi_spec_dst: address(u32::from_ne_bytes(from.octets())),
+            ipi_addr: address(0),
+        };
+        let beside = (libc::IPPROTO_IP, libc::IP_PKTINFO, info);
+        let send = || sendmsg(socket, to, &[data], beside);
+        socket.async_io(Interest::WRITABLE, send).await
     }
 
     /// `frames` in one call: equal lengths, the last one possibly shorter.
@@ -283,9 +373,10 @@ mod sys {
         to: SocketAddr,
         frames: &[F],
     ) -> io::Result<()> {
+        let segment = (SOL_UDP, UDP_SEGMENT, frames[0].as_ref().len() as u16);
         loop {
             socket.writable().await?;
-            match socket.try_io(Interest::WRITABLE, || sendmsg(socket, to, frames)) {
+            match socket.try_io(Interest::WRITABLE, || sendmsg(socket, to, frames, segment)) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 done => return done,
             }
@@ -299,7 +390,14 @@ mod sys {
         e.raw_os_error().is_some_and(|code| runs.contains(&code))
     }
 
-    fn sendmsg<F: AsRef<[u8]>>(socket: &UdpSocket, to: SocketAddr, frames: &[F]) -> io::Result<()> {
+    /// `frames` one after the other in one call, and this beside them for the kernel.
+    fn sendmsg<F: AsRef<[u8]>, T: Copy>(
+        socket: &UdpSocket,
+        to: SocketAddr,
+        frames: &[F],
+        (level, kind, beside): (libc::c_int, libc::c_int, T),
+    ) -> io::Result<()> {
+        const { assert!(mem::size_of::<T>() <= 32) };
         let to = SockAddr::from(to);
         let mut iov: [libc::iovec; super::RUN_MAX] = [libc::iovec {
             iov_base: std::ptr::null_mut(),
@@ -319,18 +417,15 @@ mod sys {
         msg.msg_iovlen = frames.len().min(super::RUN_MAX) as _;
         msg.msg_control = (&raw mut control).cast();
         // SAFETY: `control` is aligned for a header and has room for one
-        // holding a `u16`; the kernel only reads through the pointers.
+        // holding 32 bytes; the kernel only reads through the pointers.
         let sent = unsafe {
-            let size = mem::size_of::<u16>() as libc::c_uint;
+            let size = mem::size_of::<T>() as libc::c_uint;
             msg.msg_controllen = libc::CMSG_SPACE(size) as _;
             let header = libc::CMSG_FIRSTHDR(&raw const msg);
-            (*header).cmsg_level = SOL_UDP;
-            (*header).cmsg_type = UDP_SEGMENT;
+            (*header).cmsg_level = level;
+            (*header).cmsg_type = kind;
             (*header).cmsg_len = libc::CMSG_LEN(size) as _;
-            let segment = frames[0].as_ref().len() as u16;
-            libc::CMSG_DATA(header)
-                .cast::<u16>()
-                .write_unaligned(segment);
+            libc::CMSG_DATA(header).cast::<T>().write_unaligned(beside);
             libc::sendmsg(socket.as_raw_fd(), &raw const msg, libc::MSG_DONTWAIT)
         };
         if sent < 0 {
@@ -343,13 +438,32 @@ mod sys {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod sys {
     use std::io;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use tokio::net::UdpSocket;
 
     pub(super) const RUNS: bool = false;
 
     pub(super) fn receive_runs(_: &UdpSocket) {}
+
+    pub(super) fn say_who_was_asked(_: &UdpSocket) {}
+
+    pub(super) async fn recv_asked(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<Ipv4Addr>)> {
+        let (len, from) = socket.recv_from(buf).await?;
+        Ok((len, from, None))
+    }
+
+    pub(super) async fn send_as(
+        socket: &UdpSocket,
+        _: Ipv4Addr,
+        data: &[u8],
+        to: SocketAddr,
+    ) -> io::Result<()> {
+        socket.send_to(data, to).await.map(drop)
+    }
 
     pub(super) fn try_recv(
         socket: &UdpSocket,

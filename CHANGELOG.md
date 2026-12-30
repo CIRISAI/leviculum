@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
+## [Unreleased]
+
+### Fixed
+
+- **A facilitator on a server with several addresses.** It answered from the address
+  that the kernel likes best, also where another one was asked, such as a floating IP
+  that the server's name leads to. The one who asks takes no answer from elsewhere, and
+  few routers let it in, so no direct link came about. On Linux and Android it now
+  answers from the address that was asked.
+
 ## [0.36.0+ciris.6] — CIRIS fork
 
 Edge moves its pin and changes nothing. For quantum-safe links it has to give its key

@@ -45,6 +45,7 @@ use tokio::task::AbortHandle;
 use crate::error::Error;
 use crate::interfaces::direct_udp::{spawn_direct_udp_interface, DirectUdpTiming};
 use crate::interfaces::guard::Guard;
+use crate::interfaces::udp_batch;
 use crate::interfaces::InterfaceHandle;
 use crate::sync_ext::MutexRecover;
 
@@ -4084,6 +4085,10 @@ fn global_v6_of(local: &[SocketAddr]) -> Option<SocketAddr> {
 /// another port always, and from `alt_ip` (a second local IP of this host)
 /// when given.
 ///
+/// +ciris: on a host with several addresses it answers from the one that was
+/// asked, where the kernel says which (Linux and Android). Nobody takes an answer
+/// from another one, and few routers let it through.
+///
 /// +ciris (leviculum#48): an address that the host blocked gets no answer.
 pub(crate) async fn spawn_facilitator_with(
     port: u16,
@@ -4135,22 +4140,26 @@ async fn answer_change_request(
     nonce: &[u8; 16],
     changes: u8,
     src: SocketAddr,
+    asked: Option<std::net::Ipv4Addr>,
 ) {
+    let is_asked = |s: &UdpSocket| asked.is_some_and(|a| s.local_addr().is_ok_and(|l| l.ip() == a));
+    let other_ip = other_ip.filter(|s| !is_asked(s));
     let mut sent = 0u8;
-    for (bit, from) in [
-        (wire::RNSP_CHANGE_PORT, other_port),
-        (wire::RNSP_CHANGE_IP, other_ip),
+    for (bit, from, as_ip) in [
+        (wire::RNSP_CHANGE_PORT, other_port, asked),
+        (wire::RNSP_CHANGE_IP, other_ip, None),
     ] {
         let Some(from) = from.filter(|_| changes & bit != 0) else {
             continue;
         };
         let answer = wire::rnsp_change_response(nonce, &src, bit);
-        if from.send_to(&answer, on_socket(from, src)).await.is_ok() {
+        let to = on_socket(from, src);
+        if udp_batch::send_as(from, as_ip, &answer, to).await.is_ok() {
             sent |= bit;
         }
     }
     let confirm = wire::rnsp_change_response(nonce, &src, wire::RNSP_CHANGE_CONFIRM | sent);
-    let _ = socket.send_to(&confirm, src).await;
+    let _ = udp_batch::send_as(socket, asked, &confirm, src).await;
 }
 
 /// [`serve_facilitator`], with a socket on a second IP for change requests.
@@ -4162,11 +4171,12 @@ fn serve_facilitator_with(
     // By role, never by number (the no-addresses rule covers ports).
     tracing::info!("direct link: facilitator listening (udp)");
     let other_port = other_port_socket(&socket);
+    udp_batch::say_who_was_asked(&socket);
     let task = tokio::spawn(async move {
         let mut buf = [0u8; 576];
         let mut limit = ReplyLimit::new();
         loop {
-            let (len, src) = match socket.recv_from(&mut buf).await {
+            let (len, src, asked) = match udp_batch::recv_asked(&socket, &mut buf).await {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::debug!("direct link: facilitator recv error: {e}");
@@ -4194,6 +4204,7 @@ fn serve_facilitator_with(
                     &nonce,
                     changes,
                     src,
+                    asked,
                 )
                 .await;
                 continue;
@@ -4202,7 +4213,7 @@ fn serve_facilitator_with(
             } else {
                 continue;
             };
-            let _ = socket.send_to(&answer, src).await;
+            let _ = udp_batch::send_as(&socket, asked, &answer, src).await;
         }
     });
     task.abort_handle()
@@ -8673,6 +8684,51 @@ mod tests {
             assert_eq!(seen, FilterSeen::default());
         }
         drop(other_ip);
+    }
+
+    /// +ciris: a host may have several addresses. Who asks one waits for the answer
+    /// from there, and so does the router in between.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_facilitator_answers_from_the_address_that_was_asked() {
+        let second = std::net::Ipv4Addr::new(127, 0, 0, 2);
+        for alt in [None, Some(second)] {
+            let facilitator = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+            let server = SocketAddr::from((second, facilitator.local_addr().unwrap().port()));
+            let other_ip = match alt {
+                Some(ip) => Some(UdpSocket::bind((ip, 0)).await.unwrap()),
+                None => None,
+            };
+            let _task = AbortOnDrop(serve_facilitator_with(
+                facilitator,
+                other_ip,
+                Guard::quiet(),
+            ));
+            let socket = loopback().await;
+            let own = socket.local_addr().unwrap();
+            for protocol in [ProbeProtocol::Rnsp, ProbeProtocol::Stun] {
+                let answer = probe(&socket, server, protocol).await;
+                assert_eq!(answer.unwrap(), own, "{protocol:?}");
+            }
+            // The answer from another port comes from there too. One from the address
+            // that was asked is none from another address.
+            let now = tokio::time::Instant::now();
+            let (found, seen, late) = probe_session(
+                &socket,
+                &[(server, ProbeProtocol::Rnsp)],
+                now + DISCOVERY_EXTRAS_UNTIL,
+                now + DISCOVERY_DEADLINE,
+            )
+            .await;
+            assert!(found.is_some() && !late);
+            let expected = FilterSeen {
+                sent: Some(wire::RNSP_CHANGE_PORT),
+                other_port: true,
+                other_ip: false,
+                complete: true,
+            };
+            assert_eq!(seen, expected, "{alt:?}");
+        }
     }
 
     /// A facilitator standing in for the facilitator plus the prober's NAT
