@@ -362,6 +362,22 @@ mod tests {
             self
         }
 
+        /// Now many packets at once and now few, for so long, and about as much as the
+        /// others leave it.
+        fn sends_at_times(&mut self, ms: f64) {
+            let until = self.now + ms * 1e3;
+            while self.now < until {
+                let many = (self.random() * 12.0) as u64;
+                for n in 0..many {
+                    self.one(n % 3);
+                    self.goes_on(50.0);
+                }
+                let least = (many * PACKET) as f64 * 1e6 / (self.takes - self.others);
+                let later = least * (0.6 + 0.8 * self.random());
+                self.goes_on(later);
+            }
+        }
+
         fn goes_on(&mut self, us: f64) {
             self.now += us;
             self.free = self.free.max(self.now - us) + us * self.others / self.takes;
@@ -459,17 +475,7 @@ mod tests {
             for dice in 1..=400 {
                 let mut line = Line::new(20.0, others).queue(40_000.0);
                 (line.dice, line.varies_us) = (dice, 400.0);
-                while line.now < 5.15e6 {
-                    let many = (line.random() * 12.0) as u64;
-                    for n in 0..many {
-                        line.one(n % 3);
-                        line.goes_on(50.0);
-                    }
-                    let own = (20.0 - others) * MBIT;
-                    let least = (many * PACKET) as f64 * 1e6 / own;
-                    let later = least * (0.6 + 0.8 * line.random());
-                    line.goes_on(later);
-                }
+                line.sends_at_times(150.0);
                 if let Some(is) = line.fit().and_then(|fit| fit.others) {
                     known += 1;
                     wrong += usize::from(is != (others > 0.0));
@@ -478,6 +484,30 @@ mod tests {
             assert_eq!(wrong, 0, "of {known} with {others}");
             assert!(known > 200, "{known} of 400 with {others}");
         }
+    }
+
+    /// For a short time it may look by chance as if others had a part.
+    #[test]
+    fn what_chance_makes_is_not_certain() {
+        for dice in 1..=4_000 {
+            let mut line = Line::new(20.0, 0.0).queue(40_000.0);
+            (line.dice, line.varies_us) = (dice, 800.0);
+            line.sends_at_times(25.0);
+            let others = line.fit().and_then(|fit| fit.others);
+            assert_ne!(others, Some(true), "{dice}");
+        }
+    }
+
+    /// It looks as if the node got more than there is, for the way gets shorter all
+    /// the time. Then nothing is certain.
+    #[test]
+    fn who_gets_more_than_there_is_does_not_know() {
+        let line = Line::new(20.0, 0.0).queue(20_000.0);
+        let mut line = line.sends(28.0, 40.0, 3).sends(16.0, 80.0, 3);
+        for s in &mut line.samples {
+            s.packet.there_us -= (s.packet.left_us as i64 - 5_000_000) / 10;
+        }
+        assert_eq!(line.fit().and_then(|fit| fit.others), None);
     }
 
     /// Nothing holds any more of what was before the uplink had nothing to do: it may

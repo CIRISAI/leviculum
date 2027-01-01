@@ -89,12 +89,13 @@ pub(super) mod tests {
     use super::super::tcp::{spawn_tcp_interface_from_stream, TCP_HW_MTU};
     use super::super::{InterfaceHandle, OutgoingPacket};
     use super::*;
-    use crate::egress::{Desk, Told};
+    use crate::egress::{Desk, Given, Told};
     use leviculum_core::transport::InterfaceId;
 
     /// More than the system takes at both ends for a peer that reads nothing.
-    pub(crate) const PACKETS: usize = 1_000;
-    const LEN: usize = 2_000;
+    const PACKETS: usize = 300;
+    /// An interface takes more of them at a time than it writes at once.
+    pub(crate) const LEN: usize = 8_000;
 
     /// The two ends of a new connection. Of what the first one is given the system
     /// keeps less than that has to send, so that some waits before it as well.
@@ -132,7 +133,7 @@ pub(super) mod tests {
     pub(crate) async fn what_has_left_has_come(
         counters: &InterfaceCounters,
         outgoing: &mpsc::Sender<OutgoingPacket>,
-        mut peer: TcpStream,
+        peer: TcpStream,
         short_by: usize,
     ) {
         let given = &counters.given;
@@ -158,19 +159,51 @@ pub(super) mod tests {
         );
         assert!(left > 0 && held > 0, "{last:?}");
 
-        let all = (PACKETS * LEN) as u64;
+        all_leaves(given, (PACKETS * LEN) as u64, peer).await;
+    }
+
+    /// `peer` reads on until all of these bytes have left.
+    async fn all_leaves(given: &Given, all: u64, mut peer: TcpStream) {
         let mut some = vec![0; 64 * 1024];
         let reads = async {
             while given.counted() != (all, 0) {
-                // The window opens, and nothing else happens at the interface.
                 tokio::select! {
                     read = peer.read(&mut some) => assert!(read.unwrap() > 0),
                     _ = tokio::time::sleep(Duration::from_millis(1)) => {}
                 }
             }
         };
-        let done = tokio::time::timeout(Duration::from_secs(10), reads).await;
+        let done = tokio::time::timeout(Duration::from_secs(5), reads).await;
         assert!(done.is_ok(), "{:?} of {all}", given.counted());
+    }
+
+    /// The window of `peer` is full, and the system has all that the interface was given.
+    /// When the window opens nothing happens at the interface, which sees what leaves
+    /// then all the same.
+    pub(crate) async fn what_leaves_later_is_seen(
+        counters: &InterfaceCounters,
+        outgoing: &mpsc::Sender<OutgoingPacket>,
+        peer: TcpStream,
+    ) {
+        let (given, mut all) = (&counters.given, 0);
+        loop {
+            given.is_given(outgoing, packet(), None);
+            all += LEN as u64;
+            let leaves = async {
+                while given.counted() != (all, 0) {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // The system may have no room for it until the peer's has acknowledged what
+            // came before, and that takes 40 ms at the most.
+            if tokio::time::timeout(Duration::from_millis(100), leaves)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        all_leaves(given, all, peer).await;
     }
 
     /// `peer` reads at once whatever comes. So nothing that an interface is given
@@ -212,6 +245,13 @@ pub(super) mod tests {
         let (ours, theirs) = connected().await;
         let end = end(ours);
         what_has_left_has_come(&end.counters, &end.outgoing, theirs, LEN).await;
+    }
+
+    #[tokio::test]
+    async fn what_the_system_sends_later_is_seen() {
+        let (ours, theirs) = connected().await;
+        let end = end(ours);
+        what_leaves_later_is_seen(&end.counters, &end.outgoing, theirs).await;
     }
 
     #[tokio::test]

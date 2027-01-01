@@ -1343,22 +1343,27 @@ mod tests {
     #[tokio::test]
     async fn what_waits_for_the_window_has_not_left() {
         use super::super::unsent::tests::{
-            connected, what_has_left_has_come, what_need_not_wait_has_a_place,
+            connected, what_has_left_has_come, what_leaves_later_is_seen,
+            what_need_not_wait_has_a_place, LEN,
         };
         use tokio_tungstenite::tungstenite::protocol::Role;
         for framing in [WsFraming::Raw, WsFraming::Hdlc] {
-            for waits in [true, false] {
+            for what in ["waits", "waits in the system", "need not wait"] {
                 let (ours, theirs) = connected().await;
                 let counters = Arc::new(InterfaceCounters::new());
                 let end = end_that_counts(ours, Role::Client, framing, 16_384, &counters).await;
-                if !waits {
-                    what_need_not_wait_has_a_place(&counters, &end.0, theirs).await;
-                    continue;
+                match what {
+                    // One write's worth may be missing, for the WebSocket says only
+                    // when all of it is written.
+                    "waits" => {
+                        let short_by = WRITE_BUFFER_LEN + LEN;
+                        what_has_left_has_come(&counters, &end.0, theirs, short_by).await;
+                    }
+                    "waits in the system" => {
+                        what_leaves_later_is_seen(&counters, &end.0, theirs).await;
+                    }
+                    _ => what_need_not_wait_has_a_place(&counters, &end.0, theirs).await,
                 }
-                // One write's worth, for the WebSocket says only when all of it is
-                // written.
-                let short_by = WRITE_BUFFER_LEN + 2_000;
-                what_has_left_has_come(&counters, &end.0, theirs, short_by).await;
             }
         }
     }

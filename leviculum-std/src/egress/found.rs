@@ -280,6 +280,20 @@ mod tests {
         assert_eq!(w.w.egress.depth().rate_bps, w.w.egress.rate());
     }
 
+    /// A pump that came late makes up for little of it, unlike where the host set the
+    /// rate: what goes at once is a queue at the line, and the node looks at that.
+    #[tokio::test]
+    async fn little_goes_at_once() {
+        let mut w = World::new(3);
+        w.run(1_000, 2);
+        let more = (0..30).map(|mark| packet(mark, PACKET, 1)).collect();
+        w.w.offer(w.ms, 0, &w.desks[0], more);
+        let went = |w: &mut World| w.w.rx.iter_mut().map(|rx| drain(rx).len()).sum::<usize>();
+        went(&mut w);
+        w.w.egress.run(w.w.at(w.ms + 15));
+        assert_eq!(went(&mut w), 3);
+    }
+
     /// The limit follows what the line takes, though all that shows this has waited in
     /// the node's own queue before.
     #[tokio::test]

@@ -3008,15 +3008,20 @@ mod tests {
     }
 
     /// The queue lets a little less through than the uplink takes as far as is known.
-    /// Then it takes that, but if all packets said how much it is, they know better.
+    /// Then it takes that, and whether it takes more is tried after a while. But if all
+    /// packets said how much it is, they know better.
     #[test]
     fn what_all_said_is_not_changed_by_a_little() {
-        for (nobody_until, takes) in [(200_000, 0.97), (200_001, 1.0)] {
+        let after_a_while = 200_000 + PAUSE_US;
+        for (nobody_until, takes, tries_at) in
+            [(200_000, 0.97, after_a_while), (200_001, 1.0, u64::MAX)]
+        {
             let mut uplink = known(Whose::Own, NOT_YET);
             uplink.nobody_until = nobody_until;
             hears(&mut uplink, waiting(1_031, |_| 15_000), 200_000);
             uplink.look(200_000);
             assert!(matches!(uplink.whose, Whose::Own));
+            assert!(matches!(uplink.trying, Try::Pause { until } if until == tries_at));
             let is = uplink.takes.unwrap() / EACH_MS;
             assert!((is - takes).abs() < 0.002, "{is}");
         }
@@ -3132,6 +3137,23 @@ mod tests {
             assert_eq!(says(20_000, 2_020), (20_000, !stands));
             assert_eq!(says(-5_000, 2_030), (-5_000, !stands), "it is shorter");
         }
+    }
+
+    /// And by that it counts how long a packet waited.
+    #[test]
+    fn a_packet_waited_longer_than_on_the_way_that_is_remembered() {
+        let mut uplink = Uplink::default();
+        let mut says = |least_us: i64, ms: u64| {
+            let packet = Through {
+                least_us,
+                ..Through::default()
+            };
+            uplink.on_through(0, 0, packet, ms * 1_000);
+            uplink.samples.back().unwrap().packet.least_us
+        };
+        assert_eq!(says(0, 0), 0);
+        assert_eq!(says(20_000, 1_010), 0);
+        assert_eq!(says(20_000, 2_020), 20_000);
     }
 
     /// Somebody who began to listen while a queue stood takes that for a part of
