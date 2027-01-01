@@ -7220,7 +7220,9 @@ mod tests {
     #[tokio::test]
     async fn birthday_sockets_ramp_by_tranche_while_nothing_is_heard() {
         let b = loopback().await;
-        let nobody = loopback().await.local_addr().unwrap();
+        // It stays open, or one of the 256 may get its port and hear the others.
+        let silent = loopback().await;
+        let nobody = silent.local_addr().unwrap();
         let sem = Arc::new(tokio::sync::Semaphore::new(PROCESS_BIRTHDAY_SOCKETS));
         let (session, token) = ([41u8; 16], [42u8; 32]);
         let mut diag = PunchDiag::new(std::slice::from_ref(&nobody), &[], session);
