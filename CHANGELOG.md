@@ -38,6 +38,14 @@ git tag, not the version string. -->
   floating IP that the server's name leads to. The one who asks takes no answer from
   elsewhere, and few routers let it in, so no direct link came about. On Linux and
   Android it now answers from the address that was asked.
+- **A rate that the host set holds where the timer is late** (since `0.36.0+ciris.5`). On
+  Windows a timer fires every 15.6 ms, and a node that was told 8 Mbit/s sent 2.3. So the
+  pictures of a call that needed 4 came late. What was missed goes at the next wake-up now,
+  up to 20 ms of it. On Linux with a timer like that a picture took 0.4 s, and now it takes
+  28 ms.
+- **And a file takes nothing of the pictures there.** At each wake-up the two sent by
+  turns, whatever their priorities. Beside a file to somebody else a picture took 4 s, and
+  now it takes 26 ms. The same could happen on any machine that is busy.
 
 ## [0.36.0+ciris.6] — CIRIS fork
 

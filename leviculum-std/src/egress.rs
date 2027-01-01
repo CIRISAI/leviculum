@@ -274,9 +274,10 @@ const TIERS: usize = 8;
 /// and its IFAC.
 const BURST_MIN_BYTES: f64 = 1_500.0;
 /// The token bucket holds this much of the rate, beyond the minimum, while
-/// something waits: what a pump that came late makes up for. Of a rate that the
-/// node found out less, for it looks at the queue behind.
-const BURST_WINDOW: Duration = Duration::from_millis(10);
+/// something waits: what a pump that came late makes up for. On Windows a timer is
+/// late by up to 16 ms. Of a rate that the node found out less, for it looks at the
+/// queue behind.
+const BURST_WINDOW: Duration = Duration::from_millis(20);
 const BURST_FOUND: Duration = Duration::from_micros(2_500);
 /// And this much while nothing does. It goes at once and stands at the line, in
 /// the way of all that comes next.
@@ -361,6 +362,7 @@ enum Source {
 struct Head {
     iface: usize,
     source: Source,
+    tier: usize,
     len: usize,
 }
 
@@ -445,6 +447,8 @@ struct State {
     tiers: Tiers,
     /// Who else has something to put there.
     gate: Gate,
+    /// Until when what is there waits for something more urgent of theirs.
+    held_until: Option<Instant>,
     /// Bytes handed to the interfaces, of all classes. While the node finds out
     /// what its uplink takes, those that go through that.
     sent: u64,
@@ -519,6 +523,7 @@ impl EgressScheduler {
                 ifaces: Vec::new(),
                 tiers: [0; TIERS],
                 gate: Gate::default(),
+                held_until: None,
                 sent: 0,
                 wire: Arc::clone(&wire),
                 depth_pkts: [0; EGRESS_CLASSES],
@@ -1094,7 +1099,14 @@ impl State {
             for (rank, seq, source, len) in q.heads() {
                 let first = best.as_ref().is_none_or(|(r, s, _)| (rank, seq) < (*r, *s));
                 if first && tiers.contains(&rank.0) {
-                    best = Some((rank, seq, Head { iface, source, len }));
+                    let tier = rank.0;
+                    let head = Head {
+                        iface,
+                        source,
+                        tier,
+                        len,
+                    };
+                    best = Some((rank, seq, head));
                 }
             }
         }
@@ -1206,6 +1218,7 @@ impl State {
 
     fn run(&mut self, now: Instant) -> RunOutcome {
         let mut out = RunOutcome::default();
+        self.held_until = None;
         loop {
             self.refill(now);
             out.dropped += self.expire(now);
@@ -1214,10 +1227,18 @@ impl State {
             }
             let high = self.best_head(0..LOW_TIER, Some(now));
             let low = self.best_head(LOW_TIER..TIERS, Some(now));
+            let Some(first) = high.as_ref().or(low.as_ref()).map(|head| head.tier) else {
+                break;
+            };
+            let held = self.waits_for_others(first, now);
+            let yields = high.is_some() || held.is_some();
             let (pick, floor_turn) = match (high, low) {
-                (Some(_), Some(l)) if self.low_credit >= l.len as f64 => (l, true),
-                (Some(h), _) => (h, false),
-                (None, Some(l)) => (l, false),
+                (_, Some(l)) if yields && self.low_credit >= l.len as f64 => (l, true),
+                _ if held.is_some() => {
+                    self.held_until = held;
+                    break;
+                }
+                (Some(h), _) | (None, Some(h)) => (h, false),
                 (None, None) => break,
             };
             match self.send(&pick, now) {
@@ -1268,6 +1289,9 @@ impl State {
                 let secs = -self.tokens / (r as f64 / 8.0);
                 fold(now + Duration::from_secs_f64(secs));
             }
+        }
+        if let Some(until) = self.held_until {
+            fold(until);
         }
         // The oldest media head's expiry, so the depth reading does not
         // carry frames that can no longer go.

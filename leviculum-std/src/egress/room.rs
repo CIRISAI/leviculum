@@ -35,7 +35,7 @@ pub(super) const AT_HOME: Duration = Duration::from_micros(2_500);
 /// How much a session is thought to bring that was told there is room.
 const CALLED_FOR: usize = 32 * 1024;
 
-/// One that was told so and does not come for so long keeps nobody waiting.
+/// One that was told so and does not bring it for so long keeps nobody waiting.
 const COMES_WITHIN: Duration = Duration::from_millis(5);
 
 /// What a session may put into the queue.
@@ -76,9 +76,11 @@ struct Waiter {
 
 struct Busy {
     desk: Arc<Desk>,
-    /// What it may put in, and whether that is of files.
+    /// What it may put in, and the tier of that.
     may: usize,
-    low: bool,
+    tier: usize,
+    /// When it looked.
+    since: Instant,
 }
 
 /// Whether what has this tier is counted with the files.
@@ -95,8 +97,10 @@ impl Waiter {
 }
 
 impl Gate {
+    /// Whether a session has something for the uplink: it waits for room, or it
+    /// looked and seals what it brings.
     pub(super) fn anybody_waits(&self) -> bool {
-        !self.waiting.is_empty()
+        !(self.waiting.is_empty() && self.busy.is_empty())
     }
 
     /// The session at `desk` no longer waits, and has put in what it may.
@@ -110,7 +114,7 @@ impl Gate {
     fn promised(&self) -> [usize; 2] {
         let mut promised = [0; 2];
         for busy in &self.busy {
-            promised[usize::from(busy.low)] += busy.may;
+            promised[usize::from(is_low(busy.tier))] += busy.may;
         }
         promised
     }
@@ -200,9 +204,26 @@ impl State {
         self.gate.busy.push(Busy {
             desk: Arc::clone(desk),
             may,
-            low: is_low(own.0),
+            tier: own.0,
+            since: now,
         });
         room
+    }
+
+    /// Until when a packet of this tier waits for something more urgent that a
+    /// session is about to bring. `None`: nobody is. What the uplink misses
+    /// meanwhile goes after that.
+    pub(super) fn waits_for_others(&mut self, tier: usize, now: Instant) -> Option<Instant> {
+        let first = self.gate.waiting.first();
+        if first.is_some_and(|first| first.rank.0 < tier) {
+            self.call(now);
+        }
+        let waiting = self.gate.waiting.iter();
+        let called = waiting.filter(|w| w.rank.0 < tier).filter_map(|w| w.called);
+        let busy = self.gate.busy.iter();
+        let seal = busy.filter(|b| b.tier < tier).map(|b| b.since);
+        let until = called.chain(seal).max()? + COMES_WITHIN;
+        (until > now).then_some(until)
     }
 
     /// The session at `desk` has put in what it could, and waits for room for
@@ -281,7 +302,7 @@ impl super::EgressScheduler {
 mod tests {
     use super::super::lanes::tests::{rig, woken, Rig, RATE};
     use super::super::ports::tests::{drain, packet};
-    use super::super::{LaneQueue, StreamPacket, Told, Waits};
+    use super::super::{EgressFloor, LaneQueue, StreamPacket, Told, Waits};
     use super::*;
     use crate::interfaces::OutgoingPacket;
     use leviculum_core::egress::{FrameClass, FrameHint};
@@ -907,6 +928,173 @@ mod tests {
         assert!(woken(&other.desk));
         w.offer(228, 1, &other.desk, some(20, 1));
         assert!(drain(&mut w.rx[1]).len() > 8);
+    }
+
+    /// What leaves in a second of sessions that always have more, one of each of
+    /// these priorities, where a timer wakes the pump every `tick` microseconds
+    /// only. To seal what they bring takes them a while. In thousandths of `rate`.
+    fn leaves<const N: usize>(rate: u64, tick: u64, priorities: [u8; N]) -> [u64; N] {
+        let mut w = rig(N, rate);
+        let t0 = w.t0;
+        let at = |us| t0 + Duration::from_micros(us);
+        let peers = [0; N].map(|_| w.desk());
+        let mut comes = vec![true; N];
+        let (mut now, mut left) = (0, [0; N]);
+        while now < 1_000_000 {
+            if !comes.contains(&true) {
+                now = (now / tick + 1) * tick;
+                let next = w.egress.run(at(now)).next;
+                assert!(next.is_none_or(|next| next > at(now)), "it would spin");
+            }
+            let all = || (0..N).zip(&peers).zip(priorities);
+            let looks = |((port, desk), priority): ((usize, &Arc<Desk>), u8)| {
+                let (port, next) = (Some(&w.ports[port]), Some(wants(priority)));
+                let told = &mut Told::default();
+                let room = w.egress.look_at(at(now), port, desk, next, 64_000, told);
+                room.unwrap().streams[usize::from(priority)]
+            };
+            let rooms: Vec<_> = all()
+                .map(|peer| comes[peer.0 .0].then(|| looks(peer)))
+                .collect();
+            now += 100;
+            for (((port, desk), priority), room) in all().zip(&rooms) {
+                if let Some(room) = room {
+                    let all = &mut some(room.div_ceil(500) as u8, priority).into();
+                    let (port, next) = (&w.ports[port], Some(wants(priority)));
+                    w.egress.offer_at(at(now), port, desk, all);
+                    w.egress.done_at(at(now), Some(port), desk, next);
+                }
+            }
+            comes = peers.iter().map(|desk| woken(desk)).collect();
+            for (rx, left) in w.rx.iter_mut().zip(&mut left) {
+                *left += drain(rx).len() as u64 * 500 * 8;
+            }
+        }
+        left.map(|left| left * 1_000 / rate)
+    }
+
+    /// The uplink gets all that it takes, however late a timer wakes the pump. Most
+    /// are late by a millisecond or two, and on Windows by up to 16. What was missed
+    /// goes then, and the sessions bring it: each is called again within that
+    /// wake-up, until the uplink has had its due.
+    #[tokio::test]
+    async fn a_late_timer_costs_nothing_of_the_rate() {
+        let mut wrong = vec![];
+        for rate in [1_000_000, 8_000_000, 40_000_000] {
+            for tick in [1_000, 10_000, 15_625] {
+                let [left] = leaves(rate, tick, [1]);
+                if !(980..=1_020).contains(&left) {
+                    wrong.push((rate, tick, left));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // One that slept for longer does not flood the line: 20 ms of each 100.
+        let [left] = leaves(RATE, 100_000, [1]);
+        assert!((190..=220).contains(&left), "{left}");
+    }
+
+    /// And what goes then goes by its priority. A file has something there when the
+    /// pictures have sent theirs, and waits until they have brought the next.
+    #[tokio::test]
+    async fn a_late_timer_gives_a_file_nothing_of_the_pictures() {
+        let mut wrong = vec![];
+        for priorities in [[3, 1], [1, 3], [2, 0], [3, 2]] {
+            for tick in [1_000, 10_000, 15_625] {
+                let left = leaves(20_000_000, tick, priorities);
+                let [file, other] = match priorities[0] < priorities[1] {
+                    true => [left[1], left[0]],
+                    false => left,
+                };
+                // The floor of this rig is a hundredth.
+                if file > 30 || !(950..=1_020).contains(&(file + other)) {
+                    wrong.push((priorities, tick, file, other));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// What is less urgent waits for who was called, and for who seals what it
+    /// brings: until that one is done, and for 5 ms at the most. What the floor
+    /// gives it goes all the same.
+    #[tokio::test]
+    async fn a_file_waits_for_pictures_that_come_and_no_longer() {
+        let begun = || {
+            let mut w = rig(2, RATE);
+            w.fill(5, RATE);
+            let (file, call) = (w.peer(0), w.peer(1));
+            w.puts(1, &file, some(4, 3));
+            w.looks(1, &call, Some(wants(1)));
+            w.offer(1, call.port, &call.desk, some(5, 1));
+            w.done(1, &call, Some(wants(1)));
+            assert!(!woken(&call.desk));
+            (w, call)
+        };
+        let went = |w: &mut Rig| [0, 1].map(|port| drain(&mut w.rx[port]).len());
+
+        // It comes, and has nothing more.
+        let (mut w, call) = begun();
+        assert_eq!(w.egress.run(w.at(20)).next, Some(w.at(25)));
+        assert_eq!(went(&mut w), [0, 5]);
+        assert!(woken(&call.desk));
+        w.looks(23, &call, Some(wants(1)));
+        assert_eq!(w.egress.run(w.at(24)).next, Some(w.at(28)));
+        assert_eq!(went(&mut w), [0, 0]);
+        w.done(24, &call, None);
+        assert_eq!(went(&mut w), [4, 0]);
+
+        // What it has next is no more urgent than the file.
+        let (mut w, call) = begun();
+        w.egress.run(w.at(20));
+        w.looks(21, &call, Some(wants(3)));
+        assert_eq!(went(&mut w), [0, 5]);
+        w.egress.run(w.at(21));
+        assert_eq!(went(&mut w), [4, 0]);
+
+        // It does not come.
+        let (mut w, _call) = begun();
+        for (ms, all) in [(20, [0, 5]), (24, [0, 0]), (25, [4, 0])] {
+            w.egress.run(w.at(ms));
+            assert_eq!(went(&mut w), all, "after {ms} ms");
+        }
+
+        // A sixth of what goes is for files: one packet when these five have gone.
+        let (mut w, _call) = begun();
+        w.egress.set_floor(EgressFloor {
+            share_percent: 17,
+            min_bps: 0,
+        });
+        w.egress.run(w.at(20));
+        assert_eq!(went(&mut w), [1, 5]);
+        w.egress.run(w.at(21));
+        assert_eq!(went(&mut w), [0, 0]);
+    }
+
+    /// The uplink gets its due by the clock, and with the timer, of the machine this
+    /// runs on.
+    #[tokio::test]
+    async fn the_timer_of_this_machine_costs_nothing_of_the_rate() {
+        let mut w = rig(1, RATE);
+        let called = Arc::<tokio::sync::Notify>::default();
+        let (desk, next) = (Desk::new(Arc::clone(&called)), Some(wants(1)));
+        let mut tries = vec![];
+        // It may have had something else to do.
+        while tries.len() < 3 && tries.iter().all(|share| *share < 0.9) {
+            let (began, mut left) = (Instant::now(), 0);
+            while began.elapsed() < Duration::from_millis(500) {
+                let (port, told) = (Some(&w.ports[0]), &mut Told::default());
+                let room = w.egress.look(port, &desk, next, 64_000, told);
+                let packets = some(room.unwrap().streams[1].div_ceil(500) as u8, 1);
+                let all = &mut packets.into();
+                w.egress.offer(&w.ports[0], &desk, all);
+                w.egress.done(port, &desk, next);
+                called.notified().await;
+                left += drain(&mut w.rx[0]).len() * 500 * 8;
+            }
+            tries.push(left as f64 / began.elapsed().as_secs_f64() / RATE as f64);
+        }
+        assert!(tries.iter().any(|share| *share >= 0.9), "{tries:?}");
     }
 
     #[derive(Debug, Clone)]

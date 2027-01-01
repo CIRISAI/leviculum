@@ -136,6 +136,11 @@ first. A file keeps its place in line while something more urgent of its link go
 between. What waits for a connection that takes nothing at the moment keeps nobody
 waiting whose own does.
 
+A file also has something in the queue at the moment when the pictures there have gone
+and their session has been called for more. What is less urgent waits for that one then,
+5 ms at the most. So a file takes nothing of the pictures, also when the node makes up
+for a timer that was late ([Pacing](#pacing)). What the floor gives it goes all the same.
+
 What waits here has not been sent as far as the session is concerned. It is
 told when each packet left, and for how long others went before it, and takes
 neither for a path that is slow. A file to one peer therefore gives way at once
@@ -172,9 +177,12 @@ time, and then the node paces nothing, unless it [finds one](#finding-the-rate).
 bucket lets a frame go when its balance is not negative; a frame larger than the balance goes and the debt is paid
 before the next. While nothing waits it holds 1 ms of the rate (at least 1500
 bytes): what goes at once stands at the line, in the way of whatever comes
-next. While something waits it holds 10 ms, so that a pump that the timer woke
+next. While something waits it holds 20 ms, so that a pump that the timer woke
 late can catch up, and 2.5 ms of a rate that was found out, which is nearer to what
-the line takes. The rate counts the frames as handed to the interfaces: IFAC
+the line takes. Most timers are late by a millisecond or two. On Windows they fire every
+15.6 ms, unless the program asks the system for more. So there the rate holds over two or
+three of these, and up to 16 ms of it go at once. The rate counts the frames as handed to
+the interfaces: IFAC
 included, HDLC/IP/UDP/TCP overhead not. So nine tenths of the uplink is right.
 A frame that has to wait is sent by a pump task, one per node, on the node's own
 runtime, alive only while something is queued.

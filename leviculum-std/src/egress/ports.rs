@@ -26,7 +26,7 @@ use super::room::Room;
 use super::wire::{Asks, Giving};
 use super::{exempt, Desk, EgressClass, EgressScheduler, State, StreamPacket, Told, Wants};
 use crate::interfaces::{InterfaceCounters, InterfaceHandle, OutgoingPacket};
-use crate::sync_ext::MutexRecover;
+use crate::sync_ext::{MutexRecover, TrackedGuard};
 
 /// The registered interfaces, for who has no hold of their handles.
 pub(super) type Ports = Mutex<HashMap<InterfaceId, Port>>;
@@ -258,6 +258,10 @@ impl EgressScheduler {
         }
         let wants = port.filter(|_| has_rate).map(|port| port.id).zip(wants);
         st.is_done(desk, wants, now);
+        if st.held_until.is_some() {
+            // What waited for this session need not any longer.
+            self.sends(st, now);
+        }
     }
 
     /// Hand the packets of the session at `desk` to an interface, in their
@@ -306,13 +310,17 @@ impl EgressScheduler {
         for packet in packets.drain(..) {
             st.push_stream(i, desk, packet, now);
         }
-        // What may go does so here, and the pump sees to the rest.
+        self.sends(st, now);
+        Offered::All
+    }
+
+    /// What may go does so here, and the pump sees to the rest.
+    fn sends(&self, mut st: TrackedGuard<'_, State>, now: Instant) {
         if st.run(now).next.is_some() {
             self.ensure_pump();
             drop(st);
             self.notify.notify_one();
         }
-        Offered::All
     }
 
     /// Hand over packets that only acknowledge, ahead of all that is not as

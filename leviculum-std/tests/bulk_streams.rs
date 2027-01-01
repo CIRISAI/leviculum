@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use leviculum_std::bulk::{
     BulkError, BulkIncoming, BulkKey, BulkOptions, BulkReader, BulkStats, BULK_META_MAX,
 };
-use leviculum_std::driver::ReticulumNodeBuilder;
+use leviculum_std::driver::{ReticulumNode, ReticulumNodeBuilder};
+use leviculum_std::LinkId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
@@ -60,6 +61,40 @@ async fn within<T>(what: &str, work: impl std::future::Future<Output = T>) -> T 
 async fn whole(stream: BulkReader) -> Vec<u8> {
     let all = stream.read_all(usize::MAX).await;
     all.expect("the whole stream").expect("no limit")
+}
+
+/// Send `len` bytes over `link` each `every`, `count` times, as a call does its
+/// pictures. Says how long each took from its time until it was there whole.
+async fn pictures(
+    (node, link): (&ReticulumNode, &LinkId),
+    mut incoming: BulkIncoming,
+    (len, every, count): (usize, Duration, u32),
+) -> Vec<Duration> {
+    let start = Instant::now();
+    let send = async {
+        let options = BulkOptions::new().priority(1).group(1);
+        let all = (0..count).map(|n| async move {
+            tokio::time::sleep_until((start + every * n).into()).await;
+            let meta = n.to_be_bytes();
+            let mut stream = node.open_bulk_with(link, &meta, options).await?;
+            stream.write(vec![1; len]).await?;
+            stream.finish().await
+        });
+        futures::future::try_join_all(all).await.unwrap();
+    };
+    let take = async {
+        let mut took = vec![Duration::MAX; count as usize];
+        for _ in 0..count {
+            let stream = incoming.next().await.unwrap();
+            let n = u32::from_be_bytes(stream.meta().try_into().unwrap());
+            assert_eq!(whole(stream).await.len(), len);
+            took[n as usize] = start.elapsed() - every * n;
+        }
+        took
+    };
+    within("the pictures", async { tokio::join!(send, take) })
+        .await
+        .1
 }
 
 async fn a_file_crosses(path: Path, len: usize) {
@@ -218,7 +253,7 @@ async fn streams_go_under_a_key_of_the_hosts() {
     assert_eq!(sent, Ok(()));
     assert!(got == file, "the bytes differ");
 
-    let gone = leviculum_std::LinkId::new([9; 16]);
+    let gone = LinkId::new([9; 16]);
     let answer = a.set_bulk_key(&gone, &BulkKey::new([7; 32]));
     assert_eq!(answer, Err(BulkError::NoLink));
 }
@@ -769,16 +804,13 @@ async fn a_node_finds_out_what_its_uplink_takes() {
 /// uplink, and the pictures get what they need of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_to_one_peer_makes_room_for_pictures_to_another() {
-    const PICTURE: usize = 50_000;
-    const EVERY: Duration = Duration::from_millis(33);
-    const PICTURES: usize = 180;
     let star = Star::new(2).await;
     let node = &star.middle.node;
     // Pictures take 12 Mbit/s of it.
     node.set_egress_rate(Some(20_000_000));
     let link = |n: usize| *star.others[n].1.link_id();
     let mut files = star.others[0].0.node.bulk_incoming();
-    let mut pictures = star.others[1].0.node.bulk_incoming();
+    let incoming = star.others[1].0.node.bulk_incoming();
 
     let file = async {
         let options = BulkOptions::new().priority(3);
@@ -792,35 +824,11 @@ async fn a_file_to_one_peer_makes_room_for_pictures_to_another() {
         while stream.chunk().await.unwrap().is_some() {}
     };
     let start = Instant::now();
-    let send = async {
-        let options = BulkOptions::new().priority(1).group(1);
-        let all = (0..PICTURES).map(|n| async move {
-            tokio::time::sleep_until((start + EVERY * n as u32).into()).await;
-            let meta = (n as u32).to_be_bytes();
-            let mut stream = node.open_bulk_with(&link(1), &meta, options).await?;
-            stream.write(vec![1; PICTURE]).await?;
-            stream.finish().await
-        });
-        futures::future::try_join_all(all).await.unwrap();
+    let (link_1, kind) = (link(1), (50_000, Duration::from_millis(33), 180));
+    let mut last = tokio::select! {
+        took = pictures((node, &link_1), incoming, kind) => took[90..].to_vec(),
+        _ = async { tokio::join!(file, take_file) } => unreachable!(),
     };
-    let take = async {
-        let mut took = Vec::new();
-        for _ in 0..PICTURES {
-            let stream = pictures.next().await.unwrap();
-            let n = u32::from_be_bytes(stream.meta().try_into().unwrap());
-            whole(stream).await;
-            took.push((n, start.elapsed() - EVERY * n));
-        }
-        took
-    };
-    let took = within("the pictures", async {
-        tokio::select! {
-            ((), took) = async { tokio::join!(send, take) } => took,
-            _ = async { tokio::join!(file, take_file) } => unreachable!(),
-        }
-    })
-    .await;
-    let mut last: Vec<Duration> = took.iter().filter(|(n, _)| *n >= 90).map(|t| t.1).collect();
     last.sort();
     let sent = node.bulk_stats(&link(0)).unwrap();
     println!(
@@ -835,6 +843,24 @@ async fn a_file_to_one_peer_makes_room_for_pictures_to_another() {
     // And the file gets what they leave.
     let rate = sent.delivered_bytes as f64 * 8.0 / start.elapsed().as_secs_f64();
     assert!(rate > 3e6, "{rate} bit/s");
+}
+
+/// A call that needs half of the rate gets it, however late the machine's timer
+/// wakes the node: on Windows by up to 16 ms, in which a good part of a picture
+/// would leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pictures_come_in_time_at_a_set_rate() {
+    let pair = Pair::new(Path::Tcp).await;
+    let (node, incoming) = (&pair.a.node, pair.b.node.bulk_incoming());
+    node.set_egress_rate(Some(8_000_000));
+    let kind = (20_000, Duration::from_millis(40), 75);
+    let mut took = pictures((node, &pair.link), incoming, kind).await;
+    took.sort();
+    let [middle, longest] = [took.len() / 2, took.len() - 1].map(|at| took[at]);
+    println!("pictures after {middle:?} in the middle, {longest:?} at the most");
+    // The rate lets one through in 20 ms.
+    assert!(middle > Duration::from_millis(15), "no rate: {took:?}");
+    assert!(middle < Duration::from_millis(80), "{took:?}");
 }
 
 /// A file keeps the queue of a slow uplink full. A link that has something to send
