@@ -6,8 +6,8 @@ is where it asks Edge or takes its word. Edge's files are named as in Edge 47.10
 The rebuilt Edge does much of this already. What it asked for on top is
 [answered next](#edges-list-answered).
 
-**Pin** `tag = "v0.36.0+ciris.6", version = "0.36"` for `leviculum-core` and
-`leviculum-std`; everything on this page is in it. No line of Edge 47.10.1 has to
+**Pin** `tag = "v0.36.0+ciris.7", version = "0.36"` for `leviculum-core` and
+`leviculum-std`; everything on this page is in it. No line of Edge 47.11.1 has to
 change for the pin itself. What comes later comes as additions.
 
 **Then read**
@@ -29,6 +29,7 @@ All of it is there now.
 | 5. Connections per source, in the builder | `max_connections_per_source(256)`, for every TCP and WebSocket server that was not told a number of its own | `add_tcp_server` and the other two instead of a whole `InterfaceConfig` |
 | 6. The priority while a write waits | `priority_handle()` of a `BulkWriter`: a handle to keep apart from it | One call instead of three |
 | 7. A file on the pictures' link, under a rate | All sessions share one short queue, and a file on the same link holds nothing up that is written after it. The bench has the case (`a_call_over_a_slow_uplink`, "a file for a viewer") | Nothing. [What it comes to](#a-file-on-the-pictures-link) |
+| 8. A rate where the timer wakes late, as on Windows | Since `0.36.0+ciris.7` a node makes up at each wake-up for what it missed while it slept, up to 20 ms of the rate, and by priority. It asks the system for no finer timer. Edge's own case, pictures of 20 kB 25 times a second at 8 Mbit/s, takes 42 ms in the middle and 84 at the longest on the Windows machine of the fork's CI. At that rate a picture takes 20 by itself | Nothing. Set the rate there as elsewhere. Up to 16 ms of it then go at once |
 
 New besides, without a word from Edge:
 

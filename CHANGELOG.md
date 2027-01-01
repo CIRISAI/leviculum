@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
-## [Unreleased]
+## [0.36.0+ciris.7] — CIRIS fork
+
+Edge moves its pin and changes nothing. Pictures come in time on Windows now while a rate
+is set, which is the last point on its list. For quantum-safe links, `set_host_key()` can
+now stand in the step of its handshake that makes the key
+([what Edge does for them](docs/src/developer/edge-handles.md#quantum-safe-links)).
 
 ### Changed
 

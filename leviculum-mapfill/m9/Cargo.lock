@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-mapfill"
-version = "0.36.0+ciris.6"
+version = "0.36.0+ciris.7"
 dependencies = [
  "embedded-graphics",
 ]
