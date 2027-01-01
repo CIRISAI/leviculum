@@ -13,6 +13,9 @@ git tag, not the version string. -->
 
 ### Changed
 
+- **`set_host_key()` waits for nothing** (leviculum#137). It is no longer `async`, so a host
+  can give the key in the step of its handshake that makes it, as with `set_bulk_key()`.
+  Who calls it takes out the `.await`.
 - **Looking for what the uplink takes** (`find_egress_rate(true)`, off by default as
   before) works beside somebody else's upload too. Up to `0.36.0+ciris.6` a node took a
   line that others use for a slow one and gave way, and a call lost about a third of its

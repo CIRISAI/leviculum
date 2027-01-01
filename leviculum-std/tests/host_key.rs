@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use leviculum_core::node::DirectLinkError;
+use leviculum_core::SendError;
 use leviculum_std::bulk::{BulkError, BulkIncoming, BulkOptions, BulkWriter};
 use leviculum_std::driver::ReticulumNode;
 use leviculum_std::HostKeyState::{self, Holds, Sealing, Waiting};
@@ -90,7 +91,7 @@ async fn streams_go_over_with_the_link(path: Path) {
         stream(&pair.a.node, &mut incoming[1], &link).await,
         stream(&pair.b.node, &mut incoming[0], &link).await,
     ];
-    pair.a.node.set_host_key(&link, 1, &key(7)).await.unwrap();
+    pair.a.node.set_host_key(&link, 1, &key(7)).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(pair.a.node.host_key_state(&link), Some((1, Waiting)));
     assert_eq!(pair.b.node.host_key_state(&link), None);
@@ -101,7 +102,7 @@ async fn streams_go_over_with_the_link(path: Path) {
         // The other host, and the next key from that one first.
         let secret = 6 + round as u8;
         let late = &[&pair.b, &pair.a][usize::from(round == 2)].node;
-        late.set_host_key(&link, round, &key(secret)).await.unwrap();
+        late.set_host_key(&link, round, &key(secret)).unwrap();
         // The slower one finds the other's word there and goes over at once.
         let told = [
             told(&mut pair.a, round).await,
@@ -110,7 +111,7 @@ async fn streams_go_over_with_the_link(path: Path) {
         let slower = &told[usize::from(round == 1)];
         assert_eq!(*slower, [(round, Sealing), (round, Holds)], "{path:?}");
         if round == 1 {
-            pair.b.node.set_host_key(&link, 2, &key(8)).await.unwrap();
+            pair.b.node.set_host_key(&link, 2, &key(8)).unwrap();
         }
     }
     // The first key is out of use a second later, and the link's own long since.
@@ -143,7 +144,7 @@ async fn the_hosts_may_get_their_keys_in_opposite_orders() {
     for (n_a, n_b) in [(2, 1), (1, 2)] {
         for (end, number) in [(&pair.a, n_a), (&pair.b, n_b)] {
             let secret = key(number as u8);
-            end.node.set_host_key(&link, number, &secret).await.unwrap();
+            end.node.set_host_key(&link, number, &secret).unwrap();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         for (stream, end) in streams.iter_mut().zip([&pair.a, &pair.b]) {
@@ -166,6 +167,55 @@ async fn streams_go_over_with_the_link_on_every_kind_of_path() {
         streams_go_over_with_the_link(Path::Coded),
         streams_go_over_with_the_link(Path::Relayed),
     );
+}
+
+/// A host has the key in the middle of a step of its handshake, where it can wait for
+/// nothing. So its node takes it, however much there is to send. And the node's word
+/// goes ahead of the answer that gives the other host the key: the link is under it
+/// there as soon as that host gives it.
+///
+/// On one thread, so that no node does anything before this waits.
+#[tokio::test]
+async fn a_key_is_given_in_the_step_that_makes_it() {
+    let mut pair = Pair::new(Path::Tcp).await;
+    let link = pair.link;
+    let handle = pair.a.node.link_handle(&link);
+    let full = (0..10_000).find_map(|_| handle.try_send_unordered(b"waits").err());
+    assert!(
+        matches!(full, Some(Error::Send(SendError::Busy))),
+        "{full:?}"
+    );
+    pair.a.node.set_host_key(&link, 0, &key(7)).unwrap();
+    within("send", handle.send(b"the answer")).await.unwrap();
+    let answer = |event: &NodeEvent| matches!(event, NodeEvent::MessageReceived { .. });
+    assert!(pair.b.next(LIMIT, answer).await.is_some());
+    assert_eq!(pair.a.node.host_key_state(&link), Some((0, Waiting)));
+    pair.b.node.set_host_key(&link, 0, &key(7)).unwrap();
+    assert_eq!(pair.b.node.host_key_state(&link), Some((0, Sealing)));
+    told(&mut pair.a, 0).await;
+    told(&mut pair.b, 0).await;
+}
+
+/// What a node has to say of a key goes out at once, and not when it looks for work
+/// by itself, once a second. That would be just then for two of five at the most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_says_at_once_that_it_has_a_key() {
+    let mut pair = Pair::new(Path::Tcp).await;
+    let mut took = Vec::new();
+    for number in 1..=5 {
+        let pause = Duration::from_millis(300 + 97 * u64::from(number));
+        tokio::time::sleep(pause).await;
+        let begins = Instant::now();
+        for end in [&pair.a, &pair.b] {
+            let secret = key(number as u8);
+            end.node.set_host_key(&pair.link, number, &secret).unwrap();
+        }
+        told(&mut pair.a, number).await;
+        told(&mut pair.b, number).await;
+        took.push(begins.elapsed());
+    }
+    took.sort();
+    assert!(took[2] < Duration::from_millis(100), "{took:?}");
 }
 
 /// Two nodes, one of which takes no stream packet under the link's own key. So
@@ -192,10 +242,10 @@ async fn a_stream_is_under_the_hosts_key() {
         let none = other.open_bulk_with(link, b"", soon()).await.err();
         assert_eq!(none, Some(BulkError::Late));
         // Nor does it once it has the key itself and the other one has not.
-        will_not.set_host_key(link, 0, &key(7)).await.unwrap();
+        will_not.set_host_key(link, 0, &key(7)).unwrap();
         let none = other.open_bulk_with(link, b"", soon()).await.err();
         assert_eq!(none, Some(BulkError::Late));
-        other.set_host_key(link, 0, &key(7)).await.unwrap();
+        other.set_host_key(link, 0, &key(7)).unwrap();
         let mut from_there = stream(other, &mut incoming[strict], link).await;
         assert!(crosses(&mut from_there, other, link, 5_000).await);
         let mut from_here = stream(will_not, &mut incoming[strict ^ 1], link).await;
@@ -226,11 +276,11 @@ async fn a_silent_peer_is_asked_again(for_the_link: bool) {
     assert!(asks(&pair).await);
     assert!(!asks(&pair).await);
     if for_the_link {
-        pair.b.node.set_host_key(&link, 1, &key(7)).await.unwrap();
+        pair.b.node.set_host_key(&link, 1, &key(7)).unwrap();
         assert!(asks(&pair).await);
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert!(!asks(&pair).await, "the link will say when it is there");
-        pair.a.node.set_host_key(&link, 1, &key(7)).await.unwrap();
+        pair.a.node.set_host_key(&link, 1, &key(7)).unwrap();
         told(&mut pair.b, 1).await;
     } else {
         for end in [&pair.a, &pair.b] {
@@ -264,7 +314,7 @@ async fn a_direct_path_waits_for_the_hosts_key() {
         "{refused:?}"
     );
     for end in [&pair.b, &pair.a] {
-        end.node.set_host_key(&pair.link, 1, &key(7)).await.unwrap();
+        end.node.set_host_key(&pair.link, 1, &key(7)).unwrap();
     }
     told(&mut pair.b, 1).await;
     told(&mut pair.a, 1).await;
@@ -277,11 +327,11 @@ async fn a_key_goes_with_its_link() {
     let mut pair = Pair::new(Path::Tcp).await;
     let link = pair.link;
     let gone = LinkId::new([9; 16]);
-    let refused = pair.a.node.set_host_key(&gone, 1, &key(7)).await;
+    let refused = pair.a.node.set_host_key(&gone, 1, &key(7));
     assert!(matches!(refused, Err(Error::Link(_))), "{refused:?}");
     assert_eq!(pair.a.node.host_key_state(&gone), None);
     for end in [&pair.a, &pair.b] {
-        end.node.set_host_key(&link, 1, &key(7)).await.unwrap();
+        end.node.set_host_key(&link, 1, &key(7)).unwrap();
     }
     told(&mut pair.a, 1).await;
     pair.b.node.close_link(&link).await.unwrap();
@@ -289,7 +339,7 @@ async fn a_key_goes_with_its_link() {
     assert!(pair.a.next(LIMIT, closed).await.is_some());
     for end in [&pair.a, &pair.b] {
         assert_eq!(end.node.host_key_state(&link), None);
-        assert!(end.node.set_host_key(&link, 1, &key(7)).await.is_err());
+        assert!(end.node.set_host_key(&link, 1, &key(7)).is_err());
     }
     assert_eq!(
         format!("{:?}", key(7)),

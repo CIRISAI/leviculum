@@ -597,7 +597,6 @@ async fn test_python_takes_our_proof_on_a_link_with_a_hosts_key() {
         .await;
     rust_node
         .set_host_key(&link_id, 1, &leviculum_std::HostKey::new([7; 32]))
-        .await
         .expect("set_host_key");
 
     let payload = b"python knows nothing of the key";

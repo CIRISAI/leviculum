@@ -51,6 +51,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         number: u32,
         host_key: &[u8; HOST_KEY_LEN],
     ) -> Result<(bool, TickOutput), LinkError> {
+        let is_new = self.give_host_key(link_id, number, host_key)?;
+        Ok((is_new, self.process_events_and_actions()))
+    }
+
+    /// [`Self::set_host_key`] for a driver that has no place for an output just then.
+    /// What there is to send and to tell comes with the next one, whatever that is
+    /// for, and ahead of it. The driver should ask for one soon
+    /// ([`Self::handle_timeout`]).
+    ///
+    /// # Errors
+    /// As there.
+    pub fn give_host_key(
+        &mut self,
+        link_id: &LinkId,
+        number: u32,
+        host_key: &[u8; HOST_KEY_LEN],
+    ) -> Result<bool, LinkError> {
         let (link_id, now_ms) = (self.resolve_link_id(link_id), self.now_ms());
         let alone = self.links_need_host_key;
         let link = self.links.get_mut(&link_id).ok_or(LinkError::NotFound)?;
@@ -58,7 +75,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let news = news.unwrap_or_default();
         let is_new = news.is_new;
         self.pass_on_key_news(link_id, news);
-        Ok((is_new, self.process_events_and_actions()))
+        Ok(is_new)
     }
 
     /// Which key of the hosts' a link is under, by its number, and how far it has

@@ -15,7 +15,7 @@ the link's**, what the nodes say to each other included.
 use leviculum_std::{HostKey, HostKeyState, NodeEvent};
 
 // Both hosts, each as soon as it has the secret, and with the same number.
-node.set_host_key(&link_id, 0, &HostKey::new(secret)).await?;
+node.set_host_key(&link_id, 0, &HostKey::new(secret))?;
 
 // Later, from the event stream:
 NodeEvent::LinkKeyed { link_id, key, state } => match state {
@@ -37,7 +37,8 @@ is either: the hosts' handshake says that.
    their own and bound to the link, for example HKDF-SHA256 with the link id as
    the salt. Not the key that something else is sealed with. The id has to be the
    one that both ends see: `wire_link_id()`.
-2. **Give them to the node** as soon as they are there. One end has them half a
+2. **Give them to the node** as soon as they are there. The call waits for nothing, so
+   it can stand in the step of the handshake that makes them. One end has them half a
    round trip before the other, which does not matter.
 3. **Wait for `state.seals()`** with whatever must never be under X25519 alone. If
    nothing gets lost it comes half a round trip after the second host gave its key,

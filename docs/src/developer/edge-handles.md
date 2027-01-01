@@ -40,7 +40,9 @@ New besides, without a word from Edge:
 
 ### Quantum-safe links
 
-New in `0.36.0+ciris.6`. Edge's seal (CC 5.3.3.10, E1) covers what Edge sends. Under
+New in `0.36.0+ciris.6`, and since `.7` the call waits for nothing. How Edge 48 goes
+over to it is agreed on ([the plan](https://github.com/CIRISAI/leviculum/issues/137)).
+Edge's seal (CC 5.3.3.10, E1) covers what Edge sends. Under
 X25519 alone stays what leviculum sends by itself on the same link: the addresses for a
 direct path, the numbers and lengths of messages and streams, the end of the link, and
 every proof that a packet came in. The key that Edge's handshake makes can cover all of
@@ -53,17 +55,21 @@ changes for it.
   the end that was dialled, `InitiatorStep::Keyed` at the other. After a promotion give
   the next one from phase 1. The phase is the number that the node wants to have, the
   same at both ends:
-  `node.set_host_key(&link_id, phase.into(), &HostKey::new(bytes)).await`.
+  `node.set_host_key(&link_id, phase.into(), &HostKey::new(bytes))`. So it takes the
+  place of `set_bulk_key()`, for streams are under this key too.
   That works because Edge runs its handshake once on a link. Were it ever run again
   there, the keys of the second would need numbers of their own.
-- **Build the node with `links_need_host_key()`**, so that no stream and no address for a
-  direct path is ever under X25519 alone. A direct path is then asked for after
-  `NodeEvent::LinkKeyed` has said `seals()`; before that it is refused with `NoHostKey`.
-- **Close the link if the event says `Unanswered` for phase 0**, once all peers have
-  this. CC allows no way back to X25519 alone (rule 11). While older versions are about,
-  that is what they look like. For phase 1 there is no need to: the link stays under the
-  key from phase 0, which is as safe (`host_key_state()` says which one it is under).
-- **Leave out `set_bulk_key()`**. Streams are under this key too.
+- **Keep `bulk_needs_key()`**: no stream is opened or taken before there is a key.
+- **Show no address before the key is in use.** Between two nodes that have it a direct
+  path is proposed and accepted once `NodeEvent::LinkKeyed` has said `seals()`.
+- **An Edge 47 knows nothing of the key.** Its link stays under its own, the event says
+  `Unanswered` after eight seconds, and direct paths with it go on as they did.
+- **Build the node with `links_need_host_key()` once there is no Edge 47 left.** It holds
+  for all links of the node, and an address for a direct path is then refused with
+  `NoHostKey` by leviculum itself. From then on close a link that is `Unanswered` for phase
+  0: CC allows no way back to X25519 alone (rule 11). For phase 1 there is no need to,
+  for the link stays under the key from phase 0, which is as safe (`host_key_state()` says
+  which one it is under).
 - **Edge's own seal stays** for what Edge sends. It numbers its frames, so that one that
   somebody has taken away is missed, and it is what CC asks for.
 

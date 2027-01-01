@@ -4,7 +4,7 @@
 use leviculum_core::link::host_key::{HostKeyState, HOST_KEY_LEN};
 use leviculum_core::LinkId;
 
-use super::{dispatch_committed, ReticulumNode, ReticulumNodeBuilder};
+use super::{ReticulumNode, ReticulumNodeBuilder};
 use crate::error::Error;
 use crate::sync_ext::MutexRecover;
 
@@ -42,6 +42,11 @@ impl ReticulumNode {
     /// ([`links_need_host_key`]). The nodes tell each other that they have the
     /// key, and each goes over to it once the other has said so;
     /// [`NodeEvent::LinkKeyed`] tells the host, and [`Self::host_key_state`].
+    ///
+    /// This waits for nothing, so a host can call it in the very step of its
+    /// handshake that makes the key. The node's word to the other goes out ahead of
+    /// what the host sends after the call. If that is what gives the other host the
+    /// key, the link is under it there as soon as that host gives it to its node.
     ///
     /// A host can give another later in the same way. `number` says which is the
     /// newer one: both hosts give a key the same number, and a later key a higher
@@ -82,23 +87,19 @@ impl ReticulumNode {
     /// [`TooManyHostKeys`]: leviculum_core::link::LinkError::TooManyHostKeys
     /// [`CoreProcessor`]: crate::driver::CoreProcessor
     /// [The book]: https://github.com/CIRISAI/leviculum/blob/main/docs/src/concepts/quantum-safe-links.md
-    pub async fn set_host_key(
-        &self,
-        link_id: &LinkId,
-        number: u32,
-        key: &HostKey,
-    ) -> Result<(), Error> {
-        dispatch_committed(&self.action_dispatch_tx(), &self.inner, || {
+    pub fn set_host_key(&self, link_id: &LinkId, number: u32, key: &HostKey) -> Result<(), Error> {
+        let now_ms = {
             let mut core = self.inner.lock_recover();
-            let given = core.set_host_key(link_id, number, &key.0);
-            let (is_new, output) = given.map_err(Error::Link)?;
-            if is_new {
+            let given = core.give_host_key(link_id, number, &key.0);
+            if given.map_err(Error::Link)? {
                 // The streams have a cipher of their own. It finds the link there.
                 let _ = self.bulk.renew(&core, link_id, key, Some(number));
             }
-            Ok(((), output))
-        })
-        .await
+            core.now_ms()
+        };
+        // What the core has to say of it lies there until the loop asks.
+        self.action_dispatch_tx().wake(Some(now_ms));
+        Ok(())
     }
 
     /// Which key of its hosts' a link is under, by its number, and how far it has
