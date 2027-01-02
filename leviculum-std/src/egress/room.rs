@@ -36,6 +36,7 @@ pub(super) const AT_HOME: Duration = Duration::from_micros(2_500);
 const CALLED_FOR: usize = 32 * 1024;
 
 /// One that was told so and does not bring it for so long keeps nobody waiting.
+/// What waited goes when the pump's timer fires: on Windows up to 16 ms later.
 const COMES_WITHIN: Duration = Duration::from_millis(5);
 
 /// What a session may put into the queue.
@@ -97,10 +98,9 @@ impl Waiter {
 }
 
 impl Gate {
-    /// Whether a session has something for the uplink: it waits for room, or it
-    /// looked and seals what it brings.
-    pub(super) fn anybody_waits(&self) -> bool {
-        !(self.waiting.is_empty() && self.busy.is_empty())
+    /// Whether a session looked how much room there is, and seals what it brings.
+    pub(super) fn anybody_seals(&self) -> bool {
+        !self.busy.is_empty()
     }
 
     /// The session at `desk` no longer waits, and has put in what it may.
@@ -183,17 +183,20 @@ impl State {
         };
         let own = desk.rank(next, now);
         let first = usize::from(next.priority);
+        let half = Self::most_at_home(rate).div_ceil(2);
         let stuck = self.stuck();
         for waiter in &self.gate.waiting {
             if waiter.is_lost(now) || stuck.contains(&waiter.interface) {
                 continue;
             }
-            // What else the session has goes behind the waiter's.
+            // What else the session has goes behind the waiter's. There is room
+            // for both if both would be called.
             for (priority, room) in room.iter_mut().enumerate().skip(first) {
                 let behind = priority > first || waiter.rank < own;
                 let same = is_low(waiter.rank.0) == is_low(tier(priority as u8));
                 if behind && same && waiter.priority <= priority {
-                    *room = 0;
+                    let left = room.saturating_sub(CALLED_FOR);
+                    *room = if left >= half { left } else { 0 };
                 }
             }
         }
@@ -744,6 +747,26 @@ mod tests {
         assert!(woken(&next.desk));
     }
 
+    /// Who is called finds room, though others were called before it that have
+    /// not come yet: if not, it would be called again, and again at once. And who
+    /// is not called finds none.
+    #[tokio::test]
+    async fn who_is_called_finds_room() {
+        for (mbit, called) in [(100, 1), (200, 1), (220, 2), (500, 3), (1_000, 4)] {
+            for nth in 0..4 {
+                let w = rig(4, mbit * 1_000_000);
+                let peers = [0, 1, 2, 3].map(|port| w.peer(port));
+                for (ms, peer) in peers.iter().enumerate() {
+                    w.done(ms as u64, peer, Some(wants(1)));
+                }
+                let all = [0, 1, 2, 3].map(|nth| woken(&peers[nth].desk));
+                assert_eq!(all, [0, 1, 2, 3].map(|nth| nth < called), "{mbit} Mbit/s");
+                let room = w.looks(4, &peers[nth], Some(wants(1))).unwrap()[1];
+                assert_eq!(room > 0, all[nth], "{nth}: {room} at {mbit} Mbit/s");
+            }
+        }
+    }
+
     /// What waits for an interface that takes nothing is in the way of nobody
     /// else. Its own session has no more room for that.
     #[tokio::test]
@@ -930,6 +953,23 @@ mod tests {
         assert!(drain(&mut w.rx[1]).len() > 8);
     }
 
+    /// Who waits for an interface that takes nothing has nobody save up either.
+    #[tokio::test]
+    async fn nobody_saves_up_for_a_stuck_interface() {
+        for waits in [false, true] {
+            let mut w = rig(1, RATE);
+            w.add(1);
+            let (one, stuck) = (w.peer(0), w.peer(1));
+            w.puts(0, &stuck, some(3, 1));
+            w.egress.run(w.at(2));
+            w.done(3, &stuck, waits.then(|| wants(1)));
+            (4..100).for_each(|ms| _ = w.egress.run(w.at(ms)));
+            w.offer(100, 0, &one.desk, some(60, 1));
+            let went = drain(&mut w.rx[0]).len();
+            assert_eq!(went, 4, "one waits there: {waits}");
+        }
+    }
+
     /// What leaves in a second of sessions that always have more, one of each of
     /// these priorities, where a timer wakes the pump every `tick` microseconds
     /// only. To seal what they bring takes them a while. In thousandths of `rate`.
@@ -1069,6 +1109,40 @@ mod tests {
         assert_eq!(went(&mut w), [1, 5]);
         w.egress.run(w.at(21));
         assert_eq!(went(&mut w), [0, 0]);
+    }
+
+    /// Nor does a Resource go before them, whose parts nobody asks about room for. A
+    /// message does.
+    #[tokio::test]
+    async fn a_resource_waits_for_pictures_that_come() {
+        let mut w = rig(3, RATE);
+        w.fill(5, RATE);
+        let call = w.peer(1);
+        w.puts(1, &call, some(5, 1));
+        w.done(1, &call, Some(wants(1)));
+        w.egress.run(w.at(20));
+        assert!(woken(&call.desk));
+        let submit = |class| {
+            let hint = FrameHint {
+                class,
+                dst: [0; 16],
+                fingerprint: 0,
+                passing: false,
+            };
+            let pkt = OutgoingPacket {
+                data: Arc::from(vec![0; 500]),
+                ..Default::default()
+            };
+            let (at, port) = (w.at(20), &w.ports[2]);
+            w.egress.submit_at(at, port, Some(hint), pkt).unwrap();
+        };
+        (0..8).for_each(|_| submit(FrameClass::Bulk));
+        submit(FrameClass::Control);
+        assert_eq!(drain(&mut w.rx[1]).len(), 5);
+        assert_eq!(drain(&mut w.rx[2]).len(), 1);
+        w.puts(21, &call, some(3, 1));
+        assert_eq!(drain(&mut w.rx[1]).len(), 3);
+        assert_eq!(drain(&mut w.rx[2]).len(), 8);
     }
 
     /// The uplink gets its due by the clock, and with the timer, of the machine this

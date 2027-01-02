@@ -736,7 +736,9 @@ impl EgressScheduler {
         }
         let mut pkt = pkt;
         let mut was_full = false;
-        if !ahead && rate_ok {
+        // As in the queue it waits for a session that was told there is room.
+        let yields = paced && rate_ok && st.waits_for_others(class.tier(), now).is_some();
+        if !ahead && rate_ok && !yields {
             let sent = port.send(&mut st.line_of(port), pkt, None);
             match sent {
                 Ok(()) => {
@@ -896,7 +898,8 @@ impl State {
 
     /// Whether anything would leave if the rate let it.
     fn anybody_waits(&self) -> bool {
-        self.gate.anybody_waits() || self.ifaces.iter().any(|q| !q.is_stuck() && !q.is_empty())
+        let goes = |q: &IfaceQueue| !q.is_stuck() && !q.is_empty();
+        self.gate.anybody_seals() || self.ifaces.iter().any(goes) || self.first_in_line().is_some()
     }
 
     fn refill(&mut self, now: Instant) {

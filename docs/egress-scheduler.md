@@ -138,8 +138,9 @@ waiting whose own does.
 
 A file also has something in the queue at the moment when the pictures there have gone
 and their session has been called for more. What is less urgent waits for that one then,
-5 ms at the most. So a file takes nothing of the pictures, also when the node makes up
-for a timer that was late ([Pacing](#pacing)). What the floor gives it goes all the same.
+5 ms at the most, and on Windows until the next time that a timer fires there. So a file
+takes nothing of the pictures, also when the node makes up for a timer that was late
+([Pacing](#pacing)). What the floor gives it goes all the same.
 
 What waits here has not been sent as far as the session is concerned. It is
 told when each packet left, and for how long others went before it, and takes
@@ -171,21 +172,22 @@ floor is a share, not a burst. `ReticulumNode::set_egress_floor`.
 
 ## Pacing
 
-`ReticulumNode::set_egress_rate(Some(bits_per_second))` paces everything
-the node's network interfaces send; `None` (the default) takes a rate back at any
-time, and then the node paces nothing, unless it [finds one](#finding-the-rate). A token
-bucket lets a frame go when its balance is not negative; a frame larger than the balance goes and the debt is paid
-before the next. While nothing waits it holds 1 ms of the rate (at least 1500
-bytes): what goes at once stands at the line, in the way of whatever comes
-next. While something waits it holds 20 ms, so that a pump that the timer woke
-late can catch up, and 2.5 ms of a rate that was found out, which is nearer to what
-the line takes. Most timers are late by a millisecond or two. On Windows they fire every
-15.6 ms, unless the program asks the system for more. So there the rate holds over two or
-three of these, and up to 16 ms of it go at once. The rate counts the frames as handed to
-the interfaces: IFAC
-included, HDLC/IP/UDP/TCP overhead not. So nine tenths of the uplink is right.
-A frame that has to wait is sent by a pump task, one per node, on the node's own
-runtime, alive only while something is queued.
+`ReticulumNode::set_egress_rate(Some(bits_per_second))` paces everything the
+node's network interfaces send; `None` (the default) takes a rate back at any
+time, and then the node paces nothing, unless it [finds one](#finding-the-rate).
+A token bucket lets a frame go when its balance is not negative; a frame larger
+than the balance goes and the debt is paid before the next. While nothing waits
+it holds 1 ms of the rate (at least 1500 bytes): what goes at once stands at the
+line, in the way of whatever comes next. While something waits it holds 20 ms,
+so that a pump that the timer woke late can catch up, and 2.5 ms of a rate that
+was found out, which is nearer to what the line takes. What waits for a
+connection that takes nothing does not count. Most timers are late by a
+millisecond or two. On Windows they fire every 15.6 ms, unless the program asks
+the system for more. So there the rate holds over two or three of these, and up
+to 16 ms of it go at once. The rate counts the frames as handed to the
+interfaces: IFAC included, HDLC/IP/UDP/TCP overhead not. So nine tenths of the
+uplink is right. A frame that has to wait is sent by a pump task, one per node,
+on the node's own runtime, alive only while something is queued.
 
 ## Finding the rate
 
@@ -299,7 +301,7 @@ under a rate stays at the head of its queue, the interface is skipped for
 2 ms, and order holds (`a_full_channel_holds_frames_in_order`). A queue is
 bounded per interface and class (256 KiB for Control, Proof and LinkSetup,
 128 KiB per media class, 64 KiB for Announce, 256 KiB for Bulk, or what leaves
-in 10 ms if that is more); past it a
+in 20 ms if that is more); past it a
 frame is refused with `BufferFull`, so a peer that stops draining is refused
 and its breaker opens as before, rather than growing the heap. Streams have no
 bound of their own here: each session is told how much it may queue, and waits.
