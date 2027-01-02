@@ -28,15 +28,7 @@ mod ports;
 #[allow(dead_code)]
 mod pairs;
 
-use pairs::{Pair, Path, TestNode};
-
-const LIMIT: Duration = Duration::from_secs(60);
-
-async fn within<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(LIMIT, work)
-        .await
-        .unwrap_or_else(|_| panic!("{what}: not done after {LIMIT:?}"))
-}
+use pairs::{within, Pair, Path, TestNode, LIMIT};
 
 fn key(secret: u8) -> HostKey {
     HostKey::new([secret; 32])

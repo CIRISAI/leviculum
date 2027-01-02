@@ -157,7 +157,7 @@ target is musl, so `sudo apt install musl-tools` first.
 cargo build --release -p leviculum-cli --bin lnsd
 cargo test -p leviculum-core --lib
 cargo test -p leviculum-std --lib
-cargo test -p leviculum-std --test bulk_streams --test websocket_interface --test direct_link_upgrade
+cargo test -p leviculum-std --test bulk_streams --test bulk_uplink --test websocket_interface --test direct_link_upgrade
 cargo clippy --workspace -- -D warnings
 ```
 

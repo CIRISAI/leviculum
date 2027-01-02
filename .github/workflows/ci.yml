@@ -279,8 +279,9 @@ jobs:
       # Real nodes on this system's sockets and timers, as an application has them.
       - name: cargo test -p leviculum-std, streams, keys, direct links, WebSocket
         run: >
-          cargo test -p leviculum-std --no-fail-fast --test bulk_streams --test host_key
-          --test direct_link_upgrade --test websocket_interface -- --nocapture
+          cargo test -p leviculum-std --no-fail-fast --test bulk_streams --test bulk_uplink
+          --test host_key --test direct_link_upgrade --test websocket_interface
+          -- --nocapture
 
   # ─── windows: the crates CIRISEdge's pyo3 wheel consumes ────────────
   # leviculum-core + leviculum-std must build on windows-x86_64 so edge/lens can
@@ -307,8 +308,9 @@ jobs:
       # pictures at a set rate no other machine shows.
       - name: cargo test -p leviculum-std, streams, keys, direct links, WebSocket
         run: >
-          cargo test -p leviculum-std --no-fail-fast --test bulk_streams --test host_key
-          --test direct_link_upgrade --test websocket_interface -- --nocapture
+          cargo test -p leviculum-std --no-fail-fast --test bulk_streams --test bulk_uplink
+          --test host_key --test direct_link_upgrade --test websocket_interface
+          -- --nocapture
 
   # ─── embedded: no_std core cross-build for MCU targets ──────────────
   # leviculum-core is no_std and must keep building for the firmware targets.

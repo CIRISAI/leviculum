@@ -413,4 +413,5 @@ may send 64 KiB and 16 streams.
 The engine's tests run it over a simulated network with loss, reordering,
 repeats, changing rates and clocks that disagree: random ones that check every
 byte, and fixed ones that hold rates and delays to numbers. What is between that
-and a real node is in `leviculum-std/tests/bulk_streams.rs`, with real sockets.
+and a real node is in `leviculum-std/tests/bulk_streams.rs` and `bulk_uplink.rs`,
+with real sockets.

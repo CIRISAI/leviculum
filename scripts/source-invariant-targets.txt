@@ -400,6 +400,7 @@ skip  lnomad          main_help                  # spawns the binary with --help
 # +ciris: the fork's own test targets
 skip  leviculum-cli   punch_probe                # spawns the binary against loopback sockets; subject is its account of the attempts
 skip  leviculum-std   bulk_streams               # nodes over loopback sockets under a tokio runtime
+skip  leviculum-std   bulk_uplink                # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   connect_toward             # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   direct_link_upgrade        # nodes over loopback sockets under a tokio runtime
 skip  leviculum-std   high_rate_bench            # a benchmark over loopback sockets, #[ignore]d

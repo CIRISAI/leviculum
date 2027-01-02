@@ -10,6 +10,7 @@ use std::time::Duration;
 use leviculum_core::direct_link::ProbeProtocol;
 use leviculum_core::node::DirectLinkPolicy;
 use leviculum_core::{Destination, DestinationHash, DestinationType, Direction, Identity, LinkId};
+use leviculum_std::bulk::BulkReader;
 use leviculum_std::config::InterfaceConfig;
 use leviculum_std::direct_link::DirectLinkSettings;
 use leviculum_std::driver::{LinkHandle, ReticulumNode, ReticulumNodeBuilder};
@@ -25,6 +26,21 @@ pub struct TestNode {
     pub rx: EventReceiver,
     /// Last, so it is removed after the node is dropped.
     _storage: tempfile::TempDir,
+}
+
+/// How long anything between them may take before it is taken for stuck.
+pub const LIMIT: Duration = Duration::from_secs(60);
+
+pub async fn within<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(LIMIT, work)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: not done after {LIMIT:?}"))
+}
+
+/// All that a stream brings.
+pub async fn whole(stream: BulkReader) -> Vec<u8> {
+    let all = stream.read_all(usize::MAX).await;
+    all.expect("the whole stream").expect("no limit")
 }
 
 /// The kinds of path.
