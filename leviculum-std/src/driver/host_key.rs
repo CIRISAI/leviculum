@@ -45,8 +45,9 @@ impl ReticulumNode {
     ///
     /// This waits for nothing, so a host can call it in the very step of its
     /// handshake that makes the key. The node's word to the other goes out ahead of
-    /// what the host sends after the call. If that is what gives the other host the
-    /// key, the link is under it there as soon as that host gives it to its node.
+    /// what the host sends after the call, but for streams, which have a way of their
+    /// own. If that is what gives the other host the key, the link is under it there
+    /// as soon as that host gives it to its node.
     ///
     /// A host can give another later in the same way. `number` says which is the
     /// newer one: both hosts give a key the same number, and a later key a higher
