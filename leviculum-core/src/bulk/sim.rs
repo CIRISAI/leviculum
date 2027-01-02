@@ -253,6 +253,10 @@ pub(super) struct Host {
     wants_since: Option<u64>,
     /// When its socket has sent all it was given.
     socket_at: u64,
+    /// What waits for its pace alone, of which priority, and since when. And the
+    /// longest that any of each did, microseconds.
+    held: Option<(usize, u64)>,
+    pub(super) held_us: [u64; 4],
 }
 
 enum What {
@@ -544,6 +548,8 @@ impl World {
                 placed: Vec::new(),
                 wants_since: None,
                 socket_at: 0,
+                held: None,
+                held_us: [0; 4],
             });
         }
         world.at(MS, What::Sample);
@@ -1310,6 +1316,15 @@ impl World {
         }
         host.polled += 1;
         host.free_at = t;
+        if let Some((priority, since)) = host.held {
+            let longest = &mut host.held_us[priority];
+            *longest = (*longest).max((t - since) / 1_000);
+        }
+        let held = host.session.held_by_pace(host.clock(t));
+        host.held = held.map(|priority| match host.held {
+            Some((before, since)) if before == priority && sent == 0 => (priority, since),
+            _ => (priority, t),
+        });
         let busy = sent == BATCH || !host.inbox.is_empty();
         let next = host.session.next_timeout().map(|at| host.when(at));
         let job = host

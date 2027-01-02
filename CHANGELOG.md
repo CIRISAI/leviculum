@@ -51,6 +51,13 @@ now stand in the step of its handshake that makes the key
 - **And a file takes nothing of the pictures there.** At each wake-up the two sent by
   turns, whatever their priorities. Beside a file to somebody else a picture took 4 s, and
   now it takes 26 ms. The same could happen on any machine that is busy.
+- **Sounds and pictures of a call do not stand still beside somebody else's upload**
+  (since `0.36.0+ciris.5`, leviculum#140). A call that goes on there sent at the pace of
+  the last moments. After a pause that was next to nothing, and a sound or the end of a
+  picture waited for one or two seconds. With a file on the same link it was worse: of a
+  voice for four 19 in 20 pieces came within 4 to 5 s. Now they come within 0.2 s, and
+  nothing waits longer than 20 ms for the packet before. On a line of 0.5 Mbit/s 13 % of
+  the pictures are late instead of 36 %.
 
 ## [0.36.0+ciris.6] — CIRIS fork
 

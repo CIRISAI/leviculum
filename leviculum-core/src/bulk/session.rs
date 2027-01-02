@@ -1414,6 +1414,13 @@ impl Session {
         self.under_way() + self.home.bytes
     }
 
+    /// The priority of what would go if it were not for the pace.
+    #[cfg(test)]
+    pub(super) fn held_by_pace(&self, now: u64) -> Option<usize> {
+        let first = self.next_to_go(now);
+        first.filter(|_| self.control.release_us() > now)
+    }
+
     #[cfg(test)]
     pub(super) fn has_unanswered(&self) -> bool {
         self.waiting > 0

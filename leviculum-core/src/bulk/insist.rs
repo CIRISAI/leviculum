@@ -324,11 +324,21 @@ impl Insist {
         self.carried[0].max(self.carried[1])
     }
 
+    /// As much of `rate` as all calls of the node together may have.
+    pub(super) fn no_more_than(&self, rate: f64) -> f64 {
+        rate.min(FILLS * self.carried())
+    }
+
     /// How fast it sends while it insists. `least`: no slower for what came
     /// through.
     pub(super) fn pace(&self, needs: Needs, calls: Calls, least: f64) -> f64 {
         let rate = needs.rate as f64;
-        let all = rate + needs.waits as f64 * 1e6 / CATCHES_UP_US;
+        let mut all = rate + needs.waits as f64 * 1e6 / CATCHES_UP_US;
+        if !needs.beside {
+            // Its last picture goes as fast as those before it. A file would go
+            // on with that as well.
+            all = all.max(self.through);
+        }
         let known = self.carried() / (calls.needs as f64).max(rate).max(1.0);
         let more = (FILLS * known).clamp(MORE_LEAST, MORE).min(FAR * known);
         let most = (rate * more).max(self.through);
@@ -818,5 +828,25 @@ mod tests {
         assert_eq!(pace(&insist, half, 1_000_000, half), 300);
         let least = insist.pace(needs(half, 1_000_000), calls(half), 0.4 * LINE as f64);
         assert_eq!(least, 0.4 * LINE as f64);
+    }
+
+    /// Between two pictures it is given nothing. What has not gone yet of the last
+    /// one does not stand still for that: it goes as fast as what came through. A
+    /// file has to wait.
+    #[test]
+    fn the_end_of_a_picture_goes_as_fast_as_the_rest() {
+        let insist = Trial::new().insist;
+        let pace = |rate, beside| {
+            let needs = Needs {
+                rate,
+                waits: 1_000,
+                late: false,
+                beside,
+            };
+            insist.pace(needs, Calls::default(), 0.0) as u64
+        };
+        assert_eq!(pace(0, false), LINE / 2);
+        assert_eq!(pace(0, true), 2_000);
+        assert_eq!(pace(LINE / 4, true), LINE / 4 + 2_000);
     }
 }

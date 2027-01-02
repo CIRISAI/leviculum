@@ -155,10 +155,11 @@ a stream does make room, and gets little beside it. A call does not: when it fal
 behind although what it needs is well under what the line has carried, it goes on
 sending what it needs, and the upload has to give way. If that does not help within
 half a second, the queue was its own, and it makes room again; the next try comes
-after 2 s, then after twice as long each time. A session counts as a call when it
-has nothing to send but priorities 0 and 1, and either all of it is on its way now
-and then or its streams have a `within`. What that comes to is
-[below](#beside-somebody-elses-upload).
+after 2 s, then after twice as long each time. While it goes on, nothing of it waits
+longer than 20 ms for the packet before, however little it needs at the moment. What a
+session sends at priorities 0 and 1 counts as a call when all of it is on its way now
+and then, or when its streams have a `within`. A file on the same link has what the
+call leaves. What that comes to is [below](#beside-somebody-elses-upload).
 
 **Up and down do not hold each other up.** One acknowledgement answers for up to
 32 packets, so that a download takes little of the uplink. They go ahead of the
@@ -230,7 +231,8 @@ the mean of 24 runs of 30 s:
 
 Of the sound 19 in 20 pieces are there within 200 ms (over TCP within 310), and without
 the rule within 0.2 to 1.4 s. That is as long as the router's queue is: somebody else
-fills it, and nobody on this line can empty it.
+fills it, and nobody on this line can empty it. For voices alone, without pictures, it is
+about the same, also where a file goes over the same link.
 
 All of that holds for as long as the upload goes on. In nine calls of five minutes, at
 60 % beside CUBIC, 0.2 % of the pictures at the most were given up.
@@ -249,9 +251,9 @@ Weak spots:
 - **Two nodes that do not know of each other** and together want more than their line
   carries: both think that the other one has to make room.
 - **A line that suddenly carries a third** of what it did: it takes the call some
-  seconds to believe that.
-- **Sound in streams, without pictures, and a file on the same link**: the sound falls
-  seconds behind. Send it in datagrams, or the file on another link.
+  seconds to believe that. If the call needs more than there is now, and a file goes over
+  one of its links, it overfills the line now and then for 20 s: at 0.6 Mbit/s the sound
+  is a second late then.
 
 Where the host can choose, less picture is the better answer: `rate` in
 `bulk_stats` falls when somebody else takes part of the line.

@@ -82,6 +82,8 @@ const WINDOW_MIN_PACKETS: u64 = 4;
 /// it waits for all of it.
 const PACKET_US: f64 = 2_000.0;
 const PACKET_LEAST: u64 = 1_500;
+/// A call that sends what it needs waits no longer for the packet before.
+const CALL_PACKET_US: f64 = 20_000.0;
 /// How far sending may fall behind its pace and catch up in one go: timers
 /// are a millisecond coarse.
 const CATCH_UP_US: f64 = 2_000.0;
@@ -579,7 +581,10 @@ impl Control {
     }
 
     fn resize(&mut self) {
-        let fits = self.rate().unwrap_or(0.0) * PACKET_US / 1e6;
+        let mut fits = self.rate().unwrap_or(0.0) * PACKET_US / 1e6;
+        if self.mode == Mode::Insist {
+            fits = fits.min(self.insists_at() * CALL_PACKET_US / 1e6);
+        }
         let least = self.largest.min(PACKET_LEAST);
         self.packet = (fits as u64).min(self.most).clamp(least, self.largest);
     }
@@ -707,7 +712,11 @@ impl Control {
     fn insists_at(&self) -> f64 {
         let least = (WINDOW_MIN_PACKETS * self.packet) as f64 * 1e6 / self.rest_us.max(1_000.0);
         let needs = self.room.needs.unwrap_or_default();
-        self.insist.pace(needs, self.room.calls, least)
+        let pace = self.insist.pace(needs, self.room.calls, least);
+        // It needs little, or nothing for the moment, and the packets of a file
+        // beside it are large.
+        let full = self.largest.min(PACKET_LEAST) as f64;
+        pace.max(self.insist.no_more_than(full * 1e6 / CALL_PACKET_US))
     }
 
     /// Since when it does, if it does.

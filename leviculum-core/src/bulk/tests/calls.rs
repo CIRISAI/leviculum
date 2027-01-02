@@ -102,6 +102,16 @@ impl Calls {
         self
     }
 
+    /// They only speak: no picture ever begins.
+    fn without_pictures(mut self) -> Self {
+        for (h, sent) in core::mem::take(&mut self.pictures) {
+            for n in sent {
+                self.w.hosts[h].jobs[n].at_us = 1 << 50;
+            }
+        }
+        self
+    }
+
     /// How many of these did not come within that, in a hundred.
     fn late(&self, sent: &Sent) -> f64 {
         let took = self.all(sent);
@@ -398,6 +408,85 @@ fn a_call_with_a_file_on_its_link_goes_on_beside_an_upload() {
     let late = fared.iter().map(|(late, _)| late).sum::<f64>() / 3.0;
     let file = fared.iter().map(|(_, file)| file).sum::<f64>() / 3.0;
     assert!(late < 2.0 && file > 3.0, "{fared:?}");
+}
+
+/// Nor does it hold back a voice. That needs so little that one packet of the
+/// file would take its turns for a fifth of a second.
+#[test]
+fn a_voice_with_a_file_on_its_link_is_heard_beside_an_upload() {
+    let (way, ends) = (Way::new(5.0, 15.0, 200.0), 30 * SEC);
+    for tcp in [false, true] {
+        let sound = [3, 4, 5].map(|seed| {
+            let calls = Calls::until(ends, way, 4, 0.5, true, false, seed);
+            let mut calls = calls.with_file_from(0).without_pictures();
+            if tcp {
+                calls.w.over_tcp(10.0, true);
+            }
+            calls.w.cubic = true;
+            calls.w.run_until_us(LOOKED_AT);
+            calls.w.others_until_us(1, ends);
+            calls.w.run_until_us(ends + SEC);
+            calls.took(&calls.sound)[1]
+        });
+        assert!(sound.iter().all(|ms| *ms < 260.0), "{tcp}: {sound:.0?} ms");
+    }
+}
+
+/// The line changes all the time, and for moments it takes next to nothing. What
+/// a call goes by then may be far too little. Nothing of it stands still for
+/// that, nor does the file on its link.
+#[test]
+fn nothing_stands_still_when_the_line_changes_all_the_time() {
+    for (tcp, seed) in [(false, 3), (false, 15), (true, 14), (true, 17)] {
+        let way = Way::new(20.0, 0.05, 200.0);
+        let mut calls = Calls::new(way, 4, 0.55, true, false, seed).with_file_from(0);
+        if tcp {
+            calls.w.over_tcp(10.0, true);
+        }
+        calls.w.ranked = true;
+        calls.run(|w| {
+            while w.now_us() < ENDS {
+                let (least, more) = match (w.random() * 9.0) as u32 {
+                    0 | 1 => (1.0, 3.0),
+                    2..=4 => (5.0, 20.0),
+                    5 | 6 => (50.0, 400.0),
+                    7 => (1.0, 0.0),
+                    _ => (2_000.0, 0.0),
+                };
+                w.ways[0].rate = (least + w.random() * more) * 125_000.0;
+                let lasts = (w.random() * 120_000.0) as u64;
+                w.run_until_us(w.now_us() + 1 + lasts);
+            }
+            w.ways[0].rate = 40.0 * 125_000.0;
+        });
+        let held = calls.w.hosts.iter().map(|host| host.held_us);
+        let longest = held.fold([0; 4], |all, one| {
+            core::array::from_fn(|priority| one[priority].max(all[priority]))
+        });
+        let case = std::format!("seed {seed}, TCP {tcp}");
+        assert!(
+            longest.iter().all(|us| *us < 40_000),
+            "{case}: {longest:?} us"
+        );
+    }
+}
+
+/// What a call sends at the least is no more than its line has carried. Otherwise
+/// it would be in its own way on a narrow one.
+#[test]
+fn a_call_gets_through_a_narrow_line_beside_an_upload() {
+    let (way, ends) = (Way::new(0.5, 15.0, 200.0), 30 * SEC);
+    let late = [3, 4, 5, 6].map(|seed| {
+        let calls = Calls::until(ends, way, 1, 0.5, true, false, seed);
+        let mut calls = calls.with_file_from(0).gives_up_what_is_late();
+        calls.w.cubic = true;
+        calls.w.run_until_us(LOOKED_AT);
+        calls.w.others_until_us(1, ends);
+        calls.w.run_until_us(ends + SEC);
+        calls.late(&calls.pictures)
+    });
+    let all = late.iter().sum::<f64>() / late.len() as f64;
+    assert!(all < 17.0, "{late:.0?} % late");
 }
 
 /// A call that wants more than there is, on a line that nobody else uses, finds
