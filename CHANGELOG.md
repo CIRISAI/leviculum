@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 never collide with upstream's own version line. Downstream (CIRISEdge) pins the
 git tag, not the version string. -->
 
+## [Unreleased]
+
+### Fixed
+
+- **What is given up keeps no place** (since `0.35.0+ciris.8`). A link may have 1,024
+  streams open in one direction. A picture that was given up because it would be late
+  counted among them until the peer had heard of it, and that word waited for its turn
+  behind everything more important. Where a viewer's line carries a third of a call, the
+  pictures that found no room took all places within a minute. Then the sender could open
+  no stream, and sound and pictures of that link stood still for up to 28 s, again and
+  again. Now the word goes with the next packet, whatever that carries.
+
 ## [0.36.0+ciris.7] — CIRIS fork
 
 Edge moves its pin and changes nothing. Pictures come in time on Windows now while a rate

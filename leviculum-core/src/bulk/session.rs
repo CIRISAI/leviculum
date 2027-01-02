@@ -429,9 +429,9 @@ struct SendStream {
     credit: u64,
     /// The writer found no room and waits for an event.
     waiting: bool,
-    /// Given up with this code: the only thing left to say.
+    /// Given up with this code. It has nothing else to say, and does not wait its turn
+    /// for that ([`Session::write_resets`]).
     reset: Option<u64>,
-    reset_due: bool,
     /// In its priority's queue.
     queued: bool,
 }
@@ -454,7 +454,7 @@ impl SendStream {
     /// Whether anything of it could go into a packet now.
     fn has_work(&self, session_credit: u64) -> bool {
         if self.reset.is_some() {
-            return self.reset_due;
+            return false;
         }
         !self.lost.is_empty()
             || self.next < self.written && self.next < self.credit && session_credit > 0
@@ -656,6 +656,9 @@ pub struct Session {
     streams_due: bool,
     stream_credit_due: Vec<u64>,
     stops_due: Vec<u64>,
+    /// Streams given up of which the peer has to hear: each has a place among those
+    /// that may be open until then.
+    resets_due: Vec<u64>,
 
     // Who else is about.
     /// When stream data of each priority was last sent.
@@ -769,6 +772,7 @@ impl Session {
             streams_due: false,
             stream_credit_due: Vec::new(),
             stops_due: Vec::new(),
+            resets_due: Vec::new(),
             sent_at: [None; PRIORITIES],
             came_at: None,
             others: Traffic::default(),
@@ -1187,7 +1191,6 @@ impl Session {
         };
         if stream.reset.is_none() {
             stream.reset = Some(code.min(wire::VARINT_MAX));
-            stream.reset_due = true;
             self.buffered[stream.priority] -= stream.buffered();
             stream.base = stream.written;
             stream.data.clear();
@@ -1195,7 +1198,10 @@ impl Session {
             if let Some(at) = stream.deadline.take() {
                 self.deadlines.remove(&(at, id));
             }
-            self.schedule(id);
+            if core::mem::take(&mut stream.queued) {
+                self.queues[stream.priority].remove(id, stream.group);
+            }
+            self.resets_due.push(id);
         }
     }
 
@@ -2126,9 +2132,8 @@ impl Session {
                 }
             }
             Item::Reset(id) => {
-                if let Some(stream) = self.sends.get_mut(&id) {
-                    stream.reset_due = true;
-                    self.schedule(id);
+                if self.sends.contains_key(&id) && !self.resets_due.contains(&id) {
+                    self.resets_due.push(id);
                 }
             }
             Item::Stop(id) => {
@@ -2279,6 +2284,12 @@ impl Session {
         self.has_control(now) && (self.probes > 0 || self.in_flight + self.home.bytes < room)
     }
 
+    /// Whether the path has room for a packet that only says which streams are
+    /// given up. One that goes anyway takes that along.
+    fn may_reset(&self, now: u64) -> bool {
+        !self.resets_due.is_empty() && self.fits(0, now)
+    }
+
     fn has_streams(&self) -> bool {
         self.queues.iter().any(|q| !q.is_empty())
     }
@@ -2342,6 +2353,7 @@ impl Session {
             return self.close_due;
         }
         self.has_streams() && self.may_send(now_us)
+            || self.may_reset(now_us) && self.control.release_us() <= now_us
             || self.may_control(now_us)
             || self.probes > 0
             || self.ack_now
@@ -2384,7 +2396,8 @@ impl Session {
         }
         let data = self.has_streams() && self.may_send(now_us);
         let control = self.may_control(now_us);
-        let asks = data || control || self.probes > 0;
+        let resets = self.may_reset(now_us) && self.control.release_us() <= now_us;
+        let asks = data || control || resets || self.probes > 0;
         let answers = self.ack_now || self.ack_at.is_some_and(|at| at <= now_us);
         if !asks && !answers {
             return None;
@@ -2412,6 +2425,9 @@ impl Session {
         let quiet = w.len();
         if control {
             self.write_control(&mut w, &mut items, now_us);
+        }
+        if asks {
+            self.write_resets(&mut w, &mut items);
         }
         let mut first = None;
         let beyond = data && self.first_queue() == Some(0) && !self.fits(0, now_us);
@@ -2589,6 +2605,20 @@ impl Session {
         }
     }
 
+    /// Tell the peer which streams are given up, as far as there is room for that.
+    fn write_resets(&mut self, w: &mut Writer<'_>, items: &mut Items) {
+        while let Some(id) = self.resets_due.last().copied() {
+            let stream = self.sends.get(&id);
+            if let Some((code, size)) = stream.and_then(|s| Some((s.reset?, s.next))) {
+                if !w.control(&Frame::Reset { id, code, size }) {
+                    break;
+                }
+                items.push(Item::Reset(id));
+            }
+            self.resets_due.pop();
+        }
+    }
+
     /// Fill the packet with what the streams have. Returns the priority of the
     /// first of them, which is the most important, and when that was opened if
     /// it is one of a group. `beyond`: the path has room for none but sound.
@@ -2611,6 +2641,7 @@ impl Session {
             };
             if self.queues[queue].is_late() && self.is_in_vain(id, now) {
                 self.give_up(id);
+                continue;
             }
             let credit = self.session_credit();
             let Some(stream) = self.sends.get_mut(&id) else {
@@ -2620,16 +2651,6 @@ impl Session {
             if !stream.has_work(credit) {
                 stream.queued = false;
                 self.queues[queue].remove_first();
-                continue;
-            }
-            if let Some(code) = stream.reset {
-                let size = stream.next;
-                if !w.control(&Frame::Reset { id, code, size }) {
-                    return first;
-                }
-                stream.reset_due = false;
-                items.push(Item::Reset(id));
-                first = first.or(Some((queue, stream.since())));
                 continue;
             }
             let (start, limit) = match stream.lost.first() {
@@ -2787,7 +2808,8 @@ impl Session {
         let first = self.first_queue();
         let first = first.filter(|first| self.has_room(*first, self.now));
         let goes = |first| release > self.now || self.home.has_room(first);
-        let release = first.filter(|first| goes(*first)).map(|_| release);
+        let goes = first.is_some_and(goes) || self.may_reset(self.now);
+        let release = goes.then_some(release);
         let deadline = self.deadlines.first().map(|(at, _)| *at);
         let probe = self.probe_at();
         [self.ack_at, self.lost_at, probe, release, deadline]

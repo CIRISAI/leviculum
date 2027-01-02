@@ -73,7 +73,8 @@ let mut stream = node.open_bulk_with(&link, &header, picture).await?;
 - **Streams are independent.** A lost packet holds up the streams whose bytes
   it carried. A reader that reads nothing holds up its own stream only.
 - **Late is told to both ends.** After `within` the writer and the reader get
-  `BulkError::Late`, and what had not been sent never is. If at that time all
+  `BulkError::Late`, and what had not been sent never is. The reader's end hears
+  of it with the next packet, whatever that carries. If at that time all
   of the stream is on its way it may still arrive. Once one was given up while
   others wait, the next that cannot be out in time are not begun, and that is
   told at once: the path is for those that can.

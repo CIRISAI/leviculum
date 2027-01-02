@@ -2022,6 +2022,67 @@ fn a_late_stream_is_given_up() {
     assert!(w.quiet());
 }
 
+/// Streams that never get their turn are given up, one after the other. The peer hears
+/// of each at once, though others go before it, and none keeps a place: more streams
+/// can be opened, however many there were.
+#[test]
+fn what_is_given_up_keeps_no_place() {
+    let config = Config {
+        streams: 32,
+        ..Config::default()
+    };
+    for lost in [0.0, 0.05] {
+        let mut way = Way::new(5.0, 15.0, 200.0);
+        way.lost = lost;
+        let mut w = World::new(both(way), 1, config, 3);
+        // This has the path for itself.
+        w.send(0, 0, FILE, 1);
+        let (mut sound, mut in_vain) = (Vec::new(), Vec::new());
+        for n in 0..200 {
+            sound.push(w.send(0, n * 20_000, 160, 0));
+            let job = w.send(0, n * 20_000 + 10_000, 5_000, 3);
+            w.hosts[0].jobs[job].within_us = Some(100_000);
+            in_vain.push(job);
+        }
+        w.run_until_us(5 * SEC);
+        let jobs = &w.hosts[0].jobs;
+        let took = sound.iter().map(|n| {
+            let job = &jobs[*n];
+            job.delivered_us.map_or(u64::MAX, |at| at - job.at_us)
+        });
+        let most = took.max().unwrap();
+        assert!(most < 400_000, "{most} us with {lost} lost");
+        for job in in_vain.iter().map(|n| &jobs[*n]) {
+            let given_up = job.late_us.unwrap() - job.at_us;
+            assert!(given_up < 110_000, "{given_up} us with {lost} lost");
+            let got = &w.hosts[1].got[&job.id.unwrap()];
+            assert_eq!((got.bytes, got.reset), (0, Some(LATE)));
+        }
+    }
+}
+
+/// Nor is it in line any more. The peer hears of it as soon as the pace lets a packet
+/// go, and the host knows when that is.
+#[test]
+fn what_is_given_up_has_no_turn() {
+    let mut a = Session::new(true, Config::default(), PACKET, 1);
+    let id = a.open(2, 0).unwrap();
+    a.write(id, vec![5; 40 * PACKET]);
+    let mut buf = [0u8; PACKET];
+    assert!(a.poll(0, &mut buf).is_some());
+    while a.poll(0, &mut buf).is_some() {}
+    assert_eq!(a.next_stream(), Some((2, None)));
+    a.reset(id, 7);
+    assert_eq!(a.next_stream(), None);
+    let at = a.next_timeout().unwrap();
+    assert!((1..1_000).contains(&at), "{at} us");
+    assert!(!a.is_due(at - 1) && a.poll(at - 1, &mut buf).is_none());
+    assert!(a.is_due(at));
+    let packet = a.poll(at, &mut buf).unwrap();
+    assert!(packet.len < 50, "{packet:?}");
+    assert_eq!(a.poll(at + SEC / 100, &mut buf), None);
+}
+
 /// A host with nothing else to wait for has to come back by then.
 #[test]
 fn a_deadline_wakes_the_host() {
