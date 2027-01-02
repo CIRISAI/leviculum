@@ -14,6 +14,14 @@
 //! line has become too narrow for it: nobody is there who would give way. Then
 //! it makes room again, and each time waits twice as long before the next try.
 //!
+//! Nor does it where calls fill the peer's line by themselves ([`super::line`])
+//! and one of them is short: there it would only push that one aside.
+//!
+//! In a router that lets the connections take turns none of this shows. No queue
+//! stands there, each gets its part whatever it sends, and loses what is more than
+//! that. So where packets are lost without a queue it makes room as soon as
+//! something more important is short, whoever else is there.
+//!
 //! Whose a queue is shows neither in its length nor in how it grows: as much
 //! comes through as was sent, less what it grew by, whoever made it. It shows
 //! when the node happens to send less for a moment. Its own queue then gets
@@ -21,7 +29,9 @@
 //!
 //! Times are microseconds, rates bytes per second.
 
-use super::company::{Calls, Insists};
+use super::company::{Calls, Flows, Insists};
+use super::control::Room;
+use super::line::{Line, Load};
 
 /// A queue is somebody else's that has stood for so many rounds, as long as
 /// this or so many times as long as the session would keep its own.
@@ -72,9 +82,16 @@ const TRIES_ROUNDS: u32 = 3;
 /// needs comes through besides what did before.
 const ENOUGH: f64 = 0.95;
 const HELPS: f64 = 0.1;
-/// Nobody makes room for one that loses more than this part of what it sends;
-/// taken over about so long.
+/// A router that lets the connections take turns drops what one of them has too much
+/// of, and no queue stands. So it is where this part gets lost without one, taken over
+/// about so long, and until so long after that.
+const DROPS: f64 = 0.003;
+const DROPS_US: f64 = 1_000_000.0;
+const TURNS_US: u64 = 2_000_000;
+/// Nobody makes room for one that loses more than this part of what it sends, or
+/// than this one where calls fill the line by themselves; taken over about so long.
 const LOST: f64 = 0.1;
+const LOSES: f64 = 0.03;
 const LOST_US: f64 = 500_000.0;
 /// A queue that has become so much longer while no more came through than so
 /// many times as much is its own.
@@ -100,6 +117,27 @@ pub(super) struct Needs {
     pub(super) beside: bool,
 }
 
+/// What others send on the line where this session meets them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Beside {
+    /// Calls, and all, bytes a second.
+    pub(super) calls: u64,
+    pub(super) all: u64,
+    /// One of the calls is short.
+    pub(super) short: bool,
+}
+
+impl Beside {
+    pub(super) fn of(flows: Flows) -> Self {
+        let calls = flows.of_call();
+        Beside {
+            calls: calls.known(),
+            all: flows.known(),
+            short: calls.first_short().is_some(),
+        }
+    }
+}
+
 /// What one round of a session brought.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Brought {
@@ -117,6 +155,8 @@ pub(super) struct Brought {
     /// It is looking for the rate of its path, or insists.
     pub(super) starts: bool,
     pub(super) insists: bool,
+    /// What trains of packets show that the path carries at the least.
+    pub(super) shown: f64,
 }
 
 /// What a session does next.
@@ -250,6 +290,12 @@ pub(super) struct Insist {
     pause_us: u64,
     sure_until: u64,
     in_vain_at: u64,
+    /// The peer's.
+    line: Line,
+    /// The share that is lost, also while it does not insist, and until when its
+    /// packets take turns with those of others.
+    drops: f64,
+    turns_until: u64,
 }
 
 impl Default for Insist {
@@ -272,6 +318,9 @@ impl Default for Insist {
             pause_us: PAUSE_US,
             sure_until: 0,
             in_vain_at: 0,
+            line: Line::default(),
+            drops: 0.0,
+            turns_until: 0,
         }
     }
 }
@@ -308,6 +357,17 @@ impl Insist {
     /// When it last found that it brings nothing.
     pub(super) fn in_vain_at(&self) -> u64 {
         self.in_vain_at
+    }
+
+    /// Whether a queue stands on its way.
+    pub(super) fn is_queued(&self) -> bool {
+        self.queue.stands_us() > NONE_US
+    }
+
+    /// Whether a router on its way lets the connections take turns. What one of them
+    /// leaves there goes to all that want more, and no queue tells of the others.
+    pub(super) fn takes_turns(&self, now: u64) -> bool {
+        now < self.turns_until
     }
 
     /// What comes through of its own.
@@ -354,9 +414,10 @@ impl Insist {
         &mut self,
         round: &Brought,
         needs: Option<Needs>,
-        calls: Calls,
+        room: &Room,
         now: u64,
     ) -> Turn {
+        let calls = room.calls;
         let took = round.took_us.max(1) as f64;
         let through = round.acked as f64 * 1e6 / took;
         self.came += (through - self.came) * (took / CAME_US).min(1.0);
@@ -365,6 +426,7 @@ impl Insist {
             self.known_at = now;
             self.carried = [0.0, self.carried[0]];
             self.queue.forgets();
+            self.line.forgets();
         }
         let before = core::mem::replace(&mut self.all, (calls.through as f64).max(self.came));
         self.carried[0] = self.carried[0].max(self.all);
@@ -381,7 +443,12 @@ impl Insist {
             false => !round.starts || round.held_back,
         };
         self.queue.end_round(tells, long_us, before);
-        match needs {
+        self.drops += (round.loss - self.drops) * (took / DROPS_US).min(1.0);
+        if self.drops >= DROPS && self.queue.stands_us() <= NONE_US {
+            self.turns_until = now + TURNS_US;
+        }
+        let crowded = self.is_crowded(round, needs, room, now);
+        match needs.filter(|_| !crowded) {
             None if round.insists => Turn::GivesUp,
             None => Turn::MakesRoom,
             Some(needs) if round.insists => self.goes_on(round, needs, calls, now),
@@ -397,6 +464,28 @@ impl Insist {
             }
             Some(_) => Turn::MakesRoom,
         }
+    }
+
+    /// Whether calls fill the peer's line by themselves, this one among others, and
+    /// one of those is short or this one loses too much. Where the connections take
+    /// turns nobody knows who fills it, and a short buffer that somebody's download
+    /// fills looks the same. There it is so only if something more important is short.
+    fn is_crowded(&mut self, round: &Brought, needs: Option<Needs>, room: &Room, now: u64) -> bool {
+        // A file of this session has what its call does not need.
+        let own = needs.map_or(0.0, |needs| self.came.min(needs.rate as f64));
+        let others = room.at_peer;
+        let load = Load {
+            calls: own + others.calls as f64,
+            all: self.came + others.all as f64,
+            shown: round.shown,
+            short: others.short || needs.is_some_and(|needs| needs.late),
+        };
+        self.line.end_round(load, round.took_us, now);
+        let loses = round.insists && self.lost >= LOSES;
+        // If all that the node sends waits, it does so on the node's own line.
+        let there = !room.calls.queued && self.line.is_full(now);
+        let crowd = there && others.all > 0 && (others.short || loses);
+        crowd || room.urgent && self.takes_turns(now)
     }
 
     /// Whether to send what it needs from now on.
@@ -500,7 +589,7 @@ mod tests {
         /// What the node has sent.
         of_all: u64,
         needs: Needs,
-        calls: Calls,
+        room: Room,
         round: Brought,
     }
 
@@ -516,9 +605,12 @@ mod tests {
                     rate: LINE / 2,
                     ..Needs::default()
                 },
-                calls: Calls {
-                    needs: LINE / 2,
-                    ..Calls::default()
+                room: Room {
+                    calls: Calls {
+                        needs: LINE / 2,
+                        ..Calls::default()
+                    },
+                    ..Room::default()
                 },
                 round: Brought {
                     acked: 0,
@@ -530,6 +622,7 @@ mod tests {
                     stands_us: 0.0,
                     starts: false,
                     insists: false,
+                    shown: LINE as f64,
                 },
             };
             // A file has the other half.
@@ -549,13 +642,13 @@ mod tests {
             let there = 15 * MS + waited_ms * MS;
             self.insist.on_trip(there as i64, self.now, self.of_all);
             self.round.acked = of(own);
-            (self.calls.through, self.calls.own) = (all, own);
+            (self.room.calls.through, self.room.calls.own) = (all, own);
             let round = self.round;
             let turn = self
                 .insist
-                .end_round(&round, Some(self.needs), self.calls, self.now);
+                .end_round(&round, Some(self.needs), &self.room, self.now);
             self.round.insists = turn == Turn::Insists;
-            self.calls.insists = self.round.insists.then(|| self.insist.together());
+            self.room.calls.insists = self.round.insists.then(|| self.insist.together());
             turn
         }
 
@@ -679,7 +772,7 @@ mod tests {
         for _ in 0..60 {
             trial.goes(LINE / 10, LINE / 10, 5);
         }
-        trial.calls.insists = Some(Insists {
+        trial.room.calls.insists = Some(Insists {
             since: trial.now,
             before: LINE / 10,
             sure_until: 0,
@@ -692,10 +785,10 @@ mod tests {
         assert_eq!(trial.goes(LINE / 10, LINE / 10, 5), Turn::Insists);
         let sure = trial.insist.clone();
         trial.needs.late = true;
-        trial.calls.in_vain_at = trial.now + MS;
+        trial.room.calls.in_vain_at = trial.now + MS;
         assert_eq!(trial.goes(LINE / 10, LINE / 10, 100), Turn::GivesUp);
         // It rests as if it had found out itself.
-        trial.calls.in_vain_at = 0;
+        trial.room.calls.in_vain_at = 0;
         for _ in 0..60 {
             assert_eq!(trial.is_squeezed(), Turn::MakesRoom);
         }
@@ -706,8 +799,202 @@ mod tests {
         };
         trial.round.insists = true;
         trial.insist.sure_until = trial.now + SEC;
-        trial.calls.in_vain_at = trial.now + MS;
+        trial.room.calls.in_vain_at = trial.now + MS;
         assert_eq!(trial.goes(LINE / 10, LINE / 10, 100), Turn::Insists);
+    }
+
+    /// The rest of the viewer's line is for other calls, and one of them is short as
+    /// well. Nobody is there who would make room, so this one does not insist. It
+    /// would if they were not short, or if somebody else had a part of the line.
+    #[test]
+    fn nobody_insists_where_calls_fill_the_line() {
+        let rest = LINE * 9 / 10;
+        for (calls, short, insists) in [
+            (rest, true, false),
+            (rest, false, true),
+            (LINE / 2, true, true),
+        ] {
+            let mut trial = Trial::new();
+            trial.room.at_peer = Beside {
+                calls,
+                all: rest,
+                short,
+            };
+            // It takes two seconds to find out. Did it insist until then, it ends.
+            (0..70).for_each(|_| _ = trial.is_squeezed());
+            let turns: Vec<_> = (0..300).map(|_| trial.is_squeezed()).collect();
+            let found = turns.contains(&Turn::Insists);
+            assert_eq!(found, insists, "{calls} bytes a second, short {short}");
+            assert!(insists || !trial.round.insists);
+        }
+    }
+
+    /// A file is none, neither its own nor one of somebody else's for the same
+    /// viewer. Both count for what the line carries.
+    #[test]
+    fn only_calls_fill_the_line_as_calls() {
+        // Tenths of the line: what comes of its own, what its call needs, what the
+        // others' calls are, all that comes of them, and what trains show.
+        for (came, needs, calls, all, shown, full) in [
+            (1, 5, 9, 9, 10, true),
+            (5, 1, 5, 5, 10, false),
+            (1, 5, 5, 9, 6, false),
+            (5, 1, 5, 5, 6, false),
+        ] {
+            let [came, needs, calls, all, shown] =
+                [came, needs, calls, all, shown].map(|tenths| tenths * LINE / 10);
+            let mut trial = Trial::new();
+            trial.insist.line = Line::default();
+            trial.needs.rate = needs;
+            trial.round.shown = shown as f64;
+            trial.room.at_peer = Beside {
+                calls,
+                all,
+                short: false,
+            };
+            (0..70).for_each(|_| _ = trial.goes(came, came, 100));
+            let found = trial.insist.line.is_full(trial.now);
+            assert_eq!(found, full, "{came} and {calls} of {all}, {shown} shown");
+        }
+
+        let mut flows = Flows::default();
+        flows.add(1, false);
+        flows.add(3, true);
+        flows.rates = [0, 300, 0, 700];
+        let mut beside = Beside {
+            calls: 300,
+            all: 1_000,
+            short: false,
+        };
+        assert_eq!(Beside::of(flows), beside);
+        flows.add(1, true);
+        beside.short = true;
+        assert_eq!(Beside::of(flows), beside);
+    }
+
+    /// When the viewer's line has become half as wide, that shows after a while.
+    #[test]
+    fn what_the_viewers_line_carried_is_forgotten() {
+        let mut trial = Trial::new();
+        for (calls, secs, full) in [(9, 3, true), (4, 3, false), (4, 20, true)] {
+            trial.round.shown = ((calls + 1) * LINE / 10) as f64;
+            trial.room.at_peer = Beside {
+                calls: calls * LINE / 10,
+                all: calls * LINE / 10,
+                short: true,
+            };
+            (0..secs * 34).for_each(|_| _ = trial.is_squeezed());
+            let found = trial.insist.line.is_full(trial.now);
+            assert_eq!(found, full, "{calls} tenths for {secs} seconds");
+        }
+    }
+
+    /// What trains showed there counts for longer if it is too little for a call,
+    /// for this one or for another.
+    #[test]
+    fn what_the_viewers_line_carries_is_known_while_any_call_is_short() {
+        for (others, own) in [(true, false), (false, true), (false, false)] {
+            let mut trial = Trial::new();
+            trial.needs.late = own;
+            trial.room.at_peer = Beside {
+                calls: LINE * 9 / 10,
+                all: LINE * 9 / 10,
+                short: others,
+            };
+            for (shown, secs) in [(LINE, 3), (LINE / 2, 40)] {
+                trial.round.shown = shown as f64;
+                (0..secs * 34).for_each(|_| _ = trial.goes(LINE / 10, LINE / 10, 0));
+            }
+            let found = trial.insist.line.is_full(trial.now);
+            assert_eq!(found, others || own, "others short {others}, own {own}");
+        }
+    }
+
+    /// One that insists there gives up as soon as it loses a little, and may try
+    /// again when that is over.
+    #[test]
+    fn who_meets_only_calls_gives_up_sooner() {
+        let half = LINE / 2;
+        for (others, loss, goes_on) in [
+            (half, 0.05, false),
+            (half, 0.01, true),
+            (LINE / 4, 0.05, true),
+            (0, 0.05, true),
+        ] {
+            let mut trial = Trial::new();
+            trial.room.at_peer = Beside {
+                calls: others,
+                all: others,
+                short: false,
+            };
+            if others == 0 {
+                // It fills the line alone.
+                trial.insist.line = Line::default();
+                trial.round.shown = half as f64;
+            }
+            while trial.is_squeezed() != Turn::Insists {}
+            trial.round.loss = loss;
+            let all = (0..70).all(|_| trial.goes(half, half, 150) == Turn::Insists);
+            assert_eq!(all, goes_on, "beside {others}, {loss} lost");
+            if !goes_on {
+                // The others take what it leaves.
+                let rest = LINE * 9 / 10;
+                trial.round.loss = 0.0;
+                (trial.room.at_peer.calls, trial.room.at_peer.all) = (rest, rest);
+                let again = (0..30).any(|_| trial.is_squeezed() == Turn::Insists);
+                assert!(again && trial.insist.line.is_full(trial.now));
+            }
+        }
+    }
+
+    /// If all that the node sends waits, that is on its own line. Somebody else's
+    /// upload may be there, whatever fills the viewer's.
+    #[test]
+    fn the_viewers_line_does_not_count_if_the_queue_is_at_home() {
+        for queued in [false, true] {
+            let mut trial = Trial::new();
+            trial.room.at_peer = Beside {
+                calls: LINE * 9 / 10,
+                all: LINE * 9 / 10,
+                short: true,
+            };
+            trial.room.calls.queued = queued;
+            (0..70).for_each(|_| _ = trial.is_squeezed());
+            let found = (0..300).any(|_| trial.is_squeezed() == Turn::Insists);
+            assert_eq!(found, queued);
+        }
+    }
+
+    /// Where the connections take turns no queue stands, and who sends more than its
+    /// turn carries loses some of it. What is more important goes first there as well,
+    /// though nobody knows who fills the line. That is so for a while after the last
+    /// loss.
+    #[test]
+    fn who_loses_some_without_a_queue_takes_turns() {
+        for (loss, waited, urgent, turns) in [
+            (0.01, 5, true, true),
+            (0.01, 5, false, true),
+            (0.002, 5, true, false),
+            (0.01, 50, true, false),
+        ] {
+            let mut trial = Trial::new();
+            trial.room.urgent = urgent;
+            (trial.needs.late, trial.needs.waits) = (true, 100_000);
+            trial.round.rate = LINE as f64 / 10.0;
+            trial.round.loss = loss;
+            let case = alloc::format!("{loss} lost, {waited} ms, urgent {urgent}");
+            let mut goes = |rounds: usize| {
+                let goes = |_| trial.goes(LINE / 10, LINE / 10, waited);
+                let all: Vec<_> = (0..rounds).map(goes).collect();
+                trial.round.loss = 0.0;
+                let takes_turns = trial.insist.takes_turns(trial.now);
+                (takes_turns, all.contains(&Turn::Insists))
+            };
+            assert_eq!(goes(100).0, turns, "{case}");
+            // So it is for two seconds and a half, but not for six.
+            assert_eq!(goes(85), (turns, !(turns && urgent)), "{case}, soon after");
+            assert!(!goes(115).0, "{case}, later");
+        }
     }
 
     /// Nobody makes room for one whose packets are lost.

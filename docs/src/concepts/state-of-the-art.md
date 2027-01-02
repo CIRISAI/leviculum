@@ -1,9 +1,9 @@
 # Compared with the state of the art
 
 Where this fork stands next to other libraries that connect nodes directly, and
-next to what calls are made with. As of 1 January 2027 and `0.36.0+ciris.7`
-(`+ciris`). What is said about the fork was measured or is tested, and the page
-that shows it is linked. What is said about others has its source.
+next to what calls are made with. As of 2 January 2027 and the version after
+`0.36.0+ciris.7` (`+ciris`). What is said about the fork was measured or is tested, and
+the page that shows it is linked. What is said about others has its source.
 
 | | Here | Elsewhere | |
 | --- | --- | --- | --- |
@@ -13,7 +13,8 @@ that shows it is linked. What is said about others has its source.
 | A file that begins on a long, fast TCP line | 2 s until it is at full speed | plain TCP: 2 s | level |
 | A call beside somebody else's upload | goes on with what it needs; over TCP a seventh to a quarter of the pictures is late | no figures found | ahead over UDP |
 | What goes first | is settled among all links of a node, with a time after which it is worthless | within one connection | ahead |
-| What the receiver needs first | is not asked | is asked | behind |
+| What the receiver needs first | its host tells the senders; the one it looks at then loses next to nothing on most lines too narrow for all | is asked by the protocol, a draft | level |
+| A picture as good as each viewer's line allows | each sender's host sees what arrives in time | a server measures the line and picks | behind |
 | A call through a relay that strangers flood | loses nothing | no figures found | ahead |
 | Limits for a peer, and blocking it | on by default | common | level |
 | A way through two NATs | also if one of them is hard | often a relay then | ahead, but only shown in a lab |
@@ -71,15 +72,23 @@ to the end beside other traffic (leviculum#138).
 the router's queue and takes what others leave. A call here does not leave it what it
 needs itself ([with figures](bulk-streams.md#beside-somebody-elses-upload)).
 
-**Behind: the receiver has no say.** The sender alone decides what goes first. In
-Media over QUIC, still a draft, a subscriber can say in which order it wants what
-it asked for
-([draft 23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)). A
-conference server measures what each viewer's line takes and picks the quality for
-it ([LiveKit](https://docs.livekit.io/reference/internals/livekit-sfu)). Such a
-server knows who watches what. A relay here is not to learn that: priorities are
-inside the link's encryption. So the receiver has to tell its senders, and it can't
-yet.
+**Level: what the receiver needs first.** In Media over QUIC, still a draft, a
+subscriber can say in which order it wants what it asked for
+([draft 23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)). Here the
+receiver's host says it to the senders' hosts in a message of its own, and they give
+their streams the priority. Whom it looks at loses 1 % at the most in a minute then, also
+where its line carries only half of all the pictures, and 6 % where the router lets
+connections take turns. Beside somebody's download it is more, and where packets come in
+clumps, as on some radios, it helps little
+([with figures](bulk-streams.md#more-than-a-viewers-line-carries)). leviculum has no
+message of its own for it.
+
+**Behind: nobody picks the quality for each viewer.** A conference server measures what
+each viewer's line takes and sends the picture that fits
+([LiveKit](https://docs.livekit.io/reference/internals/livekit-sfu)). Such a server
+knows who watches what. A relay here is not to learn that, for priorities are inside the
+link's encryption. Each sender sees what of its own arrives in time, and its host has to
+send less.
 
 **Missing:** error correction for lossy lines, and the marks with which routers say
 that a queue grows (ECN).
@@ -164,7 +173,7 @@ No outside party has audited the code.
 ## What is missing, in one list
 
 - An uplink limit that a node finds by itself without being asked to (leviculum#138).
-- A receiver that says what it needs first, and how much its line takes.
+- A receiver that says how much its line takes. What it needs first its host says.
 - A node that passes a picture on to many viewers, to each what its line takes.
 - A browser. The core builds for WebAssembly, and the server speaks WebSocket. The
   part between them is missing.

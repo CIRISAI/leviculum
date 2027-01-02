@@ -7,7 +7,7 @@ use core::ops::Range;
 use super::company::{Calls, Each, Flows, Meter, Traffic, UNDER_WAY_US};
 use super::control::{answer_pause_us, news_pause_us, Acked, Control, Room, Trip};
 use super::control::{ANSWER_BYTES, ANSWER_PACKETS_MAX, ANSWER_PAUSE_MAX_US};
-use super::insist::Needs;
+use super::insist::{Beside, Needs};
 use super::ranges::Ranges;
 use super::trains::Trains;
 use super::turns::Turns;
@@ -680,7 +680,7 @@ pub struct Session {
     came_until: u64,
     /// What the application gives it, and gave it since that was looked at.
     given: Meter,
-    given_since: u64,
+    given_since: Each,
     /// What had come through when the others were told last.
     through_until: u64,
     /// Until when it counts as one that is given no more than its path takes.
@@ -785,7 +785,7 @@ impl Session {
             sent_since: Each::default(),
             came_until: 0,
             given: Meter::default(),
-            given_since: 0,
+            given_since: Each::default(),
             through_until: 0,
             fits_until: None,
             config,
@@ -844,7 +844,7 @@ impl Session {
         self.sent.count(sent, now_us);
         self.got.count(got, now_us);
         let given = core::mem::take(&mut self.given_since);
-        self.given.count([given, 0, 0, 0], now_us);
+        self.given.count(given, now_us);
         let mut own = self.under_way_here(now_us);
         own.sends.moved = sent;
         own.gets.moved = got;
@@ -852,9 +852,11 @@ impl Session {
             through: self.delivered - core::mem::replace(&mut self.through_until, self.delivered),
             insists: self.control.insists(),
             in_vain_at: self.control.in_vain_at(),
+            queued: self.control.is_queued(),
             ..Calls::default()
         };
-        (own.calls.own, own.calls.needs) = (own.sends.call_of(own.calls.through), given);
+        own.calls.own = own.sends.call_of(own.calls.through);
+        own.calls.needs = given[..=PICTURES].iter().sum();
         own
     }
 
@@ -911,26 +913,52 @@ impl Session {
         steps.min(if large { 3 } else { 2 })
     }
 
-    /// Let the rate control know who else is about. The session's least
-    /// important stream decides how much room it leaves, for that one would
-    /// fill the path.
+    /// The least important priority that gets anything of `rate`, if so much is
+    /// `given` of each and `last` is the least important there is. What is more
+    /// important goes first, and where that takes all, the rest fills nothing.
+    fn last_that_gets(given: Each, rate: f64, last: usize) -> usize {
+        let mut all = 0;
+        let takes_all = |more: &u64| {
+            all += more;
+            all as f64 >= rate
+        };
+        given[..last].iter().position(takes_all).unwrap_or(last)
+    }
+
+    /// Let the rate control know who else is about.
     fn make_room(&mut self, now: u64) {
+        let rate = self.control.rate().unwrap_or(f64::INFINITY);
+        let room = self.room_for_others(rate, now);
+        self.control.make_room(room, self.under_way(), now);
+    }
+
+    /// Who that is, for this session at `rate`. The least important stream that it
+    /// sends decides how much room it leaves, for that one would fill the path.
+    fn room_for_others(&mut self, rate: f64, now: u64) -> Room {
         let (own, rivals) = (self.flows(now), self.rivals());
         let last = own.last().unwrap_or(0);
+        let given = self.given.rates(now);
+        let gets = Self::last_that_gets(given, rate, last);
         let short = own.first_short();
-        let room = Room {
-            here: Self::steps_below(last, own),
-            elsewhere: Self::steps_below(last, rivals),
+        // What lacks something goes before what has it.
+        let urgent = rivals.first_short().filter(|p| *p < gets);
+        let keeps = urgent
+            .or(rivals.first())
+            .map_or(0, |p| given[..=p].iter().sum());
+        Room {
+            here: Self::steps_below(gets, own),
+            elsewhere: Self::steps_below(gets, rivals),
             large: rivals.first_large().is_some_and(|p| p < last),
-            urgent: rivals.first_short().is_some_and(|p| p < last),
+            urgent: urgent.is_some(),
             needs: self.needs(own, now),
             calls: self.others.calls,
+            at_peer: Beside::of(self.peer.gets),
+            keeps,
             takes: short
                 .filter(|_| short < rivals.last())
                 .map(|p| rivals.below(p)),
             others: rivals.known(),
-        };
-        self.control.make_room(room, self.under_way(), now);
+        }
     }
 
     /// What its sound and pictures need if they are a call. A host may also send a
@@ -948,7 +976,7 @@ impl Session {
         let call = own.of_call();
         let last = call.last()?;
         (fits || !self.deadlines.is_empty()).then(|| Needs {
-            rate: self.given.rates(now)[0],
+            rate: self.given.rates(now)[..=PICTURES].iter().sum(),
             waits,
             late: call.first_short().is_some(),
             beside: own.last() > Some(last),
@@ -1166,9 +1194,7 @@ impl Session {
             let at = stream.written;
             stream.written += data.len() as u64;
             self.buffered[stream.priority] += data.len() as u64;
-            if stream.priority <= PICTURES {
-                self.given_since += data.len() as u64;
-            }
+            self.given_since[stream.priority] += data.len() as u64;
             stream.data.push_back((at, data));
             self.schedule(id);
         }
@@ -2899,5 +2925,64 @@ mod tests {
             ..call
         };
         assert_eq!(needs(&mut a, SEC + BEHIND_US), Some(late));
+    }
+
+    /// The upper layers of a picture get what the lowest ones leave.
+    #[test]
+    fn who_gets_nothing_fills_nothing() {
+        let given = [10, 500, 900, 0];
+        for (rate, last, gets) in [
+            (f64::INFINITY, 3, 3),
+            (1_411.0, 3, 3),
+            (1_410.0, 3, 2),
+            (511.0, 3, 2),
+            (510.0, 3, 1),
+            (10.0, 3, 0),
+            (10.0, 0, 0),
+            (600.0, 1, 1),
+        ] {
+            let found = Session::last_that_gets(given, rate, last);
+            assert_eq!(found, gets, "{rate} for {last}");
+        }
+    }
+
+    /// So a picture in layers makes room as the last of them that gets anything, and
+    /// keeps what is as important as what the others lack, or as the first they have.
+    #[test]
+    fn a_picture_in_layers_makes_room_with_what_is_less_important() {
+        let mut a = Session::new(true, Config::default(), 1_200, 1);
+        for (priority, bytes) in [(0, 200), (1, 4_000), (2, 8_000)] {
+            let id = a.open(priority, 0).unwrap();
+            a.write(id, vec![5; bytes]);
+        }
+        a.traffic(0);
+        let all = f64::INFINITY;
+        // What the others have, and which of those is short. By how much this one is
+        // less important than its own first and than theirs, whether they want a
+        // share, and at once; and what it keeps.
+        for (rate, others, short, here, elsewhere, large, urgent, keeps) in [
+            (all, &[1, 2][..], None, 2, 1, true, false, 21_000),
+            (all, &[1, 2], Some(1), 2, 1, true, true, 21_000),
+            (all, &[0, 1, 2], None, 2, 2, true, false, 1_000),
+            (all, &[0, 1, 2], Some(1), 2, 2, true, true, 21_000),
+            (all, &[0, 1, 2], Some(0), 2, 2, true, true, 1_000),
+            (all, &[2], Some(2), 2, 0, false, false, 61_000),
+            (all, &[], None, 2, 0, false, false, 0),
+            // No more than its lowest layer, or than its sound, gets through.
+            (21_000.0, &[1, 2], Some(1), 1, 0, true, false, 21_000),
+            (21_000.0, &[0, 1, 2], Some(0), 1, 1, true, true, 1_000),
+            (1_000.0, &[0, 1, 2], Some(0), 0, 0, true, false, 1_000),
+        ] {
+            let mut company = Traffic::default();
+            for priority in others {
+                company.sends.add(*priority, short == Some(*priority));
+            }
+            a.set_company(company);
+            let room = a.room_for_others(rate, 0);
+            let found = (room.here, room.elsewhere, room.large, room.urgent);
+            let case = alloc::format!("{others:?}, short {short:?}, at {rate}");
+            assert_eq!(found, (here, elsewhere, large, urgent), "{case}");
+            assert_eq!(room.keeps, keeps, "{case}");
+        }
     }
 }

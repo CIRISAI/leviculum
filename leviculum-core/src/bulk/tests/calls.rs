@@ -15,6 +15,8 @@ struct Calls {
     pictures: Sent,
     /// Who sends a file, and which of its streams that is.
     file: Option<(usize, usize)>,
+    /// When the last of it is sent.
+    ends: u64,
 }
 
 /// What they do and see from here on is looked at, when all have found their
@@ -77,6 +79,7 @@ impl Calls {
             sound,
             pictures,
             file: None,
+            ends,
         }
     }
 
@@ -89,6 +92,22 @@ impl Calls {
     /// A file on the link of this host.
     fn with_file_from(mut self, host: usize) -> Self {
         self.file = Some((host, self.w.send(host, 0, FILE, 3)));
+        self
+    }
+
+    /// Of each picture of the first so many only the part `lowest` is as important
+    /// as it was. Over that comes a layer less important, and `upper` as large.
+    fn in_layers(mut self, people: usize, lowest: f64, upper: f64) -> Self {
+        for (h, sent) in &self.pictures[..people] {
+            for n in sent {
+                let job = &mut self.w.hosts[*h].jobs[*n];
+                let (at, all) = (job.at_us, job.bytes as f64);
+                job.bytes = (all * lowest) as u64;
+                let n = self.w.send(*h, at, (all * upper) as u64, 2);
+                let job = &mut self.w.hosts[*h].jobs[n];
+                (job.group, job.within_us) = (Some(1), Some(LATE_US));
+            }
+        }
         self
     }
 
@@ -139,10 +158,10 @@ impl Calls {
         self.w.run_until_us(LOOKED_AT);
         let there = self.there();
         meanwhile(&mut self.w);
-        self.w.run_until_us(ENDS);
+        self.w.run_until_us(self.ends);
         let there = self.there() - there;
-        self.w.run_until_us(ENDS + 2 * SEC);
-        there as f64 / (ENDS - LOOKED_AT) as f64 * 8.0
+        self.w.run_until_us(self.ends + 2 * SEC);
+        there as f64 / (self.ends - LOOKED_AT) as f64 * 8.0
     }
 
     /// How much longer than on an empty line half of these took, 19 in 20 and
@@ -514,6 +533,249 @@ fn what_an_uplink_took_before_does_not_hold_a_call_back() {
         calls.run(|w| w.others_until_us(1, 7 * SEC));
         let [_, usual, _] = calls.took(&calls.pictures);
         assert!(usual < 700.0, "seed {seed}: {usual} ms");
+    }
+}
+
+/// Four people's pictures take so many times what the viewer's line of 20 Mbit/s
+/// carries. Those of the first go at `first`, those of the others at `others`.
+struct Crowd {
+    way: Way,
+    load: f64,
+    first: u8,
+    others: u8,
+    /// So much of each picture goes at those, and the rest, its upper layers, at 2.
+    lowest: f64,
+    /// The first has upper layers besides, so many times as large as its pictures.
+    besides: f64,
+    ends: u64,
+}
+
+impl Crowd {
+    fn new(load: f64, first: u8, others: u8) -> Self {
+        Crowd {
+            way: Way::new(20.0, 15.0, 200.0),
+            load,
+            first,
+            others,
+            lowest: 1.0,
+            besides: 0.0,
+            ends: ENDS,
+        }
+    }
+
+    /// In the viewer's router the connections take turns, and no queue stands.
+    fn in_turn(mut self) -> Self {
+        (self.way.turns, self.way.codel) = (true, true);
+        self
+    }
+}
+
+/// How many pictures did not come within half a second, in a hundred: of the first
+/// one's, and of the others'. And how long 19 in 20 pieces of everybody's sound took
+/// at the most, milliseconds. `also` happens when it is looked at.
+fn crowd(case: &Crowd, seed: u64, also: impl FnMut(&mut World)) -> [f64; 3] {
+    let calls = Calls::until(case.ends, case.way, 4, case.load, true, true, seed);
+    let mut calls = calls.gives_up_what_is_late();
+    for (who, (h, sent)) in calls.pictures.iter().enumerate() {
+        let priority = if who == 0 { case.first } else { case.others };
+        for n in sent {
+            calls.w.hosts[*h].jobs[*n].priority = priority;
+        }
+    }
+    if case.lowest < 1.0 {
+        calls = calls.in_layers(4, case.lowest, 1.0 - case.lowest);
+    }
+    if case.besides > 0.0 {
+        calls = calls.in_layers(1, 1.0, case.besides);
+    }
+    calls.run(also);
+    let others = calls.pictures.split_off(1);
+    let [_, sound, _] = calls.took(&calls.sound);
+    [calls.late(&calls.pictures), calls.late(&others), sound]
+}
+
+/// Nobody is there who would give way to them, so that none of them insists: each
+/// would only push the others aside. At one and a fifth of the line a sixth has to
+/// be late, at twice the line half.
+#[test]
+fn calls_share_a_line_that_is_too_narrow_for_them() {
+    for (load, most) in [(1.2, 45.0), (2.0, 78.0)] {
+        let case = Crowd::new(load, 1, 1);
+        let late = (1..=6).map(|seed| {
+            let [first, others, _] = crowd(&case, seed, |_| {});
+            (first + 3.0 * others) / 4.0
+        });
+        let late = late.sum::<f64>() / 6.0;
+        assert!(late < most, "at {load} of the line {late:.0} % are late");
+    }
+}
+
+/// The one that the viewer looks at comes through, whichever priorities say so.
+#[test]
+fn the_one_looked_at_comes_through_a_line_too_narrow_for_all() {
+    for (first, others) in [(0, 1), (1, 2)] {
+        for load in [1.2, 2.0] {
+            let case = Crowd::new(load, first, others);
+            for seed in 1..=3 {
+                let [late, _, sound] = crowd(&case, seed, |_| {});
+                let case = std::format!("{first}/{others} at {load}, seed {seed}");
+                assert!(late < 3.0, "{case}: {late} %");
+                assert!(sound < 150.0, "{case}: sound took {sound} ms");
+            }
+        }
+    }
+}
+
+/// Where a picture comes in layers, the lowest ones come through together, whatever
+/// else there is.
+#[test]
+fn the_lowest_layers_come_through_a_line_too_narrow_for_all() {
+    for first in [0, 1] {
+        for load in [1.2, 2.0] {
+            let case = Crowd {
+                lowest: 0.4,
+                ..Crowd::new(load, first, 1)
+            };
+            for seed in 1..=2 {
+                let [one, others, _] = crowd(&case, seed, |_| {});
+                let late = one.max(others);
+                assert!(late < 1.0, "{first} at {load}, seed {seed}: {late} %");
+            }
+        }
+    }
+}
+
+/// Who sends upper layers besides gives way with those first: the one looked at loses
+/// nothing of the lowest by them.
+#[test]
+fn upper_layers_cost_the_one_looked_at_nothing() {
+    let case = Crowd {
+        besides: 1.0,
+        ..Crowd::new(1.2, 0, 1)
+    };
+    let late = (1..=6).map(|seed| crowd(&case, seed, |_| {})[0]);
+    let late: Vec<_> = late.collect();
+    assert!(late.iter().all(|late| *late < 3.0), "{late:?}");
+}
+
+/// Where the connections take turns in the viewer's router no queue tells who fills
+/// the line. The one looked at comes through all the same.
+#[test]
+fn the_one_looked_at_comes_through_a_router_that_takes_turns() {
+    for (lowest, load, most) in [(1.0, 1.2, 2.0), (1.0, 2.0, 12.0), (0.4, 3.0, 1.0)] {
+        let case = Crowd {
+            lowest,
+            ..Crowd::new(load, 0, 1).in_turn()
+        };
+        let late = (1..=4).map(|seed| crowd(&case, seed, |_| {})[0]);
+        let late = late.sum::<f64>() / 4.0;
+        assert!(late < most, "{lowest} at {load} of the line: {late:.1} %");
+    }
+}
+
+/// The viewer looks at somebody else, and from then on that one comes through.
+#[test]
+fn who_is_looked_at_next_comes_through_at_once() {
+    const TURNS: u64 = 6 * SEC;
+    for seed in 1..=3 {
+        let calls = Calls::new(Way::new(20.0, 15.0, 200.0), 4, 1.2, true, true, seed);
+        let mut calls = calls.gives_up_what_is_late();
+        for (who, (h, sent)) in calls.pictures.iter().enumerate() {
+            for n in sent {
+                let job = &mut calls.w.hosts[*h].jobs[*n];
+                let looked_at = usize::from(job.at_us >= TURNS);
+                job.priority = u8::from(who != looked_at);
+            }
+        }
+        calls.run(|_| {});
+        let next = calls.pictures.swap_remove(1);
+        let jobs = &calls.w.hosts[next.0].jobs;
+        let after = next.1.iter().filter(|n| jobs[**n].at_us >= TURNS);
+        let late = calls.late(&std::vec![(next.0, after.copied().collect())]);
+        assert!(late < 3.0, "seed {seed}: {late} %");
+    }
+}
+
+/// What a node sends waits where somebody uploads something, and it knows.
+#[test]
+fn a_session_says_whether_it_finds_a_queue() {
+    for upload in [false, true] {
+        let way = Way::new(20.0, 15.0, 200.0);
+        let mut w = Calls::new(way, 2, 0.4, true, false, 3).w;
+        w.run_until_us(LOOKED_AT);
+        w.others_until_us(usize::from(upload), ENDS);
+        w.run_until_us(LOOKED_AT + 3 * SEC);
+        let now = w.now_us();
+        let queued = [0, 2].map(|h| w.hosts[h].session.traffic(now).calls.queued);
+        assert_eq!(queued, [upload; 2]);
+    }
+}
+
+/// Somebody else's download has what they lack: they go on, and get it.
+#[test]
+fn calls_go_on_beside_a_download_of_the_viewer() {
+    for (load, cubic) in [(0.6, true), (0.6, false), (0.8, true)] {
+        let case = Crowd::new(load, 1, 1);
+        let late = (1..=4).map(|seed| {
+            let [first, others, _] = crowd(&case, seed, |w| {
+                w.cubic = cubic;
+                w.others_until_us(1, ENDS);
+            });
+            (first + 3.0 * others) / 4.0
+        });
+        let late = late.sum::<f64>() / 4.0;
+        assert!(late < 3.0, "at {load} of the line {late:.1} % are late");
+    }
+}
+
+/// What the first loses and what the others, and how long their sound takes, for
+/// `docs/src/concepts/bulk-streams.md`: in the first seconds, and over a minute, where
+/// all wait in one queue and where the connections take turns. `CASE` says which, by
+/// parts of the name.
+#[test]
+#[ignore = "a measurement"]
+fn how_a_crowd_of_calls_fares() {
+    let whole = [0.6, 0.8, 1.2, 2.0];
+    for (who, first, others, lowest, loads) in [
+        ("1/1", 1, 1, 1.0, whole),
+        ("0/1", 0, 1, 1.0, whole),
+        ("1/2", 1, 2, 1.0, whole),
+        ("in layers", 0, 1, 0.4, [0.8, 1.2, 2.0, 3.0]),
+    ] {
+        let cases = [false, true].into_iter().flat_map(|turns| {
+            let loads = loads.into_iter();
+            let loads = loads.flat_map(move |load| [(turns, load, 0), (turns, load, 1)]);
+            loads.flat_map(|(turns, load, downloads)| [9, 63].map(|s| (turns, load, downloads, s)))
+        });
+        for (turns, load, downloads, secs) in cases {
+            let way = if turns { "in turn" } else { "one queue" };
+            let case = std::format!("{who}, {way}, {load} beside {downloads}, {secs} s");
+            if !asked("CASE", &case) {
+                continue;
+            }
+            let mut crowds = Crowd {
+                lowest,
+                ends: secs * SEC,
+                ..Crowd::new(load, first, others)
+            };
+            if turns {
+                crowds = crowds.in_turn();
+            }
+            let fare = (1..=12).map(|seed| {
+                crowd(&crowds, seed, |w| {
+                    w.others_until_us(downloads, crowds.ends);
+                })
+            });
+            let fare: Vec<_> = fare.collect();
+            let [one, rest, sound] = [0, 1, 2].map(|n| {
+                let sum = fare.iter().map(|all| all[n]).sum::<f64>();
+                let most = fare.iter().map(|all| all[n]).fold(0.0, f64::max);
+                std::format!("{:5.1} (worst {most:5.1})", sum / 12.0)
+            });
+            std::println!(
+                "{case:45} late, %: the first {one}, the others {rest}; sound, ms: {sound}"
+            );
+        }
     }
 }
 

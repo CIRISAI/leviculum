@@ -33,6 +33,7 @@
 mod company;
 mod control;
 mod insist;
+mod line;
 mod ranges;
 mod session;
 #[cfg(test)]

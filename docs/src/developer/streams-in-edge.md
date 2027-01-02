@@ -151,7 +151,10 @@ waits does not have to be broken off for that: `priority_handle()` changes the r
 beside it.
 
 A relay knows from each child's `LayerPolicy` what it wants to see; who the
-child looks at belongs in there too, and gives the rank.
+child looks at belongs in there too, and gives the rank. In a mesh the viewer tells
+each of the others. Keep to ranks 0 and 1 for the base layers, and not to 1 and 2:
+beside somebody else's download rank 2 gives way, and the others' pictures go
+([with figures](../concepts/bulk-streams.md#more-than-a-viewers-line-carries)).
 
 Files belong on streams as well, at rank 3. As resources they share the node's
 one thread and its queues with the sound, and are ten times as slow.
@@ -222,7 +225,7 @@ said so, and as today to the others. A tree can hold both.
 
 | | until then |
 |---|---|
-| **The viewer's say.** The receiving end can't tell its senders how to share its downlink: they make room for what is more important, and share evenly what is not. | The parent decides, by the child's policy. |
+| **How much the viewer's line takes.** Each sender sees only what its own streams get. Whom the viewer looks at Edge says itself, and the ranks do the rest. | The parent decides, by the child's policy. |
 | **Who gets how much.** Ranks say who goes first, not that the camera of somebody nobody looks at should be smaller. | Edge chooses the layers, from `rate` and `queue_us`. |
 | **Relays that know ranks.** A transport node between two ends has one queue. Pictures beside a file at full speed through it take 7 ms, the slowest 49. | A rate at the sender, below what the relay passes on. |
 | **Repair without asking.** A lost packet costs a round trip. | Nothing to do up to 50 ms; beyond that a longer `within`. |

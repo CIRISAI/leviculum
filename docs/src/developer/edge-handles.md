@@ -38,6 +38,15 @@ New besides, without a word from Edge:
   also with a file on the link of the pictures, as Edge sends them, with priority 0 or 1.
 - A stream over a long TCP or WebSocket line is at full speed after two seconds
   instead of ten.
+- Whom a viewer looks at keeps all its pictures where the viewer's line does not carry
+  everybody's, with priority 0 for that one and 1 for the others, as Edge gives them. That
+  comes with the version after `0.36.0+ciris.7`; until then the calls push each other
+  aside there. 1 and 2 would be no way around it
+  ([why, and what it comes to](../concepts/bulk-streams.md#more-than-a-viewers-line-carries)).
+- Pictures given up because they would be late no longer keep a place among the open
+  streams. On a line that carries a third of a call they had taken all 1,024 within a
+  minute, and then nothing could be sent as a stream on that link for many seconds. That
+  comes with the version after `0.36.0+ciris.7` too.
 
 ### Quantum-safe links
 
@@ -183,7 +192,7 @@ The first three stay for as long as a peer has none of this.
 | Edge cannot say yet | Until then |
 |---|---|
 | "This one is a contact", of somebody who asks for a link through a relay that a flood comes through as well | nothing: it gets through by chance. A link that is up meets no limit |
-| "This I need first", from the end that receives, and "my line takes so much" | Edge's own messages to the senders |
+| "My line takes so much", from the end that receives | Edge's own messages to the senders, as it already says whom its user looks at |
 | "Find out what the uplink takes", on a line that others use as well | `set_egress_rate()` with what Edge measured or was told |
 
 `NodeEvent` gets new kinds without a new major version, so a `match` on it needs its

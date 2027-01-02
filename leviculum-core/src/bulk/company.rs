@@ -275,6 +275,9 @@ pub(super) struct Calls {
     pub(super) in_vain_at: u64,
     /// What the node has sent since there is it, in bytes.
     pub(super) sent: u64,
+    /// A queue stands on the way of this session. Of all others: on that of each
+    /// that sends, as it does if what is narrow is the node's own line.
+    pub(super) queued: bool,
 }
 
 /// The calls of a node go on with what they need whatever queue there is.
@@ -358,6 +361,9 @@ struct AllCalls {
     insists: Option<(Insists, u64)>,
     in_vain_at: u64,
     sent: u64,
+    /// Who sent into a queue, and who found none.
+    queued: Last,
+    clear: Last,
 }
 
 impl Calls {
@@ -378,7 +384,7 @@ impl Calls {
 }
 
 impl AllCalls {
-    fn meet(&mut self, own: Calls, sent: Each, now: u64) -> Calls {
+    fn meet(&mut self, who: u64, own: Calls, sent: Each, now: u64) -> Calls {
         self.moved.count([own.through, own.own, own.needs, 0], now);
         let [through, calls, needs, _] = self.moved.rates(now);
         let still = |(_, at): &(Insists, u64)| now <= at + INSISTS_US;
@@ -390,6 +396,14 @@ impl AllCalls {
         }
         self.in_vain_at = self.in_vain_at.max(own.in_vain_at);
         self.sent = sent.iter().fold(self.sent, |all, n| all.saturating_add(*n));
+        if sent != Each::default() {
+            let found = match own.queued {
+                true => &mut self.queued,
+                false => &mut self.clear,
+            };
+            found.note(who, now);
+        }
+        let lately = |last: &Last| last.by_somebody_else(who, now.saturating_sub(SHORT_US));
         Calls {
             through,
             own: calls,
@@ -397,6 +411,7 @@ impl AllCalls {
             insists: self.insists.map(|(all, _)| all),
             in_vain_at: self.in_vain_at,
             sent: self.sent,
+            queued: lately(&self.queued) && !lately(&self.clear),
         }
     }
 }
@@ -417,7 +432,7 @@ impl Company {
             gets: self.gets.meet(who, own.gets, now),
             calls: self
                 .calls
-                .meet(calls, own.sends.moved, now)
+                .meet(who, calls, own.sends.moved, now)
                 .by_clock(now, its_us),
         }
     }
@@ -571,6 +586,31 @@ mod tests {
         // It has nothing to hear of when it is alone.
         let alone = all.meet(1, own(0, 0), 100 * UNDER_WAY_US, 100 * UNDER_WAY_US);
         assert_eq!((alone.sends, alone.gets), Default::default());
+    }
+
+    /// What is narrow is the node's own line if a queue stands on the way of all
+    /// that it sends.
+    #[test]
+    fn a_session_hears_whether_all_others_wait() {
+        let mut all = Company::default();
+        let mut hears = |who: u64, bytes: u64, queued: bool, now_us: u64| {
+            let mut own = Traffic::default();
+            own.sends.moved[1] = bytes;
+            own.calls.queued = queued;
+            all.meet(who, own, now_us, now_us).calls.queued
+        };
+        // The first is alone. The second hears that the first waits, and finds no
+        // queue itself: so it is elsewhere, until that is long ago.
+        assert!(!hears(1, 1_000, true, 0));
+        assert!(hears(2, 1_000, false, 10));
+        assert!(!hears(1, 1_000, true, 20));
+        assert!(hears(2, 1_000, true, SHORT_US));
+        assert!(hears(1, 1_000, true, SHORT_US + 10));
+        // One that sends nothing has nothing to say of its way.
+        assert!(hears(3, 0, false, SHORT_US + 20));
+        assert!(hears(1, 1_000, true, SHORT_US + 30));
+        assert!(hears(3, 1_000, false, SHORT_US + 40));
+        assert!(!hears(1, 1_000, true, SHORT_US + 50));
     }
 
     #[test]

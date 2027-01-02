@@ -13,6 +13,23 @@ git tag, not the version string. -->
 
 ### Fixed
 
+- **Several calls that come in on one line too narrow for them no longer push each other
+  out** (since `0.36.0+ciris.5`, leviculum#141). Each took the others for somebody's
+  upload and went on sending. Now they find out within two seconds that they are calls
+  like themselves, make room for what is more important, and share the rest. Four
+  people's pictures that take a fifth more than the viewer's line carries, over a minute:
+  of the one that the viewer looks at, at priority 0 with the others at 1, none is late
+  instead of 47 %, and of four alike 33 % instead of 60 % (a sixth has to be). All who send
+  need the new version
+  ([what that comes to, and where it does not](docs/src/concepts/bulk-streams.md#more-than-a-viewers-line-carries)).
+- **The same where the router lets connections take turns**, as with fq_codel or CAKE
+  (leviculum#141). No queue says there that others are on the line as well. So a session
+  that loses packets without one makes room while something more important is short. In
+  the same call the one looked at loses 0.2 % there instead of 72 %, and 6 % instead of
+  93 % where the line carries half of everything.
+- **A stream that still looks for the speed of its path makes room as well** when something
+  more important is short. It went on as fast as before, and each request to make room kept
+  it looking for longer, in some calls to their end (leviculum#141).
 - **What is given up keeps no place** (since `0.35.0+ciris.8`). A link may have 1,024
   streams open in one direction. A picture that was given up because it would be late
   counted among them until the peer had heard of it, and that word waited for its turn

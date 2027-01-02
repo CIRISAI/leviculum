@@ -80,13 +80,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "leviculum-core/src/bulk/sim.rs",
-        "?",
-        "packets of the test network, which leave in the order they came",
+        "peers",
+        "the peers of the test network in the order of their turns",
     ),
     (
         "leviculum-core/src/bulk/sim.rs",
-        "peers",
-        "the peers of the test network in the order of their turns",
+        "codel",
+        "how long each peer's packets have waited in the test network, by its number",
     ),
     (
         "leviculum-core/src/due.rs",

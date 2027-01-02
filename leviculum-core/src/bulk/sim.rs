@@ -43,6 +43,8 @@ pub(super) struct Way {
     /// The peers take turns in the narrow place, as they do in a router with
     /// fair queueing. Otherwise all goes in the order in which it came.
     pub(super) turns: bool,
+    /// And nobody may have a queue there for long, as in fq_codel.
+    pub(super) codel: bool,
 }
 
 impl Way {
@@ -59,6 +61,7 @@ impl Way {
             clump_us: 0.0,
             socket_us: 0.0,
             turns: false,
+            codel: false,
         }
     }
 }
@@ -415,8 +418,76 @@ struct Line {
     promised: BTreeMap<usize, (bool, usize)>,
 }
 
-/// Packets, and for which host each is.
-type Packets = VecDeque<(usize, Vec<u8>)>;
+/// When a packet came, in nanoseconds, and for which host it is: from [`OTHERS`] on,
+/// of somebody else's TCP connection.
+type Queued = (f64, usize, Vec<u8>);
+type Packets = VecDeque<Queued>;
+const OTHERS: usize = 1 << 32;
+
+/// What keeps a queue short (RFC 8289): once packets have waited for longer than
+/// [`TARGET`] for [`INTERVAL`], one is dropped now and then, and more and more often.
+/// Times are nanoseconds.
+#[derive(Debug, Default, Clone, Copy)]
+struct Codel {
+    /// From when on that is so, if it has begun.
+    long_from: Option<f64>,
+    drops: bool,
+    next: f64,
+    /// How many it has dropped since it does, and when it began last.
+    count: u32,
+    before: u32,
+}
+
+const TARGET: f64 = 5e6;
+const INTERVAL: f64 = 100e6;
+
+impl Codel {
+    fn after(at: f64, count: u32) -> f64 {
+        at + INTERVAL / f64::from(count).sqrt()
+    }
+
+    /// The first packet of a queue, and whether it may be dropped.
+    fn first(&mut self, queue: &mut Packets, now: f64) -> (Option<Queued>, bool) {
+        let first = queue.pop_front();
+        let long = first
+            .as_ref()
+            .is_some_and(|(came, ..)| now - came >= TARGET);
+        if !long || queue.is_empty() {
+            self.long_from = None;
+            return (first, false);
+        }
+        let from = *self.long_from.get_or_insert(now + INTERVAL);
+        (first, now >= from)
+    }
+
+    /// The packet that goes next, and those that are dropped before it.
+    fn takes(&mut self, queue: &mut Packets, now: f64) -> (Option<Queued>, Packets) {
+        let mut dropped = Packets::new();
+        let (mut packet, mut may_drop) = self.first(queue, now);
+        if self.drops {
+            self.drops = may_drop;
+            while self.drops && now >= self.next {
+                dropped.extend(packet);
+                self.count += 1;
+                (packet, may_drop) = self.first(queue, now);
+                self.drops = may_drop;
+                if may_drop {
+                    self.next = Self::after(self.next, self.count);
+                }
+            }
+        } else if may_drop {
+            dropped.extend(packet);
+            (packet, _) = self.first(queue, now);
+            self.drops = true;
+            let lately = self.count - self.before;
+            let goes_on = lately > 1 && now - self.next < 16.0 * INTERVAL;
+            self.count = if goes_on { lately } else { 1 };
+            self.before = self.count;
+            self.next = Self::after(now, self.count);
+        }
+        (packet, dropped)
+    }
+}
 
 /// What waits in a narrow place in which the peers take turns
 /// ([`Way::turns`]).
@@ -429,6 +500,7 @@ struct Turns {
     new: usize,
     bytes: f64,
     busy: bool,
+    codel: BTreeMap<u64, Codel>,
 }
 
 /// What a peer may send in its turn.
@@ -1106,6 +1178,15 @@ impl World {
         if self.now >= self.others_until {
             return;
         }
+        if w.turns {
+            while self.others[n].under_way + SEGMENT <= self.others[n].window.max(SEGMENT) {
+                self.others[n].under_way += SEGMENT;
+                let segment = alloc::vec![0; SEGMENT as usize - self.headers];
+                self.waits_for_turn(0, u64::MAX - n as u64, OTHERS + n, segment);
+            }
+            self.next_turn(0);
+            return;
+        }
         let mut tcp = self.others[n].clone();
         while tcp.under_way + SEGMENT <= tcp.window.max(SEGMENT) {
             let now = self.now as f64;
@@ -1150,59 +1231,129 @@ impl World {
         let start = self.free_at[way].max(now);
         let size = (packet.len() + self.headers) as f64;
         let waits = (start - now) * w.rate / 1e9 + self.turns[way].bytes;
-        if waits + size > w.buffer {
-            self.dropped[way] += 1;
+        if w.turns {
+            self.waits_for_turn(way, self.peer[to], to, packet);
+            self.next_turn(way);
             return;
         }
-        if w.turns {
-            let peer = self.peer[to];
-            let turns = &mut self.turns[way];
-            turns.bytes += size;
-            match turns.peers.iter_mut().find(|(who, ..)| *who == peer) {
-                Some((_, waiting, _)) => waiting.push_back((to, packet)),
-                None => {
-                    let waiting = VecDeque::from([(to, packet)]);
-                    turns.peers.insert(turns.new, (peer, waiting, TURN));
-                    turns.new += 1;
-                }
-            }
-            self.next_turn(way);
+        if waits + size > w.buffer {
+            self.dropped[way] += 1;
             return;
         }
         self.free_at[way] = start + size * 1e9 / w.rate;
         self.goes_on(way, to, packet);
     }
 
+    /// It goes behind what its peer has there. If there is no room, one of whoever
+    /// has the most goes instead, or this one where that does not matter.
+    fn waits_for_turn(&mut self, way: usize, peer: u64, to: usize, packet: Vec<u8>) {
+        let w = self.ways[way];
+        let size = (packet.len() + self.headers) as f64;
+        let now = self.now as f64;
+        while self.turns[way].bytes + size > w.buffer {
+            let peers = self.turns[way].peers.iter_mut().filter(|_| w.codel);
+            let most = peers.max_by_key(|(_, waiting, _)| waiting.len());
+            let first = most.and_then(|(_, waiting, _)| waiting.pop_front());
+            let Some((came, whose, lost)) = first else {
+                self.is_dropped(way, now, to);
+                return;
+            };
+            self.turns[way].bytes -= (lost.len() + self.headers) as f64;
+            self.is_dropped(way, came, whose);
+        }
+        let turns = &mut self.turns[way];
+        turns.bytes += size;
+        match turns.peers.iter_mut().find(|(who, ..)| *who == peer) {
+            Some((_, waiting, _)) => waiting.push_back((now, to, packet)),
+            None => {
+                let waiting = VecDeque::from([(now, to, packet)]);
+                turns.peers.insert(turns.new, (peer, waiting, TURN));
+                turns.new += 1;
+            }
+        }
+    }
+
+    fn is_dropped(&mut self, way: usize, came: f64, to: usize) {
+        match to.checked_sub(OTHERS) {
+            Some(n) => self.other_left(n, came, true),
+            None => self.dropped[way] += 1,
+        }
+    }
+
     /// Where the peers take turns the narrow place sends the next packet, if it
     /// is free.
     fn next_turn(&mut self, way: usize) {
-        let turns = &mut self.turns[way];
-        while !turns.busy {
+        let now = self.now as f64;
+        while !self.turns[way].busy {
+            let codel = self.ways[way].codel;
+            let headers = self.headers;
+            let turns = &mut self.turns[way];
             let Some((peer, mut waiting, left)) = turns.peers.pop_front() else {
                 return;
             };
             let is_new = turns.new > 0;
             turns.new -= usize::from(is_new);
-            let Some((to, packet)) = waiting.pop_front() else {
-                continue;
-            };
-            let size = (packet.len() + self.headers) as f64;
-            if left < size {
-                // That is for its next turn.
-                waiting.push_front((to, packet));
-                turns.peers.push_back((peer, waiting, left + TURN));
-                continue;
+            let first = waiting
+                .front()
+                .map(|(.., packet)| (packet.len() + headers) as f64);
+            if let Some(size) = first {
+                if left < size {
+                    // That is for its next turn.
+                    turns.peers.push_back((peer, waiting, left + TURN));
+                    continue;
+                }
             }
-            // It has a place in line until it is due again and has nothing.
-            turns.peers.push_front((peer, waiting, left - size));
-            turns.new += usize::from(is_new);
-            turns.bytes -= size;
-            turns.busy = true;
-            self.free_at[way] = self.now as f64 + size * 1e9 / self.ways[way].rate;
-            self.at(self.free_at[way] as u64, What::Next { way });
-            self.goes_on(way, to, packet);
-            return;
+            let (packet, dropped) = if codel {
+                turns
+                    .codel
+                    .entry(peer)
+                    .or_default()
+                    .takes(&mut waiting, now)
+            } else {
+                (waiting.pop_front(), Packets::new())
+            };
+            for (.., packet) in &dropped {
+                turns.bytes -= (packet.len() + headers) as f64;
+            }
+            if let Some((came, to, packet)) = packet {
+                let size = (packet.len() + headers) as f64;
+                // It has a place in line until it is due again and has nothing.
+                turns.peers.push_front((peer, waiting, left - size));
+                turns.new += usize::from(is_new);
+                turns.bytes -= size;
+                turns.busy = true;
+                self.free_at[way] = now + size * 1e9 / self.ways[way].rate;
+                self.at(self.free_at[way] as u64, What::Next { way });
+                match to.checked_sub(OTHERS) {
+                    Some(n) => self.other_left(n, came, false),
+                    None => self.goes_on(way, to, packet),
+                }
+            }
+            for (came, to, _) in dropped {
+                self.is_dropped(way, came, to);
+            }
         }
+    }
+
+    /// A segment of somebody else's connection has left the narrow place, where it
+    /// came at `came`, or was lost there and is sent once more.
+    fn other_left(&mut self, n: usize, came: f64, lost: bool) {
+        let trip = (self.ways[0].delay_us + self.ways[1].delay_us) * 1e3;
+        let now = self.now as f64;
+        let leaves = self.free_at[0].max(now);
+        let mut at = leaves + self.ways[0].delay_us * 1e3;
+        let tcp = &mut self.others[n];
+        if lost {
+            at += trip;
+            if now >= tcp.heeded_until {
+                tcp.heeded_until = tcp.there_at.max(at) + trip;
+                tcp.on_lost();
+            }
+        }
+        tcp.there_at = tcp.there_at.max(at);
+        let back = tcp.there_at + self.ways[1].delay_us * 1e3;
+        let waited = (now - came).max(0.0);
+        self.at(back as u64, What::OtherAcked { n, waited });
     }
 
     /// Behind the narrow place, which it has left when that is free, and to the

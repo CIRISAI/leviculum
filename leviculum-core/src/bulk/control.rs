@@ -16,7 +16,7 @@
 //! Times are microseconds, rates bytes per second.
 
 use super::company::{Calls, Insists};
-use super::insist::{Brought, Insist, Needs, Turn};
+use super::insist::{Beside, Brought, Insist, Needs, Turn};
 use super::trains::{Came, Speed};
 
 /// The share of a round that may be lost, beyond what the path loses anyway,
@@ -56,6 +56,9 @@ const PROBE_LEAST: f64 = 0.05;
 /// full.
 const YIELD: f64 = 0.5;
 const YIELD_A_LITTLE: f64 = 0.7;
+/// The same where a router lets the connections take turns. No queue shows there that
+/// more is sent than the path takes, but both are short.
+const YIELD_IN_TURN: f64 = 0.8;
 /// With so little left of its rate it starts over when there is room again.
 const CUT_FAR: f64 = 0.125;
 /// Over a stream what a call sends though a queue stands may wait there for so
@@ -154,6 +157,11 @@ pub(super) struct Room {
     pub(super) needs: Option<Needs>,
     /// How all calls of the node fare.
     pub(super) calls: Calls,
+    /// What others send to the peer.
+    pub(super) at_peer: Beside,
+    /// What it was given that is as important as what it makes room for, or more,
+    /// bytes a second. Only what is less important has to go.
+    pub(super) keeps: u64,
     /// This session is short, and what is less important than what it is short
     /// of will make room: so many bytes a second are to be had there.
     pub(super) takes: Option<u64>,
@@ -729,6 +737,11 @@ impl Control {
         self.insist.in_vain_at()
     }
 
+    /// Whether a queue stands on its way.
+    pub(super) fn is_queued(&self) -> bool {
+        self.insist.is_queued()
+    }
+
     /// When the next packet may go. In the past: now.
     pub(super) fn release_us(&self) -> u64 {
         // Up, not down: woken a fraction early, the caller would find nothing
@@ -796,14 +809,22 @@ impl Control {
                 // More than our own share stands in the queue: somebody more
                 // important fills the path, or would if there was room.
                 let queued = self.queued_us(&done) / self.queue_us;
+                let short = self.room.needs.is_some_and(|needs| needs.late);
                 let left = match self.room.urgent {
                     true if queued > 1.0 => YIELD,
+                    true if short && self.insist.takes_turns(now) => YIELD_IN_TURN,
                     false if queued > 2.0 => YIELD_A_LITTLE,
                     _ => 1.0,
                 };
                 if left < 1.0 {
                     let rate = self.rate().unwrap_or(0.0);
-                    self.cut(rate * left, ack.under_way);
+                    let keeps = rate.min(self.room.keeps as f64);
+                    self.cut((rate * left).max(keeps), ack.under_way);
+                    if self.mode == Mode::Startup && self.room.urgent {
+                        // The search would go on at the pace it had, and without
+                        // end: after each cut what comes through looks like more.
+                        self.enter(Mode::Drain, now);
+                    }
                 }
             }
             let began = self.round_at.replace(now).unwrap_or(now);
@@ -1063,9 +1084,10 @@ impl Control {
             stands_us: self.queued_us,
             starts: self.mode == Mode::Startup,
             insists: self.mode == Mode::Insist,
+            shown: self.speed.rate(),
         };
         let needs = self.room.needs;
-        match self.insist.end_round(&brought, needs, self.room.calls, now) {
+        match self.insist.end_round(&brought, needs, &self.room, now) {
             Turn::MakesRoom => return false,
             Turn::Insists if brought.insists => {}
             Turn::Insists => self.enter(Mode::Insist, now),
@@ -1150,6 +1172,167 @@ impl Control {
                 }
             }
             Mode::Insist => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bulk::trains::Trains;
+
+    const PACKET: u64 = 1_360;
+    /// The way there, and how long the path takes for a packet.
+    const WAY_US: u64 = 15_000;
+    const EACH_US: u64 = 250;
+    /// The packets of a picture.
+    const PICTURE: u64 = 24;
+
+    /// A call that sends a picture each round trip, which is a sixth of what its
+    /// path carries.
+    struct Call {
+        control: Control,
+        trains: Trains,
+        now: u64,
+        /// The packets that came through.
+        there: u64,
+        pictures: u64,
+        /// It loses a packet of each so many pictures.
+        loses: u64,
+    }
+
+    impl Call {
+        fn new() -> Self {
+            Call {
+                control: Control::new(25_000, PACKET, 1),
+                trains: Trains::default(),
+                now: 0,
+                there: 0,
+                pictures: 0,
+                loses: u64::MAX,
+            }
+        }
+
+        /// Send the next picture, which waits `queue_us` behind what somebody
+        /// else has on the way, or what may go of it. Says how much that is.
+        fn sends(&mut self, queue_us: u64) -> u64 {
+            let (left, before) = (self.now, self.there);
+            let packets = (self.control.window() / PACKET).min(PICTURE);
+            self.trains.on_written(before, 0, left);
+            self.trains.on_left(before, left);
+            self.control.on_sent(packets * PACKET, true, left);
+            self.pictures += 1;
+            let loses = self.pictures.is_multiple_of(self.loses);
+            for n in 0..packets {
+                let there_us = WAY_US + queue_us + (n + 1) * EACH_US;
+                let rtt_us = there_us + WAY_US;
+                self.now = left + rtt_us;
+                self.trains.on_arrived(before + n, PACKET);
+                self.there += 1;
+                let bytes = (self.there - before) * PACKET;
+                self.control.on_ack(&Acked {
+                    now_us: self.now,
+                    trip: Some(Trip {
+                        rtt_us,
+                        there_us: Some(there_us as i64),
+                        full: true,
+                        came: self.trains.came(before + n, left),
+                        left_us: left,
+                        of_all: before * PACKET,
+                    }),
+                    rate: Some((bytes as f64 * 1e6 / rtt_us as f64, true)),
+                    bytes: PACKET,
+                    lost: if loses && n == 0 { PACKET } else { 0 },
+                    in_flight: (packets - n) * PACKET,
+                    delivered: self.there * PACKET,
+                    delivered_before: before * PACKET,
+                    gone_before: before * PACKET,
+                    under_way: (before + packets) * PACKET,
+                });
+            }
+            packets
+        }
+    }
+
+    /// Who has less to send than the path takes never has to find out how much
+    /// that is. It makes room all the same when something more important is short,
+    /// until hardly anything is left of it, and tries for more now and then.
+    #[test]
+    fn who_still_looks_for_its_rate_makes_room_as_well() {
+        for (elsewhere, urgent) in [(0, false), (1, false), (1, true)] {
+            let mut call = Call::new();
+            let alone = [(); 10].map(|()| call.sends(0));
+            assert_eq!(alone[1..], [PICTURE; 9]);
+            assert_eq!(call.control.mode, Mode::Startup);
+            let room = Room {
+                elsewhere,
+                urgent,
+                ..Room::default()
+            };
+            call.control.make_room(room, call.there * PACKET, call.now);
+            let mut tries = false;
+            let sends = [(); 10].map(|()| {
+                let sends = call.sends(20_000);
+                tries |= call.control.mode == Mode::Probe;
+                sends
+            });
+            let left = if urgent { WINDOW_MIN_PACKETS } else { PICTURE };
+            assert_eq!(sends[9], left, "{elsewhere}, {urgent}: {sends:?}");
+            assert_eq!(tries, urgent, "{elsewhere}, {urgent}");
+        }
+    }
+
+    /// What is as important as what the others lack stays.
+    #[test]
+    fn who_makes_room_keeps_what_is_as_important() {
+        for (keeps, rate) in [(0, 13_532), (300_000, 300_000), (10_000_000, 906_666)] {
+            let mut call = Call::new();
+            (0..10).for_each(|_| _ = call.sends(0));
+            let room = Room {
+                elsewhere: 1,
+                urgent: true,
+                keeps,
+                ..Room::default()
+            };
+            call.control.make_room(room, call.there * PACKET, call.now);
+            (0..30).for_each(|_| _ = call.sends(20_000));
+            let found = call.control.rate().map(|rate| rate as u64);
+            assert_eq!(found, Some(rate), "{keeps}");
+        }
+    }
+
+    /// Where the connections take turns no queue stands, and some packets are lost. Who
+    /// is short there as something more important is sends a fifth less each round.
+    #[test]
+    fn who_is_short_and_takes_turns_makes_room() {
+        for (loses, late, urgent, left) in [
+            (3, true, true, WINDOW_MIN_PACKETS),
+            (3, false, true, PICTURE),
+            (3, true, false, PICTURE),
+            (u64::MAX, true, true, PICTURE),
+        ] {
+            let mut call = Call::new();
+            (0..10).for_each(|_| _ = call.sends(0));
+            let needs = Needs {
+                rate: 300_000,
+                waits: 100_000,
+                late,
+                beside: false,
+            };
+            let room = Room {
+                elsewhere: 1,
+                urgent,
+                needs: Some(needs),
+                ..Room::default()
+            };
+            call.control.make_room(room, call.there * PACKET, call.now);
+            call.loses = loses;
+            let sends = [(); 30].map(|()| call.sends(0));
+            let case = alloc::format!("{loses}, {late}, {urgent}: {sends:?}");
+            assert_eq!(sends[29], left, "{case}");
+            let on_its_way = sends.iter().filter(|n| (left + 1..PICTURE).contains(n));
+            let rounds = if left < PICTURE { 8 } else { 0 };
+            assert_eq!(on_its_way.count(), rounds, "{case}");
         }
     }
 }

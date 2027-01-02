@@ -162,6 +162,13 @@ session sends at priorities 0 and 1 counts as a call when all of it is on its wa
 and then, or when its streams have a `within`. A file on the same link has what the
 call leaves. What that comes to is [below](#beside-somebody-elses-upload).
 
+**The receiver's say.** A node that sends does not know whom the viewer looks at. So the
+viewer's host tells the hosts that send, in a message of its own, and each of them gives
+its pictures for that viewer their priority: 0 if it is the one looked at, 1 if not
+(`priority()` when it opens a stream, `set_priority()` or a `priority_handle()` for one
+that is open). The sessions of all senders hold to that, also where the viewer's line
+does not carry all of them ([with figures](#more-than-a-viewers-line-carries)).
+
 **Up and down do not hold each other up.** One acknowledgement answers for up to
 32 packets, so that a download takes little of the uplink. They go ahead of the
 data that waits, and say when a packet arrived, so that a queue on the way back
@@ -258,6 +265,88 @@ Weak spots:
 
 Where the host can choose, less picture is the better answer: `rate` in
 `bulk_stats` falls when somebody else takes part of the line.
+
+## More than a viewer's line carries
+
+Four people send their pictures to one viewer, whose line does not carry them all. Each of
+the four is a node of its own. Who of them comes through is settled by the priorities, and
+by what the viewer's node tells each of them about the others. The line has 20 Mbit/s, 30 ms
+round trip and a router that holds 200 ms. A picture that is not there after 500 ms is
+given up. So many are in a call of a minute, simulated, the mean of 12 calls and in
+brackets the worst:
+
+| the pictures take | besides | the one at 0 | the three at 1 | if all four are at 1 |
+|---|---|---|---|---|
+| 60 or 80 % | nothing | none | none | none |
+| 60 or 80 % | a download over TCP | 0.1 % (0.9) | 0.1 % (1) | 0.4 % (9) |
+| 120 % | nothing | none | 45 % (53) | 33 % (62) |
+| 120 % | a download | 17 % (24) | 77 % (82) | 69 % (80) |
+| 200 % | nothing | 0.1 % (1) | 78 % (80) | 63 % (79) |
+| 200 % | a download | 28 % (36) | 93 % (95) | 87 % (93) |
+
+At 120 % a sixth of all has to be given up, and at 200 % half. Up to `0.36.0+ciris.7` the
+one at 0 lost 47 and 95 % there, in the first seconds 76 and 87 %, and four alike 60 and
+95 %: each call took the others for somebody's upload, went on with what it needed, and they
+pushed each other aside. Sound on the links of the pictures gains as well, for the queue is
+gone: 19 in 20 pieces are there within 40 ms instead of 260 to 650.
+
+**How they know.** A download gives way to a call that goes on. Another call does not. So
+each session works out whether calls alone fill the viewer's line. It knows what comes
+of its own, the viewer's node says what comes from the others and at which priority, and
+packet trains show what the line carries at the least. Where calls have nine tenths of
+that, and one of them still lacks something, each makes room for what is more important
+and shares with its like. To find out takes two seconds.
+
+**Where the router lets connections take turns**, as with fq_codel or CAKE, none of that
+shows. Each has its turn whatever it sends, and loses what is more than that, and no queue
+says who else is there. So a session that loses packets there without a queue makes room as
+soon as something more important lacks something:
+
+| the pictures take | besides | the one at 0 | the three at 1 | if all four are at 1 |
+|---|---|---|---|---|
+| 60 or 80 % | nothing | none | none | none |
+| 60 % | a download over TCP | none | none | none |
+| 80 % | a download | 3 % (12) | 8 % (10) | 3 % (5) |
+| 120 % | nothing | 0.2 % (1) | 43 % (45) | 62 % (66) |
+| 120 % | a download | 11 % (15) | 73 % (76) | 61 % (62) |
+| 200 % | nothing | 6 % (9) | 87 % (90) | 80 % (82) |
+| 200 % | a download | 83 % (86) | 96 % (97) | 78 % (78) |
+
+Up to `0.36.0+ciris.7` the one at 0 lost 72 and 93 % there, more than the others.
+
+**0 and 1, not 1 and 2.** What goes at 2 or 3 gives way to everything, to somebody's
+download as well. With the one looked at on 1 and the others on 2, 93 to 95 % of the others'
+pictures are given up beside a download, even where all of them take only 60 or 80 % of the
+line.
+
+**Layers are the better answer** where a picture comes in layers. With the lowest layer at 0
+or 1 and the others at 2, no lowest layer is given up as long as those fit on the line
+together, whatever goes at 2 and behind either router: measured up to twice what the line
+carries, with two fifths of that in the lowest. Beside a download it is 0.5 % there. Where
+the lowest layers alone are a fifth more than the line carries, the one at 0 loses 1 % and
+the others 45 %. Behind a router that lets connections take turns a download has its turn
+too: what it leaves is a fifth of the line for each of the four, and there the others lose
+19 % at twice the line.
+
+Weak spots:
+
+- **All senders need it.** One with `0.36.0+ciris.7` or older goes on sending there and
+  pushes the newer ones aside. With two of each at 120 % of the line, all at 1, the older
+  two lose 4 % and the newer two 77 %. The viewer's own version does not matter.
+- **Where packets come in clumps**, as on a radio that gives each station its turn, they find
+  out late or not at all. With 10 ms of it the one at 0 loses 24 % at 120 % of the line and
+  7 % at 200 %, instead of 49 % and all. With 30 ms it loses 33 and 90 %, little less than
+  before.
+- **Behind a router that lets connections take turns** the one at 0 does not get more than its
+  turn while a download takes one as well. At 200 % half of the line is not enough for it,
+  and four alike share no better than before.
+- **A download is now and then taken for a call.** That costs one caller some seconds of its
+  pictures: in one of 12 calls of a minute 9 %. It is worst for calls that begin together
+  with a download on a short way, 10 ms there and back: 11 % of all their pictures are given
+  up in that minute, and 8 % up to `0.36.0+ciris.7`. Over 48 such cases, on different lines
+  and beside different downloads, it is 1.5 % instead of 1.2 %.
+- **The sender's own uplink** is another matter. Where that is too narrow for all its
+  viewers, the order is exact only with a rate ([above](#who-goes-first)).
 
 ## Limits
 
@@ -403,7 +492,8 @@ may send 64 KiB and 16 streams.
   `session.rs` has the streams, acknowledgements and credit, `control.rs` the
   rate, `trains.rs` what a picture's packets show of it, `company.rs` what
   sessions tell each other, `insist.rs` when a call does not make room,
-  `uplink.rs` what an uplink takes, `wire.rs` the frames.
+  `line.rs` whether calls fill the peer's line, `uplink.rs` what an uplink takes,
+  `wire.rs` the frames.
 - `leviculum-core/src/node/bulk.rs`: what the node gives a host to run it.
 - `leviculum-std/src/bulk/`: a task for each link. It opens and seals outside
   every lock, a batch at a time, and hands the packets to the link's interface
