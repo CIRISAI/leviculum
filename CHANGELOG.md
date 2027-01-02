@@ -55,7 +55,7 @@ now stand in the step of its handshake that makes the key
   (since `0.36.0+ciris.5`, leviculum#140). A call that goes on there sent at the pace of
   the last moments. After a pause that was next to nothing, and a sound or the end of a
   picture waited for one or two seconds. With a file on the same link it was worse: of a
-  voice for four 19 in 20 pieces came within 4 to 5 s. Now they come within 0.2 s, and
+  voice for four 19 in 20 pieces came within 4 to 5.5 s. Now they come within 0.2 s, and
   nothing waits longer than 20 ms for the packet before. On a line of 0.5 Mbit/s 13 % of
   the pictures are late instead of 36 %.
 
