@@ -422,7 +422,7 @@ struct Line {
 /// of somebody else's TCP connection.
 type Queued = (f64, usize, Vec<u8>);
 type Packets = VecDeque<Queued>;
-const OTHERS: usize = 1 << 32;
+const OTHERS: usize = 1 << 24;
 
 /// What keeps a queue short (RFC 8289): once packets have waited for longer than
 /// [`TARGET`] for [`INTERVAL`], one is dropped now and then, and more and more often.
